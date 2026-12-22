@@ -1,0 +1,498 @@
+namespace duckblood.format
+
+// ============================================================================
+// Pure-Blood Thrift TCompactProtocol Encoder + Parquet Writer
+// Produces valid, DuckDB-2.0.1-readable Apache Parquet files with ZSTD/Snappy/
+// Uncompressed compression and per-row-group min/max Statistics for pruning.
+// ============================================================================
+
+priv fn t_write_varint(mut out: std.bytes.Bytes, val: u64) {
+    let v = val
+    loop {
+        let byte = (v & 0x7Fu64).to_u8()
+        v >>= 7
+        if v == 0 {
+            out.push_byte(byte)
+            break
+        }
+        out.push_byte(byte | 0x80u8)
+    }
+}
+
+@overflow(wrap)
+priv fn i64_to_zigzag(n: i64) -> u64 {
+    ((n << 1) ^ (n >> 63)).to_u64()
+}
+
+priv fn t_write_i32(mut out: std.bytes.Bytes, v: i32) {
+    t_write_varint(mut out, i64_to_zigzag(v.to_i64()))
+}
+
+priv fn t_write_i64(mut out: std.bytes.Bytes, v: i64) {
+    t_write_varint(mut out, i64_to_zigzag(v))
+}
+
+priv fn t_write_field_hdr(mut out: std.bytes.Bytes, mut last_fid: i16, fid: i16, ftype: u8) {
+    let delta = fid - last_fid
+    if delta > 0i16 && delta <= 15i16 {
+        out.push_byte(((delta.to_u8()) << 4) | (ftype & 0x0Fu8))
+    } else {
+        out.push_byte(ftype & 0x0Fu8)
+        t_write_varint(mut out, i64_to_zigzag(fid.to_i64()))
+    }
+    last_fid = fid
+}
+
+priv fn t_write_list_hdr(mut out: std.bytes.Bytes, elem_type: u8, count: u64) {
+    if count < 15 {
+        out.push_byte((count.to_u8() << 4) | (elem_type & 0x0Fu8))
+    } else {
+        out.push_byte(0xF0u8 | (elem_type & 0x0Fu8))
+        t_write_varint(mut out, count)
+    }
+}
+
+priv fn t_write_binary(mut out: std.bytes.Bytes, data: [u8]) {
+    t_write_varint(mut out, data.len())
+    out.push_bytes(data)
+}
+
+priv fn t_write_str(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    t_write_binary(mut out, b)
+}
+
+priv fn parquet_physical_code(ty: duckblood.vector.LogicalType) -> i32 {
+    match ty {
+        .Bool => 0
+        .Int64 | .Timestamp => 2
+        .Date => 1
+        .Float64 => 5
+        .Varchar | .Blob | .Null => 6
+    }
+}
+
+priv fn parquet_codec_code(c: ParquetCodec) -> i32 {
+    match c {
+        .Uncompressed => 0
+        .Snappy => 1
+        .Gzip => 2
+        .Zstd => 6
+    }
+}
+
+priv fn compress_page_bytes(codec: ParquetCodec, raw: [u8]) -> Vec<u8> fails { Error } {
+    match codec {
+        .Uncompressed => {
+            let out: Vec<u8> = Vec.with_capacity(raw.len())
+            for i in 0..raw.len() { out.push(raw[i]) }
+            out
+        }
+        .Zstd => std.compress.zstd.compress(raw)
+        .Gzip => std.compress.gzip.compress(raw)
+        .Snappy => try { snappy.compress(raw)? } catch {
+            e => fail .Parquet { message: "snappy compress failed: ${std.text.show(e)}" }
+        }
+    }
+}
+
+priv struct WrittenChunk {
+    col_name: str
+    ty: duckblood.vector.LogicalType
+    codec: ParquetCodec
+    num_values: u64
+    uncompressed_size: u64
+    compressed_size: u64
+    data_page_offset: u64
+    stats: ColumnStats
+}
+
+priv struct WrittenRowGroup {
+    num_rows: u64
+    total_byte_size: u64
+    chunks: Vec<WrittenChunk>
+}
+
+/// Encode RLE definition levels (all values in 0 or 1) with leading 4-byte LE byte length.
+priv fn encode_rle_def_levels(validity: duckblood.vector.ValidityMask, len: u64, mut out: std.bytes.Bytes) {
+    let rle = std.bytes.Bytes.new()
+    if validity.all_valid {
+        // Single RLE run of `len` 1s: header = (len << 1), value = 1u8.
+        t_write_varint(mut rle, len << 1)
+        rle.push_byte(1u8)
+    } else {
+        let i: u64 = 0
+        while i < len {
+            let bit: u8 = if validity.is_valid(i) { 1u8 } else { 0u8 }
+            let run: u64 = 1
+            while i + run < len {
+                let nb: u8 = if validity.is_valid(i + run) { 1u8 } else { 0u8 }
+                if nb != bit { break }
+                run += 1
+            }
+            t_write_varint(mut rle, run << 1)
+            rle.push_byte(bit)
+            i += run
+        }
+    }
+    out.push_u32_le(rle.len().to_u32())
+    out.push_bytes(rle.view_of())
+}
+
+priv fn encode_column_page_and_stats(
+    col: duckblood.vector.ColumnVector,
+    codec: ParquetCodec,
+) -> (Vec<u8>, u64, ColumnStats) fails { Error } {
+    let page = std.bytes.Bytes.new()
+    let stats = ColumnStats { has_null_count: true }
+    let n = col.len
+
+    // All written columns use OPTIONAL repetition (max_def_level = 1) for full NULL compatibility.
+    encode_rle_def_levels(col.validity, n, mut page)
+
+    let have_mm = false
+    let min_i: i64 = 0
+    let max_i: i64 = 0
+    let min_f: f64 = 0.0
+    let max_f: f64 = 0.0
+    let min_s: str = ""
+    let max_s: str = ""
+    let bool_byte: u8 = 0u8
+    let bool_bits: u8 = 0u8
+
+    for r in 0..n {
+        if !col.validity.is_valid(r) {
+            stats.null_count += 1
+            continue
+        }
+        match col.ty {
+            .Bool => {
+                if col.bools[r] != 0u8 {
+                    bool_byte |= 1u8 << bool_bits
+                }
+                bool_bits += 1u8
+                if bool_bits == 8u8 {
+                    page.push_byte(bool_byte)
+                    bool_byte = 0u8
+                    bool_bits = 0u8
+                }
+            }
+            .Date => {
+                let v = col.ints[r]
+                page.push_u32_le(v.to_i32().to_u32())
+                if !have_mm {
+                    min_i = v
+                    max_i = v
+                    have_mm = true
+                } else {
+                    if v < min_i { min_i = v }
+                    if v > max_i { max_i = v }
+                }
+            }
+            .Int64 | .Timestamp => {
+                let v = col.ints[r]
+                page.push_u64_le(v.to_u64())
+                if !have_mm {
+                    min_i = v
+                    max_i = v
+                    have_mm = true
+                } else {
+                    if v < min_i { min_i = v }
+                    if v > max_i { max_i = v }
+                }
+            }
+            .Float64 => {
+                let v = col.floats[r]
+                page.push_u64_le(std.f64.to_bits(v))
+                if !std.f64.is_nan(v) {
+                    if !have_mm {
+                        min_f = v
+                        max_f = v
+                        have_mm = true
+                    } else {
+                        if v < min_f { min_f = v }
+                        if v > max_f { max_f = v }
+                    }
+                }
+            }
+            .Varchar => {
+                let s = col.strs[r]
+                let b: [u8] = s
+                page.push_u32_le(b.len().to_u32())
+                page.push_bytes(b)
+                if !have_mm {
+                    min_s = s.clone()
+                    max_s = s.clone()
+                    have_mm = true
+                } else {
+                    if s < min_s { min_s = s.clone() }
+                    if s > max_s { max_s = s.clone() }
+                }
+            }
+            .Blob => {
+                let b = col.blobs[r].view_of()
+                page.push_u32_le(b.len().to_u32())
+                page.push_bytes(b)
+            }
+            .Null => {
+                page.push_u32_le(0u32)
+            }
+        }
+    }
+    if col.ty is .Bool && bool_bits > 0u8 {
+        page.push_byte(bool_byte)
+    }
+
+    if have_mm {
+        stats.has_min_max = true
+        match col.ty {
+            .Date => {
+                let b1 = std.bytes.Bytes.with_capacity(4)
+                b1.push_u32_le(min_i.to_i32().to_u32())
+                let b2 = std.bytes.Bytes.with_capacity(4)
+                b2.push_u32_le(max_i.to_i32().to_u32())
+                stats.min_bytes = std.bytes.Bytes.into_vec(move b1)
+                stats.max_bytes = std.bytes.Bytes.into_vec(move b2)
+            }
+            .Int64 | .Timestamp => {
+                let b1 = std.bytes.Bytes.with_capacity(8)
+                b1.push_u64_le(min_i.to_u64())
+                let b2 = std.bytes.Bytes.with_capacity(8)
+                b2.push_u64_le(max_i.to_u64())
+                stats.min_bytes = std.bytes.Bytes.into_vec(move b1)
+                stats.max_bytes = std.bytes.Bytes.into_vec(move b2)
+            }
+            .Float64 => {
+                let b1 = std.bytes.Bytes.with_capacity(8)
+                b1.push_u64_le(std.f64.to_bits(min_f))
+                let b2 = std.bytes.Bytes.with_capacity(8)
+                b2.push_u64_le(std.f64.to_bits(max_f))
+                stats.min_bytes = std.bytes.Bytes.into_vec(move b1)
+                stats.max_bytes = std.bytes.Bytes.into_vec(move b2)
+            }
+            .Varchar => {
+                stats.min_bytes = std.bytes.of_str(min_s)
+                stats.max_bytes = std.bytes.of_str(max_s)
+            }
+            _ => { stats.has_min_max = false }
+        }
+    }
+
+    let uncomp_len = page.len()
+    let comp_payload = compress_page_bytes(codec, page.view_of())?
+
+    // Encode Thrift PageHeader (DataPage V1).
+    let ph = std.bytes.Bytes.new()
+    let lf: i16 = 0i16
+    t_write_field_hdr(mut ph, mut lf, 1i16, 5u8)
+    t_write_i32(mut ph, 0) // DATA_PAGE
+    t_write_field_hdr(mut ph, mut lf, 2i16, 5u8)
+    t_write_i32(mut ph, uncomp_len.to_i32())
+    t_write_field_hdr(mut ph, mut lf, 3i16, 5u8)
+    t_write_i32(mut ph, comp_payload.len().to_i32())
+    t_write_field_hdr(mut ph, mut lf, 5i16, 12u8)
+    // DataPageHeader struct
+    let dlf: i16 = 0i16
+    t_write_field_hdr(mut ph, mut dlf, 1i16, 5u8)
+    t_write_i32(mut ph, n.to_i32())
+    t_write_field_hdr(mut ph, mut dlf, 2i16, 5u8)
+    t_write_i32(mut ph, 0) // PLAIN
+    t_write_field_hdr(mut ph, mut dlf, 3i16, 5u8)
+    t_write_i32(mut ph, 3) // RLE def level encoding
+    t_write_field_hdr(mut ph, mut dlf, 4i16, 5u8)
+    t_write_i32(mut ph, 3) // RLE rep level encoding
+    ph.push_byte(0u8) // stop DataPageHeader
+    ph.push_byte(0u8) // stop PageHeader
+
+    let hdr_len = ph.len()
+    ph.push_bytes(comp_payload.view_of())
+    let total_uncomp = hdr_len + uncomp_len
+    (std.bytes.Bytes.into_vec(move ph), total_uncomp, move stats)
+}
+
+priv fn write_schema_element_thrift(
+    mut out: std.bytes.Bytes,
+    name: str,
+    is_root: bool,
+    num_children: i32,
+    ty: duckblood.vector.LogicalType,
+) {
+    let lf: i16 = 0i16
+    if !is_root {
+        t_write_field_hdr(mut out, mut lf, 1i16, 5u8)
+        t_write_i32(mut out, parquet_physical_code(ty))
+        t_write_field_hdr(mut out, mut lf, 3i16, 5u8)
+        t_write_i32(mut out, 1) // OPTIONAL
+    }
+    t_write_field_hdr(mut out, mut lf, 4i16, 8u8)
+    t_write_str(mut out, name)
+    if is_root {
+        t_write_field_hdr(mut out, mut lf, 5i16, 5u8)
+        t_write_i32(mut out, num_children)
+    } else {
+        if ty is .Varchar {
+            t_write_field_hdr(mut out, mut lf, 6i16, 5u8)
+            t_write_i32(mut out, 0) // UTF8
+        } else if ty is .Date {
+            t_write_field_hdr(mut out, mut lf, 6i16, 5u8)
+            t_write_i32(mut out, 6) // DATE
+        } else if ty is .Timestamp {
+            t_write_field_hdr(mut out, mut lf, 6i16, 5u8)
+            t_write_i32(mut out, 10) // TIMESTAMP_MICROS
+        }
+    }
+    out.push_byte(0u8)
+}
+
+priv fn write_stats_thrift(mut out: std.bytes.Bytes, st: ColumnStats) {
+    let lf: i16 = 0i16
+    if st.has_null_count {
+        t_write_field_hdr(mut out, mut lf, 3i16, 6u8)
+        t_write_i64(mut out, st.null_count.to_i64())
+    }
+    if st.has_min_max {
+        t_write_field_hdr(mut out, mut lf, 5i16, 8u8)
+        t_write_binary(mut out, st.max_bytes.view_of())
+        t_write_field_hdr(mut out, mut lf, 6i16, 8u8)
+        t_write_binary(mut out, st.min_bytes.view_of())
+    }
+    out.push_byte(0u8)
+}
+
+priv fn write_column_chunk_thrift(mut out: std.bytes.Bytes, ch: WrittenChunk) {
+    let lf: i16 = 0i16
+    // field 2: file_offset
+    t_write_field_hdr(mut out, mut lf, 2i16, 6u8)
+    t_write_i64(mut out, ch.data_page_offset.to_i64())
+    // field 3: meta_data (ColumnMetaData)
+    t_write_field_hdr(mut out, mut lf, 3i16, 12u8)
+    let mlf: i16 = 0i16
+    t_write_field_hdr(mut out, mut mlf, 1i16, 5u8)
+    t_write_i32(mut out, parquet_physical_code(ch.ty))
+    t_write_field_hdr(mut out, mut mlf, 2i16, 9u8)
+    t_write_list_hdr(mut out, 5u8, 2)
+    t_write_i32(mut out, 0) // PLAIN
+    t_write_i32(mut out, 3) // RLE
+    t_write_field_hdr(mut out, mut mlf, 3i16, 9u8)
+    t_write_list_hdr(mut out, 8u8, 1)
+    t_write_str(mut out, ch.col_name)
+    t_write_field_hdr(mut out, mut mlf, 4i16, 5u8)
+    t_write_i32(mut out, parquet_codec_code(ch.codec))
+    t_write_field_hdr(mut out, mut mlf, 5i16, 6u8)
+    t_write_i64(mut out, ch.num_values.to_i64())
+    t_write_field_hdr(mut out, mut mlf, 6i16, 6u8)
+    t_write_i64(mut out, ch.uncompressed_size.to_i64())
+    t_write_field_hdr(mut out, mut mlf, 7i16, 6u8)
+    t_write_i64(mut out, ch.compressed_size.to_i64())
+    t_write_field_hdr(mut out, mut mlf, 9i16, 6u8)
+    t_write_i64(mut out, ch.data_page_offset.to_i64())
+    if ch.stats.has_min_max || ch.stats.has_null_count {
+        t_write_field_hdr(mut out, mut mlf, 12i16, 12u8)
+        write_stats_thrift(mut out, ch.stats)
+    }
+    out.push_byte(0u8) // stop ColumnMetaData
+    out.push_byte(0u8) // stop ColumnChunk
+}
+
+/// Write `schema` and `chunks` to an Apache Parquet byte buffer with configurable `row_group_rows`
+/// and `codec` (`.Zstd`, `.Snappy`, `.Gzip`, or `.Uncompressed`).
+pub fn write_parquet_bytes(
+    schema: duckblood.vector.Schema,
+    chunks: [duckblood.vector.DataChunk],
+    codec: ParquetCodec,
+    row_group_rows: u64,
+) -> Vec<u8> fails { Error } {
+    let rg_cap = std.num.max(row_group_rows, 1)
+    let file = std.bytes.Bytes.new()
+    file.push_bytes(b"PAR1")
+
+    // Merge incoming chunks into row groups of at most `rg_cap` rows.
+    let combined = duckblood.vector.DataChunk.empty_for_schema(schema)
+    for i in 0..chunks.len() {
+        combined.append(chunks[i])
+    }
+
+    let written_rgs: Vec<WrittenRowGroup> = []
+    let total_rows = combined.row_count
+    let off: u64 = 0
+    while off < total_rows || (total_rows == 0 && written_rgs.is_empty()) {
+        let take = std.num.min(rg_cap, total_rows - off)
+        let rg_slice = combined.slice_rows(off, take)
+        let rg_chunks: Vec<WrittenChunk> = Vec.with_capacity(schema.len())
+        let rg_uncomp: u64 = 0
+        for ci in 0..schema.len() {
+            let col = rg_slice.columns[ci]
+            let data_off = file.len()
+            let (page_bytes, total_uncomp, stats) = encode_column_page_and_stats(col, codec)?
+            let comp_len = page_bytes.len()
+            file.push_bytes(page_bytes.view_of())
+            rg_uncomp += total_uncomp
+            rg_chunks.push(WrittenChunk {
+                col_name: schema.columns[ci].name.clone()
+                ty: schema.columns[ci].ty
+                codec
+                num_values: take
+                uncompressed_size: total_uncomp
+                compressed_size: comp_len
+                data_page_offset: data_off
+                stats
+            })
+        }
+        written_rgs.push(WrittenRowGroup {
+            num_rows: take
+            total_byte_size: rg_uncomp
+            chunks: move rg_chunks
+        })
+        if total_rows == 0 { break }
+        off += take
+    }
+
+    // Encode Thrift FileMetaData footer.
+    let footer = std.bytes.Bytes.new()
+    let lf: i16 = 0i16
+    t_write_field_hdr(mut footer, mut lf, 1i16, 5u8)
+    t_write_i32(mut footer, 1) // Parquet version 1
+    // field 2: schema
+    t_write_field_hdr(mut footer, mut lf, 2i16, 9u8)
+    t_write_list_hdr(mut footer, 12u8, schema.len() + 1)
+    write_schema_element_thrift(mut footer, "duckblood_schema", true, schema.len().to_i32(), .Null)
+    for ci in 0..schema.len() {
+        write_schema_element_thrift(
+            mut footer,
+            schema.columns[ci].name,
+            false,
+            0,
+            schema.columns[ci].ty,
+        )
+    }
+    // field 3: num_rows
+    t_write_field_hdr(mut footer, mut lf, 3i16, 6u8)
+    t_write_i64(mut footer, total_rows.to_i64())
+    // field 4: row_groups
+    t_write_field_hdr(mut footer, mut lf, 4i16, 9u8)
+    t_write_list_hdr(mut footer, 12u8, written_rgs.len())
+    for rgi in 0..written_rgs.len() {
+        let rg = written_rgs[rgi]
+        let rlf: i16 = 0i16
+        t_write_field_hdr(mut footer, mut rlf, 1i16, 9u8)
+        t_write_list_hdr(mut footer, 12u8, rg.chunks.len())
+        for ci in 0..rg.chunks.len() {
+            write_column_chunk_thrift(mut footer, rg.chunks[ci])
+        }
+        t_write_field_hdr(mut footer, mut rlf, 2i16, 6u8)
+        t_write_i64(mut footer, rg.total_byte_size.to_i64())
+        t_write_field_hdr(mut footer, mut rlf, 3i16, 6u8)
+        t_write_i64(mut footer, rg.num_rows.to_i64())
+        footer.push_byte(0u8)
+    }
+    // field 6: created_by
+    t_write_field_hdr(mut footer, mut lf, 6i16, 8u8)
+    t_write_str(mut footer, "duckblood 0.1.0")
+    footer.push_byte(0u8)
+
+    let footer_len = footer.len().to_u32()
+    file.push_bytes(footer.view_of())
+    file.push_u32_le(footer_len)
+    file.push_bytes(b"PAR1")
+    std.bytes.Bytes.into_vec(move file)
+}

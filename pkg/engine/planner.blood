@@ -1,0 +1,346 @@
+namespace duckblood.engine
+
+/// Result of optimizer analysis for pushing projection & zone-map filters into a Parquet scan.
+pub struct ScanPushdown {
+    pub needs_all_cols: bool = false
+    pub needed_cols: Set<str> = Set.new()
+    pub parquet_filters: Vec<duckblood.format.RowGroupFilter> = []
+}
+
+priv fn collect_expr_cols(
+    arena: duckblood.sql.AstArena,
+    eid: duckblood.sql.ExprId,
+    mut needs_all: bool,
+    mut cols: Set<str>,
+) {
+    let e = arena.exprs[eid.raw.to_u64()]
+    match e {
+        .LiteralNull | .LiteralBool(_) | .LiteralInt(_) | .LiteralFloat(_) | .LiteralStr(_) | .LiteralDate(_) => {}
+        .ColumnRef { name, .. } => {
+            let _ = cols.insert(duckblood.sql.to_upper_ascii(name))
+        }
+        .Star { .. } => { needs_all = true }
+        .Unary { expr, .. } => collect_expr_cols(arena, expr, mut needs_all, mut cols)
+        .Binary { left, right, .. } => {
+            collect_expr_cols(arena, left, mut needs_all, mut cols)
+            collect_expr_cols(arena, right, mut needs_all, mut cols)
+        }
+        .Cast { expr, .. } => collect_expr_cols(arena, expr, mut needs_all, mut cols)
+        .Between { expr, lo, hi, .. } => {
+            collect_expr_cols(arena, expr, mut needs_all, mut cols)
+            collect_expr_cols(arena, lo, mut needs_all, mut cols)
+            collect_expr_cols(arena, hi, mut needs_all, mut cols)
+        }
+        .InList { expr, items, .. } => {
+            collect_expr_cols(arena, expr, mut needs_all, mut cols)
+            for it in items { collect_expr_cols(arena, it, mut needs_all, mut cols) }
+        }
+        .InSubquery { expr, .. } => collect_expr_cols(arena, expr, mut needs_all, mut cols)
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(op) { collect_expr_cols(arena, op, mut needs_all, mut cols) }
+            for w in whens {
+                collect_expr_cols(arena, w.0, mut needs_all, mut cols)
+                collect_expr_cols(arena, w.1, mut needs_all, mut cols)
+            }
+            if else_expr is .Some(el) { collect_expr_cols(arena, el, mut needs_all, mut cols) }
+        }
+        .FuncCall { args, .. } => {
+            for a in args { collect_expr_cols(arena, a, mut needs_all, mut cols) }
+        }
+        .Window { func, partition_by, order_by } => {
+            collect_expr_cols(arena, func, mut needs_all, mut cols)
+            for p in partition_by { collect_expr_cols(arena, p, mut needs_all, mut cols) }
+            for o in order_by { collect_expr_cols(arena, o.expr, mut needs_all, mut cols) }
+        }
+        .Subquery(_) => {}
+    }
+}
+
+priv fn expr_to_const_value(
+    arena: duckblood.sql.AstArena,
+    eid: duckblood.sql.ExprId,
+) -> Option<duckblood.vector.Value> {
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralNull => .Some(.Null)
+        .LiteralBool(b) => .Some(.Bool(b))
+        .LiteralInt(i) => .Some(.Int64(i))
+        .LiteralFloat(s) => match (try std.num.parse_f64(s)).ok() {
+            .Some(f) => .Some(.Float64(f))
+            .None => .None
+        }
+        .LiteralStr(s) => .Some(.Varchar(s.clone()))
+        .LiteralDate(s) => match duckblood.vector.parse_date_days(s) {
+            .Some(d) => .Some(.Date(d))
+            .None => .None
+        }
+        .Unary { op: .Neg, expr } => match expr_to_const_value(arena, expr) {
+            .Some(.Int64(i)) => .Some(.Int64(-i))
+            .Some(.Float64(f)) => .Some(.Float64(-f))
+            _ => .None
+        }
+        .Cast { expr, target_type } => {
+            let .Some(v) = expr_to_const_value(arena, expr) else { return .None }
+            let .Some(lt) = duckblood.vector.LogicalType.parse(target_type) else { return .None }
+            .Some(v.cast_to(lt))
+        }
+        _ => .None
+    }
+}
+
+priv fn flip_cmp(op: duckblood.vector.CmpOp) -> duckblood.vector.CmpOp {
+    match op {
+        .Eq => .Eq
+        .Ne => .Ne
+        .Lt => .Gt
+        .Le => .Ge
+        .Gt => .Lt
+        .Ge => .Le
+    }
+}
+
+priv fn binop_to_cmp(op: duckblood.sql.BinaryOp) -> Option<duckblood.vector.CmpOp> {
+    match op {
+        .Eq => .Some(.Eq)
+        .Ne => .Some(.Ne)
+        .Lt => .Some(.Lt)
+        .Le => .Some(.Le)
+        .Gt => .Some(.Gt)
+        .Ge => .Some(.Ge)
+        _ => .None
+    }
+}
+
+priv fn find_leaf_idx(footer: duckblood.format.ParquetFooter, col_name: str) -> Option<u64> {
+    let target = duckblood.sql.to_upper_ascii(col_name)
+    for i in 0..footer.leaves.len() {
+        if duckblood.sql.to_upper_ascii(footer.leaves[i].name) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Extract pushed-down Parquet row-group zone-map filters from a `WHERE` expression tree.
+pub fn extract_parquet_filters(
+    arena: duckblood.sql.AstArena,
+    where_opt: Option<duckblood.sql.ExprId>,
+    footer: duckblood.format.ParquetFooter,
+) -> Vec<duckblood.format.RowGroupFilter> {
+    let out: Vec<duckblood.format.RowGroupFilter> = []
+    let .Some(wid) = where_opt else { return out }
+    extract_filter_conjunct(arena, wid, footer, mut out)
+    out
+}
+
+priv fn extract_filter_conjunct(
+    arena: duckblood.sql.AstArena,
+    eid: duckblood.sql.ExprId,
+    footer: duckblood.format.ParquetFooter,
+    mut out: Vec<duckblood.format.RowGroupFilter>,
+) {
+    match arena.exprs[eid.raw.to_u64()] {
+        .Binary { op: .And, left, right } => {
+            extract_filter_conjunct(arena, left, footer, mut out)
+            extract_filter_conjunct(arena, right, footer, mut out)
+        }
+        .Binary { op, left, right } => {
+            let .Some(cmp) = binop_to_cmp(op) else { return }
+            if arena.exprs[left.raw.to_u64()] is .ColumnRef { name, .. } {
+                if expr_to_const_value(arena, right) is .Some(val) {
+                    if find_leaf_idx(footer, name) is .Some(cidx) {
+                        out.push(duckblood.format.RowGroupFilter { col_idx: cidx, op: cmp, value: move val })
+                    }
+                }
+            } else if arena.exprs[right.raw.to_u64()] is .ColumnRef { name, .. } {
+                if expr_to_const_value(arena, left) is .Some(val) {
+                    if find_leaf_idx(footer, name) is .Some(cidx) {
+                        out.push(duckblood.format.RowGroupFilter {
+                            col_idx: cidx
+                            op: flip_cmp(cmp)
+                            value: move val
+                        })
+                    }
+                }
+            }
+        }
+        .Between { expr, lo, hi, negated } => {
+            if negated { return }
+            if arena.exprs[expr.raw.to_u64()] is .ColumnRef { name, .. } {
+                if find_leaf_idx(footer, name) is .Some(cidx) {
+                    if expr_to_const_value(arena, lo) is .Some(vlo) {
+                        out.push(duckblood.format.RowGroupFilter { col_idx: cidx, op: .Ge, value: move vlo })
+                    }
+                    if expr_to_const_value(arena, hi) is .Some(vhi) {
+                        out.push(duckblood.format.RowGroupFilter { col_idx: cidx, op: .Le, value: move vhi })
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Analyze a `SelectStmt` to discover the exact minimal set of columns needed from its source scan
+/// (projection pushdown — reads ONLY referenced Parquet columns over S3/HTTP/local storage).
+pub fn analyze_select_projection(
+    arena: duckblood.sql.AstArena,
+    stmt: duckblood.sql.SelectStmt,
+) -> (bool, Set<str>) {
+    let needs_all = false
+    let cols: Set<str> = Set.new()
+    for it in stmt.items {
+        collect_expr_cols(arena, it.expr, mut needs_all, mut cols)
+    }
+    if stmt.where_expr is .Some(w) {
+        collect_expr_cols(arena, w, mut needs_all, mut cols)
+    }
+    for g in stmt.group_by {
+        collect_expr_cols(arena, g, mut needs_all, mut cols)
+    }
+    if stmt.having is .Some(h) {
+        collect_expr_cols(arena, h, mut needs_all, mut cols)
+    }
+    for o in stmt.order_by {
+        collect_expr_cols(arena, o.expr, mut needs_all, mut cols)
+    }
+    (needs_all, move cols)
+}
+
+/// Check if an expression tree contains any aggregate function call (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `STRING_AGG`).
+pub fn expr_has_aggregate(arena: duckblood.sql.AstArena, eid: duckblood.sql.ExprId) -> bool {
+    match arena.exprs[eid.raw.to_u64()] {
+        .FuncCall { name, args, .. } => {
+            if is_aggregate_name(name) { return true }
+            for a in args {
+                if expr_has_aggregate(arena, a) { return true }
+            }
+            false
+        }
+        .Unary { expr, .. } => expr_has_aggregate(arena, expr)
+        .Binary { left, right, .. } => expr_has_aggregate(arena, left) || expr_has_aggregate(arena, right)
+        .Cast { expr, .. } => expr_has_aggregate(arena, expr)
+        .Between { expr, lo, hi, .. } =>
+            expr_has_aggregate(arena, expr)
+                || expr_has_aggregate(arena, lo)
+                || expr_has_aggregate(arena, hi)
+        .InList { expr, items, .. } => {
+            if expr_has_aggregate(arena, expr) { return true }
+            for it in items {
+                if expr_has_aggregate(arena, it) { return true }
+            }
+            false
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(op) && expr_has_aggregate(arena, op) { return true }
+            for w in whens {
+                if expr_has_aggregate(arena, w.0) || expr_has_aggregate(arena, w.1) { return true }
+            }
+            if else_expr is .Some(el) && expr_has_aggregate(arena, el) { return true }
+            false
+        }
+        // Window functions evaluate OVER(...) after aggregates, not as GROUP BY aggregates.
+        .Window { .. } => false
+        _ => false
+    }
+}
+
+pub fn is_aggregate_name(name: str) -> bool {
+    name == "COUNT" || name == "SUM" || name == "AVG" || name == "MIN"
+        || name == "MAX" || name == "STRING_AGG" || name == "GROUP_CONCAT"
+        || name == "ANY_VALUE" || name == "FIRST"
+}
+
+/// Render an optimized physical execution plan tree for `EXPLAIN`.
+pub fn format_explain_plan(
+    arena: duckblood.sql.AstArena,
+    qid: duckblood.sql.QueryId,
+    cache_stats: duckblood.objcache.CacheStats,
+) -> str {
+    let lines: Vec<str> = []
+    lines.push("PHYSICAL_PLAN (DuckBlood Vectorized OLAP Engine, S3-FIFO chunk=${cache_stats.chunk_size}B)")
+    emit_plan_query(arena, qid, 0, mut lines)
+    std.text.join(lines, "\n")
+}
+
+priv fn indent_str(depth: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _i in 0..depth { out.push_str("  ") }
+    out.to_str() ?? ""
+}
+
+priv fn emit_plan_query(
+    arena: duckblood.sql.AstArena,
+    qid: duckblood.sql.QueryId,
+    depth: u64,
+    mut lines: Vec<str>,
+) {
+    let pad = indent_str(depth)
+    match arena.queries[qid.raw.to_u64()] {
+        .SetOp { op, all, left, right, .. } => {
+            let label = std.text.show(op)
+            lines.push("${pad}SET_OP($label${if all { " ALL" } else { "" }})")
+            emit_plan_query(arena, left, depth + 1, mut lines)
+            emit_plan_query(arena, right, depth + 1, mut lines)
+        }
+        .Select(st) => {
+            if st.limit is .Some(lim) {
+                lines.push("${pad}LIMIT($lim${if st.offset is .Some(off) { " OFFSET $off" } else { "" }})")
+            }
+            if !st.order_by.is_empty() {
+                lines.push("${pad}ORDER_BY(${st.order_by.len()} keys)")
+            }
+            if st.distinct {
+                lines.push("${pad}HASH_DISTINCT")
+            }
+            let has_agg = !st.group_by.is_empty()
+            if !has_agg {
+                for it in st.items {
+                    if expr_has_aggregate(arena, it.expr) { has_agg = true }
+                }
+            }
+            if has_agg {
+                lines.push("${pad}HASH_AGGREGATE(groups=${st.group_by.len()}, outputs=${st.items.len()})")
+            } else {
+                lines.push("${pad}PROJECTION(${st.items.len()} exprs)")
+            }
+            if st.where_expr.is_some() {
+                lines.push("${pad}  FILTER (pushed to Parquet zone-maps where eligible)")
+            }
+            if st.from is .Some(tr_id) {
+                let (needs_all, cols) = analyze_select_projection(arena, st)
+                let proj_note = if needs_all {
+                    "all cols"
+                } else {
+                    "${cols.len()} pruned cols"
+                }
+                emit_plan_table_ref(arena, tr_id, depth + 2, proj_note, mut lines)
+            } else {
+                lines.push("${pad}  DUMMY_SCAN(1 row)")
+            }
+        }
+    }
+}
+
+priv fn emit_plan_table_ref(
+    arena: duckblood.sql.AstArena,
+    tr_id: duckblood.sql.TableRefId,
+    depth: u64,
+    proj_note: str,
+    mut lines: Vec<str>,
+) {
+    let pad = indent_str(depth)
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Table { name, .. } => lines.push("${pad}TABLE_SCAN($name) [$proj_note]")
+        .File { uri, .. } => lines.push("${pad}OBJECT_SCAN($uri) [$proj_note, S3-FIFO + range-coalesced]")
+        .TableFunc { name, .. } => lines.push("${pad}TABLE_FUNC($name) [$proj_note]")
+        .Subquery { query, alias } => {
+            lines.push("${pad}SUBQUERY($alias)")
+            emit_plan_query(arena, query, depth + 1, mut lines)
+        }
+        .Join { left, right, kind, .. } => {
+            lines.push("${pad}HASH_JOIN(${std.text.show(kind)})")
+            emit_plan_table_ref(arena, left, depth + 1, "join-left", mut lines)
+            emit_plan_table_ref(arena, right, depth + 1, "join-right", mut lines)
+        }
+    }
+}

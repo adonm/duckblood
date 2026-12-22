@@ -1,0 +1,243 @@
+namespace duckblood
+
+/// Configuration for `LiveObjectStore` S3/HTTP routing (supports `pgvs3`, MinIO, AWS S3, and local Fs).
+@derive(Eq, Show)
+pub struct HostVfsConfig {
+    pub s3_endpoint: str = ""
+    pub s3_path_style: bool = true
+    pub s3_use_ssl: bool = false
+    pub max_response_bytes: u64 = 67_108_864
+}
+
+pub fn HostVfsConfig.default() -> HostVfsConfig {
+    HostVfsConfig {}
+}
+
+priv fn local_path_of(uri: duckblood.vfs.Uri) -> str {
+    match uri.scheme {
+        .Local | .File => uri.path.clone()
+        _ => uri.raw.clone()
+    }
+}
+
+priv fn map_io_err(e: std.sys.IoError, uri: str) -> duckblood.vfs.Error {
+    match e.kind {
+        .NotFound => .NotFound { uri: uri.clone() }
+        _ => .Io { message: std.text.show(e) }
+    }
+}
+
+priv fn map_http_err(e: http.ClientError) -> duckblood.vfs.Error {
+    match e {
+        .Request { url, kind, .. } => .Io { message: "HTTP request to $url failed: ${std.text.show(kind)}" }
+        .Response { url, status, kind, .. } => {
+            if status == 404u16 {
+                .NotFound { uri: url.clone() }
+            } else {
+                .Http { status, message: "${std.text.show(kind)} ($url)" }
+            }
+        }
+    }
+}
+
+priv fn set_hdr(mut req: http.ClientRequest, name: str, value: str) {
+    let _ = try { req.headers.set(name, value)?; true } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => false
+    }
+}
+
+priv fn parse_content_range_total(hdr: str) -> Option<u64> {
+    // Parse `bytes 0-1023/1048576` -> 1048576
+    if (try hdr.find("/")).ok() is .Some(slash) {
+        let tail: view str = hdr[(slash + 1)..]
+        let clean = tail.trim()
+        if clean != "*" {
+            return (try std.num.parse_u64(clean)).ok()
+        }
+    }
+    .None
+}
+
+priv fn s3_url_cfg(cfg: HostVfsConfig) -> duckblood.vfs.S3UrlConfig {
+    duckblood.vfs.S3UrlConfig {
+        endpoint: cfg.s3_endpoint.clone()
+        path_style: cfg.s3_path_style
+        use_ssl: cfg.s3_use_ssl
+    }
+}
+
+/// Live OS + HTTP/S3 `duckblood.vfs.ObjectStore` layer:
+/// - Local paths & `file://` use `std.sys.Fs.lstat` + true O(1) positional `std.sys.Fs.read_exact_at`
+///   and atomic `std.sys.Fs.write_atomic` (zero whole-file reads for ranged Parquet!).
+/// - `s3://`, `http://`, and `https://` use Blood's `pkg/http` (`HEAD`, ranged `GET` with `Range:` header, `PUT`).
+pub layer LiveObjectStore(move cfg: HostVfsConfig): duckblood.vfs.ObjectStore needs {
+    std.sys.Fs,
+    http.Client,
+} {
+    fn head(raw_uri: str) -> duckblood.vfs.ObjectMeta fails { duckblood.vfs.Error } {
+        let uri = duckblood.vfs.Uri.parse(raw_uri)?
+        match uri.scheme {
+            .Local | .File => {
+                let p = local_path_of(uri)
+                let st = try { std.sys.Fs.lstat(p)? } catch { e => fail map_io_err(e, raw_uri) }
+                let etag = "\"fs-${st.inode}-${st.len}-${st.modified.ns}\""
+                duckblood.vfs.ObjectMeta {
+                    uri: uri.raw
+                    size: st.len
+                    etag
+                    content_type: "application/octet-stream"
+                    modified_ns: if st.modified.ns > 0 { st.modified.ns.to_u64() } else { 0 }
+                }
+            }
+            .S3 | .Http | .Https => {
+                let url = uri.to_http_url(s3_url_cfg(cfg))
+                let req = http.ClientRequest.head(url).with_max_response_bytes(1024 * 1024)
+                let resp = try { http.Client.execute(req)? } catch { e => fail map_http_err(e) }
+                if resp.status == 404u16 {
+                    fail .NotFound { uri: uri.raw }
+                }
+                if resp.status >= 400u16 {
+                    fail .Http { status: resp.status, message: "HEAD failed for $url" }
+                }
+                let cl_str = resp.headers.get("content-length") ?? "0"
+                let size = (try std.num.parse_u64(cl_str.trim())).ok() ?? 0
+                let etag = resp.headers.get("etag") ?? "\"http-$size\""
+                let ct = resp.headers.get("content-type") ?? "application/octet-stream"
+                duckblood.vfs.ObjectMeta { uri: uri.raw, size, etag, content_type: ct }
+            }
+            .Memory => fail .NotFound { uri: uri.raw }
+        }
+    }
+
+    fn read_range(
+        raw_uri: str,
+        range: duckblood.vfs.ByteRange,
+    ) -> Vec<u8> fails { duckblood.vfs.Error } {
+        let uri = duckblood.vfs.Uri.parse(raw_uri)?
+        if range.length == 0 { return [] }
+        match uri.scheme {
+            .Local | .File => {
+                let p = local_path_of(uri)
+                let st = try { std.sys.Fs.lstat(p)? } catch { e => fail map_io_err(e, raw_uri) }
+                let clamped = range.clamp(st.len)?
+                if clamped.length == 0 { return [] }
+                let fd = try { std.sys.Fs.open(p, .Read)? } catch { e => fail map_io_err(e, raw_uri) }
+                defer std.sys.Fs.close_quiet(move fd)
+                try { std.sys.Fs.read_exact_at(fd, clamped.offset, clamped.length)? } catch {
+                    e => fail map_io_err(e, raw_uri)
+                }
+            }
+            .S3 | .Http | .Https => {
+                let url = uri.to_http_url(s3_url_cfg(cfg))
+                let end_inc = range.offset + range.length - 1
+                let req = http.ClientRequest.get(url).with_max_response_bytes(cfg.max_response_bytes)
+                set_hdr(mut req, "Range", "bytes=${range.offset}-$end_inc")
+                let resp = try { http.Client.execute(req)? } catch { e => fail map_http_err(e) }
+                if resp.status == 404u16 {
+                    fail .NotFound { uri: uri.raw }
+                }
+                if resp.status == 206u16 {
+                    return resp.body
+                }
+                if resp.status == 200u16 {
+                    // Origin ignored Range header; slice requested span safely.
+                    let clamped = range.clamp(resp.body.len())?
+                    let out: Vec<u8> = Vec.with_capacity(clamped.length)
+                    let bv = resp.body.view_of()
+                    for i in clamped.offset..(clamped.offset + clamped.length) {
+                        out.push(bv[i])
+                    }
+                    return out
+                }
+                fail .Http { status: resp.status, message: "GET Range failed for $url" }
+            }
+            .Memory => fail .NotFound { uri: uri.raw }
+        }
+    }
+
+    fn read_all(raw_uri: str) -> Vec<u8> fails { duckblood.vfs.Error } {
+        let uri = duckblood.vfs.Uri.parse(raw_uri)?
+        match uri.scheme {
+            .Local | .File => {
+                let p = local_path_of(uri)
+                try { std.sys.Fs.read(p)? } catch { e => fail map_io_err(e, raw_uri) }
+            }
+            .S3 | .Http | .Https => {
+                let url = uri.to_http_url(s3_url_cfg(cfg))
+                let req = http.ClientRequest.get(url).with_max_response_bytes(cfg.max_response_bytes)
+                let resp = try { http.Client.execute(req)? } catch { e => fail map_http_err(e) }
+                if resp.status == 404u16 { fail .NotFound { uri: uri.raw } }
+                if resp.status >= 400u16 { fail .Http { status: resp.status, message: "GET failed for $url" } }
+                resp.body
+            }
+            .Memory => fail .NotFound { uri: uri.raw }
+        }
+    }
+
+    fn put(raw_uri: str, data: [u8]) -> duckblood.vfs.ObjectMeta fails { duckblood.vfs.Error } {
+        let uri = duckblood.vfs.Uri.parse(raw_uri)?
+        match uri.scheme {
+            .Local | .File => {
+                let p = local_path_of(uri)
+                try { std.sys.Fs.write_atomic(p, data)? } catch { e => fail map_io_err(e, raw_uri) }
+                let st = try { std.sys.Fs.lstat(p)? } catch { e => fail map_io_err(e, raw_uri) }
+                duckblood.vfs.ObjectMeta {
+                    uri: uri.raw
+                    size: st.len
+                    etag: "\"fs-${st.inode}-${st.len}-${st.modified.ns}\""
+                    content_type: "application/octet-stream"
+                }
+            }
+            .S3 | .Http | .Https => {
+                let url = uri.to_http_url(s3_url_cfg(cfg))
+                let body: Vec<u8> = Vec.with_capacity(data.len())
+                for i in 0..data.len() { body.push(data[i]) }
+                let req = http.ClientRequest.put(url)
+                    .with_bytes_body(move body)
+                    .with_max_response_bytes(1024 * 1024)
+                let resp = try { http.Client.execute(req)? } catch { e => fail map_http_err(e) }
+                if resp.status >= 400u16 {
+                    fail .Http { status: resp.status, message: "PUT failed for $url" }
+                }
+                let etag = resp.headers.get("etag") ?? "\"http-${data.len()}\""
+                duckblood.vfs.ObjectMeta {
+                    uri: uri.raw
+                    size: data.len()
+                    etag
+                    content_type: "application/octet-stream"
+                }
+            }
+            .Memory => fail .ReadOnly { uri: uri.raw }
+        }
+    }
+
+    fn list_prefix(prefix: str) -> Vec<duckblood.vfs.ObjectEntry> fails { duckblood.vfs.Error } {
+        let uri = duckblood.vfs.Uri.parse(prefix)?
+        match uri.scheme {
+            .Local | .File => {
+                let p = local_path_of(uri)
+                let dir = (try std.path.parent(p)).ok() ?? "."
+                let entries = try { std.sys.Fs.list(dir)? } catch { e => fail map_io_err(e, prefix) }
+                let out: Vec<duckblood.vfs.ObjectEntry> = []
+                for ent in entries {
+                    let full = std.path.join(dir, ent.name)
+                    if full.starts_with(p) {
+                        if (try std.sys.Fs.lstat(full)).ok() is .Some(st) {
+                            out.push(duckblood.vfs.ObjectEntry {
+                                uri: full
+                                size: st.len
+                                etag: "\"fs-${st.inode}-${st.len}\""
+                            })
+                        }
+                    }
+                }
+                out.sort_by { a, b => a.uri.cmp(b.uri) }
+                out
+            }
+            _ => []
+        }
+    }
+}

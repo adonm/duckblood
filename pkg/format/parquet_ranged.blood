@@ -1,0 +1,1369 @@
+namespace duckblood.format
+
+/// Parquet physical types (`parquet.thrift`).
+@derive(Copy, Eq, Show)
+pub enum PhysicalType {
+    Boolean
+    Int32
+    Int64
+    Int96
+    Float
+    Double
+    ByteArray
+    FixedLenByteArray
+}
+
+/// Parquet compression codecs (`parquet.thrift`).
+@derive(Copy, Eq, Show)
+pub enum ParquetCodec {
+    Uncompressed
+    Snappy
+    Gzip
+    Zstd
+}
+
+/// Parquet column chunk min/max statistics for zone-map row-group pruning.
+@derive(Eq, Show)
+pub struct ColumnStats {
+    pub has_min_max: bool = false
+    pub min_bytes: Vec<u8> = []
+    pub max_bytes: Vec<u8> = []
+    pub null_count: u64 = 0
+    pub has_null_count: bool = false
+}
+
+/// Metadata for a single column chunk within a Parquet row group.
+@derive(Eq, Show)
+pub struct ColumnChunkMeta {
+    pub physical_type: PhysicalType
+    pub codec: ParquetCodec
+    pub num_values: u64
+    pub total_uncompressed_size: u64
+    pub total_compressed_size: u64
+    pub data_page_offset: u64
+    pub dict_page_offset: u64
+    pub has_dict_page: bool
+    pub stats: ColumnStats
+}
+
+/// Metadata for one Parquet row group.
+@derive(Eq, Show)
+pub struct RowGroupMeta {
+    pub num_rows: u64
+    pub total_byte_size: u64
+    pub columns: Vec<ColumnChunkMeta>
+}
+
+/// Leaf column schema descriptor in a Parquet file.
+@derive(Eq, Show)
+pub struct ParquetLeaf {
+    pub name: str
+    pub physical_type: PhysicalType
+    pub logical_type: duckblood.vector.LogicalType
+    pub max_def_level: u16
+    pub type_length: i32
+}
+
+/// Parsed Apache Parquet file footer cached in `ObjectCache` per `(uri, etag)`.
+@derive(Eq, Show)
+pub struct ParquetFooter {
+    pub version: i32
+    pub num_rows: u64
+    pub leaves: Vec<ParquetLeaf>
+    pub row_groups: Vec<RowGroupMeta>
+}
+
+pub fn ParquetFooter.schema(f: ParquetFooter) -> duckblood.vector.Schema {
+    let cols: Vec<duckblood.vector.ColumnDef> = Vec.with_capacity(f.leaves.len())
+    for i in 0..f.leaves.len() {
+        cols.push(duckblood.vector.ColumnDef {
+            name: f.leaves[i].name.clone()
+            ty: f.leaves[i].logical_type
+        })
+    }
+    duckblood.vector.Schema.new(move cols)
+}
+
+/// Pushed-down filter predicate for row-group zone-map pruning before fetching data pages.
+pub struct RowGroupFilter {
+    pub col_idx: u64
+    pub op: duckblood.vector.CmpOp
+    pub value: duckblood.vector.Value
+}
+
+/// Result of a ranged Parquet scan, including zone-map pruning telemetry.
+pub struct ParquetScanResult {
+    pub schema: duckblood.vector.Schema
+    pub chunks: Vec<duckblood.vector.DataChunk>
+    pub row_groups_total: u64
+    pub row_groups_pruned: u64
+    pub dict_cache_hits: u64
+    pub footer_cache_hit: bool
+}
+
+// ============================================================================
+// Pure-Blood Thrift TCompactProtocol Decoder
+// ============================================================================
+
+@derive(Copy)
+priv struct ThriftCur {
+    pos: u64
+    last_field_id: i16
+}
+
+priv fn t_read_byte(b: [u8], mut c: ThriftCur) -> u8 fails { Error } {
+    if c.pos >= b.len() {
+        fail .Parquet { message: "unexpected EOF in Thrift compact stream" }
+    }
+    let v = b[c.pos]
+    c.pos += 1
+    v
+}
+
+priv fn t_read_varint_u64(b: [u8], mut c: ThriftCur) -> u64 fails { Error } {
+    let res: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 {
+        let byte = t_read_byte(b, mut c)?
+        res |= (byte & 0x7Fu8).to_u64() << shift
+        if (byte & 0x80u8) == 0u8 { return res }
+        shift += 7
+    }
+    fail .Parquet { message: "Thrift varint overflow" }
+}
+
+@overflow(wrap)
+priv fn zigzag_to_i64(n: u64) -> i64 {
+    ((n >> 1) ^ (0u64 - (n & 1u64))).to_i64()
+}
+
+priv fn t_read_i32(b: [u8], mut c: ThriftCur) -> i32 fails { Error } {
+    zigzag_to_i64(t_read_varint_u64(b, mut c)?).to_i32()
+}
+
+priv fn t_read_i64(b: [u8], mut c: ThriftCur) -> i64 fails { Error } {
+    zigzag_to_i64(t_read_varint_u64(b, mut c)?)
+}
+
+priv fn t_read_binary(b: [u8], mut c: ThriftCur) -> Vec<u8> fails { Error } {
+    let len = t_read_varint_u64(b, mut c)?
+    if c.pos + len > b.len() {
+        fail .Parquet { message: "Thrift binary length out of bounds" }
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in c.pos..(c.pos + len) {
+        out.push(b[i])
+    }
+    c.pos += len
+    out
+}
+
+priv fn t_read_str(b: [u8], mut c: ThriftCur) -> str fails { Error } {
+    let bytes = t_read_binary(b, mut c)?
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Read next field header; returns `(field_id, wire_type)` or `(0, 0)` on `T_STOP`.
+priv fn t_read_field_header(b: [u8], mut c: ThriftCur) -> (i16, u8) fails { Error } {
+    let h = t_read_byte(b, mut c)?
+    if h == 0u8 {
+        return (0i16, 0u8)
+    }
+    let ftype = h & 0x0Fu8
+    let delta = (h >> 4) & 0x0Fu8
+    let fid = if delta == 0u8 {
+        zigzag_to_i64(t_read_varint_u64(b, mut c)?).to_i16()
+    } else {
+        c.last_field_id + delta.to_i16()
+    }
+    c.last_field_id = fid
+    (fid, ftype)
+}
+
+priv fn t_read_list_header(b: [u8], mut c: ThriftCur) -> (u8, u64) fails { Error } {
+    let h = t_read_byte(b, mut c)?
+    let elem_type = h & 0x0Fu8
+    let sz_nibble = (h >> 4) & 0x0Fu8
+    let sz = if sz_nibble == 15u8 {
+        t_read_varint_u64(b, mut c)?
+    } else {
+        sz_nibble.to_u64()
+    }
+    (elem_type, sz)
+}
+
+priv fn t_skip_value(b: [u8], mut c: ThriftCur, ftype: u8, depth: u32) fails { Error } {
+    if depth > 64u32 {
+        fail .Parquet { message: "Thrift nesting depth exceeded" }
+    }
+    if ftype == 1u8 || ftype == 2u8 {
+        // Bool true / false encoded in header type.
+        return
+    }
+    if ftype == 3u8 {
+        let _ = t_read_byte(b, mut c)?
+        return
+    }
+    if ftype == 4u8 || ftype == 5u8 || ftype == 6u8 {
+        let _ = t_read_varint_u64(b, mut c)?
+        return
+    }
+    if ftype == 7u8 {
+        if c.pos + 8 > b.len() { fail .Parquet { message: "truncated double in Thrift" } }
+        c.pos += 8
+        return
+    }
+    if ftype == 8u8 {
+        let len = t_read_varint_u64(b, mut c)?
+        if c.pos + len > b.len() { fail .Parquet { message: "truncated binary in Thrift" } }
+        c.pos += len
+        return
+    }
+    if ftype == 9u8 || ftype == 10u8 {
+        let (et, sz) = t_read_list_header(b, mut c)?
+        for _i in 0..sz {
+            t_skip_value(b, mut c, et, depth + 1u32)?
+        }
+        return
+    }
+    if ftype == 11u8 {
+        let sz = t_read_varint_u64(b, mut c)?
+        if sz == 0 { return }
+        let kv = t_read_byte(b, mut c)?
+        let kt = (kv >> 4) & 0x0Fu8
+        let vt = kv & 0x0Fu8
+        for _i in 0..sz {
+            t_skip_value(b, mut c, kt, depth + 1u32)?
+            t_skip_value(b, mut c, vt, depth + 1u32)?
+        }
+        return
+    }
+    if ftype == 12u8 {
+        let saved = c.last_field_id
+        c.last_field_id = 0i16
+        loop {
+            let (_, ft) = t_read_field_header(b, mut c)?
+            if ft == 0u8 { break }
+            t_skip_value(b, mut c, ft, depth + 1u32)?
+        }
+        c.last_field_id = saved
+        return
+    }
+    if ftype == 13u8 {
+        if c.pos + 16 > b.len() { fail .Parquet { message: "truncated uuid in Thrift" } }
+        c.pos += 16
+        return
+    }
+    fail .Parquet { message: "unknown Thrift wire type $ftype" }
+}
+
+priv fn physical_type_from_code(code: i32) -> PhysicalType fails { Error } {
+    if code == 0 { return .Boolean }
+    if code == 1 { return .Int32 }
+    if code == 2 { return .Int64 }
+    if code == 3 { return .Int96 }
+    if code == 4 { return .Float }
+    if code == 5 { return .Double }
+    if code == 6 { return .ByteArray }
+    if code == 7 { return .FixedLenByteArray }
+    fail .Parquet { message: "unsupported Parquet physical type $code" }
+}
+
+priv fn codec_from_code(code: i32) -> ParquetCodec fails { Error } {
+    if code == 0 { return .Uncompressed }
+    if code == 1 { return .Snappy }
+    if code == 2 { return .Gzip }
+    if code == 6 { return .Zstd }
+    fail .Parquet { message: "unsupported Parquet compression codec $code" }
+}
+
+priv struct RawSchemaElem {
+    name: str = ""
+    has_type: bool = false
+    physical_type: PhysicalType = .Int64
+    type_length: i32 = 0
+    repetition: i32 = 1
+    num_children: i32 = 0
+    converted_type: i32 = -1
+    is_date: bool = false
+    is_timestamp: bool = false
+    is_string: bool = false
+}
+
+priv fn parse_logical_type_struct(b: [u8], mut c: ThriftCur, mut elem: RawSchemaElem) fails { Error } {
+    let saved = c.last_field_id
+    c.last_field_id = 0i16
+    loop {
+        let (fid, ft) = t_read_field_header(b, mut c)?
+        if ft == 0u8 { break }
+        if fid == 1i16 { elem.is_string = true }
+        else if fid == 6i16 { elem.is_date = true }
+        else if fid == 8i16 { elem.is_timestamp = true }
+        t_skip_value(b, mut c, ft, 1u32)?
+    }
+    c.last_field_id = saved
+}
+
+priv fn parse_schema_element(b: [u8], mut c: ThriftCur) -> RawSchemaElem fails { Error } {
+    let saved = c.last_field_id
+    c.last_field_id = 0i16
+    let elem = RawSchemaElem {}
+    loop {
+        let (fid, ft) = t_read_field_header(b, mut c)?
+        if ft == 0u8 { break }
+        if fid == 1i16 && ft == 5u8 {
+            elem.physical_type = physical_type_from_code(t_read_i32(b, mut c)?)?
+            elem.has_type = true
+        } else if fid == 2i16 && ft == 5u8 {
+            elem.type_length = t_read_i32(b, mut c)?
+        } else if fid == 3i16 && ft == 5u8 {
+            elem.repetition = t_read_i32(b, mut c)?
+        } else if fid == 4i16 && ft == 8u8 {
+            elem.name = t_read_str(b, mut c)?
+        } else if fid == 5i16 && ft == 5u8 {
+            elem.num_children = t_read_i32(b, mut c)?
+        } else if fid == 6i16 && ft == 5u8 {
+            elem.converted_type = t_read_i32(b, mut c)?
+        } else if fid == 10i16 && ft == 12u8 {
+            parse_logical_type_struct(b, mut c, mut elem)?
+        } else {
+            t_skip_value(b, mut c, ft, 1u32)?
+        }
+    }
+    c.last_field_id = saved
+    elem
+}
+
+priv fn parse_statistics(b: [u8], mut c: ThriftCur) -> ColumnStats fails { Error } {
+    let saved = c.last_field_id
+    c.last_field_id = 0i16
+    let st = ColumnStats {}
+    let legacy_max: Vec<u8> = []
+    let legacy_min: Vec<u8> = []
+    let has_legacy_min = false
+    let has_legacy_max = false
+    let has_new_min = false
+    let has_new_max = false
+    loop {
+        let (fid, ft) = t_read_field_header(b, mut c)?
+        if ft == 0u8 { break }
+        if fid == 1i16 && ft == 8u8 {
+            legacy_max = t_read_binary(b, mut c)?
+            has_legacy_max = true
+        } else if fid == 2i16 && ft == 8u8 {
+            legacy_min = t_read_binary(b, mut c)?
+            has_legacy_min = true
+        } else if fid == 3i16 && ft == 6u8 {
+            let nc = t_read_i64(b, mut c)?
+            st.null_count = if nc > 0 { nc.to_u64() } else { 0 }
+            st.has_null_count = true
+        } else if fid == 5i16 && ft == 8u8 {
+            st.max_bytes = t_read_binary(b, mut c)?
+            has_new_max = true
+        } else if fid == 6i16 && ft == 8u8 {
+            st.min_bytes = t_read_binary(b, mut c)?
+            has_new_min = true
+        } else {
+            t_skip_value(b, mut c, ft, 1u32)?
+        }
+    }
+    c.last_field_id = saved
+    if has_new_min && has_new_max {
+        st.has_min_max = true
+    } else if has_legacy_min && has_legacy_max {
+        st.min_bytes = move legacy_min
+        st.max_bytes = move legacy_max
+        st.has_min_max = true
+    }
+    st
+}
+
+priv fn parse_column_metadata(b: [u8], mut c: ThriftCur) -> ColumnChunkMeta fails { Error } {
+    let saved = c.last_field_id
+    c.last_field_id = 0i16
+    let cm = ColumnChunkMeta {
+        physical_type: .Int64
+        codec: .Uncompressed
+        num_values: 0
+        total_uncompressed_size: 0
+        total_compressed_size: 0
+        data_page_offset: 0
+        dict_page_offset: 0
+        has_dict_page: false
+        stats: ColumnStats {}
+    }
+    loop {
+        let (fid, ft) = t_read_field_header(b, mut c)?
+        if ft == 0u8 { break }
+        if fid == 1i16 && ft == 5u8 {
+            cm.physical_type = physical_type_from_code(t_read_i32(b, mut c)?)?
+        } else if fid == 4i16 && ft == 5u8 {
+            cm.codec = codec_from_code(t_read_i32(b, mut c)?)?
+        } else if fid == 5i16 && ft == 6u8 {
+            cm.num_values = t_read_i64(b, mut c)?.to_u64()
+        } else if fid == 6i16 && ft == 6u8 {
+            cm.total_uncompressed_size = t_read_i64(b, mut c)?.to_u64()
+        } else if fid == 7i16 && ft == 6u8 {
+            cm.total_compressed_size = t_read_i64(b, mut c)?.to_u64()
+        } else if fid == 9i16 && ft == 6u8 {
+            cm.data_page_offset = t_read_i64(b, mut c)?.to_u64()
+        } else if fid == 11i16 && ft == 6u8 {
+            cm.dict_page_offset = t_read_i64(b, mut c)?.to_u64()
+            cm.has_dict_page = true
+        } else if fid == 12i16 && ft == 12u8 {
+            cm.stats = parse_statistics(b, mut c)?
+        } else {
+            t_skip_value(b, mut c, ft, 1u32)?
+        }
+    }
+    c.last_field_id = saved
+    cm
+}
+
+priv fn parse_column_chunk(b: [u8], mut c: ThriftCur) -> ColumnChunkMeta fails { Error } {
+    let saved = c.last_field_id
+    c.last_field_id = 0i16
+    let cm = ColumnChunkMeta {
+        physical_type: .Int64
+        codec: .Uncompressed
+        num_values: 0
+        total_uncompressed_size: 0
+        total_compressed_size: 0
+        data_page_offset: 0
+        dict_page_offset: 0
+        has_dict_page: false
+        stats: ColumnStats {}
+    }
+    loop {
+        let (fid, ft) = t_read_field_header(b, mut c)?
+        if ft == 0u8 { break }
+        if fid == 3i16 && ft == 12u8 {
+            cm = parse_column_metadata(b, mut c)?
+        } else {
+            t_skip_value(b, mut c, ft, 1u32)?
+        }
+    }
+    c.last_field_id = saved
+    cm
+}
+
+priv fn parse_row_group(b: [u8], mut c: ThriftCur) -> RowGroupMeta fails { Error } {
+    let saved = c.last_field_id
+    c.last_field_id = 0i16
+    let cols: Vec<ColumnChunkMeta> = []
+    let total_byte_size: u64 = 0
+    let num_rows: u64 = 0
+    loop {
+        let (fid, ft) = t_read_field_header(b, mut c)?
+        if ft == 0u8 { break }
+        if fid == 1i16 && ft == 9u8 {
+            let (_, sz) = t_read_list_header(b, mut c)?
+            for _i in 0..sz {
+                cols.push(parse_column_chunk(b, mut c)?)
+            }
+        } else if fid == 2i16 && ft == 6u8 {
+            total_byte_size = t_read_i64(b, mut c)?.to_u64()
+        } else if fid == 3i16 && ft == 6u8 {
+            num_rows = t_read_i64(b, mut c)?.to_u64()
+        } else {
+            t_skip_value(b, mut c, ft, 1u32)?
+        }
+    }
+    c.last_field_id = saved
+    RowGroupMeta { num_rows, total_byte_size, columns: move cols }
+}
+
+priv fn logical_type_for_leaf(e: RawSchemaElem) -> duckblood.vector.LogicalType {
+    if e.is_date || e.converted_type == 6 {
+        return .Date
+    }
+    if e.is_timestamp || e.converted_type == 9 || e.converted_type == 10 {
+        return .Timestamp
+    }
+    match e.physical_type {
+        .Boolean => .Bool
+        .Int32 | .Int64 => .Int64
+        .Float | .Double => .Float64
+        .ByteArray => if e.is_string || e.converted_type == 0 { .Varchar } else { .Varchar }
+        .FixedLenByteArray | .Int96 => .Blob
+    }
+}
+
+/// Decode raw Thrift `FileMetaData` footer bytes into a `ParquetFooter`.
+pub fn parse_parquet_footer_bytes(footer_bytes: [u8]) -> ParquetFooter fails { Error } {
+    let c = ThriftCur { pos: 0, last_field_id: 0i16 }
+    let version: i32 = 1
+    let num_rows: u64 = 0
+    let raw_schema: Vec<RawSchemaElem> = []
+    let row_groups: Vec<RowGroupMeta> = []
+    loop {
+        let (fid, ft) = t_read_field_header(footer_bytes, mut c)?
+        if ft == 0u8 { break }
+        if fid == 1i16 && ft == 5u8 {
+            version = t_read_i32(footer_bytes, mut c)?
+        } else if fid == 2i16 && ft == 9u8 {
+            let (_, sz) = t_read_list_header(footer_bytes, mut c)?
+            for _i in 0..sz {
+                raw_schema.push(parse_schema_element(footer_bytes, mut c)?)
+            }
+        } else if fid == 3i16 && ft == 6u8 {
+            num_rows = t_read_i64(footer_bytes, mut c)?.to_u64()
+        } else if fid == 4i16 && ft == 9u8 {
+            let (_, sz) = t_read_list_header(footer_bytes, mut c)?
+            for _i in 0..sz {
+                row_groups.push(parse_row_group(footer_bytes, mut c)?)
+            }
+        } else {
+            t_skip_value(footer_bytes, mut c, ft, 1u32)?
+        }
+    }
+
+    let leaves: Vec<ParquetLeaf> = []
+    for i in 0..raw_schema.len() {
+        let e = raw_schema[i]
+        if e.has_type && e.num_children == 0 {
+            let def_lvl: u16 = if e.repetition == 0 { 0u16 } else { 1u16 }
+            leaves.push(ParquetLeaf {
+                name: e.name.clone()
+                physical_type: e.physical_type
+                logical_type: logical_type_for_leaf(e)
+                max_def_level: def_lvl
+                type_length: e.type_length
+            })
+        }
+    }
+    ParquetFooter { version, num_rows, leaves: move leaves, row_groups: move row_groups }
+}
+
+priv fn read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1].to_u32() << 8)
+        | (b[at + 2].to_u32() << 16)
+        | (b[at + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le(b: [u8], at: u64) -> u64 {
+    read_u32_le(b, at).to_u64() | (read_u32_le(b, at + 4).to_u64() << 32)
+}
+
+priv fn read_i32_le(b: [u8], at: u64) -> i32 {
+    read_u32_le(b, at).to_i32()
+}
+
+priv fn read_i64_le(b: [u8], at: u64) -> i64 {
+    read_u64_le(b, at).to_i64()
+}
+
+/// Ranged Parquet footer open with `ObjectCache` auxiliary footer caching:
+/// - Warm cache hit: ZERO origin I/O, ZERO range fetches!
+/// - Cold miss: fetches ONLY the tail `min(size, 65536)` bytes (never downloads the whole file!).
+pub fn read_parquet_footer(
+    cache: duckblood.objcache.ObjectCache,
+    uri: str,
+) -> (ParquetFooter, duckblood.vfs.ObjectMeta, bool) needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let meta = try { cache.head(uri)? } catch { e => fail .Vfs(e) }
+    if meta.size < 12 {
+        fail .Parquet { message: "file too small to be a Parquet file (${meta.size} bytes)" }
+    }
+    if cache.get_aux(meta.uri, meta.etag, "parquet:footer") is .Some(cached_footer) {
+        let parsed = parse_parquet_footer_bytes(cached_footer.view_of())?
+        return (move parsed, move meta, true)
+    }
+
+    let tail_len = std.num.min(meta.size, 16384)
+    let tail_off = meta.size - tail_len
+    let tail = try {
+        cache.read_range(uri, duckblood.vfs.ByteRange { offset: tail_off, length: tail_len })?
+    } catch {
+        e => fail .Vfs(e)
+    }
+    if tail.len() < 8 {
+        fail .Parquet { message: "truncated Parquet trailer" }
+    }
+    let m_off = tail.len() - 4
+    if !(tail[m_off] == 'P' && tail[m_off + 1] == 'A' && tail[m_off + 2] == 'R' && tail[m_off + 3] == '1') {
+        fail .Parquet { message: "missing trailing PAR1 magic in '$uri'" }
+    }
+    let flen = read_u32_le(tail.view_of(), tail.len() - 8).to_u64()
+    if flen + 8 > meta.size {
+        fail .Parquet { message: "invalid Parquet footer length $flen" }
+    }
+    let footer_start = meta.size - 8 - flen
+    let footer_bytes: Vec<u8> = if footer_start >= tail_off {
+        let rel = footer_start - tail_off
+        let out: Vec<u8> = Vec.with_capacity(flen)
+        let tv = tail.view_of()
+        for i in rel..(rel + flen) { out.push(tv[i]) }
+        out
+    } else {
+        try {
+            cache.read_range(uri, duckblood.vfs.ByteRange { offset: footer_start, length: flen })?
+        } catch {
+            e => fail .Vfs(e)
+        }
+    }
+    let parsed = parse_parquet_footer_bytes(footer_bytes.view_of())?
+    cache.put_aux(meta.uri, meta.etag, "parquet:footer", move footer_bytes)
+    (move parsed, move meta, false)
+}
+
+// ============================================================================
+// Zone-Map Row-Group Pruning
+// ============================================================================
+
+priv fn decode_stat_value(pt: PhysicalType, lt: duckblood.vector.LogicalType, b: [u8]) -> Option<duckblood.vector.Value> {
+    match pt {
+        .Int32 => if b.len() >= 4 {
+            let v = read_i32_le(b, 0).to_i64()
+            if lt is .Date { .Some(.Date(v)) } else { .Some(.Int64(v)) }
+        } else {
+            .None
+        }
+        .Int64 => if b.len() >= 8 {
+            let v = read_i64_le(b, 0)
+            if lt is .Timestamp { .Some(.Timestamp(v)) } else { .Some(.Int64(v)) }
+        } else {
+            .None
+        }
+        .Float => if b.len() >= 4 {
+            .Some(.Float64(std.f32.from_bits(read_u32_le(b, 0)).to_f64()))
+        } else {
+            .None
+        }
+        .Double => if b.len() >= 8 {
+            .Some(.Float64(std.f64.from_bits(read_u64_le(b, 0))))
+        } else {
+            .None
+        }
+        .ByteArray => .Some(.Varchar(std.text.from_utf8_lossy(b)))
+        .Boolean => if !b.is_empty() { .Some(.Bool(b[0] != 0u8)) } else { .None }
+        _ => .None
+    }
+}
+
+/// Conservative zone-map pruning test: returns `false` ONLY when the row group is mathematically
+/// guaranteed to contain zero rows matching `filters`.
+pub fn row_group_may_match(footer: ParquetFooter, rg_idx: u64, filters: [RowGroupFilter]) -> bool {
+    let rg = footer.row_groups[rg_idx]
+    for i in 0..filters.len() {
+        let f = filters[i]
+        if f.col_idx >= rg.columns.len() || f.col_idx >= footer.leaves.len() { continue }
+        let cc = rg.columns[f.col_idx]
+        if !cc.stats.has_min_max { continue }
+        let leaf = footer.leaves[f.col_idx]
+        let .Some(lo) = decode_stat_value(leaf.physical_type, leaf.logical_type, cc.stats.min_bytes.view_of()) else {
+            continue
+        }
+        let .Some(hi) = decode_stat_value(leaf.physical_type, leaf.logical_type, cc.stats.max_bytes.view_of()) else {
+            continue
+        }
+        let target = f.value.cast_to(leaf.logical_type)
+        if target is .Null { continue }
+        let cmp_lo = target.cmp_sql(lo)
+        let cmp_hi = target.cmp_sql(hi)
+        match f.op {
+            .Eq => {
+                if cmp_lo is .Less || cmp_hi is .Greater { return false }
+            }
+            .Gt => {
+                // Need some row > target => impossible if hi <= target (i.e. target >= hi).
+                if !(cmp_hi is .Less) { return false }
+            }
+            .Ge => {
+                // Need some row >= target => impossible if hi < target (i.e. target > hi).
+                if cmp_hi is .Greater { return false }
+            }
+            .Lt => {
+                // Need some row < target => impossible if lo >= target (i.e. target <= lo).
+                if !(cmp_lo is .Greater) { return false }
+            }
+            .Le => {
+                // Need some row <= target => impossible if lo > target (i.e. target < lo).
+                if cmp_lo is .Less { return false }
+            }
+            .Ne => {
+                if cmp_lo is .Equal && cmp_hi is .Equal { return false }
+            }
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Page Header, Decompression, RLE/Bit-Pack, Dictionary & Data Page Decoders
+// ============================================================================
+
+priv struct ParsedPageHeader {
+    page_type: i32
+    uncompressed_size: u64
+    compressed_size: u64
+    num_values: u64
+    num_nulls: u64
+    num_rows: u64
+    encoding: i32
+    def_levels_byte_len: u64
+    rep_levels_byte_len: u64
+    is_compressed: bool
+}
+
+priv fn parse_data_page_v1(b: [u8], mut c: ThriftCur, mut h: ParsedPageHeader) fails { Error } {
+    let saved = c.last_field_id
+    c.last_field_id = 0i16
+    loop {
+        let (fid, ft) = t_read_field_header(b, mut c)?
+        if ft == 0u8 { break }
+        if fid == 1i16 && ft == 5u8 {
+            h.num_values = t_read_i32(b, mut c)?.to_u64()
+        } else if fid == 2i16 && ft == 5u8 {
+            h.encoding = t_read_i32(b, mut c)?
+        } else {
+            t_skip_value(b, mut c, ft, 1u32)?
+        }
+    }
+    c.last_field_id = saved
+}
+
+priv fn parse_dict_page_hdr(b: [u8], mut c: ThriftCur, mut h: ParsedPageHeader) fails { Error } {
+    let saved = c.last_field_id
+    c.last_field_id = 0i16
+    loop {
+        let (fid, ft) = t_read_field_header(b, mut c)?
+        if ft == 0u8 { break }
+        if fid == 1i16 && ft == 5u8 {
+            h.num_values = t_read_i32(b, mut c)?.to_u64()
+        } else if fid == 2i16 && ft == 5u8 {
+            h.encoding = t_read_i32(b, mut c)?
+        } else {
+            t_skip_value(b, mut c, ft, 1u32)?
+        }
+    }
+    c.last_field_id = saved
+}
+
+priv fn parse_data_page_v2(b: [u8], mut c: ThriftCur, mut h: ParsedPageHeader) fails { Error } {
+    let saved = c.last_field_id
+    c.last_field_id = 0i16
+    h.is_compressed = true
+    loop {
+        let (fid, ft) = t_read_field_header(b, mut c)?
+        if ft == 0u8 { break }
+        if fid == 1i16 && ft == 5u8 {
+            h.num_values = t_read_i32(b, mut c)?.to_u64()
+        } else if fid == 2i16 && ft == 5u8 {
+            h.num_nulls = t_read_i32(b, mut c)?.to_u64()
+        } else if fid == 3i16 && ft == 5u8 {
+            h.num_rows = t_read_i32(b, mut c)?.to_u64()
+        } else if fid == 4i16 && ft == 5u8 {
+            h.encoding = t_read_i32(b, mut c)?
+        } else if fid == 5i16 && ft == 5u8 {
+            h.def_levels_byte_len = t_read_i32(b, mut c)?.to_u64()
+        } else if fid == 6i16 && ft == 5u8 {
+            h.rep_levels_byte_len = t_read_i32(b, mut c)?.to_u64()
+        } else if fid == 7i16 {
+            h.is_compressed = ft == 1u8
+        } else {
+            t_skip_value(b, mut c, ft, 1u32)?
+        }
+    }
+    c.last_field_id = saved
+}
+
+priv fn parse_page_header(b: [u8], start: u64) -> (ParsedPageHeader, u64) fails { Error } {
+    let c = ThriftCur { pos: start, last_field_id: 0i16 }
+    let h = ParsedPageHeader {
+        page_type: 0
+        uncompressed_size: 0
+        compressed_size: 0
+        num_values: 0
+        num_nulls: 0
+        num_rows: 0
+        encoding: 0
+        def_levels_byte_len: 0
+        rep_levels_byte_len: 0
+        is_compressed: true
+    }
+    loop {
+        let (fid, ft) = t_read_field_header(b, mut c)?
+        if ft == 0u8 { break }
+        if fid == 1i16 && ft == 5u8 {
+            h.page_type = t_read_i32(b, mut c)?
+        } else if fid == 2i16 && ft == 5u8 {
+            h.uncompressed_size = t_read_i32(b, mut c)?.to_u64()
+        } else if fid == 3i16 && ft == 5u8 {
+            h.compressed_size = t_read_i32(b, mut c)?.to_u64()
+        } else if fid == 5i16 && ft == 12u8 {
+            parse_data_page_v1(b, mut c, mut h)?
+        } else if fid == 7i16 && ft == 12u8 {
+            parse_dict_page_hdr(b, mut c, mut h)?
+        } else if fid == 8i16 && ft == 12u8 {
+            parse_data_page_v2(b, mut c, mut h)?
+        } else {
+            t_skip_value(b, mut c, ft, 1u32)?
+        }
+    }
+    (h, c.pos)
+}
+
+priv fn decompress_page(codec: ParquetCodec, comp: [u8], uncomp_size: u64) -> Vec<u8> fails { Error } {
+    let max_out = std.num.max(uncomp_size + 64, 65536)
+    match codec {
+        .Uncompressed => {
+            let out: Vec<u8> = Vec.with_capacity(comp.len())
+            for i in 0..comp.len() { out.push(comp[i]) }
+            out
+        }
+        .Snappy => try { snappy.decompress(comp, max_out)? } catch {
+            e => fail .Parquet { message: "snappy decode failed: ${std.text.show(e)}" }
+        }
+        .Gzip => try { std.compress.gzip.decompress(comp, max_out)? } catch {
+            e => fail .Parquet { message: "gzip decode failed: ${std.text.show(e)}" }
+        }
+        .Zstd => try { std.compress.zstd.decompress(comp, max_out)? } catch {
+            e => fail .Parquet { message: "zstd decode failed: ${std.text.show(e)}" }
+        }
+    }
+}
+
+/// Decode Parquet RLE / Bit-Packed hybrid stream into `out[0..count]`.
+priv fn decode_rle_hybrid(
+    b: [u8],
+    start: u64,
+    end: u64,
+    bit_width: u32,
+    count: u64,
+    mut out: Vec<u32>,
+) {
+    out.clear()
+    out.reserve(count)
+    if bit_width == 0u32 {
+        for _i in 0..count { out.push(0u32) }
+        return
+    }
+    let pos = start
+    let mask: u64 = if bit_width >= 32u32 { 0xFFFF_FFFFu64 } else { (1u64 << bit_width.to_u64()) - 1 }
+    let byte_width = (bit_width.to_u64() + 7) / 8
+    while out.len() < count && pos < end {
+        // Read unsigned LEB128 header.
+        let hdr: u64 = 0
+        let shift: u64 = 0
+        while pos < end && shift < 64 {
+            let x = b[pos]
+            pos += 1
+            hdr |= (x & 0x7Fu8).to_u64() << shift
+            if (x & 0x80u8) == 0u8 { break }
+            shift += 7
+        }
+        if (hdr & 1u64) == 0u64 {
+            // RLE run
+            let run_len = hdr >> 1
+            let val: u64 = 0
+            for j in 0..byte_width {
+                if pos >= end { break }
+                val |= b[pos].to_u64() << (j * 8)
+                pos += 1
+            }
+            let emit = std.num.min(run_len, count - out.len())
+            for _k in 0..emit { out.push(val.to_u32()) }
+        } else {
+            // Bit-packed run: `(hdr >> 1) * 8` values
+            let groups = hdr >> 1
+            let nvals = groups * 8
+            let bit_pos: u64 = 0
+            let total_bytes = (nvals * bit_width.to_u64() + 7) / 8
+            let run_start = pos
+            let bw = bit_width.to_u64()
+            let emit = std.num.min(nvals, count - out.len())
+            for _k in 0..emit {
+                let byte_i = run_start + (bit_pos / 8)
+                let bit_off = bit_pos % 8
+                let raw: u64 = 0
+                let need_bytes = (bit_off + bw + 7) / 8
+                for j in 0..need_bytes {
+                    if byte_i + j < end {
+                        raw |= b[byte_i + j].to_u64() << (j * 8)
+                    }
+                }
+                out.push(((raw >> bit_off) & mask).to_u32())
+                bit_pos += bw
+            }
+            pos = std.num.min(run_start + total_bytes, end)
+        }
+    }
+    if count > out.len() {
+        out.reserve(count - out.len())
+        while out.len() < count {
+            out.push(0u32)
+        }
+    }
+}
+
+priv struct DecodedDict {
+    ints: Vec<i64> = []
+    floats: Vec<f64> = []
+    strs: Vec<str> = []
+    blobs: Vec<Vec<u8>> = []
+}
+
+priv fn decode_plain_values_into_dict(
+    pt: PhysicalType,
+    type_length: i32,
+    raw: [u8],
+    count: u64,
+) -> DecodedDict {
+    let d = DecodedDict {}
+    let pos: u64 = 0
+    match pt {
+        .Int32 => {
+            d.ints = Vec.with_capacity(count)
+            for _i in 0..count {
+                if pos + 4 > raw.len() { break }
+                d.ints.push(read_i32_le(raw, pos).to_i64())
+                pos += 4
+            }
+        }
+        .Int64 => {
+            d.ints = Vec.with_capacity(count)
+            for _i in 0..count {
+                if pos + 8 > raw.len() { break }
+                d.ints.push(read_i64_le(raw, pos))
+                pos += 8
+            }
+        }
+        .Float => {
+            d.floats = Vec.with_capacity(count)
+            for _i in 0..count {
+                if pos + 4 > raw.len() { break }
+                d.floats.push(std.f32.from_bits(read_u32_le(raw, pos)).to_f64())
+                pos += 4
+            }
+        }
+        .Double => {
+            d.floats = Vec.with_capacity(count)
+            for _i in 0..count {
+                if pos + 8 > raw.len() { break }
+                d.floats.push(std.f64.from_bits(read_u64_le(raw, pos)))
+                pos += 8
+            }
+        }
+        .ByteArray => {
+            d.strs = Vec.with_capacity(count)
+            for _i in 0..count {
+                if pos + 4 > raw.len() { break }
+                let slen = read_u32_le(raw, pos).to_u64()
+                pos += 4
+                if pos + slen > raw.len() { break }
+                d.strs.push(std.text.from_utf8_lossy(raw[pos..(pos + slen)]))
+                pos += slen
+            }
+        }
+        .FixedLenByteArray => {
+            let flen = if type_length > 0 { type_length.to_u64() } else { 0 }
+            d.blobs = Vec.with_capacity(count)
+            for _i in 0..count {
+                if pos + flen > raw.len() { break }
+                let v: Vec<u8> = Vec.with_capacity(flen)
+                for j in pos..(pos + flen) { v.push(raw[j]) }
+                d.blobs.push(move v)
+                pos += flen
+            }
+        }
+        _ => {}
+    }
+    d
+}
+
+/// Decode DELTA_BINARY_PACKED signed integers (`encoding == 5`) into `out`.
+priv fn decode_delta_binary_packed(b: [u8], start: u64, mut out: Vec<i64>) fails { Error } {
+    let c = ThriftCur { pos: start, last_field_id: 0i16 }
+    let block_size = t_read_varint_u64(b, mut c)?
+    let miniblocks_per_block = t_read_varint_u64(b, mut c)?
+    let total_values = t_read_varint_u64(b, mut c)?
+    let first_val = t_read_i64(b, mut c)?
+    out.clear()
+    out.reserve(total_values)
+    if total_values == 0 { return }
+    out.push(first_val)
+    if miniblocks_per_block == 0 { return }
+    let values_per_mb = block_size / miniblocks_per_block
+    let prev = first_val
+    while out.len() < total_values && c.pos < b.len() {
+        let min_delta = t_read_i64(b, mut c)?
+        let bit_widths: Vec<u8> = Vec.with_capacity(miniblocks_per_block)
+        for _m in 0..miniblocks_per_block {
+            bit_widths.push(t_read_byte(b, mut c)?)
+        }
+        for m in 0..miniblocks_per_block {
+            if out.len() >= total_values { break }
+            let bw = bit_widths[m].to_u64()
+            let mb_bytes = (values_per_mb * bw + 7) / 8
+            let mb_start = c.pos
+            let mask: u64 = if bw == 0 { 0 } else if bw >= 64 { std.u64.MAX } else { (1u64 << bw) - 1 }
+            let bit_pos: u64 = 0
+            for _k in 0..values_per_mb {
+                if out.len() >= total_values { break }
+                let delta_u: u64 = if bw == 0 {
+                    0
+                } else {
+                    let bi = mb_start + (bit_pos / 8)
+                    let bo = bit_pos % 8
+                    let need = (bo + bw + 7) / 8
+                    let acc: u64 = 0
+                    for j in 0..need {
+                        if bi + j < b.len() {
+                            acc |= b[bi + j].to_u64() << (j * 8)
+                        }
+                    }
+                    (acc >> bo) & mask
+                }
+                bit_pos += bw
+                prev = prev.wrapping_add(min_delta.wrapping_add(delta_u.to_i64()))
+                out.push(prev)
+            }
+            c.pos = std.num.min(mb_start + mb_bytes, b.len())
+        }
+    }
+}
+
+priv fn decode_column_chunk_bytes(
+    cache: duckblood.objcache.ObjectCache,
+    meta: duckblood.vfs.ObjectMeta,
+    rg_idx: u64,
+    col_idx: u64,
+    leaf: ParquetLeaf,
+    cc: ColumnChunkMeta,
+    chunk_bytes: [u8],
+    num_rows: u64,
+    mut dict_cache_hits: u64,
+) -> duckblood.vector.ColumnVector fails { Error } {
+    let col = duckblood.vector.ColumnVector.with_capacity(leaf.logical_type, num_rows)
+    let dict = DecodedDict {}
+    let has_dict = false
+    let pos: u64 = 0
+    let rows_decoded: u64 = 0
+    let def_levels: Vec<u32> = []
+    let dict_indices: Vec<u32> = []
+    let delta_buf: Vec<i64> = []
+
+    while pos < chunk_bytes.len() && rows_decoded < num_rows {
+        let (ph, body_start) = parse_page_header(chunk_bytes, pos)?
+        let body_end = body_start + ph.compressed_size
+        if body_end > chunk_bytes.len() {
+            fail .Parquet { message: "truncated Parquet page payload" }
+        }
+        let payload_slice = chunk_bytes[body_start..body_end]
+        pos = body_end
+
+        if ph.page_type == 2 {
+            // DICTIONARY_PAGE: check decoded raw dict bytes in `ObjectCache` auxiliary cache first!
+            let dict_tag = "parquet:dict:$rg_idx:$col_idx"
+            let raw_dict = if cache.get_aux(meta.uri, meta.etag, dict_tag) is .Some(cached) {
+                dict_cache_hits += 1
+                cached
+            } else {
+                let dbytes = decompress_page(cc.codec, payload_slice, ph.uncompressed_size)?
+                cache.put_aux(meta.uri, meta.etag, dict_tag, dbytes.clone())
+                dbytes
+            }
+            dict = decode_plain_values_into_dict(
+                leaf.physical_type,
+                leaf.type_length,
+                raw_dict.view_of(),
+                ph.num_values,
+            )
+            has_dict = true
+            continue
+        }
+
+        if ph.page_type != 0 && ph.page_type != 3 {
+            continue
+        }
+
+        // DATA_PAGE (V1 = 0) or DATA_PAGE_V2 (3)
+        let page_values = ph.num_values
+        let v_offset: u64 = 0
+        let decoded_buf: Vec<u8> = []
+        let non_null_count: u64 = page_values
+
+        if ph.page_type == 0 {
+            decoded_buf = decompress_page(cc.codec, payload_slice, ph.uncompressed_size)?
+            let dv = decoded_buf.view_of()
+            // Skip rep levels (flat schemas have max_rep_level == 0).
+            if leaf.max_def_level > 0u16 {
+                if v_offset + 4 > dv.len() {
+                    fail .Parquet { message: "missing V1 def-levels byte length" }
+                }
+                let def_len = read_u32_le(dv, v_offset).to_u64()
+                v_offset += 4
+                decode_rle_hybrid(dv, v_offset, v_offset + def_len, 1u32, page_values, mut def_levels)
+                v_offset += def_len
+                non_null_count = 0
+                for d in def_levels {
+                    if d >= leaf.max_def_level.to_u32() { non_null_count += 1 }
+                }
+            }
+        } else {
+            // V2 page: levels sit uncompressed before compressed values.
+            let lvl_end = ph.rep_levels_byte_len + ph.def_levels_byte_len
+            if lvl_end > payload_slice.len() {
+                fail .Parquet { message: "truncated V2 levels" }
+            }
+            if leaf.max_def_level > 0u16 && ph.def_levels_byte_len > 0 {
+                decode_rle_hybrid(
+                    payload_slice,
+                    ph.rep_levels_byte_len,
+                    lvl_end,
+                    1u32,
+                    page_values,
+                    mut def_levels,
+                )
+                non_null_count = 0
+                for d in def_levels {
+                    if d >= leaf.max_def_level.to_u32() { non_null_count += 1 }
+                }
+            }
+            let val_comp = payload_slice[lvl_end..payload_slice.len()]
+            let uncomp_val_size = if ph.uncompressed_size > lvl_end {
+                ph.uncompressed_size - lvl_end
+            } else {
+                ph.uncompressed_size
+            }
+            decoded_buf = if ph.is_compressed {
+                decompress_page(cc.codec, val_comp, uncomp_val_size)?
+            } else {
+                let copy: Vec<u8> = Vec.with_capacity(val_comp.len())
+                for i in 0..val_comp.len() { copy.push(val_comp[i]) }
+                copy
+            }
+            v_offset = 0
+        }
+
+        let dv = decoded_buf.view_of()
+        let is_dict_enc = ph.encoding == 8 || ph.encoding == 2
+        if is_dict_enc && has_dict {
+            if v_offset < dv.len() {
+                let bw = dv[v_offset].to_u32()
+                v_offset += 1
+                decode_rle_hybrid(dv, v_offset, dv.len(), bw, non_null_count, mut dict_indices)
+            }
+            let vi: u64 = 0
+            for r in 0..page_values {
+                if rows_decoded >= num_rows { break }
+                let is_valid = leaf.max_def_level == 0u16 || (r < def_levels.len() && def_levels[r] >= leaf.max_def_level.to_u32())
+                if !is_valid {
+                    col.push_null()
+                } else {
+                    let didx = if vi < dict_indices.len() { dict_indices[vi].to_u64() } else { 0 }
+                    vi += 1
+                    match leaf.physical_type {
+                        .Int32 | .Int64 => col.push_i64(if didx < dict.ints.len() { dict.ints[didx] } else { 0 })
+                        .Float | .Double => col.push_f64(if didx < dict.floats.len() { dict.floats[didx] } else { 0.0 })
+                        .ByteArray => col.push_str(if didx < dict.strs.len() { dict.strs[didx].clone() } else { "" })
+                        .FixedLenByteArray => {
+                            let b = if didx < dict.blobs.len() { dict.blobs[didx].clone() } else { [] }
+                            col.push_value(.Blob(move b))
+                        }
+                        _ => col.push_null()
+                    }
+                }
+                rows_decoded += 1
+            }
+        } else if ph.encoding == 5 {
+            // DELTA_BINARY_PACKED
+            decode_delta_binary_packed(dv, v_offset, mut delta_buf)?
+            let vi: u64 = 0
+            for r in 0..page_values {
+                if rows_decoded >= num_rows { break }
+                let is_valid = leaf.max_def_level == 0u16 || (r < def_levels.len() && def_levels[r] >= leaf.max_def_level.to_u32())
+                if !is_valid {
+                    col.push_null()
+                } else {
+                    let v = if vi < delta_buf.len() { delta_buf[vi] } else { 0 }
+                    vi += 1
+                    col.push_i64(v)
+                }
+                rows_decoded += 1
+            }
+        } else {
+            // PLAIN encoding (0)
+            let p = v_offset
+            let bool_bit: u64 = 0
+            for r in 0..page_values {
+                if rows_decoded >= num_rows { break }
+                let is_valid = leaf.max_def_level == 0u16 || (r < def_levels.len() && def_levels[r] >= leaf.max_def_level.to_u32())
+                if !is_valid {
+                    col.push_null()
+                } else {
+                    match leaf.physical_type {
+                        .Boolean => {
+                            let byte_i = p + (bool_bit / 8)
+                            let bit_i = bool_bit % 8
+                            let bit = if byte_i < dv.len() { ((dv[byte_i] >> bit_i.to_u8()) & 1u8) != 0u8 } else { false }
+                            bool_bit += 1
+                            col.push_bool(bit)
+                        }
+                        .Int32 => {
+                            let v = if p + 4 <= dv.len() { read_i32_le(dv, p).to_i64() } else { 0 }
+                            p += 4
+                            col.push_i64(v)
+                        }
+                        .Int64 => {
+                            let v = if p + 8 <= dv.len() { read_i64_le(dv, p) } else { 0 }
+                            p += 8
+                            col.push_i64(v)
+                        }
+                        .Float => {
+                            let v = if p + 4 <= dv.len() { std.f32.from_bits(read_u32_le(dv, p)).to_f64() } else { 0.0 }
+                            p += 4
+                            col.push_f64(v)
+                        }
+                        .Double => {
+                            let v = if p + 8 <= dv.len() { std.f64.from_bits(read_u64_le(dv, p)) } else { 0.0 }
+                            p += 8
+                            col.push_f64(v)
+                        }
+                        .ByteArray => {
+                            if p + 4 <= dv.len() {
+                                let slen = read_u32_le(dv, p).to_u64()
+                                p += 4
+                                let end = std.num.min(p + slen, dv.len())
+                                col.push_str(std.text.from_utf8_lossy(dv[p..end]))
+                                p = end
+                            } else {
+                                col.push_str("")
+                            }
+                        }
+                        .FixedLenByteArray => {
+                            let flen = if leaf.type_length > 0 { leaf.type_length.to_u64() } else { 0 }
+                            let end = std.num.min(p + flen, dv.len())
+                            let bv: Vec<u8> = Vec.with_capacity(end - p)
+                            for j in p..end { bv.push(dv[j]) }
+                            p = end
+                            col.push_value(.Blob(move bv))
+                        }
+                        .Int96 => {
+                            p = std.num.min(p + 12, dv.len())
+                            col.push_null()
+                        }
+                    }
+                }
+                rows_decoded += 1
+            }
+        }
+    }
+    col
+}
+
+/// Ranged, column-pruned, zone-map-pruned, cache-accelerated Parquet scan returning 2048-row `DataChunk`s.
+/// Fetches ONLY:
+/// 1. Cached or tail-ranged Thrift footer
+/// 2. Coalesced aligned byte ranges for ONLY `projected_cols` in ONLY surviving row groups!
+pub fn read_parquet_ranged(
+    cache: duckblood.objcache.ObjectCache,
+    uri: str,
+    projected_cols: [u64],
+    filters: [RowGroupFilter],
+) -> ParquetScanResult needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let (footer, meta, footer_hit) = read_parquet_footer(cache, uri)?
+    let cols_to_read: Vec<u64> = if projected_cols.is_empty() {
+        let all: Vec<u64> = Vec.with_capacity(footer.leaves.len())
+        for i in 0..footer.leaves.len() { all.push(i) }
+        all
+    } else {
+        let v: Vec<u64> = Vec.with_capacity(projected_cols.len())
+        for i in 0..projected_cols.len() { v.push(projected_cols[i]) }
+        v
+    }
+
+    let out_col_defs: Vec<duckblood.vector.ColumnDef> = Vec.with_capacity(cols_to_read.len())
+    for cidx in cols_to_read {
+        if cidx >= footer.leaves.len() {
+            fail .Parquet { message: "projected column index $cidx out of bounds" }
+        }
+        out_col_defs.push(duckblood.vector.ColumnDef {
+            name: footer.leaves[cidx].name.clone()
+            ty: footer.leaves[cidx].logical_type
+        })
+    }
+    let out_schema = duckblood.vector.Schema.new(move out_col_defs)
+
+    let rg_total = footer.row_groups.len()
+    let rg_pruned: u64 = 0
+    let dict_hits: u64 = 0
+    let chunks: Vec<duckblood.vector.DataChunk> = []
+
+    for rg_idx in 0..rg_total {
+        if !row_group_may_match(footer, rg_idx, filters) {
+            rg_pruned += 1
+            continue
+        }
+        let rg = footer.row_groups[rg_idx]
+        if rg.num_rows == 0 { continue }
+
+        // Build exact column-chunk byte ranges for ONLY projected columns in this surviving row group.
+        let ranges: Vec<duckblood.vfs.ByteRange> = Vec.with_capacity(cols_to_read.len())
+        for cidx in cols_to_read {
+            let cc = rg.columns[cidx]
+            let start = if cc.has_dict_page && cc.dict_page_offset > 0 && cc.dict_page_offset < cc.data_page_offset {
+                cc.dict_page_offset
+            } else {
+                cc.data_page_offset
+            }
+            ranges.push(duckblood.vfs.ByteRange {
+                offset: start
+                length: cc.total_compressed_size
+            })
+        }
+
+        // Single coalesced, aligned, parallel S3-FIFO batch fetch!
+        let fetched_cols = try {
+            cache.read_ranges_batch(uri, ranges)?
+        } catch {
+            e => fail .Vfs(e)
+        }
+
+        let decoded_cols: Vec<duckblood.vector.ColumnVector> = Vec.with_capacity(cols_to_read.len())
+        for k in 0..cols_to_read.len() {
+            let cidx = cols_to_read[k]
+            let cc = rg.columns[cidx]
+            let leaf = footer.leaves[cidx]
+            let col_vec = decode_column_chunk_bytes(
+                cache,
+                meta,
+                rg_idx,
+                cidx,
+                leaf,
+                cc,
+                fetched_cols[k].view_of(),
+                rg.num_rows,
+                mut dict_hits,
+            )?
+            decoded_cols.push(move col_vec)
+        }
+
+        let rg_chunk = duckblood.vector.DataChunk.from_columns(move decoded_cols)
+        // Slice into STANDARD_VECTOR_SIZE (2048) chunks for cache-friendly vectorized execution.
+        let off: u64 = 0
+        while off < rg_chunk.row_count {
+            let take = std.num.min(duckblood.vector.STANDARD_VECTOR_SIZE, rg_chunk.row_count - off)
+            chunks.push(rg_chunk.slice_rows(off, take))
+            off += take
+        }
+    }
+
+    ParquetScanResult {
+        schema: out_schema
+        chunks
+        row_groups_total: rg_total
+        row_groups_pruned: rg_pruned
+        dict_cache_hits: dict_hits
+        footer_cache_hit: footer_hit
+    }
+}

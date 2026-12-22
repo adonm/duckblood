@@ -1,0 +1,117 @@
+namespace duckblood.format
+
+test "parquet write and ranged column-pruned zone-map-pruned read with object cache" {
+    // Build a 4-column, 4096-row table split into 4 row groups of 1024 rows each:
+    //   RG 0: id in [0..1023],   group_id = id % 10, val = id * 1.5, tag = "row_..."
+    //   RG 1: id in [1024..2047]
+    //   RG 2: id in [2048..3071]
+    //   RG 3: id in [3072..4095]
+    let schema = duckblood.vector.Schema.new([
+        duckblood.vector.ColumnDef { name: "id", ty: .Int64 },
+        duckblood.vector.ColumnDef { name: "group_id", ty: .Int64 },
+        duckblood.vector.ColumnDef { name: "val", ty: .Float64 },
+        duckblood.vector.ColumnDef { name: "payload", ty: .Varchar },
+    ])
+    let c_id = duckblood.vector.ColumnVector.with_capacity(.Int64, 4096)
+    let c_gid = duckblood.vector.ColumnVector.with_capacity(.Int64, 4096)
+    let c_val = duckblood.vector.ColumnVector.with_capacity(.Float64, 4096)
+    let c_pay = duckblood.vector.ColumnVector.with_capacity(.Varchar, 4096)
+    for i in 0i64..4096 {
+        c_id.push_i64(i)
+        c_gid.push_i64(i % 10)
+        c_val.push_f64(i.to_f64() * 1.5)
+        c_pay.push_str("payload_padding_string_for_column_pruning_test_$i")
+    }
+    let full_chunk = duckblood.vector.DataChunk.from_columns([move c_id, move c_gid, move c_val, move c_pay])
+    let pq_bytes = write_parquet_bytes(schema, [full_chunk], .Uncompressed, 1024)?
+    assert pq_bytes.len() > 200_000
+
+    let mem = duckblood.vfs.MemoryStoreHandle.new()
+    defer duckblood.vfs.MemoryStoreHandle.release(move mem)
+    let _ = mem.put("s3://lake/events.parquet", pq_bytes.view_of())
+
+    // Also wrap the SAME Parquet inside a ZIP Store archive virtual folder!
+    let zip_bytes = duckblood.vfs.build_zip_archive(
+        [duckblood.vfs.ArchiveInput { path: "parts/events.parquet", data: pq_bytes.clone() }],
+        duckblood.vfs.ZIP_METHOD_STORE,
+    )
+    let _ = mem.put("s3://lake/bundle.zip", zip_bytes.view_of())
+    mem.reset_metrics()
+
+    let cfg = duckblood.objcache.CacheConfig {
+        max_bytes: 16 * 1024 * 1024
+        chunk_size: 4096
+        small_object_limit: 4096
+        coalesce_gap_bytes: 4096
+        max_coalesced_fetch: 262144
+        metadata_ttl_ns: 60_000_000_000
+        negative_ttl_ns: 15_000_000_000
+        max_parallel_fetches: 4
+    }
+    let oc = duckblood.objcache.ObjectCache.new(cfg)
+    defer duckblood.objcache.ObjectCache.release(move oc)
+
+    provide {
+        duckblood.vfs.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+    } {
+        // 1. Selective query: ONLY column 0 ("id") with predicate `id >= 3072`.
+        // Must prune 3 of 4 row groups via zone maps AND skip reading payload/val/group_id!
+        let filters: Vec<RowGroupFilter> = [
+            RowGroupFilter { col_idx: 0, op: .Ge, value: .Int64(3072) },
+        ]
+        let res1 = read_parquet_ranged(oc, "s3://lake/events.parquet", [0u64], filters.view_of())?
+        assert res1.row_groups_total == 4
+        assert res1.row_groups_pruned == 3
+        assert !res1.footer_cache_hit
+        assert res1.chunks.len() == 1
+        assert res1.chunks[0].row_count == 1024
+        assert res1.chunks[0].columns[0].ints[0] == 3072
+        assert res1.chunks[0].columns[0].ints[1023] == 4095
+
+        // Verify we transferred far fewer bytes from origin than the full Parquet file!
+        let m1 = mem.metrics()
+        assert m1.bytes_read < pq_bytes.len()
+
+        // 2. Second identical query hits BOTH cached footer AND S3-FIFO blocks -> ZERO origin reads!
+        let res2 = read_parquet_ranged(oc, "s3://lake/events.parquet", [0u64], filters.view_of())?
+        assert res2.footer_cache_hit
+        assert res2.chunks[0].row_count == 1024
+        let m2 = mem.metrics()
+        assert m2.range_calls == m1.range_calls
+        assert m2.bytes_read == m1.bytes_read
+
+        // 3. Query Parquet directly inside a ZIP archive virtual folder without extraction!
+        let res3 = read_parquet_ranged(oc, "s3://lake/bundle.zip/parts/events.parquet", [0u64, 2u64], [])?
+        assert res3.row_groups_total == 4
+        assert res3.row_groups_pruned == 0
+        let total_rows: u64 = 0
+        for ch in res3.chunks { total_rows += ch.row_count }
+        assert total_rows == 4096
+    }
+}
+
+test "csv json and arrow ipc roundtrip" {
+    let csv_src = b"id,name,score,active\n1,alice,98.5,true\n2,bob,87.0,false\n3,carol,,true\n"
+    let (cs, cchunks) = read_csv_bytes(csv_src, CsvOptions.default())?
+    assert cs.len() == 4
+    assert cs.columns[0].ty == .Int64
+    assert cs.columns[2].ty == .Float64
+    assert cs.columns[3].ty == .Bool
+    assert cchunks.len() == 1
+    assert cchunks[0].row_count == 3
+    assert cchunks[0].columns[2].get_value(2) is .Null
+
+    let ndjson = write_ndjson_bytes(cs, cchunks.view_of())
+    let (js, jchunks) = read_json_bytes(ndjson.view_of())?
+    assert js.len() == 4
+    assert jchunks[0].row_count == 3
+
+    let ipc_bytes = write_arrow_ipc_bytes(cs, cchunks.view_of())?
+    let (as2, achunks) = read_arrow_ipc_bytes(ipc_bytes.view_of())?
+    assert as2.len() == 4
+    assert achunks.len() == 1
+    assert achunks[0].row_count == 3
+    assert achunks[0].columns[1].get_value(0).key_eq(.Varchar("alice"))
+}

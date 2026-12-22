@@ -1,0 +1,554 @@
+namespace duckblood.objcache
+
+/// Number of independent cache-line-padded S3-FIFO shards (matches pgvs3 `blockShards = 16`).
+pub const BLOCK_SHARDS: u64 = 16
+
+/// Sentinel block index for small whole-file entries cached without chunk assembly overhead
+/// (matches pgvs3 `wholeFile = -1`).
+pub const WHOLE_FILE_BLOCK: i64 = -1
+
+/// Immutable content-addressed block key.
+/// Because `etag_hash` changes whenever the underlying object changes, cached blocks never go stale
+/// and require no cross-worker invalidation protocol (zero-authority invariant from pgvs3).
+@derive(Copy, Eq, Hash, Show)
+pub struct BlockKey {
+    pub uri_hash: u64
+    pub etag_hash: u64
+    pub block_idx: i64
+}
+
+@overflow(wrap)
+pub fn hash_str64(s: str) -> u64 {
+    let b: [u8] = s
+    let h: u64 = 14695981039346656037
+    for i in 0..b.len() {
+        h = (h ^ b[i].to_u64()) * 1099511628211
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn mix_block_key(k: BlockKey) -> u64 {
+    let h = k.uri_hash * 0x9e3779b97f4a7c15
+        ^ k.etag_hash * 0xbf58476d1ce4e5b9
+        ^ k.block_idx.to_u64() * 0x94d049bb133111eb
+    h ^ (h >> 33)
+}
+
+priv const LINK_NONE: u32 = 0xFFFF_FFFFu32
+
+@derive(Copy, Eq, Show)
+priv enum QueueKind {
+    Free
+    Small
+    Main
+}
+
+priv struct Slot {
+    key: BlockKey
+    data: Vec<u8>
+    freq: u8
+    queue: QueueKind
+    prev: u32
+    next: u32
+}
+
+@derive(Copy)
+priv struct IntrusiveList {
+    head: u32 = LINK_NONE
+    tail: u32 = LINK_NONE
+    len: u64 = 0
+    bytes: u64 = 0
+}
+
+/// One byte-bounded S3-FIFO shard (Small 10% FIFO + Main 90% FIFO + Ghost ring buffer).
+/// Intrusive `Vec<Slot>` indexing keeps every operation O(1) with zero pointer chasing and zero RC.
+pub struct S3FifoShard {
+    max_bytes: u64
+    slots: Vec<Slot>
+    free_slots: Vec<u32>
+    items: Map<BlockKey, u32>
+    small: IntrusiveList
+    main: IntrusiveList
+    ghost_ring: Vec<BlockKey>
+    ghost_valid: Vec<bool>
+    ghost_set: Map<BlockKey, u64>
+    ghost_at: u64
+    ghost_cap: u64
+}
+
+priv fn dummy_key() -> BlockKey {
+    BlockKey { uri_hash: 0, etag_hash: 0, block_idx: 0 }
+}
+
+pub fn S3FifoShard.new(max_bytes: u64, ghost_cap: u64) -> S3FifoShard {
+    let gcap = std.num.max(ghost_cap, 16)
+    let ghost_ring: Vec<BlockKey> = Vec.with_capacity(gcap)
+    let ghost_valid: Vec<bool> = Vec.with_capacity(gcap)
+    for _i in 0..gcap {
+        ghost_ring.push(dummy_key())
+        ghost_valid.push(false)
+    }
+    S3FifoShard {
+        max_bytes: std.num.max(max_bytes, 1)
+        slots: []
+        free_slots: []
+        items: Map.new()
+        small: IntrusiveList {}
+        main: IntrusiveList {}
+        ghost_ring
+        ghost_valid
+        ghost_set: Map.new()
+        ghost_at: 0
+        ghost_cap: gcap
+    }
+}
+
+priv fn list_push_front(mut slots: Vec<Slot>, mut list: IntrusiveList, idx: u32, byte_len: u64) {
+    let old_head = list.head
+    slots[idx.to_u64()].prev = LINK_NONE
+    slots[idx.to_u64()].next = old_head
+    if old_head != LINK_NONE {
+        slots[old_head.to_u64()].prev = idx
+    } else {
+        list.tail = idx
+    }
+    list.head = idx
+    list.len += 1
+    list.bytes += byte_len
+}
+
+priv fn list_pop_back(mut slots: Vec<Slot>, mut list: IntrusiveList) -> Option<u32> {
+    let t = list.tail
+    if t == LINK_NONE {
+        return .None
+    }
+    let prev = slots[t.to_u64()].prev
+    let blen = slots[t.to_u64()].data.len()
+    if prev != LINK_NONE {
+        slots[prev.to_u64()].next = LINK_NONE
+        list.tail = prev
+    } else {
+        list.head = LINK_NONE
+        list.tail = LINK_NONE
+    }
+    slots[t.to_u64()].prev = LINK_NONE
+    slots[t.to_u64()].next = LINK_NONE
+    list.len -= 1
+    list.bytes -= blen
+    .Some(t)
+}
+
+priv fn alloc_slot(mut sh: S3FifoShard, key: BlockKey, move data: Vec<u8>, queue: QueueKind) -> u32 {
+    let slot = Slot {
+        key
+        data: move data
+        freq: 0u8
+        queue
+        prev: LINK_NONE
+        next: LINK_NONE
+    }
+    if !sh.free_slots.is_empty() {
+        let last = sh.free_slots.len() - 1
+        let idx = sh.free_slots[last]
+        sh.free_slots.truncate(last)
+        let _ = std.mem.replace(mut sh.slots[idx.to_u64()], move slot)
+        return idx
+    }
+    let idx = sh.slots.len().to_u32()
+    sh.slots.push(move slot)
+    idx
+}
+
+priv fn release_slot(mut sh: S3FifoShard, idx: u32) {
+    sh.slots[idx.to_u64()].data.clear()
+    sh.slots[idx.to_u64()].queue = .Free
+    sh.slots[idx.to_u64()].freq = 0u8
+    sh.slots[idx.to_u64()].prev = LINK_NONE
+    sh.slots[idx.to_u64()].next = LINK_NONE
+    sh.free_slots.push(idx)
+}
+
+priv fn ghost_remember(mut sh: S3FifoShard, key: BlockKey) {
+    let at = sh.ghost_at
+    if sh.ghost_valid[at] {
+        let old = sh.ghost_ring[at]
+        let _ = sh.ghost_set.remove(old)
+    }
+    sh.ghost_ring[at] = key
+    sh.ghost_valid[at] = true
+    sh.ghost_set.insert(key, at)
+    sh.ghost_at = (at + 1) % sh.ghost_cap
+}
+
+/// Outcome counters returned by a single shard `put` to update atomic telemetry cleanly.
+@derive(Copy, Eq, Show)
+pub struct PutOutcome {
+    pub inserted: bool = false
+    pub ghost_promoted: bool = false
+    pub small_promotions: u64 = 0
+    pub small_evictions: u64 = 0
+    pub main_evictions: u64 = 0
+}
+
+pub fn S3FifoShard.get(mut sh: S3FifoShard, key: BlockKey) -> Option<Vec<u8>> {
+    let .Some(idx) = sh.items.lookup(key) else {
+        return .None
+    }
+    let i = idx.to_u64()
+    if sh.slots[i].freq < 3u8 {
+        sh.slots[i].freq += 1u8
+    }
+    .Some(sh.slots[i].data.clone())
+}
+
+pub fn S3FifoShard.contains(sh: S3FifoShard, key: BlockKey) -> bool {
+    sh.items.contains(key)
+}
+
+pub fn S3FifoShard.resident_bytes(sh: S3FifoShard) -> u64 {
+    sh.small.bytes + sh.main.bytes
+}
+
+pub fn S3FifoShard.resident_blocks(sh: S3FifoShard) -> u64 {
+    sh.items.len()
+}
+
+pub fn S3FifoShard.clear(mut sh: S3FifoShard) {
+    sh.slots.clear()
+    sh.free_slots.clear()
+    sh.items = Map.new()
+    sh.small = IntrusiveList {}
+    sh.main = IntrusiveList {}
+    sh.ghost_set = Map.new()
+    for i in 0..sh.ghost_cap {
+        sh.ghost_valid[i] = false
+    }
+    sh.ghost_at = 0
+}
+
+priv fn evict_one(mut sh: S3FifoShard, mut out: PutOutcome) -> bool {
+    let small_limit = sh.max_bytes / 10
+    if sh.small.bytes > small_limit || sh.main.len == 0 {
+        let .Some(idx) = list_pop_back(mut sh.slots, mut sh.small) else {
+            return false
+        }
+        let i = idx.to_u64()
+        let freq = sh.slots[i].freq
+        let blen = sh.slots[i].data.len()
+        if freq > 0u8 {
+            sh.slots[i].freq = 0u8
+            sh.slots[i].queue = .Main
+            list_push_front(mut sh.slots, mut sh.main, idx, blen)
+            out.small_promotions += 1
+            return true
+        }
+        let k = sh.slots[i].key
+        let _ = sh.items.remove(k)
+        ghost_remember(mut sh, k)
+        release_slot(mut sh, idx)
+        out.small_evictions += 1
+        return true
+    }
+    let .Some(idx) = list_pop_back(mut sh.slots, mut sh.main) else {
+        return false
+    }
+    let i = idx.to_u64()
+    let freq = sh.slots[i].freq
+    let blen = sh.slots[i].data.len()
+    if freq > 0u8 {
+        sh.slots[i].freq = freq - 1u8
+        list_push_front(mut sh.slots, mut sh.main, idx, blen)
+        return true
+    }
+    let k = sh.slots[i].key
+    let _ = sh.items.remove(k)
+    release_slot(mut sh, idx)
+    out.main_evictions += 1
+    true
+}
+
+pub fn S3FifoShard.put(mut sh: S3FifoShard, key: BlockKey, move data: Vec<u8>) -> PutOutcome {
+    let out = PutOutcome {}
+    let sz = data.len()
+    if sz == 0 || sz > sh.max_bytes {
+        return out
+    }
+    if sh.items.contains(key) {
+        return out
+    }
+    let in_ghost = sh.ghost_set.remove(key).is_some()
+    let q = if in_ghost { QueueKind.Main } else { QueueKind.Small }
+    let idx = alloc_slot(mut sh, key, move data, q)
+    sh.items.insert(key, idx)
+    if in_ghost {
+        list_push_front(mut sh.slots, mut sh.main, idx, sz)
+        out.ghost_promoted = true
+    } else {
+        list_push_front(mut sh.slots, mut sh.small, idx, sz)
+    }
+    out.inserted = true
+    while sh.small.bytes + sh.main.bytes > sh.max_bytes {
+        if !evict_one(mut sh, mut out) {
+            break
+        }
+    }
+    out
+}
+
+/// Snapshot of block-cache counters and residency.
+@derive(Eq, Show)
+pub struct BlockCacheStats {
+    pub max_bytes: u64 = 0
+    pub resident_bytes: u64 = 0
+    pub resident_blocks: u64 = 0
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+    pub hit_bytes: u64 = 0
+    pub miss_bytes: u64 = 0
+    pub fills: u64 = 0
+    pub small_promotions: u64 = 0
+    pub ghost_promotions: u64 = 0
+    pub small_evictions: u64 = 0
+    pub main_evictions: u64 = 0
+}
+
+pub fn BlockCacheStats.hit_rate_pct(s: BlockCacheStats) -> f64 {
+    let total = s.hits + s.misses
+    if total == 0 { return 0.0 }
+    (s.hits.to_f64() * 100.0) / total.to_f64()
+}
+
+pub fn BlockCacheStats.total_evictions(s: BlockCacheStats) -> u64 {
+    s.small_evictions + s.main_evictions
+}
+
+/// Concurrent 16-shard S3-FIFO block cache with 128-byte cache-line-padded shard mutexes.
+pub struct ShardedBlockCache {
+    max_bytes: u64
+    per_shard_max: u64
+    shards: Vec<std.sync.CachePadded<std.sync.Mutex<S3FifoShard>>>
+    hits: std.sync.Atomic<u64>
+    misses: std.sync.Atomic<u64>
+    hit_bytes: std.sync.Atomic<u64>
+    miss_bytes: std.sync.Atomic<u64>
+    fills: std.sync.Atomic<u64>
+    small_promotions: std.sync.Atomic<u64>
+    ghost_promotions: std.sync.Atomic<u64>
+    small_evictions: std.sync.Atomic<u64>
+    main_evictions: std.sync.Atomic<u64>
+}
+
+pub fn ShardedBlockCache.new(max_bytes: u64, chunk_size: u64) -> ShardedBlockCache {
+    let eff_chunk = std.num.max(chunk_size, 4096)
+    let per = std.num.max(max_bytes / BLOCK_SHARDS, eff_chunk)
+    let ghost_cap = std.num.max(per / eff_chunk, 16)
+    let shards: Vec<std.sync.CachePadded<std.sync.Mutex<S3FifoShard>>> =
+        Vec.new_linear<std.sync.CachePadded<std.sync.Mutex<S3FifoShard>>>()
+    for _i in 0..BLOCK_SHARDS {
+        shards.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(S3FifoShard.new(per, ghost_cap))))
+    }
+    ShardedBlockCache {
+        max_bytes: per * BLOCK_SHARDS
+        per_shard_max: per
+        shards: move shards
+        hits: std.sync.Atomic.new(0u64)
+        misses: std.sync.Atomic.new(0u64)
+        hit_bytes: std.sync.Atomic.new(0u64)
+        miss_bytes: std.sync.Atomic.new(0u64)
+        fills: std.sync.Atomic.new(0u64)
+        small_promotions: std.sync.Atomic.new(0u64)
+        ghost_promotions: std.sync.Atomic.new(0u64)
+        small_evictions: std.sync.Atomic.new(0u64)
+        main_evictions: std.sync.Atomic.new(0u64)
+    }
+}
+
+pub fn ShardedBlockCache.per_shard_budget(c: ShardedBlockCache) -> u64 {
+    c.per_shard_max
+}
+
+priv fn shard_index(k: BlockKey) -> u64 {
+    (mix_block_key(k) >> 56) % BLOCK_SHARDS
+}
+
+pub fn ShardedBlockCache.get(c: ShardedBlockCache, key: BlockKey) -> Option<Vec<u8>> {
+    let idx = shard_index(key)
+    let found = std.sync.Mutex.with(c.shards[idx].value, { mut sh => sh.get(key) })
+    if found is .Some(bytes) {
+        let _ = c.hits.fetch_add(1u64, .Relaxed)
+        let _ = c.hit_bytes.fetch_add(bytes.len(), .Relaxed)
+        return .Some(move bytes)
+    }
+    let _ = c.misses.fetch_add(1u64, .Relaxed)
+    .None
+}
+
+pub fn ShardedBlockCache.contains(c: ShardedBlockCache, key: BlockKey) -> bool {
+    let idx = shard_index(key)
+    std.sync.Mutex.with(c.shards[idx].value, { mut sh => sh.contains(key) })
+}
+
+pub fn ShardedBlockCache.put(c: ShardedBlockCache, key: BlockKey, move data: Vec<u8>) {
+    let sz = data.len()
+    let idx = shard_index(key)
+    let res = std.sync.Mutex.with(c.shards[idx].value, { mut sh => sh.put(key, move data) })
+    if res.inserted {
+        let _ = c.fills.fetch_add(1u64, .Relaxed)
+        let _ = c.miss_bytes.fetch_add(sz, .Relaxed)
+    }
+    if res.ghost_promoted {
+        let _ = c.ghost_promotions.fetch_add(1u64, .Relaxed)
+    }
+    if res.small_promotions > 0 {
+        let _ = c.small_promotions.fetch_add(res.small_promotions, .Relaxed)
+    }
+    if res.small_evictions > 0 {
+        let _ = c.small_evictions.fetch_add(res.small_evictions, .Relaxed)
+    }
+    if res.main_evictions > 0 {
+        let _ = c.main_evictions.fetch_add(res.main_evictions, .Relaxed)
+    }
+}
+
+pub fn ShardedBlockCache.clear(c: ShardedBlockCache) {
+    for i in 0..BLOCK_SHARDS {
+        std.sync.Mutex.with(c.shards[i].value, { mut sh => sh.clear() })
+    }
+    c.hits.store(0u64, .Relaxed)
+    c.misses.store(0u64, .Relaxed)
+    c.hit_bytes.store(0u64, .Relaxed)
+    c.miss_bytes.store(0u64, .Relaxed)
+    c.fills.store(0u64, .Relaxed)
+    c.small_promotions.store(0u64, .Relaxed)
+    c.ghost_promotions.store(0u64, .Relaxed)
+    c.small_evictions.store(0u64, .Relaxed)
+    c.main_evictions.store(0u64, .Relaxed)
+}
+
+pub fn ShardedBlockCache.stats(c: ShardedBlockCache) -> BlockCacheStats {
+    let res_bytes: u64 = 0
+    let res_blocks: u64 = 0
+    for i in 0..BLOCK_SHARDS {
+        let (b, n) = std.sync.Mutex.with(c.shards[i].value, { mut sh =>
+            (sh.resident_bytes(), sh.resident_blocks())
+        })
+        res_bytes += b
+        res_blocks += n
+    }
+    BlockCacheStats {
+        max_bytes: c.max_bytes
+        resident_bytes: res_bytes
+        resident_blocks: res_blocks
+        hits: c.hits.load(.Relaxed)
+        misses: c.misses.load(.Relaxed)
+        hit_bytes: c.hit_bytes.load(.Relaxed)
+        miss_bytes: c.miss_bytes.load(.Relaxed)
+        fills: c.fills.load(.Relaxed)
+        small_promotions: c.small_promotions.load(.Relaxed)
+        ghost_promotions: c.ghost_promotions.load(.Relaxed)
+        small_evictions: c.small_evictions.load(.Relaxed)
+        main_evictions: c.main_evictions.load(.Relaxed)
+    }
+}
+
+/// Release the linear shard mutexes cleanly.
+pub fn ShardedBlockCache.close(move c: ShardedBlockCache) {
+    c.shards.drain_with { move padded =>
+        let mu = std.sync.CachePadded.into_inner(move padded)
+        let _ = std.sync.Mutex.into_inner(move mu)
+    }
+}
+
+/// Baseline byte-bounded single-queue LRU cache (representing DuckDB's standard ExternalFileCache
+/// eviction policy) used for head-to-head scan-resistance benchmarks against S3-FIFO.
+pub struct LruBlockCache {
+    max_bytes: u64
+    slots: Vec<Slot>
+    free_slots: Vec<u32>
+    items: Map<BlockKey, u32>
+    list: IntrusiveList
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+    pub evictions: u64 = 0
+}
+
+pub fn LruBlockCache.new(max_bytes: u64) -> LruBlockCache {
+    LruBlockCache {
+        max_bytes: std.num.max(max_bytes, 1)
+        slots: []
+        free_slots: []
+        items: Map.new()
+        list: IntrusiveList {}
+    }
+}
+
+priv fn lru_unlink(mut slots: Vec<Slot>, mut list: IntrusiveList, idx: u32) {
+    let i = idx.to_u64()
+    let prev = slots[i].prev
+    let next = slots[i].next
+    let blen = slots[i].data.len()
+    if prev != LINK_NONE {
+        slots[prev.to_u64()].next = next
+    } else {
+        list.head = next
+    }
+    if next != LINK_NONE {
+        slots[next.to_u64()].prev = prev
+    } else {
+        list.tail = prev
+    }
+    slots[i].prev = LINK_NONE
+    slots[i].next = LINK_NONE
+    list.len -= 1
+    list.bytes -= blen
+}
+
+pub fn LruBlockCache.get(mut lru: LruBlockCache, key: BlockKey) -> Option<Vec<u8>> {
+    let .Some(idx) = lru.items.lookup(key) else {
+        lru.misses += 1
+        return .None
+    }
+    lru.hits += 1
+    let blen = lru.slots[idx.to_u64()].data.len()
+    lru_unlink(mut lru.slots, mut lru.list, idx)
+    list_push_front(mut lru.slots, mut lru.list, idx, blen)
+    .Some(lru.slots[idx.to_u64()].data.clone())
+}
+
+pub fn LruBlockCache.put(mut lru: LruBlockCache, key: BlockKey, move data: Vec<u8>) {
+    let sz = data.len()
+    if sz == 0 || sz > lru.max_bytes { return }
+    if lru.items.contains(key) { return }
+    let slot = Slot {
+        key
+        data: move data
+        freq: 0u8
+        queue: .Main
+        prev: LINK_NONE
+        next: LINK_NONE
+    }
+    let idx: u32 = if !lru.free_slots.is_empty() {
+        let last = lru.free_slots.len() - 1
+        let reused = lru.free_slots[last]
+        lru.free_slots.truncate(last)
+        let _ = std.mem.replace(mut lru.slots[reused.to_u64()], move slot)
+        reused
+    } else {
+        let fresh = lru.slots.len().to_u32()
+        lru.slots.push(move slot)
+        fresh
+    }
+    lru.items.insert(key, idx)
+    list_push_front(mut lru.slots, mut lru.list, idx, sz)
+    while lru.list.bytes > lru.max_bytes {
+        let .Some(victim) = list_pop_back(mut lru.slots, mut lru.list) else { break }
+        let vi = victim.to_u64()
+        let vk = lru.slots[vi].key
+        let _ = lru.items.remove(vk)
+        lru.slots[vi].data.clear()
+        lru.slots[vi].queue = .Free
+        lru.free_slots.push(victim)
+        lru.evictions += 1
+    }
+}
