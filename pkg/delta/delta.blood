@@ -1,0 +1,1218 @@
+namespace duckblood.delta
+
+// ============================================================================
+// Pure-Blood Delta Lake Reader & Writer
+// Supports `_delta_log/*.json` NDJSON replay, `*.checkpoint.parquet` Parquet
+// checkpoints, `_last_checkpoint` JSON, stats min/max + partition pruning,
+// partition column synthesis, time travel, and ZSTD Parquet commits.
+// Zero C/C++ FFI, zero `unsafe`.
+// ============================================================================
+
+/// Error type for Delta Lake log replay, checkpoint decoding, and table scans.
+@derive(Eq, Show)
+pub enum Error {
+    Vfs(duckblood.vfs.Error)
+    Format(duckblood.format.Error)
+    Invalid { message: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Vfs(ve) => ve.message()
+        .Format(fe) => fe.message()
+        .Invalid { message } => "delta error: $message"
+    }
+}
+
+/// One active Parquet data file tracked by the Delta transaction log (`add` action).
+@derive(Eq, Show)
+pub struct AddFile {
+    pub path: str
+    pub size: u64
+    pub partition_values: Map<str, str>
+    pub num_records: Option<u64>
+    pub min_values: Map<str, str>
+    pub max_values: Map<str, str>
+    pub null_counts: Map<str, u64>
+    pub modification_time: i64
+}
+
+/// Summary of one Delta table transaction version.
+@derive(Eq, Show)
+pub struct VersionInfo {
+    pub version: u64
+    pub timestamp: i64
+    pub operation: str
+    pub added_files: u64
+    pub removed_files: u64
+}
+
+/// Reconstructed Delta Lake table state at a specific version.
+@derive(Eq, Show)
+pub struct TableState {
+    pub table_uri: str
+    pub version: u64
+    pub min_reader_version: u64
+    pub min_writer_version: u64
+    pub schema_json: str
+    pub partition_columns: Vec<str>
+    pub active_files: Vec<AddFile>
+    pub history: Vec<VersionInfo>
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let t = s.trim()
+    while t.ends_with("/") && t.len() > 1 {
+        let v: view str = t[0..(t.len() - 1)]
+        t = v.to_owned()
+    }
+    t
+}
+
+priv fn pad_delta_version(ver: u64) -> str {
+    let digits = "$ver"
+    if digits.len() >= 20 { return digits }
+    let out = std.bytes.Bytes.with_capacity(20)
+    let pad = 20 - digits.len()
+    for _i in 0..pad { out.push_byte('0') }
+    out.push_str(digits)
+    out.to_str() ?? digits
+}
+
+priv fn pad_part_num(part: u64) -> str {
+    let digits = "$part"
+    if digits.len() >= 10 { return digits }
+    let out = std.bytes.Bytes.with_capacity(10)
+    let pad = 10 - digits.len()
+    for _i in 0..pad { out.push_byte('0') }
+    out.push_str(digits)
+    out.to_str() ?? digits
+}
+
+priv fn parse_all_digits_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' { return .None }
+    }
+    (try std.num.parse_u64(s)).ok()
+}
+
+priv fn extract_log_filename(uri: str, log_prefix: str) -> Option<str> {
+    if !uri.starts_with(log_prefix) { return .None }
+    let v: view str = uri[log_prefix.len()..]
+    let rel = v.to_owned()
+    if rel.is_empty() || rel.contains("/") { return .None }
+    .Some(move rel)
+}
+
+priv fn parse_commit_json_version(fname: str) -> Option<u64> {
+    if !fname.ends_with(".json") || fname.len() <= 5 { return .None }
+    let v: view str = fname[0..(fname.len() - 5)]
+    parse_all_digits_u64(v.to_owned())
+}
+
+priv fn parse_checkpoint_parquet_version(fname: str) -> Option<u64> {
+    if !fname.ends_with(".parquet") { return .None }
+    let pos = (try fname.find(".checkpoint.")).ok() ?? return .None
+    if pos == 0 { return .None }
+    let v: view str = fname[0..pos]
+    parse_all_digits_u64(v.to_owned())
+}
+
+priv fn parse_delta_type(raw: str) -> duckblood.vector.LogicalType {
+    let s = ascii_lower(raw.trim())
+    if s == "boolean" || s == "bool" { return .Bool }
+    if s == "byte" || s == "short" || s == "integer" || s == "int" || s == "long" || s == "bigint" {
+        return .Int64
+    }
+    if s == "float" || s == "double" || s.starts_with("decimal") { return .Float64 }
+    if s == "date" { return .Date }
+    if s.starts_with("timestamp") { return .Timestamp }
+    if s == "binary" { return .Blob }
+    .Varchar
+}
+
+priv fn delta_type_name(ty: duckblood.vector.LogicalType) -> str {
+    match ty {
+        .Bool => "boolean"
+        .Int64 => "long"
+        .Float64 => "double"
+        .Date => "date"
+        .Timestamp => "timestamp"
+        .Blob => "binary"
+        .Varchar | .Null => "string"
+    }
+}
+
+/// Parse a Delta Lake Spark StructType JSON schema string into a DuckBlood `Schema`.
+pub fn parse_delta_schema_json(schema_json: str) -> duckblood.vector.Schema {
+    let trimmed = schema_json.trim()
+    if trimmed.is_empty() { return duckblood.vector.Schema.new([]) }
+    let b: [u8] = trimmed
+    let cur = std.json.Cursor.new(b)
+    let fopt: Option<std.json.Cursor> = try { cur.opt_field("fields")? } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(fc) = fopt else { return duckblood.vector.Schema.new([]) }
+    let defs: Vec<duckblood.vector.ColumnDef> = []
+    let arr = fc
+    loop {
+        let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch {
+            std.json.Bad { .. } => .None
+        }
+        let .Some(el) = next else { break }
+        let name = (try el.str_or("name", "")).ok() ?? ""
+        if name.is_empty() { continue }
+        let ty = match (try el.opt_str("type")).ok() {
+            .Some(.Some(ts)) => parse_delta_type(ts)
+            _ => duckblood.vector.LogicalType.Varchar
+        }
+        defs.push(duckblood.vector.ColumnDef { name: move name, ty })
+    }
+    duckblood.vector.Schema.new(move defs)
+}
+
+priv fn encode_delta_schema_json(schema: duckblood.vector.Schema) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"struct\",\"fields\":[")
+    for i in 0..schema.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, schema.columns[i].name)
+        out.push_str(",\"type\":")
+        std.json.push_str(mut out, delta_type_name(schema.columns[i].ty))
+        out.push_str(",\"nullable\":true,\"metadata\":{}}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"type\":\"struct\",\"fields\":[]}"
+}
+
+priv fn cursor_scalar_to_str(cur: std.json.Cursor) -> Option<str> {
+    let k = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    match k {
+        .Null => .None
+        .Str => try { .Some(cur.as_str()?) } catch { std.json.Bad { .. } => .None }
+        .Bool => try {
+            let b = cur.as_bool()?
+            .Some(if b { "true" } else { "false" })
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        .Number => {
+            let raw = try { cur.raw()? } catch { std.json.Bad { .. } => return .None }
+            .Some(std.text.from_utf8_lossy(raw))
+        }
+        _ => .None
+    }
+}
+
+priv fn collect_stat_values(cur: std.json.Cursor, prefix: str, mut dst: Map<str, str>) {
+    let k = try { cur.kind()? } catch { std.json.Bad { .. } => return }
+    if !(k is .Object) { return }
+    let obj = cur
+    loop {
+        let next = try { obj.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = next else { break }
+        let key = try { f.key_str()? } catch { std.json.Bad { .. } => continue }
+        let full_key = if prefix.is_empty() { move key } else { "$prefix.$key" }
+        let fk = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+        if fk is .Object {
+            collect_stat_values(f.value, full_key, mut dst)
+        } else if cursor_scalar_to_str(f.value) is .Some(val_s) {
+            dst.insert(move full_key, move val_s)
+        }
+    }
+}
+
+priv fn collect_null_counts(cur: std.json.Cursor, prefix: str, mut dst: Map<str, u64>) {
+    let k = try { cur.kind()? } catch { std.json.Bad { .. } => return }
+    if !(k is .Object) { return }
+    let obj = cur
+    loop {
+        let next = try { obj.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = next else { break }
+        let key = try { f.key_str()? } catch { std.json.Bad { .. } => continue }
+        let full_key = if prefix.is_empty() { move key } else { "$prefix.$key" }
+        let fk = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+        if fk is .Object {
+            collect_null_counts(f.value, full_key, mut dst)
+        } else {
+            let nc_opt = try { Option<u64>.Some(f.value.as_u64()?) } catch { std.json.Bad { .. } => .None }
+            if nc_opt is .Some(nc) {
+                dst.insert(move full_key, nc)
+            }
+        }
+    }
+}
+
+priv fn parse_stats_json_cursor(
+    scur: std.json.Cursor,
+    mut num_records: Option<u64>,
+    mut min_values: Map<str, str>,
+    mut max_values: Map<str, str>,
+    mut null_counts: Map<str, u64>,
+) {
+    let nr_opt: Option<u64> = try { scur.opt_u64("numRecords")? } catch { std.json.Bad { .. } => .None }
+    if nr_opt is .Some(nr) {
+        num_records = .Some(nr)
+    }
+    let min_opt: Option<std.json.Cursor> = try { scur.opt_field("minValues")? } catch { std.json.Bad { .. } => .None }
+    if min_opt is .Some(mc) {
+        collect_stat_values(mc, "", mut min_values)
+    }
+    let max_opt: Option<std.json.Cursor> = try { scur.opt_field("maxValues")? } catch { std.json.Bad { .. } => .None }
+    if max_opt is .Some(mc) {
+        collect_stat_values(mc, "", mut max_values)
+    }
+    let null_opt: Option<std.json.Cursor> = try { scur.opt_field("nullCount")? } catch { std.json.Bad { .. } => .None }
+    if null_opt is .Some(nc) {
+        collect_null_counts(nc, "", mut null_counts)
+    }
+}
+
+priv fn parse_stats_json_str(
+    stats_str: str,
+    mut num_records: Option<u64>,
+    mut min_values: Map<str, str>,
+    mut max_values: Map<str, str>,
+    mut null_counts: Map<str, u64>,
+) {
+    let trimmed = stats_str.trim()
+    if trimmed.is_empty() { return }
+    let sb: [u8] = trimmed
+    let scur = std.json.Cursor.new(sb)
+    let is_obj = try { scur.kind()? is .Object } catch { std.json.Bad { .. } => false }
+    if is_obj {
+        parse_stats_json_cursor(scur, mut num_records, mut min_values, mut max_values, mut null_counts)
+    }
+}
+
+priv fn parse_str_map_cursor(cur: std.json.Cursor) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let is_obj = try { cur.kind()? is .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj { return out }
+    let obj = cur
+    loop {
+        let next = try { obj.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = next else { break }
+        let key = try { f.key_str()? } catch { std.json.Bad { .. } => continue }
+        if cursor_scalar_to_str(f.value) is .Some(val_s) {
+            out.insert(move key, move val_s)
+        }
+    }
+    out
+}
+
+priv fn parse_str_array_cursor(cur: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    let is_arr = try { cur.kind()? is .Array } catch { std.json.Bad { .. } => false }
+    if !is_arr { return out }
+    let arr = cur
+    loop {
+        let next = try { arr.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(el) = next else { break }
+        let s_opt = try { Option<str>.Some(el.as_str()?) } catch { std.json.Bad { .. } => .None }
+        if s_opt is .Some(s) {
+            out.push(move s)
+        }
+    }
+    out
+}
+
+priv fn parse_add_action_cursor(cur: std.json.Cursor) -> Option<AddFile> {
+    let path = try { cur.str_or("path", "")? } catch { std.json.Bad { .. } => return .None }
+    if path.is_empty() { return .None }
+    let size = try { cur.u64_or("size", 0)? } catch { std.json.Bad { .. } => 0 }
+    let mod_time = try { cur.i64_or("modificationTime", 0)? } catch { std.json.Bad { .. } => 0 }
+    let pv_opt: Option<std.json.Cursor> = try { cur.opt_field("partitionValues")? } catch { std.json.Bad { .. } => .None }
+    let pvals: Map<str, str> = match pv_opt {
+        .Some(pc) => parse_str_map_cursor(pc)
+        .None => Map.new()
+    }
+    let num_records: Option<u64> = .None
+    let min_values: Map<str, str> = Map.new()
+    let max_values: Map<str, str> = Map.new()
+    let null_counts: Map<str, u64> = Map.new()
+    let st_opt: Option<std.json.Cursor> = try { cur.opt_field("stats")? } catch { std.json.Bad { .. } => .None }
+    if st_opt is .Some(sc) {
+        let sk_opt = try { Option<std.json.Kind>.Some(sc.kind()?) } catch { std.json.Bad { .. } => .None }
+        match sk_opt {
+            .Some(.Str) => {
+                let s_opt = try { Option<str>.Some(sc.as_str()?) } catch { std.json.Bad { .. } => .None }
+                if s_opt is .Some(s) {
+                    parse_stats_json_str(s, mut num_records, mut min_values, mut max_values, mut null_counts)
+                }
+            }
+            .Some(.Object) => {
+                parse_stats_json_cursor(sc, mut num_records, mut min_values, mut max_values, mut null_counts)
+            }
+            _ => {}
+        }
+    }
+    .Some(AddFile {
+        path: move path
+        size
+        partition_values: move pvals
+        num_records
+        min_values: move min_values
+        max_values: move max_values
+        null_counts: move null_counts
+        modification_time: mod_time
+    })
+}
+
+priv fn find_col_ci(schema: duckblood.vector.Schema, candidates: [str]) -> Option<u64> {
+    for cand in candidates {
+        if schema.find_column(cand) is .Some(ci) {
+            return .Some(ci)
+        }
+    }
+    .None
+}
+
+priv fn apply_checkpoint_parquet(
+    cache: duckblood.objcache.ObjectCache,
+    ckpt_uri: str,
+    mut min_reader_version: u64,
+    mut min_writer_version: u64,
+    mut schema_json: str,
+    mut partition_columns: Vec<str>,
+    mut active_map: Map<str, AddFile>,
+) -> (u64, u64, i64) needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let pq = try {
+        duckblood.format.read_parquet_ranged(cache, ckpt_uri, [], [])?
+    } catch {
+        e => fail .Format(e)
+    }
+    let sc = pq.schema
+    let c_min_r = find_col_ci(sc, ["protocol.minReaderVersion", "minReaderVersion"])
+    let c_min_w = find_col_ci(sc, ["protocol.minWriterVersion", "minWriterVersion"])
+    let c_schema = find_col_ci(sc, ["metaData.schemaString", "schemaString"])
+    let c_pcols = find_col_ci(
+        sc,
+        ["metaData.partitionColumns", "metaData.partitionColumns.list.element", "metaData.partitionColumns.element"],
+    )
+    let c_add_path = find_col_ci(sc, ["add.path"])
+    let c_add_size = find_col_ci(sc, ["add.size"])
+    let c_add_mtime = find_col_ci(sc, ["add.modificationTime"])
+    let c_add_stats = find_col_ci(sc, ["add.stats"])
+    let c_add_pvals = find_col_ci(sc, ["add.partitionValues", "add.partitionValues_json"])
+    let c_add_pv_k = find_col_ci(sc, ["add.partitionValues.key_value.key"])
+    let c_add_pv_v = find_col_ci(sc, ["add.partitionValues.key_value.value"])
+    let c_rem_path = find_col_ci(sc, ["remove.path"])
+
+    let added: u64 = 0
+    let removed: u64 = 0
+    let max_ts: i64 = 0
+
+    for ch in pq.chunks {
+        for r in 0..ch.row_count {
+            if c_min_r is .Some(ci) {
+                if ch.columns[ci].get_value(r) is .Int64(v) {
+                    if v >= 0 { min_reader_version = v.to_u64() }
+                }
+            }
+            if c_min_w is .Some(ci) {
+                if ch.columns[ci].get_value(r) is .Int64(v) {
+                    if v >= 0 { min_writer_version = v.to_u64() }
+                }
+            }
+            if c_schema is .Some(ci) {
+                if ch.columns[ci].get_value(r) is .Varchar(sj) {
+                    if !sj.is_empty() { schema_json = move sj }
+                }
+            }
+            if c_pcols is .Some(ci) {
+                if ch.columns[ci].get_value(r) is .Varchar(pc_raw) {
+                    let pt = pc_raw.trim()
+                    if pt.starts_with("[") {
+                        let pb: [u8] = pt
+                        partition_columns = parse_str_array_cursor(std.json.Cursor.new(pb))
+                    } else if !pt.is_empty() {
+                        partition_columns = [move pt]
+                    }
+                }
+            }
+            if c_rem_path is .Some(ci) {
+                if ch.columns[ci].get_value(r) is .Varchar(rp) {
+                    if !rp.is_empty() {
+                        let _ = active_map.shift_remove(rp)
+                        removed += 1
+                    }
+                }
+            }
+            if c_add_path is .Some(ci) {
+                if ch.columns[ci].get_value(r) is .Varchar(ap) {
+                    if !ap.is_empty() {
+                        let sz: u64 = if c_add_size is .Some(si) {
+                            if ch.columns[si].get_value(r) is .Int64(v) {
+                                if v >= 0 { v.to_u64() } else { 0 }
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        }
+                        let mt: i64 = if c_add_mtime is .Some(mi) {
+                            if ch.columns[mi].get_value(r) is .Int64(v) { v } else { 0 }
+                        } else {
+                            0
+                        }
+                        if mt > max_ts { max_ts = mt }
+
+                        let pvals: Map<str, str> = Map.new()
+                        if c_add_pvals is .Some(pi) {
+                            if ch.columns[pi].get_value(r) is .Varchar(pjs) {
+                                let pb: [u8] = pjs
+                                pvals = parse_str_map_cursor(std.json.Cursor.new(pb))
+                            }
+                        }
+                        if c_add_pv_k is .Some(ki) && c_add_pv_v is .Some(vi) {
+                            if ch.columns[ki].get_value(r) is .Varchar(pk) {
+                                if !pk.is_empty() {
+                                    let pv_val = ch.columns[vi].get_value(r)
+                                    if !(pv_val is .Null) {
+                                        pvals.insert(move pk, pv_val.to_display_str())
+                                    }
+                                }
+                            }
+                        }
+
+                        let num_records: Option<u64> = .None
+                        let min_values: Map<str, str> = Map.new()
+                        let max_values: Map<str, str> = Map.new()
+                        let null_counts: Map<str, u64> = Map.new()
+                        if c_add_stats is .Some(sti) {
+                            if ch.columns[sti].get_value(r) is .Varchar(st_str) {
+                                parse_stats_json_str(
+                                    st_str,
+                                    mut num_records,
+                                    mut min_values,
+                                    mut max_values,
+                                    mut null_counts,
+                                )
+                            }
+                        }
+                        let key = ap.clone()
+                        active_map.insert(move key, AddFile {
+                            path: move ap
+                            size: sz
+                            partition_values: move pvals
+                            num_records
+                            min_values: move min_values
+                            max_values: move max_values
+                            null_counts: move null_counts
+                            modification_time: mt
+                        })
+                        added += 1
+                    }
+                }
+            }
+        }
+    }
+    (added, removed, max_ts)
+}
+
+/// Replay a Delta Lake table's `_delta_log/` (including `_last_checkpoint`, Parquet checkpoints,
+/// and NDJSON commit logs `00000000000000000000.json`..`N.json`) up to `target_version` (or latest).
+pub fn load_delta_table(
+    cache: duckblood.objcache.ObjectCache,
+    table_uri: str,
+    target_version: Option<u64>,
+) -> TableState needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let norm_uri = trim_trailing_slash(table_uri)
+    let log_prefix = "$norm_uri/_delta_log/"
+    let entries = try { cache.list_prefix(log_prefix)? } catch { e => fail .Vfs(e) }
+
+    let json_commits: Map<u64, str> = Map.new()
+    let checkpoints: Map<u64, Vec<str>> = Map.new()
+    let max_version: Option<u64> = .None
+
+    for ent in entries {
+        let .Some(fname) = extract_log_filename(ent.uri, log_prefix) else { continue }
+        if parse_commit_json_version(fname) is .Some(v) {
+            json_commits.insert(v, ent.uri.clone())
+            max_version = match max_version {
+                .Some(cur) => .Some(std.num.max(cur, v))
+                .None => .Some(v)
+            }
+        } else if parse_checkpoint_parquet_version(fname) is .Some(v) {
+            if checkpoints.contains(v) {
+                let list = checkpoints.remove(v) ?? []
+                list.push(ent.uri.clone())
+                checkpoints.insert(v, move list)
+            } else {
+                checkpoints.insert(v, [ent.uri.clone()])
+            }
+            max_version = match max_version {
+                .Some(cur) => .Some(std.num.max(cur, v))
+                .None => .Some(v)
+            }
+        }
+    }
+
+    // Read `_last_checkpoint` JSON if present (fast discovery even if listing is partial).
+    let last_ckpt_ver: Option<u64> = .None
+    let last_ckpt_parts: Option<u64> = .None
+    if (try cache.read_all("${log_prefix}_last_checkpoint")).ok() is .Some(lc_bytes) {
+        let lcur = std.json.Cursor.new(lc_bytes.view_of())
+        if (try lcur.opt_u64("version")).ok() is .Some(.Some(cv)) {
+            last_ckpt_ver = .Some(cv)
+            max_version = match max_version {
+                .Some(cur) => .Some(std.num.max(cur, cv))
+                .None => .Some(cv)
+            }
+            if (try lcur.opt_u64("parts")).ok() is .Some(.Some(cp)) {
+                if cp > 0 { last_ckpt_parts = .Some(cp) }
+            }
+        }
+    }
+
+    let .Some(max_avail) = max_version else {
+        fail .Invalid { message: "no Delta Lake log entries found under '$log_prefix'" }
+    }
+    let effective_target: u64 = match target_version {
+        .Some(tv) => {
+            if tv > max_avail {
+                fail .Invalid { message: "requested Delta version $tv exceeds latest version $max_avail" }
+            }
+            tv
+        }
+        .None => max_avail
+    }
+
+    // Select the latest checkpoint at or before `effective_target`.
+    let best_ckpt_ver: Option<u64> = .None
+    let best_ckpt_uris: Vec<str> = []
+
+    if last_ckpt_ver is .Some(cv) {
+        if cv <= effective_target {
+            if checkpoints.lookup(cv) is .Some(uris) {
+                best_ckpt_ver = .Some(cv)
+                best_ckpt_uris = move uris
+            } else {
+                let built: Vec<str> = []
+                if last_ckpt_parts is .Some(nparts) {
+                    for p in 1..=nparts {
+                        built.push("${log_prefix}${pad_delta_version(cv)}.checkpoint.${pad_part_num(p)}.${pad_part_num(nparts)}.parquet")
+                    }
+                } else {
+                    built.push("${log_prefix}${pad_delta_version(cv)}.checkpoint.parquet")
+                }
+                best_ckpt_ver = .Some(cv)
+                best_ckpt_uris = move built
+            }
+        }
+    }
+    let ckpt_keys = checkpoints.keys_view()
+    for ck in ckpt_keys {
+        if ck <= effective_target {
+            let better = match best_ckpt_ver {
+                .Some(prev) => ck > prev
+                .None => true
+            }
+            if better {
+                if checkpoints.lookup(ck) is .Some(uris) {
+                    best_ckpt_ver = .Some(ck)
+                    best_ckpt_uris = move uris
+                }
+            }
+        }
+    }
+
+    let min_reader_version: u64 = 1
+    let min_writer_version: u64 = 2
+    let schema_json = ""
+    let partition_columns: Vec<str> = []
+    let active_map: Map<str, AddFile> = Map.new()
+    let history: Vec<VersionInfo> = []
+    let start_json_ver: u64 = 0
+    let reached_version: Option<u64> = .None
+
+    if best_ckpt_ver is .Some(cv) {
+        best_ckpt_uris.sort()
+        let ck_added: u64 = 0
+        let ck_removed: u64 = 0
+        let ck_ts: i64 = 0
+        for uri in best_ckpt_uris {
+            let (a, r, ts) = apply_checkpoint_parquet(
+                cache,
+                uri,
+                mut min_reader_version,
+                mut min_writer_version,
+                mut schema_json,
+                mut partition_columns,
+                mut active_map,
+            )?
+            ck_added += a
+            ck_removed += r
+            if ts > ck_ts { ck_ts = ts }
+        }
+        history.push(VersionInfo {
+            version: cv
+            timestamp: ck_ts
+            operation: "CHECKPOINT"
+            added_files: ck_added
+            removed_files: ck_removed
+        })
+        reached_version = .Some(cv)
+        start_json_ver = cv + 1
+    }
+
+    // Collect and sort JSON commit versions in `[start_json_ver, effective_target]`.
+    let replay_vers: Vec<u64> = []
+    let jkeys = json_commits.keys_view()
+    for v in jkeys {
+        if v >= start_json_ver && v <= effective_target {
+            replay_vers.push(v)
+        }
+    }
+    replay_vers.sort()
+
+    for v in replay_vers {
+        let .Some(uri) = json_commits.lookup(v) else { continue }
+        let raw = try { cache.read_all(uri)? } catch { e => fail .Vfs(e) }
+        let stream = std.json.Cursor.new(raw.view_of())
+        let added_count: u64 = 0
+        let removed_count: u64 = 0
+        let commit_ts: i64 = 0
+        let commit_op = ""
+
+        loop {
+            let next = try { stream.next_doc()? } catch {
+                e => fail .Invalid { message: "invalid JSON in Delta log version $v: ${e.format()}" }
+            }
+            let .Some(doc) = next else { break }
+            let doc_is_obj = try { doc.kind()? is .Object } catch { std.json.Bad { .. } => false }
+            if !doc_is_obj { continue }
+
+            let prot_opt: Option<std.json.Cursor> = try { doc.opt_field("protocol")? } catch { std.json.Bad { .. } => .None }
+            if prot_opt is .Some(pc) {
+                min_reader_version = try { pc.u64_or("minReaderVersion", min_reader_version)? } catch {
+                    std.json.Bad { .. } => min_reader_version
+                }
+                min_writer_version = try { pc.u64_or("minWriterVersion", min_writer_version)? } catch {
+                    std.json.Bad { .. } => min_writer_version
+                }
+            }
+            let meta_opt: Option<std.json.Cursor> = try { doc.opt_field("metaData")? } catch { std.json.Bad { .. } => .None }
+            if meta_opt is .Some(mc) {
+                let sj_opt: Option<str> = try { mc.opt_str("schemaString")? } catch { std.json.Bad { .. } => .None }
+                if sj_opt is .Some(sj) {
+                    schema_json = move sj
+                }
+                let pcc_opt: Option<std.json.Cursor> = try { mc.opt_field("partitionColumns")? } catch { std.json.Bad { .. } => .None }
+                if pcc_opt is .Some(pcc) {
+                    partition_columns = parse_str_array_cursor(pcc)
+                }
+            }
+            let add_opt: Option<std.json.Cursor> = try { doc.opt_field("add")? } catch { std.json.Bad { .. } => .None }
+            if add_opt is .Some(ac) {
+                if parse_add_action_cursor(ac) is .Some(add_file) {
+                    if commit_ts == 0 && add_file.modification_time != 0 {
+                        commit_ts = add_file.modification_time
+                    }
+                    let key = add_file.path.clone()
+                    active_map.insert(move key, move add_file)
+                    added_count += 1
+                }
+            }
+            let rem_opt: Option<std.json.Cursor> = try { doc.opt_field("remove")? } catch { std.json.Bad { .. } => .None }
+            if rem_opt is .Some(rc) {
+                let rp_opt: Option<str> = try { rc.opt_str("path")? } catch { std.json.Bad { .. } => .None }
+                if rp_opt is .Some(rp) {
+                    if !rp.is_empty() {
+                        let _ = active_map.shift_remove(rp)
+                        removed_count += 1
+                    }
+                }
+                if commit_ts == 0 {
+                    let dts = try { rc.i64_or("deletionTimestamp", 0)? } catch { std.json.Bad { .. } => 0 }
+                    if dts != 0 { commit_ts = dts }
+                }
+            }
+            let ci_opt: Option<std.json.Cursor> = try { doc.opt_field("commitInfo")? } catch { std.json.Bad { .. } => .None }
+            if ci_opt is .Some(cic) {
+                let ts = try { cic.i64_or("timestamp", 0)? } catch { std.json.Bad { .. } => 0 }
+                if ts != 0 { commit_ts = ts }
+                let op_opt: Option<str> = try { cic.opt_str("operation")? } catch { std.json.Bad { .. } => .None }
+                if op_opt is .Some(op) {
+                    if !op.is_empty() { commit_op = move op }
+                }
+            }
+        }
+
+        history.push(VersionInfo {
+            version: v
+            timestamp: commit_ts
+            operation: if commit_op.is_empty() { "COMMIT" } else { move commit_op }
+            added_files: added_count
+            removed_files: removed_count
+        })
+        reached_version = .Some(v)
+    }
+
+    let .Some(final_ver) = reached_version else {
+        fail .Invalid { message: "unable to replay Delta table to version $effective_target" }
+    }
+    if final_ver != effective_target {
+        fail .Invalid { message: "Delta version $effective_target not found (replayed up to $final_ver)" }
+    }
+
+    let active_files: Vec<AddFile> = Vec.with_capacity(active_map.len())
+    let akeys = active_map.keys_view()
+    for k in akeys {
+        if active_map.lookup(k) is .Some(af) {
+            active_files.push(move af)
+        }
+    }
+
+    TableState {
+        table_uri: norm_uri
+        version: final_ver
+        min_reader_version
+        min_writer_version
+        schema_json
+        partition_columns
+        active_files
+        history
+    }
+}
+
+priv fn lookup_str_ci(m: Map<str, str>, col_name: str) -> Option<str> {
+    if m.lookup(col_name) is .Some(v) { return .Some(v) }
+    let target = ascii_lower(col_name)
+    let keys = m.keys_view()
+    for k in keys {
+        if ascii_lower(k) == target {
+            return m.lookup(k)
+        }
+    }
+    .None
+}
+
+priv fn lookup_u64_ci(m: Map<str, u64>, col_name: str) -> Option<u64> {
+    if m.lookup(col_name) is .Some(v) { return .Some(v) }
+    let target = ascii_lower(col_name)
+    let keys = m.keys_view()
+    for k in keys {
+        if ascii_lower(k) == target {
+            return m.lookup(k)
+        }
+    }
+    .None
+}
+
+priv fn delta_file_may_match(
+    schema: duckblood.vector.Schema,
+    file: AddFile,
+    filters: [duckblood.format.RowGroupFilter],
+) -> bool {
+    for f in filters {
+        if f.col_idx >= schema.len() { continue }
+        let col = schema.columns[f.col_idx]
+        let target = f.value.cast_to(col.ty)
+        if target is .Null { continue }
+
+        // 1. Partition-value exact pruning
+        if lookup_str_ci(file.partition_values, col.name) is .Some(pval_s) {
+            let pv = duckblood.vector.Value.Varchar(pval_s).cast_to(col.ty)
+            if !(pv is .Null) {
+                let cmp = pv.cmp_sql(target)
+                match f.op {
+                    .Eq => if !(cmp is .Equal) { return false }
+                    .Ne => if cmp is .Equal { return false }
+                    .Gt => if !(cmp is .Greater) { return false }
+                    .Ge => if cmp is .Less { return false }
+                    .Lt => if !(cmp is .Less) { return false }
+                    .Le => if cmp is .Greater { return false }
+                }
+            }
+            continue
+        }
+
+        // 2. All-null column stats pruning
+        if file.num_records is .Some(nrec) {
+            if nrec > 0 {
+                if lookup_u64_ci(file.null_counts, col.name) is .Some(nc) {
+                    if nc >= nrec { return false }
+                }
+            }
+        }
+
+        // 3. Stats minValues/maxValues zone-map pruning
+        let .Some(min_s) = lookup_str_ci(file.min_values, col.name) else { continue }
+        let .Some(max_s) = lookup_str_ci(file.max_values, col.name) else { continue }
+        let lo = duckblood.vector.Value.Varchar(min_s).cast_to(col.ty)
+        let hi = duckblood.vector.Value.Varchar(max_s).cast_to(col.ty)
+        if lo is .Null || hi is .Null { continue }
+        let cmp_lo = target.cmp_sql(lo)
+        let cmp_hi = target.cmp_sql(hi)
+        match f.op {
+            .Eq => if cmp_lo is .Less || cmp_hi is .Greater { return false }
+            .Gt => if !(cmp_hi is .Less) { return false }
+            .Ge => if cmp_hi is .Greater { return false }
+            .Lt => if !(cmp_lo is .Greater) { return false }
+            .Le => if cmp_lo is .Less { return false }
+            .Ne => if cmp_lo is .Equal && cmp_hi is .Equal { return false }
+        }
+    }
+    true
+}
+
+priv fn resolve_data_file_uri(table_uri: str, rel_path: str) -> str {
+    if rel_path.contains("://") || rel_path.starts_with("/") {
+        return rel_path.clone()
+    }
+    "$table_uri/$rel_path"
+}
+
+priv enum ColSource {
+    ParquetLeaf(u64)
+    PartitionConst(duckblood.vector.Value)
+    NullConst
+}
+
+/// Scan a Delta Lake table at latest version or `target_version`, pruning active files via
+/// `partition_values`, `null_counts`, and `min_values`/`max_values` before reading Parquet,
+/// synthesizing missing partition columns, and returning `(schema, chunks, total_files, pruned_files)`.
+pub fn scan_delta_table(
+    cache: duckblood.objcache.ObjectCache,
+    table_uri: str,
+    target_version: Option<u64>,
+    projected_cols: [str],
+    filters: [duckblood.format.RowGroupFilter],
+) -> (duckblood.vector.Schema, Vec<duckblood.vector.DataChunk>, u64, u64) needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let state = load_delta_table(cache, table_uri, target_version)?
+    let full_schema = parse_delta_schema_json(state.schema_json)
+
+    // Fallback: infer schema from first active Parquet file + partition columns if schemaString is empty.
+    if full_schema.len() == 0 && !state.active_files.is_empty() {
+        let first_uri = resolve_data_file_uri(state.table_uri, state.active_files[0].path)
+        let (pfooter, _, _) = try {
+            duckblood.format.read_parquet_footer(cache, first_uri)?
+        } catch {
+            e => fail .Format(e)
+        }
+        let cols: Vec<duckblood.vector.ColumnDef> = pfooter.schema().columns
+        for pcol in state.partition_columns {
+            let tmp = duckblood.vector.Schema.new(cols.clone())
+            if tmp.find_column(pcol) is .None {
+                cols.push(duckblood.vector.ColumnDef { name: pcol.clone(), ty: .Varchar })
+            }
+        }
+        full_schema = duckblood.vector.Schema.new(move cols)
+    }
+
+    let out_defs: Vec<duckblood.vector.ColumnDef> = if projected_cols.is_empty() {
+        full_schema.columns.clone()
+    } else {
+        let v: Vec<duckblood.vector.ColumnDef> = Vec.with_capacity(projected_cols.len())
+        for cname in projected_cols {
+            let .Some(ci) = full_schema.find_column(cname) else {
+                fail .Invalid { message: "column '$cname' not found in Delta table schema" }
+            }
+            v.push(full_schema.columns[ci].clone())
+        }
+        v
+    }
+    let out_schema = duckblood.vector.Schema.new(move out_defs)
+
+    let total_files = state.active_files.len()
+    let pruned_files: u64 = 0
+    let all_chunks: Vec<duckblood.vector.DataChunk> = []
+
+    for file in state.active_files {
+        if !delta_file_may_match(full_schema, file, filters) {
+            pruned_files += 1
+            continue
+        }
+        let file_uri = resolve_data_file_uri(state.table_uri, file.path)
+        let (pfooter, _, _) = try {
+            duckblood.format.read_parquet_footer(cache, file_uri)?
+        } catch {
+            e => fail .Format(e)
+        }
+        let pq_schema = pfooter.schema()
+
+        let file_proj: Vec<u64> = []
+        let sources: Vec<ColSource> = Vec.with_capacity(out_schema.len())
+        let needs_remap = false
+
+        for oi in 0..out_schema.len() {
+            let ocol = out_schema.columns[oi]
+            if pq_schema.find_column(ocol.name) is .Some(leaf_i) {
+                let fp_idx = file_proj.len()
+                file_proj.push(leaf_i)
+                sources.push(.ParquetLeaf(fp_idx))
+                if leaf_i != oi || pq_schema.columns[leaf_i].ty != ocol.ty {
+                    needs_remap = true
+                }
+            } else if lookup_str_ci(file.partition_values, ocol.name) is .Some(pval_s) {
+                let casted = duckblood.vector.Value.Varchar(pval_s).cast_to(ocol.ty)
+                sources.push(.PartitionConst(move casted))
+                needs_remap = true
+            } else {
+                sources.push(.NullConst)
+                needs_remap = true
+            }
+        }
+
+        // Ensure at least one Parquet column is read when projecting only partition/evolved columns.
+        if file_proj.is_empty() && !pfooter.leaves.is_empty() {
+            file_proj.push(0)
+            needs_remap = true
+        }
+
+        let scan_filters: Vec<duckblood.format.RowGroupFilter> = []
+        for f in filters {
+            if f.col_idx < full_schema.len() {
+                if pq_schema.find_column(full_schema.columns[f.col_idx].name) is .Some(leaf_i) {
+                    scan_filters.push(duckblood.format.RowGroupFilter {
+                        col_idx: leaf_i
+                        op: f.op
+                        value: f.value.clone()
+                        geo_bbox: f.geo_bbox
+                    })
+                }
+            }
+        }
+
+        let pq_res = try {
+            duckblood.format.read_parquet_ranged(cache, file_uri, file_proj.view_of(), scan_filters.view_of())?
+        } catch {
+            e => fail .Format(e)
+        }
+
+        if !needs_remap {
+            for ch in move pq_res.chunks {
+                all_chunks.push(move ch)
+            }
+        } else {
+            for ch in pq_res.chunks {
+                let cols: Vec<duckblood.vector.ColumnVector> = Vec.with_capacity(out_schema.len())
+                for oi in 0..out_schema.len() {
+                    let target_ty = out_schema.columns[oi].ty
+                    match sources[oi] {
+                        .ParquetLeaf(fp_idx) => {
+                            let src_col = ch.columns[fp_idx]
+                            if src_col.ty == target_ty {
+                                cols.push(src_col.clone())
+                            } else {
+                                let casted_col = duckblood.vector.ColumnVector.with_capacity(target_ty, ch.row_count)
+                                for r in 0..ch.row_count {
+                                    casted_col.push_value(src_col.get_value(r))
+                                }
+                                cols.push(move casted_col)
+                            }
+                        }
+                        .PartitionConst(val) => {
+                            if val is .Null {
+                                let nc = duckblood.vector.ColumnVector.with_capacity(target_ty, ch.row_count)
+                                for _r in 0..ch.row_count { nc.push_null() }
+                                cols.push(move nc)
+                            } else {
+                                cols.push(duckblood.vector.ColumnVector.constant(val, ch.row_count))
+                            }
+                        }
+                        .NullConst => {
+                            let nc = duckblood.vector.ColumnVector.with_capacity(target_ty, ch.row_count)
+                            for _r in 0..ch.row_count { nc.push_null() }
+                            cols.push(move nc)
+                        }
+                    }
+                }
+                all_chunks.push(duckblood.vector.DataChunk.from_columns(move cols))
+            }
+        }
+    }
+
+    (out_schema, all_chunks, total_files, pruned_files)
+}
+
+priv fn push_json_stat_value(mut out: std.bytes.Bytes, v: duckblood.vector.Value) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int64(x) => out.push_i64(x)
+        .Float64(f) => {
+            if std.f64.is_finite(f) {
+                out.push_str(duckblood.vector.format_f64_clean(f))
+            } else {
+                out.push_str("null")
+            }
+        }
+        .Varchar(s) => std.json.push_str(mut out, s)
+        .Date(d) => std.json.push_str(mut out, duckblood.vector.format_date_days(d))
+        .Timestamp(t) => std.json.push_str(mut out, duckblood.vector.format_timestamp_us(t))
+        .Blob(_) => std.json.push_str(mut out, v.to_display_str())
+    }
+}
+
+priv fn build_delta_stats_json(
+    schema: duckblood.vector.Schema,
+    chunks: [duckblood.vector.DataChunk],
+) -> str {
+    let total_rows: u64 = 0
+    for ch in chunks { total_rows += ch.row_count }
+
+    let mins: Vec<(str, duckblood.vector.Value)> = []
+    let maxs: Vec<(str, duckblood.vector.Value)> = []
+    let nulls: Vec<(str, u64)> = []
+
+    for ci in 0..schema.len() {
+        let cname = schema.columns[ci].name.clone()
+        let min_v: duckblood.vector.Value = .Null
+        let max_v: duckblood.vector.Value = .Null
+        let null_cnt: u64 = 0
+        for ch in chunks {
+            for r in 0..ch.row_count {
+                let v = ch.columns[ci].get_value(r)
+                if v is .Null {
+                    null_cnt += 1
+                    continue
+                }
+                if min_v is .Null || v.cmp_sql(min_v) is .Less { min_v = v.clone() }
+                if max_v is .Null || v.cmp_sql(max_v) is .Greater { max_v = v.clone() }
+            }
+        }
+        if !(min_v is .Null) { mins.push((cname.clone(), move min_v)) }
+        if !(max_v is .Null) { maxs.push((cname.clone(), move max_v)) }
+        nulls.push((move cname, null_cnt))
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"numRecords\":")
+    out.push_u64(total_rows)
+    out.push_str(",\"minValues\":{")
+    for i in 0..mins.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, mins[i].0)
+        out.push_byte(':')
+        push_json_stat_value(mut out, mins[i].1)
+    }
+    out.push_str("},\"maxValues\":{")
+    for i in 0..maxs.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, maxs[i].0)
+        out.push_byte(':')
+        push_json_stat_value(mut out, maxs[i].1)
+    }
+    out.push_str("},\"nullCount\":{")
+    for i in 0..nulls.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, nulls[i].0)
+        out.push_byte(':')
+        out.push_u64(nulls[i].1)
+    }
+    out.push_str("}}")
+    out.to_str() ?? "{\"numRecords\":0}"
+}
+
+/// Write a ZSTD Parquet data file and commit the next Delta Lake transaction log version
+/// (`_delta_log/0000000000000000000N.json`) with `commitInfo`, `protocol`, `metaData`,
+/// optional `remove`s (when `mode_overwrite` is true), and `add` with full JSON stats.
+pub fn write_delta_commit(
+    cache: duckblood.objcache.ObjectCache,
+    table_uri: str,
+    schema: duckblood.vector.Schema,
+    chunks: [duckblood.vector.DataChunk],
+    mode_overwrite: bool,
+) -> u64 needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let norm_uri = trim_trailing_slash(table_uri)
+    let next_ver: u64 = 0
+    let prev_files: Vec<AddFile> = []
+    let is_initial = true
+
+    if (try load_delta_table(cache, norm_uri, .None)).ok() is .Some(existing) {
+        next_ver = existing.version + 1
+        prev_files = existing.active_files
+        is_initial = false
+    }
+
+    let pq_bytes = try {
+        duckblood.format.write_parquet_bytes(schema, chunks, .Zstd, 65536)?
+    } catch {
+        e => fail .Format(e)
+    }
+    let ver_str = pad_delta_version(next_ver)
+    let rel_path = "part-${ver_str}-0000.zstd.parquet"
+    let data_uri = "$norm_uri/$rel_path"
+    try { let _ = cache.put(data_uri, pq_bytes.view_of())? } catch { e => fail .Vfs(e) }
+
+    let wall_ms = std.sys.Clock.wall().ns / 1_000_000
+    let ts_ms: i64 = if wall_ms != 0 { wall_ms } else { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+    let stats_json = build_delta_stats_json(schema, chunks)
+    let mode_label = if mode_overwrite { "Overwrite" } else { "Append" }
+
+    let log = std.bytes.Bytes.new()
+    // commitInfo
+    log.push_str("{\"commitInfo\":{\"timestamp\":")
+    log.push_i64(ts_ms)
+    log.push_str(",\"operation\":\"WRITE\",\"operationParameters\":{\"mode\":")
+    std.json.push_str(mut log, mode_label)
+    log.push_str("}}}\n")
+
+    if is_initial || mode_overwrite {
+        log.push_str("{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}\n")
+        log.push_str("{\"metaData\":{\"id\":\"duckblood-delta\",\"format\":{\"provider\":\"parquet\",\"options\":{}},\"schemaString\":")
+        std.json.push_str(mut log, encode_delta_schema_json(schema))
+        log.push_str(",\"partitionColumns\":[],\"configuration\":{},\"createdTime\":")
+        log.push_i64(ts_ms)
+        log.push_str("}}\n")
+    }
+
+    if mode_overwrite {
+        for old in prev_files {
+            log.push_str("{\"remove\":{\"path\":")
+            std.json.push_str(mut log, old.path)
+            log.push_str(",\"deletionTimestamp\":")
+            log.push_i64(ts_ms)
+            log.push_str(",\"dataChange\":true}}\n")
+        }
+    }
+
+    // add
+    log.push_str("{\"add\":{\"path\":")
+    std.json.push_str(mut log, rel_path)
+    log.push_str(",\"partitionValues\":{},\"size\":")
+    log.push_u64(pq_bytes.len())
+    log.push_str(",\"modificationTime\":")
+    log.push_i64(ts_ms)
+    log.push_str(",\"dataChange\":true,\"stats\":")
+    std.json.push_str(mut log, stats_json)
+    log.push_str("}}\n")
+
+    let commit_uri = "$norm_uri/_delta_log/${ver_str}.json"
+    let log_bytes = std.bytes.Bytes.into_vec(move log)
+    try { let _ = cache.put(commit_uri, log_bytes.view_of())? } catch { e => fail .Vfs(e) }
+    next_ver
+}

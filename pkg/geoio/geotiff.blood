@@ -487,7 +487,7 @@ priv fn decode_sample_f64(buf: [u8], off: u64, bps: u64, sample_fmt: u16) -> f64
     }
     if bps == 64 && off + 8 <= buf.len() {
         if sample_fmt == 3u16 { return le_f64(buf, off) }
-        return le_i64(buf, off).to_f64()
+        return if sample_fmt == 1u16 { le_u64(buf, off).to_f64() } else { le_i64(buf, off).to_f64() }
     }
     0.0
 }
@@ -645,8 +645,17 @@ pub fn read_geotiff_ranged_ext(
     (schema, chunks)
 }
 
-/// Options for writing a Cloud-Optimized GeoTIFF (COG) via `write_geotiff_cog_with_opts`.
-@derive(Copy, Show)
+/// Resampling kernel for multi-band raster resizing, COG overview generation, and warping.
+@derive(Copy, Eq, Show)
+pub enum RasterResample {
+    Nearest
+    Bilinear
+    Cubic
+    Average
+}
+
+/// Options for writing a Cloud-Optimized GeoTIFF (COG) via `write_geotiff_cog_with_options`.
+@derive(Show)
 pub struct GeoTiffWriteOptions {
     pub tile_size: u64 = 256
     pub origin_x: f64 = 0.0
@@ -658,6 +667,32 @@ pub struct GeoTiffWriteOptions {
     pub compression: u16 = 50000u16
     /// Optional GDAL_NODATA (TIFF tag 42113) value.
     pub nodata: Option<f64> = .None
+    /// Number of interleaved bands: 1 = Grayscale, 3 = RGB, 4 = RGBA.
+    pub bands: u64 = 1
+    /// Bits per sample: 8, 16, 32, or 64.
+    pub bits_per_sample: u64 = 32
+    /// TIFF SampleFormat: 1 = Uint, 2 = Int, 3 = IEEE Float.
+    pub sample_format: u16 = 3u16
+    /// When true and `max(width, height) > 32`, automatically generates 2x COG pyramid overviews.
+    pub build_overviews: bool = false
+    /// Resampling kernel used to generate pyramid overview levels.
+    pub overview_resample: RasterResample = .Average
+}
+
+/// Options for reprojecting / warping a GeoTIFF or COG via `warp_geotiff_ranged`.
+@derive(Show)
+pub struct RasterWarpOptions {
+    pub src_crs: str = ""
+    pub dst_crs: str = ""
+    pub target_extent: Option<duckblood.geo.BBox> = .None
+    pub target_res: Option<(f64, f64)> = .None
+    pub target_size: Option<(u64, u64)> = .None
+    pub resample: RasterResample = .Bilinear
+    pub src_nodata: Option<f64> = .None
+    pub dst_nodata: Option<f64> = .None
+    pub compression: u16 = 50000u16
+    pub tile_size: u64 = 256
+    pub build_overviews: bool = false
 }
 
 /// Read a rectangular pixel window `[x0..x0+win_w, y0..y0+win_h)` from a single band (`band_1based >= 1`)
@@ -756,43 +791,447 @@ pub fn read_geotiff_window_f64(
     (m, out)
 }
 
-/// Write a single-band Float32 **Cloud-Optimized GeoTIFF (COG)** with IFD placed right after the
-/// 8-byte header (before tile data) and None / Deflate / ZSTD tile compression + optional `GDAL_NODATA`!
-pub fn write_geotiff_cog_with_options(
+/// Read a rectangular pixel window `[x0..x0+win_w, y0..y0+win_h)` across ALL bands of a
+/// GeoTIFF/COG into interleaved row-major `Vec<f64>` (`(win_w * win_h * bands)`, pixel `(x, y)`
+/// band `b` at `(y * win_w + x) * bands + b`), fetching ONLY intersecting tiles via `ObjectCache`!
+pub fn read_geotiff_window_multiband_f64(
+    cache: duckblood.objcache.ObjectCache,
+    uri: str,
+    overview_idx: u64,
+    x0: u64,
+    y0: u64,
+    win_w: u64,
+    win_h: u64,
+) -> (GeoTiffMeta, Vec<f64>) needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let m = inspect_geotiff_overview_ranged(cache, uri, overview_idx)?
+    if m.width == 0 || m.height == 0 || m.tile_width == 0 || m.tile_height == 0 || m.bands == 0 || win_w == 0 || win_h == 0 {
+        return (m, [])
+    }
+    let x1 = std.num.min(x0 + win_w, m.width)
+    let y1 = std.num.min(y0 + win_h, m.height)
+    let eff_w = if x1 > x0 { x1 - x0 } else { 0 }
+    let eff_h = if y1 > y0 { y1 - y0 } else { 0 }
+    let fill = m.nodata ?? 0.0
+    let total = eff_w * eff_h * m.bands
+    let out: Vec<f64> = Vec.with_capacity(total)
+    for _i in 0..total { out.push(fill) }
+    if eff_w == 0 || eff_h == 0 { return (m, out) }
+
+    let tiles_x = (m.width + m.tile_width - 1) / m.tile_width
+    let tx_min = x0 / m.tile_width
+    let tx_max = (x1 - 1) / m.tile_width
+    let ty_min = y0 / m.tile_height
+    let ty_max = (y1 - 1) / m.tile_height
+
+    let req_ranges: Vec<duckblood.vfs.ByteRange> = []
+    let req_coords: Vec<(u64, u64)> = []
+    for ty in ty_min..=ty_max {
+        for tx in tx_min..=tx_max {
+            let tidx = ty * tiles_x + tx
+            if tidx >= m.chunk_offsets.len() || tidx >= m.chunk_byte_counts.len() { continue }
+            req_ranges.push(duckblood.vfs.ByteRange {
+                offset: m.chunk_offsets[tidx]
+                length: m.chunk_byte_counts[tidx]
+            })
+            req_coords.push((tx, ty))
+        }
+    }
+    if req_ranges.is_empty() { return (m, out) }
+
+    let payloads = try {
+        cache.read_ranges_batch(uri, req_ranges)?
+    } catch {
+        e => fail .Vfs(e)
+    }
+
+    let sample_bytes = std.num.max(m.bits_per_sample / 8, 1)
+    let pixel_stride = sample_bytes * m.bands
+    let expected_tile_bytes = m.tile_width * m.tile_height * pixel_stride
+
+    for ri in 0..payloads.len() {
+        let (tx, ty) = req_coords[ri]
+        let raw = decompress_tiff_chunk(payloads[ri].view_of(), m.compression, expected_tile_bytes)?
+        if m.predictor == 2u16 && sample_bytes == 1 {
+            for ly in 0..m.tile_height {
+                let row_off = ly * m.tile_width * m.bands
+                for lx in 1..m.tile_width {
+                    for b in 0..m.bands {
+                        let idx = row_off + lx * m.bands + b
+                        if idx < raw.len() && idx >= m.bands {
+                            raw[idx] = ((raw[idx].to_u16() + raw[idx - m.bands].to_u16()) & 0xFFu16).to_u8()
+                        }
+                    }
+                }
+            }
+        }
+        let px_base = tx * m.tile_width
+        let py_base = ty * m.tile_height
+        let gx_lo = std.num.max(px_base, x0)
+        let gx_hi = std.num.min(px_base + m.tile_width, x1)
+        let gy_lo = std.num.max(py_base, y0)
+        let gy_hi = std.num.min(py_base + m.tile_height, y1)
+        for gy in gy_lo..gy_hi {
+            let ly = gy - py_base
+            let dst_row = (gy - y0) * eff_w
+            for gx in gx_lo..gx_hi {
+                let lx = gx - px_base
+                let pix_off = (ly * m.tile_width + lx) * pixel_stride
+                let dst_pix = (dst_row + (gx - x0)) * m.bands
+                for b in 0..m.bands {
+                    out[dst_pix + b] = decode_sample_f64(
+                        raw.view_of(),
+                        pix_off + b * sample_bytes,
+                        m.bits_per_sample,
+                        m.sample_format,
+                    )
+                }
+            }
+        }
+    }
+    (m, out)
+}
+
+priv fn is_nodata_sample(v: f64, nodata: Option<f64>) -> bool {
+    if std.f64.is_nan(v) { return true }
+    if nodata is .Some(nd) {
+        if std.f64.is_nan(nd) { return false }
+        return v == nd
+    }
+    false
+}
+
+priv fn catmull_rom_weight(t: f64) -> f64 {
+    let d = std.f64.abs(t)
+    if d < 1.0 {
+        return (1.5 * d - 2.5) * d * d + 1.0
+    }
+    if d < 2.0 {
+        return ((-0.5 * d + 2.5) * d - 4.0) * d + 2.0
+    }
+    0.0
+}
+
+priv fn sample_band_bilinear(
+    src: [f64],
+    src_w: u64,
+    src_h: u64,
+    bands: u64,
+    sx: f64,
+    sy: f64,
+    band: u64,
+    nodata: Option<f64>,
+    fill: f64,
+) -> f64 {
+    let max_x = (src_w - 1).to_f64()
+    let max_y = (src_h - 1).to_f64()
+    let cx = std.f64.clamp(sx, 0.0, max_x)
+    let cy = std.f64.clamp(sy, 0.0, max_y)
+    let x0 = std.f64.floor(cx).to_u64()
+    let y0 = std.f64.floor(cy).to_u64()
+    let x1 = std.num.min(x0 + 1, src_w - 1)
+    let y1 = std.num.min(y0 + 1, src_h - 1)
+    let fx = cx - x0.to_f64()
+    let fy = cy - y0.to_f64()
+
+    let xs: [u64; 2] = [x0, x1]
+    let ys: [u64; 2] = [y0, y1]
+    let wx: [f64; 2] = [1.0 - fx, fx]
+    let wy: [f64; 2] = [1.0 - fy, fy]
+    let sum: f64 = 0.0
+    let wsum: f64 = 0.0
+    for j in 0..2 {
+        for i in 0..2 {
+            let idx = (ys[j] * src_w + xs[i]) * bands + band
+            if idx >= src.len() { continue }
+            let v = src[idx]
+            if is_nodata_sample(v, nodata) { continue }
+            let w = wx[i] * wy[j]
+            sum += w * v
+            wsum += w
+        }
+    }
+    if wsum > 1e-12 { sum / wsum } else { fill }
+}
+
+priv fn sample_band_at(
+    src: [f64],
+    src_w: u64,
+    src_h: u64,
+    bands: u64,
+    sx: f64,
+    sy: f64,
+    band: u64,
+    method: RasterResample,
+    nodata: Option<f64>,
+    fill: f64,
+) -> f64 {
+    match method {
+        .Nearest => {
+            let rx = std.f64.floor(sx + 0.5).to_i64()
+            let ry = std.f64.floor(sy + 0.5).to_i64()
+            let ix = std.num.clamp(rx, 0i64, (src_w - 1).to_i64()).to_u64()
+            let iy = std.num.clamp(ry, 0i64, (src_h - 1).to_i64()).to_u64()
+            let idx = (iy * src_w + ix) * bands + band
+            if idx >= src.len() { return fill }
+            let v = src[idx]
+            if is_nodata_sample(v, nodata) { fill } else { v }
+        }
+        .Bilinear | .Average => {
+            sample_band_bilinear(src, src_w, src_h, bands, sx, sy, band, nodata, fill)
+        }
+        .Cubic => {
+            let max_x = (src_w - 1).to_f64()
+            let max_y = (src_h - 1).to_f64()
+            let cx = std.f64.clamp(sx, 0.0, max_x)
+            let cy = std.f64.clamp(sy, 0.0, max_y)
+            let ix = std.f64.floor(cx).to_i64()
+            let iy = std.f64.floor(cy).to_i64()
+            let sum: f64 = 0.0
+            let wsum: f64 = 0.0
+            let valid_cnt: u64 = 0
+            for ky in -1i64..=2i64 {
+                let wy = catmull_rom_weight(cy - (iy + ky).to_f64())
+                let py = std.num.clamp(iy + ky, 0i64, (src_h - 1).to_i64()).to_u64()
+                for kx in -1i64..=2i64 {
+                    let px = std.num.clamp(ix + kx, 0i64, (src_w - 1).to_i64()).to_u64()
+                    let idx = (py * src_w + px) * bands + band
+                    if idx >= src.len() { continue }
+                    let v = src[idx]
+                    if is_nodata_sample(v, nodata) { continue }
+                    let w = catmull_rom_weight(cx - (ix + kx).to_f64()) * wy
+                    sum += w * v
+                    wsum += w
+                    valid_cnt += 1
+                }
+            }
+            if valid_cnt == 0 { return fill }
+            if valid_cnt == 16 || wsum > 0.1 { return sum / wsum }
+            sample_band_bilinear(src, src_w, src_h, bands, sx, sy, band, nodata, fill)
+        }
+    }
+}
+
+priv fn sample_band_average_box(
+    src: [f64],
+    src_w: u64,
+    src_h: u64,
+    bands: u64,
+    x_lo_in: f64,
+    y_lo_in: f64,
+    x_hi_in: f64,
+    y_hi_in: f64,
+    band: u64,
+    nodata: Option<f64>,
+    fill: f64,
+) -> f64 {
+    let fw = src_w.to_f64()
+    let fh = src_h.to_f64()
+    let x_lo = std.f64.clamp(x_lo_in, 0.0, fw)
+    let x_hi = std.f64.clamp(x_hi_in, 0.0, fw)
+    let y_lo = std.f64.clamp(y_lo_in, 0.0, fh)
+    let y_hi = std.f64.clamp(y_hi_in, 0.0, fh)
+    if x_hi <= x_lo || y_hi <= y_lo {
+        return sample_band_at(
+            src,
+            src_w,
+            src_h,
+            bands,
+            0.5 * (x_lo_in + x_hi_in) - 0.5,
+            0.5 * (y_lo_in + y_hi_in) - 0.5,
+            band,
+            .Nearest,
+            nodata,
+            fill,
+        )
+    }
+    let ix0 = std.num.clamp(std.f64.floor(x_lo).to_i64(), 0i64, (src_w - 1).to_i64()).to_u64()
+    let ix1 = std.num.clamp(std.f64.ceil(x_hi).to_i64() - 1, 0i64, (src_w - 1).to_i64()).to_u64()
+    let iy0 = std.num.clamp(std.f64.floor(y_lo).to_i64(), 0i64, (src_h - 1).to_i64()).to_u64()
+    let iy1 = std.num.clamp(std.f64.ceil(y_hi).to_i64() - 1, 0i64, (src_h - 1).to_i64()).to_u64()
+
+    let sum: f64 = 0.0
+    let wsum: f64 = 0.0
+    for iy in iy0..=iy1 {
+        let wy = std.f64.min(y_hi, (iy + 1).to_f64()) - std.f64.max(y_lo, iy.to_f64())
+        if wy <= 0.0 { continue }
+        for ix in ix0..=ix1 {
+            let wx = std.f64.min(x_hi, (ix + 1).to_f64()) - std.f64.max(x_lo, ix.to_f64())
+            if wx <= 0.0 { continue }
+            let idx = (iy * src_w + ix) * bands + band
+            if idx >= src.len() { continue }
+            let v = src[idx]
+            if is_nodata_sample(v, nodata) { continue }
+            let w = wx * wy
+            sum += w * v
+            wsum += w
+        }
+    }
+    if wsum > 1e-12 { sum / wsum } else { fill }
+}
+
+/// Resample an interleaved multi-band raster grid (`src_w * src_h * bands`) to
+/// (`dst_w * dst_h * bands`) using Nearest, Bilinear, Bicubic (Catmull-Rom), or Average
+/// resampling while cleanly skipping NoData samples.
+pub fn resample_multiband_grid(
+    src: [f64],
+    src_w: u64,
+    src_h: u64,
+    bands: u64,
+    dst_w: u64,
+    dst_h: u64,
+    method: RasterResample,
+    nodata: Option<f64>,
+) -> Vec<f64> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || bands == 0 {
+        return []
+    }
+    let fill = nodata ?? 0.0
+    let total = dst_w * dst_h * bands
+    if src_w == dst_w && src_h == dst_h {
+        let out: Vec<f64> = Vec.with_capacity(total)
+        for i in 0..total {
+            out.push(if i < src.len() { src[i] } else { fill })
+        }
+        return out
+    }
+    let scale_x = src_w.to_f64() / dst_w.to_f64()
+    let scale_y = src_h.to_f64() / dst_h.to_f64()
+    let out: Vec<f64> = Vec.with_capacity(total)
+    for dy in 0..dst_h {
+        let sy_center = (dy.to_f64() + 0.5) * scale_y - 0.5
+        let y_lo = dy.to_f64() * scale_y
+        let y_hi = (dy + 1).to_f64() * scale_y
+        for dx in 0..dst_w {
+            let sx_center = (dx.to_f64() + 0.5) * scale_x - 0.5
+            let x_lo = dx.to_f64() * scale_x
+            let x_hi = (dx + 1).to_f64() * scale_x
+            for b in 0..bands {
+                let v = if method is .Average {
+                    sample_band_average_box(src, src_w, src_h, bands, x_lo, y_lo, x_hi, y_hi, b, nodata, fill)
+                } else {
+                    sample_band_at(src, src_w, src_h, bands, sx_center, sy_center, b, method, nodata, fill)
+                }
+                out.push(v)
+            }
+        }
+    }
+    out
+}
+
+priv fn round_f64_i64(v: f64) -> i64 {
+    if std.f64.is_nan(v) { return 0 }
+    if v >= 0.0 { (v + 0.5).to_i64() } else { (v - 0.5).to_i64() }
+}
+
+priv fn encode_sample_into(mut out: std.bytes.Bytes, val: f64, bps: u64, sample_fmt: u16) {
+    if bps == 8 {
+        if sample_fmt == 2u16 {
+            let c = std.f64.clamp(if std.f64.is_nan(val) { 0.0 } else { val }, -128.0, 127.0)
+            out.push_byte(round_f64_i64(c).to_i8().to_u8())
+        } else {
+            let c = std.f64.clamp(if std.f64.is_nan(val) { 0.0 } else { val }, 0.0, 255.0)
+            out.push_byte((c + 0.5).to_i64().to_u8())
+        }
+        return
+    }
+    if bps == 16 {
+        if sample_fmt == 2u16 {
+            let c = std.f64.clamp(if std.f64.is_nan(val) { 0.0 } else { val }, -32768.0, 32767.0)
+            out.push_u16_le(round_f64_i64(c).to_i16().to_u16())
+        } else {
+            let c = std.f64.clamp(if std.f64.is_nan(val) { 0.0 } else { val }, 0.0, 65535.0)
+            out.push_u16_le((c + 0.5).to_i64().to_u16())
+        }
+        return
+    }
+    if bps == 32 {
+        if sample_fmt == 3u16 {
+            out.push_u32_le(std.f32.to_bits(val.to_f32()))
+        } else if sample_fmt == 2u16 {
+            let c = std.f64.clamp(if std.f64.is_nan(val) { 0.0 } else { val }, -2147483648.0, 2147483647.0)
+            out.push_u32_le(round_f64_i64(c).to_i32().to_u32())
+        } else {
+            let c = std.f64.clamp(if std.f64.is_nan(val) { 0.0 } else { val }, 0.0, 4294967295.0)
+            out.push_u32_le((c + 0.5).to_i64().to_u32())
+        }
+        return
+    }
+    // 64-bit
+    if sample_fmt == 3u16 {
+        out.push_u64_le(std.f64.to_bits(val))
+    } else if sample_fmt == 2u16 {
+        out.push_u64_le(round_f64_i64(val).to_u64())
+    } else {
+        let c = if std.f64.is_nan(val) || val < 0.0 { 0.0 } else { val }
+        out.push_u64_le(std.f64.round(c).to_u64())
+    }
+}
+
+priv fn align4(n: u64) -> u64 {
+    ((n + 3) / 4) * 4
+}
+
+priv fn overview_tile_size(base_tile: u64, w: u64, h: u64) -> u64 {
+    if base_tile < 16 { return base_tile }
+    let max_dim = std.num.max(w, h)
+    let target = std.num.min(base_tile, max_dim)
+    let aligned = ((target + 15) / 16) * 16
+    std.num.min(base_tile, std.num.max(aligned, 16))
+}
+
+priv struct CogLevelTiles {
+    width: u64
+    height: u64
+    tile_size: u64
+    comp_tiles: Vec<Vec<u8>>
+    tile_offsets: Vec<u32> = []
+    tile_counts: Vec<u32> = []
+    ifd_offset: u64 = 0
+    extra_start: u64 = 0
+    bps_loc: u64 = 0
+    tile_offs_loc: u64 = 0
+    tile_cnts_loc: u64 = 0
+    sfmt_loc: u64 = 0
+    next_cursor: u64 = 0
+}
+
+priv fn compress_level_tiles(
     width: u64,
     height: u64,
+    tile_size: u64,
+    bands: u64,
+    bps: u64,
+    sample_fmt: u16,
+    comp_code: u16,
+    pad_val: f64,
     pixels: [f64],
-    options: GeoTiffWriteOptions,
-) -> Vec<u8> fails { Error } {
-    let tile_size = options.tile_size
-    if width == 0 || height == 0 || tile_size == 0 {
-        fail .Invalid { format: "GeoTIFF", message: "width, height, and tile_size must be > 0" }
-    }
+) -> CogLevelTiles {
     let tiles_x = (width + tile_size - 1) / tile_size
     let tiles_y = (height + tile_size - 1) / tile_size
     let num_tiles = tiles_x * tiles_y
-    let comp_code: u16 = if options.compression == 1u16 || options.compression == 8u16 || options.compression == 50000u16 {
-        options.compression
-    } else {
-        50000u16
-    }
-    let pad_val: f32 = (options.nodata ?? 0.0).to_f32()
-
-    // Compress all tiles first so we know exact offsets and byte counts.
+    let sample_bytes = std.num.max(bps / 8, 1)
     let comp_tiles: Vec<Vec<u8>> = Vec.with_capacity(num_tiles)
     for ty in 0..tiles_y {
         for tx in 0..tiles_x {
-            let raw = std.bytes.Bytes.with_capacity(tile_size * tile_size * 4)
+            let raw = std.bytes.Bytes.with_capacity(tile_size * tile_size * bands * sample_bytes)
             for ly in 0..tile_size {
                 let gy = ty * tile_size + ly
                 for lx in 0..tile_size {
                     let gx = tx * tile_size + lx
-                    let fv: f32 = if gx < width && gy < height && gy * width + gx < pixels.len() {
-                        pixels[gy * width + gx].to_f32()
-                    } else {
-                        pad_val
+                    let in_bounds = gx < width && gy < height
+                    let pix_base = (gy * width + gx) * bands
+                    for b in 0..bands {
+                        let v: f64 = if in_bounds && pix_base + b < pixels.len() {
+                            pixels[pix_base + b]
+                        } else {
+                            pad_val
+                        }
+                        encode_sample_into(mut raw, v, bps, sample_fmt)
                     }
-                    raw.push_u32_le(std.f32.to_bits(fv))
                 }
             }
             let payload: Vec<u8> = if comp_code == 1u16 {
@@ -805,6 +1244,97 @@ pub fn write_geotiff_cog_with_options(
             comp_tiles.push(move payload)
         }
     }
+    CogLevelTiles { width, height, tile_size, comp_tiles: move comp_tiles }
+}
+
+/// Write a single-band or multi-band (Grayscale / RGB / RGBA) typed **Cloud-Optimized GeoTIFF (COG)**
+/// with all IFDs placed at the front of the file (chained via Next-IFD offsets), smallest overview
+/// tiles first -> full-res tiles last, None / Deflate / ZSTD compression, native pixel dtypes,
+/// optional `GDAL_NODATA`, and automatic 2x pyramid overviews!
+pub fn write_geotiff_cog_with_options(
+    width: u64,
+    height: u64,
+    pixels: [f64],
+    options: GeoTiffWriteOptions,
+) -> Vec<u8> fails { Error } {
+    let tile_size = options.tile_size
+    let bands = if options.bands == 0 { 1 } else { options.bands }
+    let bps = options.bits_per_sample
+    let sample_fmt = options.sample_format
+    if width == 0 || height == 0 || tile_size == 0 {
+        fail .Invalid { format: "GeoTIFF", message: "width, height, and tile_size must be > 0" }
+    }
+    if bps != 8 && bps != 16 && bps != 32 && bps != 64 {
+        fail .Invalid { format: "GeoTIFF", message: "unsupported bits_per_sample $bps" }
+    }
+    if sample_fmt != 1u16 && sample_fmt != 2u16 && sample_fmt != 3u16 {
+        fail .Invalid { format: "GeoTIFF", message: "unsupported sample_format $sample_fmt" }
+    }
+    if sample_fmt == 3u16 && bps != 32 && bps != 64 {
+        fail .Invalid { format: "GeoTIFF", message: "IEEE Float requires 32 or 64 bits_per_sample" }
+    }
+    let comp_code: u16 = if options.compression == 1u16 || options.compression == 8u16 || options.compression == 50000u16 {
+        options.compression
+    } else {
+        50000u16
+    }
+    let pad_val: f64 = options.nodata ?? 0.0
+    let photometric: u16 = if bands >= 3 { 2u16 } else { 1u16 }
+
+    // 1. Compress full-resolution level + optional 2x downsampled pyramid overviews.
+    let levels: Vec<CogLevelTiles> = []
+    levels.push(compress_level_tiles(width, height, tile_size, bands, bps, sample_fmt, comp_code, pad_val, pixels))
+
+    if options.build_overviews && std.num.max(width, height) > 32 {
+        let cur_w = width
+        let cur_h = height
+        let cur_pix: Vec<f64> = []
+        let first_step = true
+        while std.num.max(cur_w, cur_h) > 16 && levels.len() < 12 {
+            let next_w = std.num.max(cur_w / 2, 1)
+            let next_h = std.num.max(cur_h / 2, 1)
+            if next_w == cur_w && next_h == cur_h { break }
+            let next_pix = if first_step {
+                resample_multiband_grid(
+                    pixels,
+                    cur_w,
+                    cur_h,
+                    bands,
+                    next_w,
+                    next_h,
+                    options.overview_resample,
+                    options.nodata,
+                )
+            } else {
+                resample_multiband_grid(
+                    cur_pix.view_of(),
+                    cur_w,
+                    cur_h,
+                    bands,
+                    next_w,
+                    next_h,
+                    options.overview_resample,
+                    options.nodata,
+                )
+            }
+            let ovr_tile = overview_tile_size(tile_size, next_w, next_h)
+            levels.push(compress_level_tiles(
+                next_w,
+                next_h,
+                ovr_tile,
+                bands,
+                bps,
+                sample_fmt,
+                comp_code,
+                pad_val,
+                next_pix.view_of(),
+            ))
+            cur_w = next_w
+            cur_h = next_h
+            cur_pix = move next_pix
+            first_step = false
+        }
+    }
 
     let nodata_bytes: Vec<u8> = []
     if options.nodata is .Some(nd) {
@@ -814,118 +1344,531 @@ pub fn write_geotiff_cog_with_options(
         nodata_bytes.push(0u8)
     }
     let has_nodata = !nodata_bytes.is_empty()
-    let num_entries: u16 = if has_nodata { 15u16 } else { 14u16 }
-    let ifd_end: u64 = 8 + 2 + num_entries.to_u64() * 12 + 4
-    let extra_start: u64 = ((ifd_end + 3) / 4) * 4
-    let tile_offs_loc = extra_start
-    let tile_offs_bytes: u64 = if num_tiles > 1 { num_tiles * 4 } else { 0 }
-    let tile_cnts_loc = tile_offs_loc + tile_offs_bytes
-    let tile_cnts_bytes: u64 = if num_tiles > 1 { num_tiles * 4 } else { 0 }
-    let scale_loc = tile_cnts_loc + tile_cnts_bytes
-    let tie_loc = scale_loc + 24
-    let geokey_loc = tie_loc + 48
-    let nodata_loc = geokey_loc + 32
-    let nodata_oob_bytes: u64 = if nodata_bytes.len() > 4 { ((nodata_bytes.len() + 3) / 4) * 4 } else { 0 }
-    let tiles_start = nodata_loc + nodata_oob_bytes
+    let has_extra_alpha = bands == 4
+    let bps_oob_bytes: u64 = if bands > 2 { align4(bands * 2) } else { 0 }
+    let sfmt_oob_bytes: u64 = if bands > 2 { align4(bands * 2) } else { 0 }
+    let nodata_oob_bytes: u64 = if nodata_bytes.len() > 4 { align4(nodata_bytes.len()) } else { 0 }
 
-    let tile_offsets: Vec<u32> = Vec.with_capacity(num_tiles)
-    let tile_counts: Vec<u32> = Vec.with_capacity(num_tiles)
-    let cur_off = tiles_start
-    for ct in comp_tiles {
-        tile_offsets.push(cur_off.to_u32())
-        tile_counts.push(ct.len().to_u32())
-        cur_off += ct.len()
+    // 2. Plan IFD & out-of-line tag offsets sequentially starting right after the 8-byte TIFF header.
+    let scale_loc: u64 = 0
+    let tie_loc: u64 = 0
+    let geokey_loc: u64 = 0
+    let nodata_loc: u64 = 0
+    let cursor: u64 = 8
+    let num_levels = levels.len()
+
+    for li in 0..num_levels {
+        let num_tiles = levels[li].comp_tiles.len()
+        let base_entries: u64 = 12
+            + (if li > 0 { 1 } else { 0 })
+            + (if has_extra_alpha { 1 } else { 0 })
+            + (if li == 0 { 3 } else { 0 })
+            + (if li == 0 && has_nodata { 1 } else { 0 })
+        levels[li].ifd_offset = cursor
+        let ifd_end = cursor + 2 + base_entries * 12 + 4
+        let extra = align4(ifd_end)
+        levels[li].extra_start = extra
+        let pos = extra
+        levels[li].bps_loc = pos
+        pos += bps_oob_bytes
+        levels[li].tile_offs_loc = pos
+        if num_tiles > 1 { pos += num_tiles * 4 }
+        levels[li].tile_cnts_loc = pos
+        if num_tiles > 1 { pos += num_tiles * 4 }
+        levels[li].sfmt_loc = pos
+        pos += sfmt_oob_bytes
+        if li == 0 {
+            scale_loc = pos
+            pos += 24
+            tie_loc = pos
+            pos += 48
+            geokey_loc = pos
+            pos += 32
+            nodata_loc = pos
+            pos += nodata_oob_bytes
+        }
+        cursor = align4(pos)
+        levels[li].next_cursor = cursor
     }
 
-    let out = std.bytes.Bytes.with_capacity(cur_off)
-    // Header
+    // 3. Assign tile payload offsets in COG order: smallest overview first -> full-res last!
+    let cur_tile_off = cursor
+    for rev in 0..num_levels {
+        let li = num_levels - 1 - rev
+        let nt = levels[li].comp_tiles.len()
+        levels[li].tile_offsets = Vec.with_capacity(nt)
+        levels[li].tile_counts = Vec.with_capacity(nt)
+        for ti in 0..nt {
+            let clen = levels[li].comp_tiles[ti].len()
+            levels[li].tile_offsets.push(cur_tile_off.to_u32())
+            levels[li].tile_counts.push(clen.to_u32())
+            cur_tile_off += clen
+        }
+    }
+
+    // 4. Emit TIFF header + all chained IFDs & tag payloads + tile payloads.
+    let out = std.bytes.Bytes.with_capacity(cur_tile_off)
     out.push_byte('I')
     out.push_byte('I')
     out.push_u16_le(42u16)
     out.push_u32_le(8u32)
 
-    // IFD (tags strictly ascending per TIFF 6.0 spec!)
-    out.push_u16_le(num_entries)
-    // 1. 256 ImageWidth
-    out.push_u16_le(256u16); out.push_u16_le(4u16); out.push_u32_le(1u32); out.push_u32_le(width.to_u32())
-    // 2. 257 ImageLength
-    out.push_u16_le(257u16); out.push_u16_le(4u16); out.push_u32_le(1u32); out.push_u32_le(height.to_u32())
-    // 3. 258 BitsPerSample = 32
-    out.push_u16_le(258u16); out.push_u16_le(3u16); out.push_u32_le(1u32); out.push_u16_le(32u16); out.push_u16_le(0u16)
-    // 4. 259 Compression
-    out.push_u16_le(259u16); out.push_u16_le(3u16); out.push_u32_le(1u32); out.push_u16_le(comp_code); out.push_u16_le(0u16)
-    // 5. 262 PhotometricInterpretation = 1 (MinIsBlack)
-    out.push_u16_le(262u16); out.push_u16_le(3u16); out.push_u32_le(1u32); out.push_u16_le(1u16); out.push_u16_le(0u16)
-    // 6. 277 SamplesPerPixel = 1
-    out.push_u16_le(277u16); out.push_u16_le(3u16); out.push_u32_le(1u32); out.push_u16_le(1u16); out.push_u16_le(0u16)
-    // 7. 322 TileWidth
-    out.push_u16_le(322u16); out.push_u16_le(4u16); out.push_u32_le(1u32); out.push_u32_le(tile_size.to_u32())
-    // 8. 323 TileLength
-    out.push_u16_le(323u16); out.push_u16_le(4u16); out.push_u32_le(1u32); out.push_u32_le(tile_size.to_u32())
-    // 9. 324 TileOffsets
-    out.push_u16_le(324u16); out.push_u16_le(4u16); out.push_u32_le(num_tiles.to_u32())
-    out.push_u32_le(if num_tiles > 1 { tile_offs_loc.to_u32() } else { tile_offsets[0] })
-    // 10. 325 TileByteCounts
-    out.push_u16_le(325u16); out.push_u16_le(4u16); out.push_u32_le(num_tiles.to_u32())
-    out.push_u32_le(if num_tiles > 1 { tile_cnts_loc.to_u32() } else { tile_counts[0] })
-    // 11. 339 SampleFormat = 3 (IEEE Float)
-    out.push_u16_le(339u16); out.push_u16_le(3u16); out.push_u32_le(1u32); out.push_u16_le(3u16); out.push_u16_le(0u16)
-    // 12. 33550 ModelPixelScaleTag (3x DOUBLE)
-    out.push_u16_le(33550u16); out.push_u16_le(12u16); out.push_u32_le(3u32); out.push_u32_le(scale_loc.to_u32())
-    // 13. 33922 ModelTiepointTag (6x DOUBLE)
-    out.push_u16_le(33922u16); out.push_u16_le(12u16); out.push_u32_le(6u32); out.push_u32_le(tie_loc.to_u32())
-    // 14. 34735 GeoKeyDirectoryTag (16x SHORT = header + 3 keys)
-    out.push_u16_le(34735u16); out.push_u16_le(3u16); out.push_u32_le(16u32); out.push_u32_le(geokey_loc.to_u32())
-    // 15. Optional 42113 GDAL_NODATA (ASCII)
-    if has_nodata {
-        out.push_u16_le(42113u16)
-        out.push_u16_le(2u16)
-        out.push_u32_le(nodata_bytes.len().to_u32())
-        if nodata_bytes.len() <= 4 {
-            for i in 0..4 {
-                out.push_byte(if i < nodata_bytes.len() { nodata_bytes[i] } else { 0u8 })
-            }
+    for li in 0..num_levels {
+        let nt = levels[li].comp_tiles.len()
+        let num_entries_u64: u64 = 12
+            + (if li > 0 { 1 } else { 0 })
+            + (if has_extra_alpha { 1 } else { 0 })
+            + (if li == 0 { 3 } else { 0 })
+            + (if li == 0 && has_nodata { 1 } else { 0 })
+        let num_entries: u16 = num_entries_u64.to_u16()
+        out.push_u16_le(num_entries)
+
+        // 254 NewSubfileType = 1 (Reduced-resolution overview image)
+        if li > 0 {
+            out.push_u16_le(254u16); out.push_u16_le(4u16); out.push_u32_le(1u32); out.push_u32_le(1u32)
+        }
+        // 256 ImageWidth
+        out.push_u16_le(256u16); out.push_u16_le(4u16); out.push_u32_le(1u32); out.push_u32_le(levels[li].width.to_u32())
+        // 257 ImageLength
+        out.push_u16_le(257u16); out.push_u16_le(4u16); out.push_u32_le(1u32); out.push_u32_le(levels[li].height.to_u32())
+        // 258 BitsPerSample (SHORT[bands])
+        out.push_u16_le(258u16); out.push_u16_le(3u16); out.push_u32_le(bands.to_u32())
+        if bands == 1 {
+            out.push_u16_le(bps.to_u16()); out.push_u16_le(0u16)
+        } else if bands == 2 {
+            out.push_u16_le(bps.to_u16()); out.push_u16_le(bps.to_u16())
         } else {
-            out.push_u32_le(nodata_loc.to_u32())
+            out.push_u32_le(levels[li].bps_loc.to_u32())
+        }
+        // 259 Compression
+        out.push_u16_le(259u16); out.push_u16_le(3u16); out.push_u32_le(1u32); out.push_u16_le(comp_code); out.push_u16_le(0u16)
+        // 262 PhotometricInterpretation (2 = RGB when bands >= 3 else 1 = MinIsBlack)
+        out.push_u16_le(262u16); out.push_u16_le(3u16); out.push_u32_le(1u32); out.push_u16_le(photometric); out.push_u16_le(0u16)
+        // 277 SamplesPerPixel
+        out.push_u16_le(277u16); out.push_u16_le(3u16); out.push_u32_le(1u32); out.push_u16_le(bands.to_u16()); out.push_u16_le(0u16)
+        // 284 PlanarConfiguration = 1 (Chunky interleaved)
+        out.push_u16_le(284u16); out.push_u16_le(3u16); out.push_u32_le(1u32); out.push_u16_le(1u16); out.push_u16_le(0u16)
+        // 322 TileWidth
+        out.push_u16_le(322u16); out.push_u16_le(4u16); out.push_u32_le(1u32); out.push_u32_le(levels[li].tile_size.to_u32())
+        // 323 TileLength
+        out.push_u16_le(323u16); out.push_u16_le(4u16); out.push_u32_le(1u32); out.push_u32_le(levels[li].tile_size.to_u32())
+        // 324 TileOffsets
+        out.push_u16_le(324u16); out.push_u16_le(4u16); out.push_u32_le(nt.to_u32())
+        out.push_u32_le(if nt > 1 { levels[li].tile_offs_loc.to_u32() } else { levels[li].tile_offsets[0] })
+        // 325 TileByteCounts
+        out.push_u16_le(325u16); out.push_u16_le(4u16); out.push_u32_le(nt.to_u32())
+        out.push_u32_le(if nt > 1 { levels[li].tile_cnts_loc.to_u32() } else { levels[li].tile_counts[0] })
+        // 338 ExtraSamples = 2 (Unassociated Alpha) when bands == 4
+        if has_extra_alpha {
+            out.push_u16_le(338u16); out.push_u16_le(3u16); out.push_u32_le(1u32); out.push_u16_le(2u16); out.push_u16_le(0u16)
+        }
+        // 339 SampleFormat (SHORT[bands])
+        out.push_u16_le(339u16); out.push_u16_le(3u16); out.push_u32_le(bands.to_u32())
+        if bands == 1 {
+            out.push_u16_le(sample_fmt); out.push_u16_le(0u16)
+        } else if bands == 2 {
+            out.push_u16_le(sample_fmt); out.push_u16_le(sample_fmt)
+        } else {
+            out.push_u32_le(levels[li].sfmt_loc.to_u32())
+        }
+        if li == 0 {
+            // 33550 ModelPixelScaleTag (3x DOUBLE)
+            out.push_u16_le(33550u16); out.push_u16_le(12u16); out.push_u32_le(3u32); out.push_u32_le(scale_loc.to_u32())
+            // 33922 ModelTiepointTag (6x DOUBLE)
+            out.push_u16_le(33922u16); out.push_u16_le(12u16); out.push_u32_le(6u32); out.push_u32_le(tie_loc.to_u32())
+            // 34735 GeoKeyDirectoryTag (16x SHORT = header + 3 keys)
+            out.push_u16_le(34735u16); out.push_u16_le(3u16); out.push_u32_le(16u32); out.push_u32_le(geokey_loc.to_u32())
+            // 42113 Optional GDAL_NODATA (ASCII)
+            if has_nodata {
+                out.push_u16_le(42113u16)
+                out.push_u16_le(2u16)
+                out.push_u32_le(nodata_bytes.len().to_u32())
+                if nodata_bytes.len() <= 4 {
+                    for bi in 0..4 {
+                        out.push_byte(if bi < nodata_bytes.len() { nodata_bytes[bi] } else { 0u8 })
+                    }
+                } else {
+                    out.push_u32_le(nodata_loc.to_u32())
+                }
+            }
+        }
+        // Next-IFD offset
+        let next_ifd: u32 = if li + 1 < num_levels { levels[li + 1].ifd_offset.to_u32() } else { 0u32 }
+        out.push_u32_le(next_ifd)
+        while out.len() < levels[li].extra_start { out.push_byte(0u8) }
+
+        // Out-of-line tag values for level `li`
+        if bands > 2 {
+            for _b in 0..bands { out.push_u16_le(bps.to_u16()) }
+            while out.len() < levels[li].bps_loc + bps_oob_bytes { out.push_byte(0u8) }
+        }
+        if nt > 1 {
+            for o in levels[li].tile_offsets { out.push_u32_le(o) }
+            for c in levels[li].tile_counts { out.push_u32_le(c) }
+        }
+        if bands > 2 {
+            for _b in 0..bands { out.push_u16_le(sample_fmt) }
+            while out.len() < levels[li].sfmt_loc + sfmt_oob_bytes { out.push_byte(0u8) }
+        }
+        if li == 0 {
+            // ModelPixelScaleTag
+            out.push_u64_le(std.f64.to_bits(options.pixel_w))
+            out.push_u64_le(std.f64.to_bits(options.pixel_h_abs))
+            out.push_u64_le(0u64)
+            // ModelTiepointTag: pixel (0,0,0) -> world (origin_x, origin_y, 0)
+            out.push_u64_le(0u64)
+            out.push_u64_le(0u64)
+            out.push_u64_le(0u64)
+            out.push_u64_le(std.f64.to_bits(options.origin_x))
+            out.push_u64_le(std.f64.to_bits(options.origin_y))
+            out.push_u64_le(0u64)
+            // GeoKeyDirectoryTag
+            let is_geog = options.epsg == 4326 || options.epsg == 4269
+            out.push_u16_le(1u16); out.push_u16_le(1u16); out.push_u16_le(0u16); out.push_u16_le(3u16)
+            out.push_u16_le(1024u16); out.push_u16_le(0u16); out.push_u16_le(1u16); out.push_u16_le(if is_geog { 2u16 } else { 1u16 })
+            out.push_u16_le(1025u16); out.push_u16_le(0u16); out.push_u16_le(1u16); out.push_u16_le(1u16)
+            out.push_u16_le(if is_geog { 2048u16 } else { 3072u16 }); out.push_u16_le(0u16); out.push_u16_le(1u16); out.push_u16_le(options.epsg.to_u16())
+            if nodata_bytes.len() > 4 {
+                out.push_bytes(nodata_bytes.view_of())
+            }
+        }
+        while out.len() < levels[li].next_cursor { out.push_byte(0u8) }
+    }
+
+    // 5. Emit tile payloads: smallest overview first -> full-resolution last!
+    for rev in 0..num_levels {
+        let li = num_levels - 1 - rev
+        for ti in 0..levels[li].comp_tiles.len() {
+            out.push_bytes(levels[li].comp_tiles[ti].view_of())
         }
     }
-    // Next IFD = 0
-    out.push_u32_le(0u32)
-    while out.len() < extra_start { out.push_byte(0u8) }
-
-    if num_tiles > 1 {
-        for o in tile_offsets { out.push_u32_le(o) }
-        for c in tile_counts { out.push_u32_le(c) }
-    }
-    // ModelPixelScaleTag
-    out.push_u64_le(std.f64.to_bits(options.pixel_w))
-    out.push_u64_le(std.f64.to_bits(options.pixel_h_abs))
-    out.push_u64_le(0u64)
-    // ModelTiepointTag: pixel (0,0,0) -> world (origin_x, origin_y, 0)
-    out.push_u64_le(0u64)
-    out.push_u64_le(0u64)
-    out.push_u64_le(0u64)
-    out.push_u64_le(std.f64.to_bits(options.origin_x))
-    out.push_u64_le(std.f64.to_bits(options.origin_y))
-    out.push_u64_le(0u64)
-    // GeoKeyDirectoryTag
-    let is_geog = options.epsg == 4326 || options.epsg == 4269
-    out.push_u16_le(1u16); out.push_u16_le(1u16); out.push_u16_le(0u16); out.push_u16_le(3u16)
-    // GTModelTypeGeoKey (1024): 2 = Geographic, 1 = Projected
-    out.push_u16_le(1024u16); out.push_u16_le(0u16); out.push_u16_le(1u16); out.push_u16_le(if is_geog { 2u16 } else { 1u16 })
-    // GTRasterTypeGeoKey (1025): 1 = PixelIsArea
-    out.push_u16_le(1025u16); out.push_u16_le(0u16); out.push_u16_le(1u16); out.push_u16_le(1u16)
-    // GeographicTypeGeoKey (2048) or ProjectedCSTypeGeoKey (3072)
-    out.push_u16_le(if is_geog { 2048u16 } else { 3072u16 }); out.push_u16_le(0u16); out.push_u16_le(1u16); out.push_u16_le(options.epsg.to_u16())
-
-    if nodata_bytes.len() > 4 {
-        out.push_bytes(nodata_bytes.view_of())
-        while out.len() < tiles_start { out.push_byte(0u8) }
-    }
-
-    // Tile payloads
-    for ct in comp_tiles { out.push_bytes(ct.view_of()) }
     std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn transform_pt_checked(
+    pt: duckblood.geo.Point,
+    src_crs: str,
+    dst_crs: str,
+) -> duckblood.geo.Point fails { Error } {
+    let g = try {
+        duckblood.geo.st_transform(.Point(pt), src_crs, dst_crs)?
+    } catch {
+        e => fail .Geo(e)
+    }
+    if g is .Point(p) { p } else { pt }
+}
+
+/// Reproject / warp a GeoTIFF or COG via inverse CRS projection (`duckblood.geo.st_transform`)
+/// and ranged tile reads over `ObjectCache`, preserving multi-band & native pixel dtype!
+pub fn warp_geotiff_ranged(
+    cache: duckblood.objcache.ObjectCache,
+    uri: str,
+    options: RasterWarpOptions,
+) -> Vec<u8> needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let m = inspect_geotiff_ranged(cache, uri)?
+    if m.width == 0 || m.height == 0 {
+        fail .Invalid { format: "GeoTIFF", message: "cannot warp empty raster" }
+    }
+    let eff_src_crs = if !options.src_crs.is_empty() { options.src_crs.clone() } else { "EPSG:${m.epsg}" }
+    let eff_dst_crs = if !options.dst_crs.is_empty() { options.dst_crs.clone() } else { eff_src_crs.clone() }
+    let src_kind = try { duckblood.geo.CrsKind.parse(eff_src_crs)? } catch { e => fail .Geo(e) }
+    let dst_kind = try { duckblood.geo.CrsKind.parse(eff_dst_crs)? } catch { e => fail .Geo(e) }
+    let dst_epsg = dst_kind.epsg_code().to_i32()
+
+    // 1. Determine destination extent (either explicit `-te` or sampled perimeter forward-transform).
+    let dst_extent: duckblood.geo.BBox = match options.target_extent {
+        .Some(te) => te
+        .None => {
+            let steps: u64 = 20
+            let sx0 = m.bbox.min_x
+            let sy0 = m.bbox.min_y
+            let sx1 = m.bbox.max_x
+            let sy1 = m.bbox.max_y
+            let acc: Option<duckblood.geo.BBox> = .None
+            for i in 0..=steps {
+                let t = i.to_f64() / steps.to_f64()
+                let rx = sx0 + t * (sx1 - sx0)
+                let ry = sy0 + t * (sy1 - sy0)
+                let edges: [duckblood.geo.Point; 4] = [
+                    duckblood.geo.Point { x: rx, y: sy0 },
+                    duckblood.geo.Point { x: rx, y: sy1 },
+                    duckblood.geo.Point { x: sx0, y: ry },
+                    duckblood.geo.Point { x: sx1, y: ry },
+                ]
+                for ep in edges {
+                    let tp = transform_pt_checked(ep, eff_src_crs, eff_dst_crs)?
+                    if std.f64.is_finite(tp.x) && std.f64.is_finite(tp.y) {
+                        acc = match acc {
+                            .Some(b) => .Some(b.expand_point(tp))
+                            .None => .Some(duckblood.geo.BBox.from_point(tp))
+                        }
+                    }
+                }
+            }
+            match acc {
+                .Some(b) => b
+                .None => fail .Invalid { format: "GeoTIFF", message: "could not determine warped destination extent" }
+            }
+        }
+    }
+
+    let ext_w = dst_extent.max_x - dst_extent.min_x
+    let ext_h = dst_extent.max_y - dst_extent.min_y
+    if ext_w <= 0.0 || ext_h <= 0.0 {
+        fail .Invalid { format: "GeoTIFF", message: "destination extent has zero width or height" }
+    }
+
+    // 2. Determine destination dimensions (dst_w, dst_h) & pixel spacing (dst_pw, dst_ph_abs).
+    let dst_w: u64 = 1
+    let dst_h: u64 = 1
+    let dst_pw: f64 = 1.0
+    let dst_ph_abs: f64 = 1.0
+    if options.target_size is .Some((tw, th)) && (tw > 0 || th > 0) {
+        if tw > 0 && th > 0 {
+            dst_w = tw
+            dst_h = th
+        } else if tw > 0 {
+            dst_w = tw
+            dst_h = std.num.max(round_f64_i64(tw.to_f64() * (ext_h / ext_w)).to_u64(), 1)
+        } else {
+            dst_h = th
+            dst_w = std.num.max(round_f64_i64(th.to_f64() * (ext_w / ext_h)).to_u64(), 1)
+        }
+        dst_pw = ext_w / dst_w.to_f64()
+        dst_ph_abs = ext_h / dst_h.to_f64()
+    } else if options.target_res is .Some((rx, ry)) && rx > 0.0 && std.f64.abs(ry) > 0.0 {
+        dst_pw = rx
+        dst_ph_abs = std.f64.abs(ry)
+        let cw = std.f64.ceil(ext_w / dst_pw - 1e-9).to_i64()
+        let ch = std.f64.ceil(ext_h / dst_ph_abs - 1e-9).to_i64()
+        dst_w = if cw > 0 { cw.to_u64() } else { 1 }
+        dst_h = if ch > 0 { ch.to_u64() } else { 1 }
+    } else if src_kind == dst_kind {
+        dst_pw = std.f64.abs(m.pixel_w)
+        dst_ph_abs = std.f64.abs(m.pixel_h)
+        dst_w = std.num.max(round_f64_i64(ext_w / dst_pw).to_u64(), 1)
+        dst_h = std.num.max(round_f64_i64(ext_h / dst_ph_abs).to_u64(), 1)
+        dst_pw = ext_w / dst_w.to_f64()
+        dst_ph_abs = ext_h / dst_h.to_f64()
+    } else {
+        let p_ul = transform_pt_checked(duckblood.geo.Point { x: m.bbox.min_x, y: m.bbox.max_y }, eff_src_crs, eff_dst_crs)?
+        let p_lr = transform_pt_checked(duckblood.geo.Point { x: m.bbox.max_x, y: m.bbox.min_y }, eff_src_crs, eff_dst_crs)?
+        let p_ll = transform_pt_checked(duckblood.geo.Point { x: m.bbox.min_x, y: m.bbox.min_y }, eff_src_crs, eff_dst_crs)?
+        let p_ur = transform_pt_checked(duckblood.geo.Point { x: m.bbox.max_x, y: m.bbox.max_y }, eff_src_crs, eff_dst_crs)?
+        let d1 = std.f64.hypot(p_lr.x - p_ul.x, p_lr.y - p_ul.y)
+        let d2 = std.f64.hypot(p_ur.x - p_ll.x, p_ur.y - p_ll.y)
+        let src_diag = std.f64.hypot(m.width.to_f64(), m.height.to_f64())
+        let px_size = std.f64.max((d1 + d2) * 0.5 / std.f64.max(src_diag, 1.0), 1e-12)
+        let rw = round_f64_i64(ext_w / px_size)
+        let rh = round_f64_i64(ext_h / px_size)
+        dst_w = if rw > 0 { rw.to_u64() } else { 1 }
+        dst_h = if rh > 0 { rh.to_u64() } else { 1 }
+        dst_pw = ext_w / dst_w.to_f64()
+        dst_ph_abs = ext_h / dst_h.to_f64()
+    }
+
+    let dst_origin_x = dst_extent.min_x
+    let dst_origin_y = dst_extent.max_y
+    let eff_src_nodata = if options.src_nodata.is_some() { options.src_nodata } else { m.nodata }
+    let eff_dst_nodata = if options.dst_nodata.is_some() { options.dst_nodata } else { eff_src_nodata }
+    let fill_val = eff_dst_nodata ?? 0.0
+
+    // 3. Inverse-project destination grid sample points to find exact source pixel window for ranged fetch!
+    let sx_min_f: f64 = m.width.to_f64()
+    let sx_max_f: f64 = 0.0
+    let sy_min_f: f64 = m.height.to_f64()
+    let sy_max_f: f64 = 0.0
+    let has_overlap = false
+    let probe_steps: u64 = 16
+    for py in 0..=probe_steps {
+        let ty = py.to_f64() / probe_steps.to_f64()
+        let wy = dst_origin_y - ty * (dst_h.to_f64() * dst_ph_abs)
+        for px in 0..=probe_steps {
+            let tx = px.to_f64() / probe_steps.to_f64()
+            let wx = dst_origin_x + tx * (dst_w.to_f64() * dst_pw)
+            let sp = duckblood.geo.transform_point(duckblood.geo.Point { x: wx, y: wy }, dst_kind, src_kind)
+            if !std.f64.is_finite(sp.x) || !std.f64.is_finite(sp.y) { continue }
+            let gx = (sp.x - m.origin_x) / m.pixel_w
+            let gy = (sp.y - m.origin_y) / m.pixel_h
+            if gx >= -2.0 && gx <= m.width.to_f64() + 2.0 && gy >= -2.0 && gy <= m.height.to_f64() + 2.0 {
+                if !has_overlap {
+                    sx_min_f = gx
+                    sx_max_f = gx
+                    sy_min_f = gy
+                    sy_max_f = gy
+                    has_overlap = true
+                } else {
+                    sx_min_f = std.f64.min(sx_min_f, gx)
+                    sx_max_f = std.f64.max(sx_max_f, gx)
+                    sy_min_f = std.f64.min(sy_min_f, gy)
+                    sy_max_f = std.f64.max(sy_max_f, gy)
+                }
+            }
+        }
+    }
+    // Also forward-project source raster boundary points in case source is smaller than the probe grid!
+    let src_probe: u64 = 4
+    for spy in 0..=src_probe {
+        let fy = (spy.to_f64() / src_probe.to_f64()) * m.height.to_f64()
+        let swy = m.origin_y + fy * m.pixel_h
+        for spx in 0..=src_probe {
+            let fx = (spx.to_f64() / src_probe.to_f64()) * m.width.to_f64()
+            let swx = m.origin_x + fx * m.pixel_w
+            let dp = duckblood.geo.transform_point(duckblood.geo.Point { x: swx, y: swy }, src_kind, dst_kind)
+            if std.f64.is_finite(dp.x) && std.f64.is_finite(dp.y) && dst_extent.contains_point(dp) {
+                if !has_overlap {
+                    sx_min_f = fx
+                    sx_max_f = fx
+                    sy_min_f = fy
+                    sy_max_f = fy
+                    has_overlap = true
+                } else {
+                    sx_min_f = std.f64.min(sx_min_f, fx)
+                    sx_max_f = std.f64.max(sx_max_f, fx)
+                    sy_min_f = std.f64.min(sy_min_f, fy)
+                    sy_max_f = std.f64.max(sy_max_f, fy)
+                }
+            }
+        }
+    }
+
+    let bands = std.num.max(m.bands, 1)
+    let dst_pix: Vec<f64> = Vec.with_capacity(dst_w * dst_h * bands)
+
+    if !has_overlap {
+        for _i in 0..(dst_w * dst_h * bands) { dst_pix.push(fill_val) }
+    } else {
+        let pad_x0 = std.f64.floor(sx_min_f - 2.0).to_i64()
+        let pad_y0 = std.f64.floor(sy_min_f - 2.0).to_i64()
+        let pad_x1 = std.f64.ceil(sx_max_f + 2.0).to_i64()
+        let pad_y1 = std.f64.ceil(sy_max_f + 2.0).to_i64()
+        let src_x0 = std.num.clamp(pad_x0, 0i64, m.width.to_i64()).to_u64()
+        let src_y0 = std.num.clamp(pad_y0, 0i64, m.height.to_i64()).to_u64()
+        let src_x1 = std.num.clamp(pad_x1, 0i64, m.width.to_i64()).to_u64()
+        let src_y1 = std.num.clamp(pad_y1, 0i64, m.height.to_i64()).to_u64()
+        let src_win_w = if src_x1 > src_x0 { src_x1 - src_x0 } else { 0 }
+        let src_win_h = if src_y1 > src_y0 { src_y1 - src_y0 } else { 0 }
+
+        if src_win_w == 0 || src_win_h == 0 {
+            for _i in 0..(dst_w * dst_h * bands) { dst_pix.push(fill_val) }
+        } else {
+            let (_, src_pix) = read_geotiff_window_multiband_f64(
+                cache,
+                uri,
+                0,
+                src_x0,
+                src_y0,
+                src_win_w,
+                src_win_h,
+            )?
+            let src_view = src_pix.view_of()
+            let mw_f = m.width.to_f64()
+            let mh_f = m.height.to_f64()
+            let sx0_f = src_x0.to_f64()
+            let sy0_f = src_y0.to_f64()
+
+            // 4. Inverse-project each destination pixel center into source pixel space and resample!
+            for dy in 0..dst_h {
+                let wy = dst_origin_y - (dy.to_f64() + 0.5) * dst_ph_abs
+                for dx in 0..dst_w {
+                    let wx = dst_origin_x + (dx.to_f64() + 0.5) * dst_pw
+                    let sp = duckblood.geo.transform_point(duckblood.geo.Point { x: wx, y: wy }, dst_kind, src_kind)
+                    if !std.f64.is_finite(sp.x) || !std.f64.is_finite(sp.y) {
+                        for _b in 0..bands { dst_pix.push(fill_val) }
+                        continue
+                    }
+                    let px_edge = (sp.x - m.origin_x) / m.pixel_w
+                    let py_edge = (sp.y - m.origin_y) / m.pixel_h
+                    if px_edge < 0.0 || px_edge > mw_f || py_edge < 0.0 || py_edge > mh_f {
+                        for _b in 0..bands { dst_pix.push(fill_val) }
+                        continue
+                    }
+                    let lx = px_edge - 0.5 - sx0_f
+                    let ly = py_edge - 0.5 - sy0_f
+                    if options.resample is .Average {
+                        let hw = dst_pw * 0.5
+                        let hh = dst_ph_abs * 0.5
+                        let c0 = duckblood.geo.transform_point(duckblood.geo.Point { x: wx - hw, y: wy + hh }, dst_kind, src_kind)
+                        let c1 = duckblood.geo.transform_point(duckblood.geo.Point { x: wx + hw, y: wy + hh }, dst_kind, src_kind)
+                        let c2 = duckblood.geo.transform_point(duckblood.geo.Point { x: wx - hw, y: wy - hh }, dst_kind, src_kind)
+                        let c3 = duckblood.geo.transform_point(duckblood.geo.Point { x: wx + hw, y: wy - hh }, dst_kind, src_kind)
+                        let fx0 = (c0.x - m.origin_x) / m.pixel_w - sx0_f
+                        let fx1 = (c1.x - m.origin_x) / m.pixel_w - sx0_f
+                        let fx2 = (c2.x - m.origin_x) / m.pixel_w - sx0_f
+                        let fx3 = (c3.x - m.origin_x) / m.pixel_w - sx0_f
+                        let fy0 = (c0.y - m.origin_y) / m.pixel_h - sy0_f
+                        let fy1 = (c1.y - m.origin_y) / m.pixel_h - sy0_f
+                        let fy2 = (c2.y - m.origin_y) / m.pixel_h - sy0_f
+                        let fy3 = (c3.y - m.origin_y) / m.pixel_h - sy0_f
+                        let bx_lo = std.f64.min(std.f64.min(fx0, fx1), std.f64.min(fx2, fx3))
+                        let bx_hi = std.f64.max(std.f64.max(fx0, fx1), std.f64.max(fx2, fx3))
+                        let by_lo = std.f64.min(std.f64.min(fy0, fy1), std.f64.min(fy2, fy3))
+                        let by_hi = std.f64.max(std.f64.max(fy0, fy1), std.f64.max(fy2, fy3))
+                        for b in 0..bands {
+                            dst_pix.push(sample_band_average_box(
+                                src_view,
+                                src_win_w,
+                                src_win_h,
+                                bands,
+                                bx_lo,
+                                by_lo,
+                                bx_hi,
+                                by_hi,
+                                b,
+                                eff_src_nodata,
+                                fill_val,
+                            ))
+                        }
+                    } else {
+                        for b in 0..bands {
+                            dst_pix.push(sample_band_at(
+                                src_view,
+                                src_win_w,
+                                src_win_h,
+                                bands,
+                                lx,
+                                ly,
+                                b,
+                                options.resample,
+                                eff_src_nodata,
+                                fill_val,
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let eff_tile = overview_tile_size(
+        if options.tile_size > 0 { options.tile_size } else { 256 },
+        dst_w,
+        dst_h,
+    )
+    write_geotiff_cog_with_options(
+        dst_w,
+        dst_h,
+        dst_pix.view_of(),
+        GeoTiffWriteOptions {
+            tile_size: eff_tile
+            origin_x: dst_origin_x
+            origin_y: dst_origin_y
+            pixel_w: dst_pw
+            pixel_h_abs: dst_ph_abs
+            epsg: dst_epsg
+            compression: options.compression
+            nodata: eff_dst_nodata
+            bands
+            bits_per_sample: m.bits_per_sample
+            sample_format: m.sample_format
+            build_overviews: options.build_overviews
+            overview_resample: options.resample
+        },
+    )?
 }
 
 /// Write a single-band Float32 **Cloud-Optimized GeoTIFF (COG)** with IFD placed right after the
