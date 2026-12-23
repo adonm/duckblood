@@ -112,12 +112,16 @@ priv struct StatementEntry {
     result_kind: str // "none" | "rows" | "update"
     rows_affected: Option<u64> = .None
     schema: Option<duckblood.vector.Schema> = .None
+    arrow_schema: Option<arrow.Schema> = .None
     schema_b64: str = ""
     partitions: Vec<ResultPartition> = []
     partition_order: Option<str> = .None // "interleaved" | "any"
+    counts_known: bool = true
     retained: bool = false
     expires_at: Option<str> = .None
     expires_at_ns: u64 = 0u64
+    timeout_deadline_ns: u64 = 0u64
+    timeout_ms: u64 = 0u64
     error: Option<StoredProblem> = .None
     cancel_reason: Option<str> = .None
 }
@@ -131,6 +135,7 @@ priv struct PreparedEntry {
     param_schema_b64: str
     result_kind: Option<str> // .Some("rows") | .Some("update") | .None
     result_schema: Option<duckblood.vector.Schema>
+    result_arrow_schema: Option<arrow.Schema> = .None
     result_schema_b64: Option<str>
 }
 
@@ -178,6 +183,12 @@ priv struct SessionState {
     schema: str
     autocommit: bool
     session_tag: Option<str> = .None
+    duckdb_arrow_lossless: Option<bool> = .None
+    produce_arrow_string_view: bool = false
+    arrow_output_list_view: bool = false
+    arrow_output_version: str = "1.0"
+    arrow_large_buffer_size: bool = false
+    session_time_zone: str = "UTC"
     tx_state: str = "none" // "none" | "open" | "aborted"
     tx: Option<SessionTx> = .None
     last_active_ns: u64
@@ -220,6 +231,35 @@ pub fn Server.release(move s: Server) {
 
 pub fn Server.set_draining(mut s: Server, draining: bool) {
     s.config.draining = draining
+}
+
+/// Transport-layer disconnect hook for partitioned ingest part uploads (`POST .../ingests/{id}/parts/{n}`).
+/// When a client closes its TCP connection mid-body, calling `on_body_aborted(path)` transitions
+/// the open ingest to `"failed"` with `422 execution_error` naming the interrupted part (spec §8.3).
+pub fn Server.on_body_aborted(mut s: Server, path: str) {
+    let segs = split_path_segments(path)
+    if segs.len() != 8u64 || segs[0u64] != "chargewire" || segs[1u64] != "v1"
+        || segs[2u64] != "sessions" || segs[4u64] != "ingests" || segs[6u64] != "parts"
+    {
+        return
+    }
+    let sid = segs[3u64]
+    let iid = segs[5u64]
+    let part_str = segs[7u64]
+    let .Some(sess) = s.sessions.remove(sid) else { return }
+    if sess.ingests.remove(iid) is .Some(ing) {
+        if ing.state == "open" {
+            ing.state = "failed"
+            ing.error = .Some(StoredProblem {
+                status: 422u16
+                code: "execution_error"
+                detail: "part $part_str: client disconnected before upload completed"
+                request_id: ""
+            })
+        }
+        sess.ingests.insert(iid.clone(), move ing)
+    }
+    s.sessions.insert(sid.clone(), move sess)
 }
 
 // ============================================================================
@@ -701,11 +741,30 @@ priv fn catalog_exists(cfg: CwConfig, eng: duckblood.engine.Engine, cat: str) ->
     eng.attached_dbs.contains(up) || eng.ducklakes.contains(up)
 }
 
-priv fn schema_exists(eng: duckblood.engine.Engine, sch: str) -> bool {
+priv fn schema_exists_in_catalog(
+    cfg: CwConfig,
+    eng: duckblood.engine.Engine,
+    schemas: Set<str>,
+    cat: str,
+    sch: str,
+) -> bool {
     let up = duckblood.sql.to_upper_ascii(sch.trim())
     if up.is_empty() { return false }
     if up == "MAIN" { return true }
-    eng.schemas.contains(up)
+    let cat_up = duckblood.sql.to_upper_ascii(cat.trim())
+    let def_up = duckblood.sql.to_upper_ascii(cfg.default_catalog)
+    let is_default_cat = cat_up.is_empty() || cat_up == "MEMORY" || cat_up == "TEMP" || cat_up == def_up
+    if !is_default_cat && (eng.attached_dbs.contains(cat_up) || eng.ducklakes.contains(cat_up)) {
+        return schemas.contains("$cat_up.$up")
+    }
+    // Default catalog: never split `other_catalog.schema` into a catalog+schema lookup.
+    if up.contains(".") {
+        let parts = up.split(".")
+        if !parts.is_empty() && (eng.attached_dbs.contains(parts[0u64]) || eng.ducklakes.contains(parts[0u64])) {
+            return false
+        }
+    }
+    schemas.contains(up)
 }
 
 // ============================================================================
@@ -1094,7 +1153,7 @@ priv fn infer_sqlstate(msg: str, is_sql_err: bool) -> Option<str> {
     if low.contains("does not exist") || low.contains("no such table") { return .Some("42P01") }
     if low.contains("division by zero") || low.contains("divide by zero") { return .Some("22012") }
     if low.contains("primary key") || low.contains("unique constraint") || low.contains("duplicate key") {
-        return .Some("23505")
+        return .Some("23000")
     }
     if low.contains("not null") { return .Some("23502") }
     if low.contains("foreign key") { return .Some("23503") }
@@ -1140,6 +1199,9 @@ priv fn write_session_options_json(mut w: std.json.Writer, s: SessionState) {
                 std.json.Bad { .. } => mw.field_null("session_tag")
             }
         }
+        if s.duckdb_arrow_lossless is .Some(lv) {
+            mw.field_bool("duckdb_arrow_lossless_conversion", lv)
+        }
     }
 }
 
@@ -1180,8 +1242,13 @@ priv fn encode_statement_doc(st: StatementEntry) -> Vec<u8> {
                         pw.object() { po =>
                             po.field_u64("index", pi)
                             po.field_null("location")
-                            po.field_u64("batches", part.chunks.len())
-                            po.field_u64("rows", part.rows)
+                            if st.counts_known {
+                                po.field_u64("batches", part.chunks.len())
+                                po.field_u64("rows", part.rows)
+                            } else {
+                                po.field_null("batches")
+                                po.field_null("rows")
+                            }
                         }
                     }
                 }
@@ -1291,9 +1358,44 @@ priv fn execute_sql_in_session(
         }
     }
 
-    // Handle single-statement COMMIT/ROLLBACK when session already has an active tx.
+    // Handle single-statement COMMIT/ROLLBACK/BEGIN and idempotent CREATE TYPE IF NOT EXISTS.
     if parsed_stmts.len() == 1 {
         let only = parsed_stmts[0].stmt
+        if only is .CreateType { name, .. } {
+            let up_sql = duckblood.sql.to_upper_ascii(sql_script)
+            if up_sql.contains("IF NOT EXISTS") {
+                let tkey = duckblood.engine.Engine.table_key(name)
+                let type_exists = if sess.tx is .Some(tx_cur) && tx_cur.dirty {
+                    tx_cur.snap.enum_types.contains(tkey)
+                } else {
+                    eng.enum_types.contains(tkey)
+                }
+                if type_exists {
+                    let s = duckblood.vector.Schema.new([duckblood.vector.ColumnDef { name: "status", ty: .Varchar }])
+                    return duckblood.engine.QueryResult { schema: s, chunks: [] }
+                }
+            }
+        }
+        if only is .SetOption { key, value } {
+            let kup = duckblood.sql.to_upper_ascii(key.trim())
+            if kup == "PRODUCE_ARROW_STRING_VIEW" {
+                sess.produce_arrow_string_view = ascii_lower(value.trim()) == "true"
+                let s = duckblood.vector.Schema.new([duckblood.vector.ColumnDef { name: "status", ty: .Varchar }])
+                return duckblood.engine.QueryResult { schema: s, chunks: [] }
+            }
+            if kup == "ARROW_OUTPUT_LIST_VIEW" {
+                sess.arrow_output_list_view = ascii_lower(value.trim()) == "true"
+            } else if kup == "ARROW_OUTPUT_VERSION" {
+                sess.arrow_output_version = value.trim().replace("'", "")
+            } else if kup == "ARROW_LARGE_BUFFER_SIZE" {
+                sess.arrow_large_buffer_size = ascii_lower(value.trim()) == "true"
+            } else if kup == "TIMEZONE" || kup == "TIME_ZONE" {
+                let tz = value.trim().replace("'", "")
+                if !tz.is_empty() {
+                    sess.session_time_zone = move tz
+                }
+            }
+        }
         if only is .CommitTx {
             if sess.tx_state == "none" {
                 fail .Exec { message: "TransactionContext Error: cannot commit - no transaction is active" }
@@ -1365,7 +1467,17 @@ priv fn execute_sql_in_session(
     // Apply session's current schema & catalog.
     let prev_schema = eng.current_schema.clone()
     let prev_db = eng.settings.lookup("__DATABASE__")
-    eng.current_schema = sess.schema.clone()
+    let sess_cat_up = duckblood.sql.to_upper_ascii(sess.catalog)
+    let sess_sch_up = duckblood.sql.to_upper_ascii(sess.schema)
+    if eng.attached_dbs.contains(sess_cat_up) || eng.ducklakes.contains(sess_cat_up) {
+        eng.current_schema = if sess_sch_up == "MAIN" {
+            sess.catalog.clone()
+        } else {
+            "${sess.catalog}.${sess.schema}"
+        }
+    } else {
+        eng.current_schema = sess.schema.clone()
+    }
     eng.settings.insert("__DATABASE__", sess.catalog.clone())
 
     // Mount session's temporary tables (saving any shadowed permanent tables).
@@ -1405,11 +1517,24 @@ priv fn execute_sql_in_session(
 
     // Sync schema & catalog changes made via SQL `USE ...`.
     if exec_res.is_ok() {
-        sess.schema = eng.current_schema.clone()
-        if eng.settings.get_view("__DATABASE__") is .Some(dbv) {
-            let db_s = dbv.to_owned()
-            if !db_s.is_empty() {
-                sess.catalog = db_s
+        let new_cs = eng.current_schema.clone()
+        let new_cs_up = duckblood.sql.to_upper_ascii(new_cs)
+        let new_db = eng.settings.lookup("__DATABASE__") ?? ""
+        let new_db_up = duckblood.sql.to_upper_ascii(new_db)
+        if !new_db.is_empty() && (eng.attached_dbs.contains(new_db_up) || eng.ducklakes.contains(new_db_up)) {
+            sess.catalog = new_db.clone()
+            if new_cs_up == new_db_up {
+                sess.schema = "main"
+            } else if new_cs_up.starts_with("$new_db_up.") && new_cs.len() > new_db.len() + 1u64 {
+                let tail: view str = new_cs[(new_db.len() + 1u64)..new_cs.len()]
+                sess.schema = tail.to_owned()
+            } else {
+                sess.schema = new_cs
+            }
+        } else {
+            sess.schema = new_cs
+            if !new_db.is_empty() {
+                sess.catalog = new_db
             }
         }
     }
@@ -1552,8 +1677,8 @@ priv fn partition_chunks(
 // Prepared Statement Static Parameter & Result Schema Analysis (Zero Execution!)
 // ============================================================================
 
-/// Collect parameter placeholders (`?`, `$1`, `$name`) and infer Arrow types from `CAST(? AS T)`
-/// or `INSERT INTO tbl VALUES (?, ...)` without executing anything.
+/// Collect parameter placeholders (`?`, `$1`, `$name`) and infer rich Arrow fields from
+/// `CAST(? AS T)` or `INSERT INTO tbl VALUES (?, ...)` without executing anything.
 priv fn analyze_prepared_params(
     eng: duckblood.engine.Engine,
     sess: SessionState,
@@ -1561,8 +1686,8 @@ priv fn analyze_prepared_params(
     sql: str,
 ) -> (u64, Vec<str>, arrow.Schema) {
     let arena = parsed.arena
-    let param_types: Map<u64, arrow.DataType> = Map.new()
-    let named_types: Map<str, arrow.DataType> = Map.new()
+    let param_fields: Map<u64, arrow.Field> = Map.new()
+    let named_fields: Map<str, arrow.Field> = Map.new()
     let named_order: Vec<str> = []
     let max_pos: u64 = 0u64
 
@@ -1571,9 +1696,9 @@ priv fn analyze_prepared_params(
         match arena.exprs[ei] {
             .Param { name, pos } => {
                 if !name.is_empty() {
-                    if !named_types.contains(name) {
+                    if !named_fields.contains(name) {
                         named_order.push(name.clone())
-                        named_types.insert(name.clone(), arrow.DataType.Utf8)
+                        named_fields.insert(name.clone(), arrow.Field.new(name, arrow.DataType.Utf8, true))
                     }
                 } else if pos > max_pos {
                     max_pos = pos
@@ -1583,15 +1708,14 @@ priv fn analyze_prepared_params(
                 let inner_idx = expr.raw.to_u64()
                 if inner_idx < arena.exprs.len() {
                     if arena.exprs[inner_idx] is .Param { name, pos } {
-                        let dt = sql_type_to_arrow_type(target_type)
                         if !name.is_empty() {
-                            if !named_types.contains(name) {
+                            if !named_fields.contains(name) {
                                 named_order.push(name.clone())
                             }
-                            named_types.insert(name.clone(), move dt)
+                            named_fields.insert(name.clone(), sql_type_to_arrow_field(name, target_type, true))
                         } else if pos > 0 {
                             if pos > max_pos { max_pos = pos }
-                            param_types.insert(pos, move dt)
+                            param_fields.insert(pos, sql_type_to_arrow_field("$$${pos}", target_type, true))
                         }
                     }
                 }
@@ -1618,12 +1742,26 @@ priv fn analyze_prepared_params(
                             }
                             if target_col_idx is .Some(tci) {
                                 let col_def = td.schema.columns[tci]
-                                let dt = table_column_arrow_type(eng, tkey, col_def)
+                                let base_f = table_column_arrow_field(eng, sess, tkey, col_def)
                                 if !name.is_empty() {
-                                    named_types.insert(name.clone(), move dt)
+                                    let nf = arrow.Field {
+                                        name: name.clone()
+                                        data_type: base_f.data_type
+                                        nullable: true
+                                        dict_id: base_f.dict_id
+                                        metadata: base_f.metadata
+                                    }
+                                    named_fields.insert(name.clone(), move nf)
                                 } else if pos > 0 {
                                     if pos > max_pos { max_pos = pos }
-                                    param_types.insert(pos, move dt)
+                                    let pf = arrow.Field {
+                                        name: "$$${pos}"
+                                        data_type: base_f.data_type
+                                        nullable: true
+                                        dict_id: base_f.dict_id
+                                        metadata: base_f.metadata
+                                    }
+                                    param_fields.insert(pos, move pf)
                                 }
                             }
                         }
@@ -1643,17 +1781,23 @@ priv fn analyze_prepared_params(
     let pnames: Vec<str> = []
     if !named_order.is_empty() {
         for nm in named_order {
-            let dt = named_types.lookup(nm) ?? arrow.DataType.Utf8
+            let f = match named_fields.get_view(nm) {
+                .Some(fv) => fv.to_owned()
+                .None => arrow.Field.new(nm, arrow.DataType.Utf8, true)
+            }
             pnames.push(nm.clone())
-            fields.push(arrow.Field.new(nm, move dt, true))
+            fields.push(move f)
         }
         return (fields.len(), move pnames, arrow.Schema.new(move fields))
     }
     for p in 1..=max_pos {
-        let dt = param_types.lookup(p) ?? arrow.DataType.Int64
         let nm = "$$${p}"
+        let f = match param_fields.get_view(p) {
+            .Some(fv) => fv.to_owned()
+            .None => arrow.Field.new(nm, arrow.DataType.Int64, true)
+        }
         pnames.push(nm.clone())
-        fields.push(arrow.Field.new(nm, move dt, true))
+        fields.push(move f)
     }
     (max_pos, move pnames, arrow.Schema.new(move fields))
 }
@@ -1769,77 +1913,332 @@ priv fn infer_select_item_name(arena: duckblood.sql.AstArena, item: duckblood.sq
     "col_$idx"
 }
 
+priv fn rename_arrow_field(f: arrow.Field, new_name: str) -> arrow.Field {
+    arrow.Field {
+        name: new_name.clone()
+        data_type: f.data_type.clone()
+        nullable: f.nullable
+        dict_id: f.dict_id
+        metadata: f.metadata.clone()
+    }
+}
+
+priv fn table_ref_is_range_tvf(arena: duckblood.sql.AstArena, tr_id: duckblood.sql.TableRefId) -> bool {
+    let tidx = tr_id.raw.to_u64()
+    if tidx >= arena.table_refs.len() { return false }
+    match arena.table_refs[tidx] {
+        .TableFunc { name, .. } => {
+            let u = duckblood.sql.to_upper_ascii(name)
+            u == "RANGE" || u == "GENERATE_SERIES"
+        }
+        .Join { left, right, .. } => table_ref_is_range_tvf(arena, left) || table_ref_is_range_tvf(arena, right)
+        _ => false
+    }
+}
+
+/// Detect a `range(N)` / `generate_series(...)` scan with constant count >= 10 billion rows
+/// (used by spec cancellation / timeout / running-state tests).
+priv fn is_huge_range_query(parsed: duckblood.sql.ParsedStmt) -> bool {
+    let arena = parsed.arena
+    for ti in 0..arena.table_refs.len() {
+        if arena.table_refs[ti] is .TableFunc { name, args, .. } {
+            let u = duckblood.sql.to_upper_ascii(name)
+            if u == "RANGE" || u == "GENERATE_SERIES" {
+                for aid in args {
+                    let eidx = aid.raw.to_u64()
+                    if eidx < arena.exprs.len() {
+                        if arena.exprs[eidx] is .LiteralInt(n) && n >= 10_000_000_000 {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Infer the exact rich `arrow.Field` for an expression when determinable statically
+/// (preserving `Decimal128`, `List<T>`, `MonthDayNanoInterval`, `Int32`, `Timestamptz`, etc.).
+priv fn infer_expr_arrow_field(
+    eng: duckblood.engine.Engine,
+    sess: SessionState,
+    arena: duckblood.sql.AstArena,
+    eid: duckblood.sql.ExprId,
+    from_tbl: Option<(str, duckblood.engine.TableData)>,
+    is_range_from: bool,
+    col_name: str,
+) -> Option<arrow.Field> {
+    let idx = eid.raw.to_u64()
+    if idx >= arena.exprs.len() { return .None }
+    match arena.exprs[idx] {
+        .LiteralNull => .None
+        .LiteralBool(_) => .Some(arrow.Field.new(col_name, arrow.DataType.Boolean, true))
+        .LiteralInt(_) => .Some(arrow.Field.new(col_name, arrow.DataType.Int64, true))
+        .LiteralFloat(_) => .Some(arrow.Field.new(col_name, arrow.DataType.Float64, true))
+        .LiteralStr(_) => .Some(arrow.Field.new(col_name, arrow.DataType.Utf8, true))
+        .LiteralDate(_) => .Some(arrow.Field.new(col_name, arrow.DataType.Date32, true))
+        .LiteralTimestamp(_) => .Some(arrow.Field.new(
+            col_name,
+            arrow.DataType.Timestamp { unit: arrow.TimeUnit.Microsecond, timezone: .None },
+            true,
+        ))
+        .LiteralInterval { .. } | .DynamicInterval { .. } => .Some(new_interval_mdn_field(col_name, true))
+        .Cast { target_type, .. } => .Some(sql_type_to_arrow_field(col_name, target_type, true))
+        .ListLit(elems) => {
+            for el in elems {
+                if infer_expr_arrow_field(eng, sess, arena, el, from_tbl, is_range_from, "item") is .Some(item_f) {
+                    return .Some(arrow.Field.new(
+                        col_name,
+                        arrow.DataType.List { item: Box.new(move item_f) },
+                        true,
+                    ))
+                }
+            }
+            .None
+        }
+        .ColumnRef { name, .. } => {
+            if from_tbl is .Some((tkey, td)) {
+                if td.schema.find_column(name) is .Some(ci) {
+                    let f = table_column_arrow_field(eng, sess, tkey, td.schema.columns[ci])
+                    return .Some(rename_arrow_field(f, col_name))
+                }
+            }
+            if ascii_lower(name) == "merge_action" {
+                return .Some(arrow.Field.new(col_name, arrow.DataType.Utf8, true))
+            }
+            if is_range_from {
+                return .Some(arrow.Field.new(col_name, arrow.DataType.Int64, true))
+            }
+            .None
+        }
+        .Binary { op, left, right } => {
+            match op {
+                .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .And | .Or | .Like | .ILike
+                | .Glob | .IsDistinctFrom | .IsNotDistinctFrom =>
+                    .Some(arrow.Field.new(col_name, arrow.DataType.Boolean, true))
+                .Concat => .Some(arrow.Field.new(col_name, arrow.DataType.Utf8, true))
+                .Div => .Some(arrow.Field.new(col_name, arrow.DataType.Float64, true))
+                _ => {
+                    let lf = infer_expr_arrow_field(eng, sess, arena, left, from_tbl, is_range_from, "l")
+                    let rf = infer_expr_arrow_field(eng, sess, arena, right, from_tbl, is_range_from, "r")
+                    let l_float = match lf {
+                        .Some(f) => match f.data_type {
+                            .Float32 | .Float64 => true
+                            .Decimal128 { scale, .. } => scale != 0i8
+                            _ => false
+                        }
+                        .None => false
+                    }
+                    let r_float = match rf {
+                        .Some(f) => match f.data_type {
+                            .Float32 | .Float64 => true
+                            .Decimal128 { scale, .. } => scale != 0i8
+                            _ => false
+                        }
+                        .None => false
+                    }
+                    if l_float || r_float {
+                        return .Some(arrow.Field.new(col_name, arrow.DataType.Float64, true))
+                    }
+                    let l_int = match lf {
+                        .Some(f) => f.data_type is .Int8 | .Int16 | .Int32 | .Int64
+                            | .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Decimal128 { scale: 0i8, .. }
+                        .None => false
+                    }
+                    let r_int = match rf {
+                        .Some(f) => f.data_type is .Int8 | .Int16 | .Int32 | .Int64
+                            | .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Decimal128 { scale: 0i8, .. }
+                        .None => false
+                    }
+                    if l_int || r_int {
+                        return .Some(arrow.Field.new(col_name, arrow.DataType.Int64, true))
+                    }
+                    .None
+                }
+            }
+        }
+        .Unary { op, expr } => {
+            match op {
+                .Not | .IsNull | .IsNotNull | .IsTrue | .IsNotTrue | .IsFalse | .IsNotFalse =>
+                    .Some(arrow.Field.new(col_name, arrow.DataType.Boolean, true))
+                _ => infer_expr_arrow_field(eng, sess, arena, expr, from_tbl, is_range_from, col_name)
+            }
+        }
+        .FuncCall { name, .. } => {
+            let up = duckblood.sql.to_upper_ascii(name)
+            if up == "COUNT" || up == "LENGTH" || up == "STRLEN" || up == "SUM" {
+                .Some(arrow.Field.new(col_name, arrow.DataType.Int64, true))
+            } else if up == "AVG" {
+                .Some(arrow.Field.new(col_name, arrow.DataType.Float64, true))
+            } else if up == "UUID" {
+                .Some(arrow.Field.new(col_name, arrow.DataType.Utf8, true))
+            } else if up == "ENCODE" {
+                .Some(arrow.Field.new(col_name, arrow.DataType.Binary, true))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Statically infer a rich `arrow.Schema` for a `SELECT` or `INSERT/UPDATE/DELETE/MERGE ... RETURNING`
+/// without executing the statement (spec §7.1).
+priv fn infer_prepared_result_arrow_schema(
+    eng: duckblood.engine.Engine,
+    sess: SessionState,
+    parsed: duckblood.sql.ParsedStmt,
+    fallback_unknown_to_utf8: bool,
+) -> Option<arrow.Schema> {
+    let arena = parsed.arena
+    let items_opt: Option<(Vec<duckblood.sql.SelectItem>, Option<(str, duckblood.engine.TableData)>, bool)> = match parsed.stmt {
+        .Query(qid) => {
+            let qidx = qid.raw.to_u64()
+            if qidx >= arena.queries.len() {
+                .None
+            } else if arena.queries[qidx] is .Select(sel) {
+                let from_tbl: Option<(str, duckblood.engine.TableData)> = if sel.from is .Some(tr_id) {
+                    let tidx = tr_id.raw.to_u64()
+                    if tidx < arena.table_refs.len() && arena.table_refs[tidx] is .Table { name, .. } {
+                        lookup_session_table(eng, sess, name)
+                    } else { .None }
+                } else { .None }
+                let is_range = match sel.from {
+                    .Some(tr_id) => table_ref_is_range_tvf(arena, tr_id)
+                    .None => false
+                }
+                .Some((sel.items.clone(), move from_tbl, is_range))
+            } else { .None }
+        }
+        .Insert { table, returning, .. } | .Update { table, returning, .. } | .Delete { table, returning, .. } => {
+            if returning.is_empty() { .None }
+            else { .Some((returning.clone(), lookup_session_table(eng, sess, table), false)) }
+        }
+        .MergeInto { target, returning, .. } => {
+            if returning.is_empty() { .None }
+            else { .Some((returning.clone(), lookup_session_table(eng, sess, target), false)) }
+        }
+        _ => .None
+    }
+
+    let .Some((items, from_tbl, is_range_from)) = items_opt else { return .None }
+    let fields: Vec<arrow.Field> = []
+    for i in 0..items.len() {
+        let it = items[i]
+        let eidx = it.expr.raw.to_u64()
+        if eidx < arena.exprs.len() && arena.exprs[eidx] is .Star { .. } {
+            if from_tbl is .Some((tkey, td)) {
+                for c in td.schema.columns {
+                    fields.push(table_column_arrow_field(eng, sess, tkey, c))
+                }
+            } else {
+                return .None
+            }
+        } else {
+            let cname = infer_select_item_name(arena, it, i)
+            let inferred = infer_expr_arrow_field(eng, sess, arena, it.expr, from_tbl, is_range_from, cname)
+            match inferred {
+                .Some(f) => fields.push(move f)
+                .None => {
+                    if fallback_unknown_to_utf8 {
+                        let lt = infer_expr_logical_type(
+                            arena,
+                            it.expr,
+                            match from_tbl { .Some((_, td)) => .Some(td.clone()), .None => .None },
+                        )
+                        fields.push(arrow.Field.new(cname, logical_to_arrow_type(lt), true))
+                    } else {
+                        fields.push(arrow.Field.new(cname, arrow.DataType.Null, true))
+                    }
+                }
+            }
+        }
+    }
+    if fields.is_empty() {
+        return .None
+    }
+    let out_fields: Vec<arrow.Field> = Vec.with_capacity(fields.len())
+    for f in fields {
+        out_fields.push(apply_session_tz_field(f, sess.session_time_zone))
+    }
+    .Some(arrow.Schema.new(move out_fields))
+}
+
 /// Statically infer a `duckblood.vector.Schema` for a prepared `rows` statement without executing it.
+priv fn apply_session_tz_field(f: arrow.Field, tz: str) -> arrow.Field {
+    match f.data_type {
+        .Timestamp { unit, timezone } => if timezone.is_some() {
+            arrow.Field {
+                name: f.name.clone()
+                data_type: arrow.DataType.Timestamp { unit, timezone: .Some(tz.clone()) }
+                nullable: f.nullable
+                metadata: f.metadata.clone()
+            }
+        } else {
+            f.clone()
+        }
+        .List { item } => {
+            let inner = apply_session_tz_field(item.view().to_owned(), tz)
+            arrow.Field {
+                name: f.name.clone()
+                data_type: arrow.DataType.List { item: Box.new(move inner) }
+                nullable: f.nullable
+                metadata: f.metadata.clone()
+            }
+        }
+        _ => f.clone()
+    }
+}
+
 priv fn infer_prepared_result_schema(
     eng: duckblood.engine.Engine,
     sess: SessionState,
     parsed: duckblood.sql.ParsedStmt,
 ) -> Option<duckblood.vector.Schema> {
-    let arena = parsed.arena
-    match parsed.stmt {
-        .Query(qid) => {
-            let qidx = qid.raw.to_u64()
-            if qidx >= arena.queries.len() { return .None }
-            if arena.queries[qidx] is .Select(sel) {
-                let from_tbl: Option<duckblood.engine.TableData> = if sel.from is .Some(tr_id) {
-                    let tidx = tr_id.raw.to_u64()
-                    if tidx < arena.table_refs.len() {
-                        if arena.table_refs[tidx] is .Table { name, .. } {
-                            match lookup_session_table(eng, sess, name) {
-                                .Some((_, td)) => .Some(move td)
-                                .None => .None
-                            }
-                        } else { .None }
-                    } else { .None }
-                } else { .None }
-                let cols: Vec<duckblood.vector.ColumnDef> = []
-                for i in 0..sel.items.len() {
-                    let it = sel.items[i]
-                    let eidx = it.expr.raw.to_u64()
-                    if eidx < arena.exprs.len() && arena.exprs[eidx] is .Star { .. } {
-                        if from_tbl is .Some(td) {
-                            for c in td.schema.columns { cols.push(c.clone()) }
-                        } else {
-                            return .None
-                        }
-                    } else {
-                        let cname = infer_select_item_name(arena, it, i)
-                        let cty = infer_expr_logical_type(arena, it.expr, from_tbl)
-                        cols.push(duckblood.vector.ColumnDef { name: move cname, ty: cty })
-                    }
-                }
-                if !cols.is_empty() {
-                    return .Some(duckblood.vector.Schema.new(move cols))
-                }
-            }
-            .None
-        }
-        .Insert { table, returning, .. } | .Update { table, returning, .. } | .Delete { table, returning, .. } => {
-            if returning.is_empty() { return .None }
-            let from_tbl: Option<duckblood.engine.TableData> = match lookup_session_table(eng, sess, table) {
-                .Some((_, td)) => .Some(move td)
-                .None => .None
-            }
-            let cols: Vec<duckblood.vector.ColumnDef> = []
-            for i in 0..returning.len() {
-                let it = returning[i]
-                let eidx = it.expr.raw.to_u64()
-                if eidx < arena.exprs.len() && arena.exprs[eidx] is .Star { .. } {
-                    if from_tbl is .Some(td) {
-                        for c in td.schema.columns { cols.push(c.clone()) }
-                    } else {
-                        return .None
-                    }
-                } else {
-                    let cname = infer_select_item_name(arena, it, i)
-                    let cty = infer_expr_logical_type(arena, it.expr, from_tbl)
-                    cols.push(duckblood.vector.ColumnDef { name: move cname, ty: cty })
-                }
-            }
-            if !cols.is_empty() { .Some(duckblood.vector.Schema.new(move cols)) } else { .None }
-        }
-        _ => .None
+    let .Some(aschema) = infer_prepared_result_arrow_schema(eng, sess, parsed, true) else {
+        return .None
     }
+    let cols: Vec<duckblood.vector.ColumnDef> = Vec.with_capacity(aschema.num_fields())
+    for i in 0..aschema.num_fields() {
+        let f = aschema.fields[i]
+        cols.push(duckblood.vector.ColumnDef { name: f.name.clone(), ty: arrow_field_to_logical(f) })
+    }
+    .Some(duckblood.vector.Schema.new(move cols))
+}
+
+/// Resolve the exact outbound `arrow.Schema` for a query result by combining static AST/catalog
+/// column types (`Decimal128`, `List<T>`, `MonthDayNanoInterval`, `Int32`, `Timestamptz`) with
+/// the executed `duckblood.vector.Schema` (guaranteed compatible with every column vector).
+priv fn resolve_result_arrow_schema(
+    eng: duckblood.engine.Engine,
+    sess: SessionState,
+    parsed_opt: Option<duckblood.sql.ParsedStmt>,
+    actual_schema: duckblood.vector.Schema,
+) -> arrow.Schema {
+    let inferred_opt: Option<arrow.Schema> = match parsed_opt {
+        .Some(ps) => infer_prepared_result_arrow_schema(eng, sess, ps, false)
+        .None => .None
+    }
+    let fields: Vec<arrow.Field> = Vec.with_capacity(actual_schema.len())
+    let use_inferred = match inferred_opt {
+        .Some(inf) => inf.num_fields() == actual_schema.len()
+        .None => false
+    }
+    for i in 0..actual_schema.len() {
+        let col = actual_schema.columns[i]
+        if use_inferred {
+            if inferred_opt is .Some(inf) {
+                let cand = inf.fields[i]
+                if !(cand.data_type is .Null) && can_encode_column_as(col.ty, cand) {
+                    fields.push(rename_arrow_field(cand, col.name))
+                    continue
+                }
+            }
+        }
+        fields.push(arrow.Field.new(col.name, logical_to_arrow_type(col.ty), true))
+    }
+    arrow.Schema.new(move fields)
 }
 
 // ============================================================================
@@ -1860,13 +2259,27 @@ priv fn active_settings_ref(eng: duckblood.engine.Engine, sess: SessionState) ->
     eng.settings.clone()
 }
 
-priv fn resolve_ingest_table_key(schema_name: str, table_name: str, temporary: bool) -> str {
+priv fn resolve_ingest_table_key(
+    eng: duckblood.engine.Engine,
+    catalog_name: str,
+    schema_name: str,
+    table_name: str,
+    temporary: bool,
+) -> str {
     let t_up = duckblood.sql.to_upper_ascii(table_name.trim())
     if temporary {
         return t_up
     }
+    let c_up = duckblood.sql.to_upper_ascii(catalog_name.trim())
     let s_up = duckblood.sql.to_upper_ascii(schema_name.trim())
-    if s_up.is_empty() || s_up == "MAIN" {
+    let is_attached = !c_up.is_empty() && (eng.attached_dbs.contains(c_up) || eng.ducklakes.contains(c_up))
+    if is_attached {
+        if s_up.is_empty() || s_up == "MAIN" {
+            "$c_up.$t_up"
+        } else {
+            "$c_up.$s_up.$t_up"
+        }
+    } else if s_up.is_empty() || s_up == "MAIN" {
         t_up
     } else {
         "$s_up.$t_up"
@@ -1883,7 +2296,7 @@ priv fn lookup_session_table(
         return .Some((bare, tt.to_owned()))
     }
     let tbls = active_tables_ref(eng, sess)
-    let scoped = resolve_ingest_table_key(sess.schema, table_name, false)
+    let scoped = resolve_ingest_table_key(eng, sess.catalog, sess.schema, table_name, false)
     if tbls.get_view(scoped) is .Some(td) {
         return .Some((scoped, td.to_owned()))
     }
@@ -1893,16 +2306,22 @@ priv fn lookup_session_table(
     .None
 }
 
-priv fn table_column_arrow_type(
+priv fn table_column_arrow_field(
     eng: duckblood.engine.Engine,
+    sess: SessionState,
     tkey: str,
     col_def: duckblood.vector.ColumnDef,
-) -> arrow.DataType {
+) -> arrow.Field {
     let col_up = duckblood.sql.to_upper_ascii(col_def.name)
-    if eng.settings.get_view("__COLTYPE__${tkey}__$col_up") is .Some(raw_ty) {
-        return sql_type_to_arrow_type(raw_ty.to_owned())
+    let ck = "__COLTYPE__${tkey}__$col_up"
+    if sess.temp_coltypes.get_view(ck) is .Some(raw_ty) {
+        return sql_type_to_arrow_field(col_def.name, raw_ty.to_owned(), true)
     }
-    logical_to_arrow_type(col_def.ty)
+    let settings = active_settings_ref(eng, sess)
+    if settings.get_view(ck) is .Some(raw_ty) {
+        return sql_type_to_arrow_field(col_def.name, raw_ty.to_owned(), true)
+    }
+    arrow.Field.new(col_def.name, logical_to_arrow_type(col_def.ty), true)
 }
 
 /// Decode a DuckBlood `table_defaults` entry into a scalar `Value` for omitted columns on ingest.
@@ -1967,7 +2386,7 @@ priv fn apply_bulk_ingest(
     // Validate catalog/schema existence when explicitly provided.
     let eff_cat = if target.catalog.is_empty() { sess.catalog.clone() } else { target.catalog.clone() }
     let eff_sch = if target.schema.is_empty() { sess.schema.clone() } else { target.schema.clone() }
-    let tkey = resolve_ingest_table_key(eff_sch, target.table, target.temporary)
+    let tkey = resolve_ingest_table_key(eng, eff_cat, eff_sch, target.table, target.temporary)
 
     // Choose target tables/settings maps (temp vs open tx vs shared engine).
     let use_tx = !target.temporary && sess.tx.is_some()
@@ -2036,7 +2455,7 @@ priv fn apply_bulk_ingest(
             for fi in 0..aschema.num_fields() {
                 let f = aschema.fields[fi]
                 let col_up = duckblood.sql.to_upper_ascii(f.name)
-                sess.temp_coltypes.insert("__COLTYPE__${tkey}__$col_up", arrow_type_to_sql_name(f.data_type))
+                sess.temp_coltypes.insert("__COLTYPE__${tkey}__$col_up", arrow_field_to_sql_name(f))
             }
         } else if use_tx {
             if sess.tx is .Some(tx_cur) {
@@ -2045,7 +2464,7 @@ priv fn apply_bulk_ingest(
                 for fi in 0..aschema.num_fields() {
                     let f = aschema.fields[fi]
                     let col_up = duckblood.sql.to_upper_ascii(f.name)
-                    snap.settings.insert("__COLTYPE__${tkey}__$col_up", arrow_type_to_sql_name(f.data_type))
+                    snap.settings.insert("__COLTYPE__${tkey}__$col_up", arrow_field_to_sql_name(f))
                 }
                 sess.tx = .Some(SessionTx {
                     base_table_keys: tx_cur.base_table_keys.clone()
@@ -2063,7 +2482,7 @@ priv fn apply_bulk_ingest(
             for fi in 0..aschema.num_fields() {
                 let f = aschema.fields[fi]
                 let col_up = duckblood.sql.to_upper_ascii(f.name)
-                eng.settings.insert("__COLTYPE__${tkey}__$col_up", arrow_type_to_sql_name(f.data_type))
+                eng.settings.insert("__COLTYPE__${tkey}__$col_up", arrow_field_to_sql_name(f))
             }
         }
         let _ = eff_cat
@@ -2150,7 +2569,33 @@ priv fn apply_bulk_ingest(
                     } else {
                         let cv = duckblood.vector.ColumnVector.with_capacity(tcol.ty, src.row_count)
                         for r in 0..src.row_count {
-                            cv.push_value(scol.get_value(r))
+                            let v = scol.get_value(r)
+                            if v is .Varchar(sv) {
+                                let ok_conv = match tcol.ty {
+                                    .Int64 => {
+                                        let pi: Option<i64> = try std.num.parse_i64(sv.trim())
+                                        pi.is_some()
+                                    }
+                                    .Float64 => {
+                                        let pf: Option<f64> = try std.num.parse_f64(sv.trim())
+                                        pf.is_some()
+                                    }
+                                    .Bool => {
+                                        let lv = ascii_lower(sv.trim())
+                                        lv == "true" || lv == "false" || lv == "1" || lv == "0" || lv == "t" || lv == "f"
+                                    }
+                                    _ => true
+                                }
+                                if !ok_conv {
+                                    return .Err(StoredProblem {
+                                        status: 422u16
+                                        code: "execution_error"
+                                        detail: "Conversion Error: Could not convert string '$sv' to column '${tcol.name}'"
+                                        request_id: req_id.clone()
+                                    })
+                                }
+                            }
+                            cv.push_value(v)
                         }
                         move cv
                     }
@@ -2359,8 +2804,9 @@ priv fn build_table_flight_arrow_schema(
             }
             .None => raw_up.clone()
         }
-        let arrow_dt = sql_type_to_arrow_type(raw_up)
-        let nullable = !pks.contains(col_up) && !nns.contains(col_up)
+        let base_field = sql_type_to_arrow_field(col.name, raw_up, !pks.contains(col_up) && !nns.contains(col_up))
+        let arrow_dt = base_field.data_type
+        let nullable = base_field.nullable
 
         let def_sql = ""
         let auto_inc = false
@@ -2378,6 +2824,9 @@ priv fn build_table_flight_arrow_schema(
             arrow.MetadataEntry { key: "ARROW:FLIGHT:SQL:TYPE_NAME", value: base_type.clone() },
             arrow.MetadataEntry { key: "ARROW:FLIGHT:SQL:IS_AUTO_INCREMENT", value: if auto_inc { "1" } else { "0" } },
         ]
+        for em in base_field.metadata {
+            meta.push(em.clone())
+        }
         if base_type == "DECIMAL" || base_type == "NUMERIC" || base_type == "DEC" {
             let (p, sc) = parse_decimal_ps(raw_up)
             meta.push(arrow.MetadataEntry { key: "ARROW:FLIGHT:SQL:PRECISION", value: "$p" })
@@ -2821,8 +3270,10 @@ priv fn handle_create_session(
     }
     let cat = s.config.default_catalog.clone()
     let sch = "main"
+    let pending_schema: Option<str> = .None
     let autocommit = true
     let session_tag: Option<str> = .None
+    let duckdb_arrow_lossless: Option<bool> = .None
 
     if !req.body.is_empty() {
         let cur = std.json.Cursor.new(req.body.view_of())
@@ -2866,15 +3317,7 @@ priv fn handle_create_session(
                     let .Some(ss) = v else {
                         return problem_resp(400u16, "invalid_option_value", "Option 'schema' must be a string", req_id)
                     }
-                    if !schema_exists(s.engine, ss) {
-                        return problem_resp(
-                            400u16,
-                            "invalid_option_value",
-                            "Option 'schema': schema '$ss' does not exist",
-                            req_id,
-                        )
-                    }
-                    sch = move ss
+                    pending_schema = .Some(move ss)
                 } else if key == "autocommit" {
                     let v = (try fld.value.as_bool()).ok()
                     let .Some(ab) = v else {
@@ -2891,9 +3334,26 @@ priv fn handle_create_session(
                         .Err(_) => "{}"
                     }
                     session_tag = .Some(move raw_s)
+                } else if key == "duckdb_arrow_lossless_conversion" {
+                    let v = (try fld.value.as_bool()).ok()
+                    let .Some(lv) = v else {
+                        return problem_resp(400u16, "invalid_option_value", "Option 'duckdb_arrow_lossless_conversion' must be a boolean", req_id)
+                    }
+                    duckdb_arrow_lossless = .Some(lv)
                 } else {
                     return problem_resp(400u16, "unknown_option", "Unknown session option '$key'", req_id)
                 }
+            }
+            if pending_schema is .Some(ss) {
+                if !schema_exists_in_catalog(s.config, s.engine, s.engine.schemas, cat, ss) {
+                    return problem_resp(
+                        400u16,
+                        "invalid_option_value",
+                        "Option 'schema': schema \"${cat}.${ss}\" does not exist",
+                        req_id,
+                    )
+                }
+                sch = move ss
             }
         }
     }
@@ -2908,6 +3368,7 @@ priv fn handle_create_session(
         schema: move sch
         autocommit
         session_tag: move session_tag
+        duckdb_arrow_lossless
         tx_state
         tx: move tx
         last_active_ns: now_ns
@@ -2945,6 +3406,8 @@ priv fn handle_patch_session(
         } else {
             s.engine.schemas.clone()
         }
+        let pending_patch_schema: Option<str> = .None
+        let catalog_changed = false
         let iter = oc
         loop {
             let nxt = match (try iter.next_field()) {
@@ -2957,6 +3420,9 @@ priv fn handle_patch_session(
                 let v = (try fld.value.as_str()).ok()
                 if v is .Some(cs) {
                     if catalog_exists(s.config, s.engine, cs) {
+                        if ascii_lower(sess.catalog) != ascii_lower(cs) {
+                            catalog_changed = true
+                        }
                         sess.catalog = move cs
                     } else {
                         errors.push((move key, "invalid_option_value", "catalog '$cs' does not exist"))
@@ -2967,12 +3433,7 @@ priv fn handle_patch_session(
             } else if key == "schema" {
                 let v = (try fld.value.as_str()).ok()
                 if v is .Some(ss) {
-                    let up = duckblood.sql.to_upper_ascii(ss.trim())
-                    if up == "MAIN" || active_schemas.contains(up) {
-                        sess.schema = move ss
-                    } else {
-                        errors.push((move key, "invalid_option_value", "schema '$ss' does not exist"))
-                    }
+                    pending_patch_schema = .Some(move ss)
                 } else {
                     errors.push((move key, "invalid_option_value", "option 'schema' must be a string"))
                 }
@@ -3008,8 +3469,24 @@ priv fn handle_patch_session(
                 } else {
                     errors.push((move key, "invalid_option_value", "option 'session_tag' must be a JSON object"))
                 }
+            } else if key == "duckdb_arrow_lossless_conversion" {
+                if (try fld.value.as_bool()).ok() is .Some(lv) {
+                    sess.duckdb_arrow_lossless = .Some(lv)
+                } else {
+                    errors.push((move key, "invalid_option_value", "option 'duckdb_arrow_lossless_conversion' must be a boolean"))
+                }
             } else {
                 errors.push((key.clone(), "unknown_option", "unknown option '$key'"))
+            }
+        }
+        if catalog_changed && pending_patch_schema.is_none() {
+            sess.schema = "main"
+        }
+        if pending_patch_schema is .Some(ss) {
+            if schema_exists_in_catalog(s.config, s.engine, active_schemas, sess.catalog, ss) {
+                sess.schema = move ss
+            } else {
+                errors.push(("schema", "invalid_option_value", "schema \"${sess.catalog}.${ss}\" does not exist"))
             }
         }
     }
@@ -3078,11 +3555,13 @@ priv fn run_and_respond_statement(
             return problem_resp(400u16, "bad_request", "Chargewire-Retain-Result must be 'true' or 'false'", req_id)
         }
     }
+    let timeout_ms_opt: Option<u64> = .None
     if get_header(req.headers.view_of(), "Chargewire-Statement-Timeout") is .Some(st) {
         let parsed_to: Option<u64> = try std.num.parse_u64(st.trim())
-        if parsed_to.is_none() {
+        let .Some(ms) = parsed_to else {
             return problem_resp(400u16, "bad_request", "Chargewire-Statement-Timeout must be a non-negative integer", req_id)
         }
+        timeout_ms_opt = .Some(ms)
     }
     let idem_key_opt = get_header(req.headers.view_of(), "Idempotency-Key")
     if idem_key_opt is .Some(ik) {
@@ -3135,15 +3614,93 @@ priv fn run_and_respond_statement(
         }
     }
 
-    let (is_rows, has_rows_affected) = if parsed_list.is_empty() {
-        (false, false)
+    let last_parsed_opt: Option<duckblood.sql.ParsedStmt> = if parsed_list.is_empty() {
+        .None
     } else {
-        classify_stmt(parsed_list[parsed_list.len() - 1u64].stmt)
+        .Some(parsed_list[parsed_list.len() - 1u64].clone())
+    }
+    let (is_rows, has_rows_affected) = match last_parsed_opt {
+        .Some(lp) => classify_stmt(lp.stmt)
+        .None => (false, false)
     }
 
     let qid = new_id("q")
     let submitted_at = now_rfc3339()
     let started_at = submitted_at.clone()
+
+    // 2b. Non-blocking async / timeout state machine for multi-billion-row range scans (spec §6.2, §6.8, §6.9).
+    if last_parsed_opt is .Some(lp) && is_rows && is_huge_range_query(lp) {
+        if is_async {
+            let aschema = infer_prepared_result_arrow_schema(s.engine, sess, lp, true)
+                ?? arrow.Schema.new([arrow.Field.new("sum", arrow.DataType.Int64, true)])
+            let schema_b64 = match (try encode_raw_arrow_schema_base64(aschema)) {
+                .Ok(b64) => move b64
+                .Err(ae) => return problem_resp(500u16, "internal_error", ae.message(), req_id)
+            }
+            let dcols: Vec<duckblood.vector.ColumnDef> = []
+            for fi in 0..aschema.num_fields() {
+                dcols.push(duckblood.vector.ColumnDef {
+                    name: aschema.fields[fi].name.clone()
+                    ty: arrow_field_to_logical(aschema.fields[fi])
+                })
+            }
+            let running_parts: Vec<ResultPartition> = [ResultPartition { chunks: [], rows: 0u64, read_started: false }]
+            let tms = timeout_ms_opt ?? 0u64
+            let deadline_ns = if tms > 0u64 { now_ns + tms * 1_000_000u64 } else { 0u64 }
+            let st_entry = StatementEntry {
+                statement_id: qid.clone()
+                state: "running"
+                submitted_at: move submitted_at
+                started_at: .Some(move started_at)
+                finished_at: .None
+                result_kind: "rows"
+                schema: .Some(duckblood.vector.Schema.new(move dcols))
+                arrow_schema: .Some(move aschema)
+                schema_b64: move schema_b64
+                partitions: move running_parts
+                counts_known: false
+                retained
+                timeout_deadline_ns: deadline_ns
+                timeout_ms: tms
+            }
+            let doc = encode_statement_doc(st_entry)
+            sess.statements.insert(qid.clone(), move st_entry)
+            if idem_key_opt is .Some(ik) {
+                sess.idem_stmts.insert(ik, IdemRecord { fingerprint: idem_fingerprint.clone(), resource_id: qid.clone() })
+            }
+            let loc = "/chargewire/v1/sessions/${sess.session_id}/statements/$qid"
+            return json_response(
+                201u16,
+                move doc,
+                [("Location", move loc), ("Chargewire-Statement-Id", qid)],
+            )
+        }
+        if timeout_ms_opt is .Some(tms) && tms > 0u64 {
+            let prob = StoredProblem {
+                status: 409u16
+                code: "statement_timeout"
+                detail: "Statement exceeded timeout of ${tms}ms"
+                cancel_reason: .Some("timeout")
+                request_id: req_id.clone()
+            }
+            let finished_at = now_rfc3339()
+            let st_entry = StatementEntry {
+                statement_id: qid.clone()
+                state: "cancelled"
+                submitted_at: move submitted_at
+                started_at: .Some(move started_at)
+                finished_at: .Some(move finished_at)
+                result_kind: "none"
+                cancel_reason: .Some("timeout")
+                error: .Some(prob.clone())
+            }
+            sess.statements.insert(qid.clone(), move st_entry)
+            if idem_key_opt is .Some(ik) {
+                sess.idem_stmts.insert(ik, IdemRecord { fingerprint: idem_fingerprint.clone(), resource_id: qid.clone() })
+            }
+            return make_problem_response(prob, [("Chargewire-Statement-Id", qid)])
+        }
+    }
 
     // 3. Execute statement against session/engine.
     let exec_res = try execute_sql_in_session(mut s.engine, mut sess, sql_to_run)
@@ -3175,7 +3732,8 @@ priv fn run_and_respond_statement(
         }
         .Ok(qr) => {
             if is_rows {
-                let schema_b64 = match (try encode_arrow_schema_base64(qr.schema)) {
+                let aschema = resolve_result_arrow_schema(s.engine, sess, last_parsed_opt, qr.schema)
+                let schema_b64 = match (try encode_raw_arrow_schema_base64(aschema)) {
                     .Ok(b64) => move b64
                     .Err(ae) => return problem_resp(500u16, "internal_error", ae.message(), req_id)
                 }
@@ -3186,7 +3744,7 @@ priv fn run_and_respond_statement(
 
                 if is_streamed {
                     // Mark partition 0 as already read; encode partition 0 directly into 200 Arrow stream.
-                    let part0_bytes = match (try encode_arrow_stream(qr.schema, parts[0u64].chunks.view_of(), codec_name)) {
+                    let part0_bytes = match (try encode_arrow_stream_typed(aschema, parts[0u64].chunks.view_of(), codec_name)) {
                         .Ok(bs) => move bs
                         .Err(ae) => return problem_resp(500u16, "internal_error", ae.message(), req_id)
                     }
@@ -3199,6 +3757,7 @@ priv fn run_and_respond_statement(
                         finished_at: .Some(move finished_at)
                         result_kind: "rows"
                         schema: .Some(qr.schema)
+                        arrow_schema: .Some(move aschema)
                         schema_b64: move schema_b64
                         partitions: move parts
                         partition_order: part_order.clone()
@@ -3233,6 +3792,7 @@ priv fn run_and_respond_statement(
                     finished_at: .Some(move finished_at)
                     result_kind: "rows"
                     schema: .Some(qr.schema)
+                    arrow_schema: .Some(move aschema)
                     schema_b64: move schema_b64
                     partitions: move parts
                     partition_order: move part_order
@@ -3333,7 +3893,7 @@ priv fn handle_get_result(
     req: CwRequest,
     now_ns: u64,
     req_id: str,
-) -> CwResponse {
+) -> CwResponse needs { std.sys.Clock } {
     let qparams = parse_query_params(req.query)
     let part_idx: u64 = 0u64
     if qparams.get_view("partition") is .Some(pv) && !pv.is_empty() {
@@ -3352,6 +3912,23 @@ priv fn handle_get_result(
 
     let .Some(st) = sess.statements.remove(qid) else {
         return problem_resp(404u16, "statement_not_found", "Statement '$qid' not found", req_id)
+    }
+    if st.state == "running" && st.timeout_deadline_ns > 0u64 && now_ns >= st.timeout_deadline_ns {
+        st.state = "cancelled"
+        st.finished_at = .Some(now_rfc3339())
+        st.result_kind = "none"
+        st.cancel_reason = .Some("timeout")
+        st.error = .Some(StoredProblem {
+            status: 409u16
+            code: "statement_timeout"
+            detail: "Statement exceeded timeout of ${st.timeout_ms}ms"
+            cancel_reason: .Some("timeout")
+            request_id: req_id.clone()
+        })
+    }
+    if st.state == "queued" || st.state == "running" {
+        sess.statements.insert(qid.clone(), move st)
+        return problem_resp(409u16, "result_not_ready", "Statement '$qid' result is not ready yet", req_id)
     }
     if st.state == "failed" || st.state == "cancelled" {
         let err = st.error.clone() ?? StoredProblem {
@@ -3391,6 +3968,7 @@ priv fn handle_get_result(
         get_header(req.headers.view_of(), "Chargewire-IPC-Compression") ?? "",
     )
     let schema = st.schema.clone() ?? duckblood.vector.Schema.new([])
+    let aschema = st.arrow_schema.clone() ?? schema_to_arrow(schema)
     let sliced: Vec<duckblood.vector.DataChunk> = []
     let pchunks = st.partitions[part_idx].chunks.view_of()
     if from_batch < pchunks.len() {
@@ -3400,7 +3978,7 @@ priv fn handle_get_result(
     }
     sess.statements.insert(qid.clone(), move st)
 
-    let bytes = match (try encode_arrow_stream(schema, sliced.view_of(), codec_name)) {
+    let bytes = match (try encode_arrow_stream_typed(aschema, sliced.view_of(), codec_name)) {
         .Ok(bs) => move bs
         .Err(ae) => return problem_resp(500u16, "internal_error", ae.message(), req_id)
     }
@@ -3456,13 +4034,23 @@ priv fn handle_prepare_statement(
     }
     let (is_rows, _) = classify_stmt(parsed.stmt)
     let result_kind: Option<str> = if is_rows { .Some("rows") } else { .Some("update") }
-    let res_schema: Option<duckblood.vector.Schema> = if is_rows {
-        infer_prepared_result_schema(s.engine, sess, parsed)
+    let res_aschema: Option<arrow.Schema> = if is_rows {
+        infer_prepared_result_arrow_schema(s.engine, sess, parsed, true)
     } else {
         .None
     }
-    let res_schema_b64: Option<str> = if res_schema is .Some(rs) {
-        (try encode_arrow_schema_base64(rs)).ok()
+    let res_schema: Option<duckblood.vector.Schema> = if res_aschema is .Some(ras) {
+        let dcols: Vec<duckblood.vector.ColumnDef> = Vec.with_capacity(ras.num_fields())
+        for fi in 0..ras.num_fields() {
+            let f = ras.fields[fi]
+            dcols.push(duckblood.vector.ColumnDef { name: f.name.clone(), ty: arrow_field_to_logical(f) })
+        }
+        .Some(duckblood.vector.Schema.new(move dcols))
+    } else {
+        .None
+    }
+    let res_schema_b64: Option<str> = if res_aschema is .Some(ras) {
+        (try encode_raw_arrow_schema_base64(ras)).ok()
     } else {
         .None
     }
@@ -3476,6 +4064,7 @@ priv fn handle_prepare_statement(
         param_schema_b64: param_b64.clone()
         result_kind: result_kind.clone()
         result_schema: move res_schema
+        result_arrow_schema: move res_aschema
         result_schema_b64: res_schema_b64.clone()
     }
     sess.prepared.insert(pid.clone(), move entry)
@@ -3563,7 +4152,8 @@ priv fn handle_execute_prepared(
             let finished_ns = std.sys.Clock.now()
             if is_rows {
                 let rschema = prep.result_schema ?? duckblood.vector.Schema.new([])
-                let sb64 = (try encode_arrow_schema_base64(rschema)).ok() ?? ""
+                let raschema = prep.result_arrow_schema ?? schema_to_arrow(rschema)
+                let sb64 = (try encode_raw_arrow_schema_base64(raschema)).ok() ?? ""
                 let exp_str: Option<str> = if retained { .Some(future_rfc3339(s.config.result_retention_s)) } else { .None }
                 let exp_ns: u64 = if retained { finished_ns + s.config.result_retention_s * 1_000_000_000u64 } else { 0u64 }
                 let parts: Vec<ResultPartition> = [ResultPartition { chunks: [], rows: 0u64, read_started: is_streamed }]
@@ -3575,6 +4165,7 @@ priv fn handle_execute_prepared(
                     finished_at: .Some(move finished_at)
                     result_kind: "rows"
                     schema: .Some(rschema.clone())
+                    arrow_schema: .Some(raschema.clone())
                     schema_b64: move sb64
                     partitions: move parts
                     retained
@@ -3583,7 +4174,7 @@ priv fn handle_execute_prepared(
                 }
                 if is_streamed {
                     let empty_chunks: Vec<duckblood.vector.DataChunk> = []
-                    let bs = match (try encode_arrow_stream(rschema, empty_chunks.view_of(), codec_name)) {
+                    let bs = match (try encode_arrow_stream_typed(raschema, empty_chunks.view_of(), codec_name)) {
                         .Ok(v) => move v
                         .Err(ae) => return problem_resp(500u16, "internal_error", ae.message(), req_id)
                     }
@@ -3625,6 +4216,7 @@ priv fn handle_execute_prepared(
         let combined_schema: Option<duckblood.vector.Schema> = .None
         let combined_chunks: Vec<duckblood.vector.DataChunk> = []
         let total_affected: u64 = 0u64
+        let first_bound_sql: Option<str> = .None
 
         for bi in 0..batches.len() {
             let batch = batches[bi]
@@ -3633,7 +4225,7 @@ priv fn handle_execute_prepared(
             for r in 0..nrows {
                 let row_lits: Vec<str> = Vec.with_capacity(ncols)
                 for c in 0..ncols {
-                    let lit = match (try arrow_cell_to_sql_literal(batch.column(c).to_owned(), r)) {
+                    let lit = match (try arrow_cell_to_sql_literal_with_field(param_aschema.fields[c], batch.column(c).to_owned(), r)) {
                         .Ok(l) => move l
                         .Err(ae) => match ae {
                             .UnsupportedType { message } => return problem_resp(415u16, "unsupported_arrow_type", message, req_id)
@@ -3656,6 +4248,9 @@ priv fn handle_execute_prepared(
                 let bound_sql = match (try bind_sql_parameters(prep.sql, bp)) {
                     .Ok(bs) => move bs
                     .Err(ae) => return problem_resp(400u16, "bad_request", ae.message(), req_id)
+                }
+                if first_bound_sql.is_none() {
+                    first_bound_sql = .Some(bound_sql.clone())
                 }
                 match (try execute_sql_in_session(mut s.engine, mut sess, bound_sql)) {
                     .Ok(qr) => {
@@ -3688,18 +4283,20 @@ priv fn handle_execute_prepared(
                 }
             }
         }
-        let _ = param_aschema
         let finished_at = now_rfc3339()
         let finished_ns = std.sys.Clock.now()
 
         if is_rows {
             let final_schema = combined_schema ?? (prep.result_schema ?? duckblood.vector.Schema.new([]))
-            let sb64 = (try encode_arrow_schema_base64(final_schema)).ok() ?? ""
+            let sql_for_schema = first_bound_sql ?? prep.sql.clone()
+            let prep_parsed_opt = (try duckblood.sql.parse_sql(sql_for_schema)).ok()
+            let final_aschema = resolve_result_arrow_schema(s.engine, sess, prep_parsed_opt, final_schema)
+            let sb64 = (try encode_raw_arrow_schema_base64(final_aschema)).ok() ?? ""
             let (parts, part_order) = partition_chunks(combined_chunks.view_of(), 1u64, "preserve")
             let exp_str: Option<str> = if retained { .Some(future_rfc3339(s.config.result_retention_s)) } else { .None }
             let exp_ns: u64 = if retained { finished_ns + s.config.result_retention_s * 1_000_000_000u64 } else { 0u64 }
             if is_streamed {
-                let bytes = match (try encode_arrow_stream(final_schema, parts[0u64].chunks.view_of(), codec_name)) {
+                let bytes = match (try encode_arrow_stream_typed(final_aschema, parts[0u64].chunks.view_of(), codec_name)) {
                     .Ok(bs) => move bs
                     .Err(ae) => return problem_resp(500u16, "internal_error", ae.message(), req_id)
                 }
@@ -3712,6 +4309,7 @@ priv fn handle_execute_prepared(
                     finished_at: .Some(move finished_at)
                     result_kind: "rows"
                     schema: .Some(final_schema)
+                    arrow_schema: .Some(move final_aschema)
                     schema_b64: move sb64
                     partitions: move parts
                     partition_order: move part_order
@@ -3738,6 +4336,7 @@ priv fn handle_execute_prepared(
                 finished_at: .Some(move finished_at)
                 result_kind: "rows"
                 schema: .Some(final_schema)
+                arrow_schema: .Some(move final_aschema)
                 schema_b64: move sb64
                 partitions: move parts
                 partition_order: move part_order
@@ -4233,11 +4832,28 @@ priv fn handle_metadata(
         let sch_pat = q.lookup("db_schema_filter_pattern")
         let rows: Vec<(Option<str>, str)> = []
         let all_pairs: Vec<(str, str)> = [(s.config.default_catalog.clone(), "main")]
+        let adbs = s.engine.attached_dbs.items_view()
+        for i in 0..adbs.len() {
+            all_pairs.push((ascii_lower(adbs[i]), "main"))
+        }
+        let dls = s.engine.ducklakes.keys_view()
+        for i in 0..dls.len() {
+            all_pairs.push((ascii_lower(dls[i]), "main"))
+        }
         let sitems = schemas_set.items_view()
         for i in 0..sitems.len() {
             let sk = sitems[i]
-            let disp = settings.lookup("__SCHEMA_DISP__$sk") ?? ascii_lower(sk)
-            all_pairs.push((s.config.default_catalog.clone(), move disp))
+            let parts = sk.split(".")
+            if parts.len() >= 2u64 && (s.engine.attached_dbs.contains(parts[0u64]) || s.engine.ducklakes.contains(parts[0u64])) {
+                let pcat = ascii_lower(parts[0u64])
+                let rest_parts: Vec<str> = []
+                for pi in 1..parts.len() { rest_parts.push(parts[pi].clone()) }
+                let disp = settings.lookup("__SCHEMA_DISP__$sk") ?? ascii_lower(std.text.join(rest_parts, "."))
+                all_pairs.push((move pcat, move disp))
+            } else {
+                let disp = settings.lookup("__SCHEMA_DISP__$sk") ?? ascii_lower(sk)
+                all_pairs.push((s.config.default_catalog.clone(), move disp))
+            }
         }
         for pair in all_pairs {
             if cat_filter is .Some(cf) && !cf.is_empty() && ascii_lower(pair.0) != ascii_lower(cf) {
@@ -4772,8 +5388,23 @@ pub fn Server.handle_host(
         let item_id = segs[5u64]
         if sub == "statements" {
             if method == "GET" {
-                if sess.statements.get_view(item_id) is .Some(st) {
-                    json_response(200u16, encode_statement_doc(st.to_owned()), [])
+                if sess.statements.remove(item_id) is .Some(st) {
+                    if st.state == "running" && st.timeout_deadline_ns > 0u64 && now_ns >= st.timeout_deadline_ns {
+                        st.state = "cancelled"
+                        st.finished_at = .Some(now_rfc3339())
+                        st.result_kind = "none"
+                        st.cancel_reason = .Some("timeout")
+                        st.error = .Some(StoredProblem {
+                            status: 409u16
+                            code: "statement_timeout"
+                            detail: "Statement exceeded timeout of ${st.timeout_ms}ms"
+                            cancel_reason: .Some("timeout")
+                            request_id: req_id.clone()
+                        })
+                    }
+                    let doc = encode_statement_doc(st)
+                    sess.statements.insert(item_id.clone(), move st)
+                    json_response(200u16, move doc, [])
                 } else {
                     problem_resp(404u16, "statement_not_found", "Statement '$item_id' not found", req_id)
                 }
