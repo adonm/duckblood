@@ -158,14 +158,36 @@ pub fn CatalogState.manifest_uri(st: CatalogState) -> str {
     "${trim_slash(st.data_path)}/_ducklake_catalog.json"
 }
 
+priv fn split_schema_table(name: str) -> (str, str) {
+    let parts = name.split(".")
+    if parts.len() >= 2 {
+        return (parts[0].clone(), parts[1].clone())
+    }
+    ("main", name.clone())
+}
+
 pub fn CatalogState.find_table(st: CatalogState, table_name: str, snap_id: i64) -> Option<LakeTable> {
-    let target = to_upper_ascii(table_name)
+    let (req_schema, req_tbl) = split_schema_table(table_name)
+    let target_s = to_upper_ascii(req_schema)
+    let target_t = to_upper_ascii(req_tbl)
+    let has_explicit_schema = table_name.contains(".")
     for t in st.tables {
-        if to_upper_ascii(t.table_name) == target
+        if to_upper_ascii(t.table_name) == target_t
+            && to_upper_ascii(t.schema_name) == target_s
             && t.begin_snapshot <= snap_id
             && (t.end_snapshot < 0 || snap_id < t.end_snapshot)
         {
             return .Some(t.clone())
+        }
+    }
+    if !has_explicit_schema {
+        for t in st.tables {
+            if to_upper_ascii(t.table_name) == target_t
+                && t.begin_snapshot <= snap_id
+                && (t.end_snapshot < 0 || snap_id < t.end_snapshot)
+            {
+                return .Some(t.clone())
+            }
         }
     }
     .None
@@ -515,13 +537,14 @@ pub fn create_table(
             ty: schema.columns[i].ty
         })
     }
+    let (schema_name, bare_tbl) = split_schema_table(table_name)
     st.tables.push(LakeTable {
         table_id: tid
-        schema_name: "main"
-        table_name: table_name.clone()
+        schema_name: schema_name.clone()
+        table_name: bare_tbl.clone()
         begin_snapshot: st.current_snapshot
         end_snapshot: -1
-        rel_path: "main/$table_name/"
+        rel_path: "$schema_name/$bare_tbl/"
         columns: move cols
     })
     st.snapshots.push(Snapshot {
@@ -828,4 +851,114 @@ pub fn scan_table(
         row_groups_total: rg_total
         row_groups_pruned: rg_pruned
     }
+}
+
+/// Official DuckLake Change Data Feed (`ducklake_table_changes(catalog, table, start_snap, end_snap)`):
+/// returns every row inserted or deleted in `(start_snap, end_snap]` with leading metadata columns
+/// `(snapshot_id, rowid, change_type, <table_columns...>)`!
+pub fn scan_table_changes(
+    st: CatalogState,
+    cache: duckblood.objcache.ObjectCache,
+    table_name: str,
+    start_snap: i64,
+    end_snap: i64,
+) -> (duckblood.vector.Schema, Vec<duckblood.vector.DataChunk>) needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let .Some(tbl) = st.find_table(table_name, end_snap) else {
+        fail .Catalog { message: "DuckLake table '$table_name' not found at snapshot $end_snap" }
+    }
+    let tbl_schema = tbl.schema()
+    let out_defs: Vec<duckblood.vector.ColumnDef> = [
+        duckblood.vector.ColumnDef { name: "snapshot_id", ty: .Int64 },
+        duckblood.vector.ColumnDef { name: "rowid", ty: .Int64 },
+        duckblood.vector.ColumnDef { name: "change_type", ty: .Varchar },
+    ]
+    for c in tbl_schema.columns { out_defs.push(c.clone()) }
+    let out_schema = duckblood.vector.Schema.new(move out_defs)
+
+    let out_cols: Vec<duckblood.vector.ColumnVector> = Vec.with_capacity(out_schema.len())
+    for c in out_schema.columns { out_cols.push(duckblood.vector.ColumnVector.with_capacity(c.ty, 64)) }
+
+    // 1. Inserted rows from data files created in (start_snap, end_snap]
+    for df in st.data_files {
+        if df.table_id != tbl.table_id { continue }
+        if df.begin_snapshot <= start_snap || df.begin_snapshot > end_snap { continue }
+        let abs_uri = st.resolve_data_uri(df.path, df.path_is_relative)
+        let pq_res = try { duckblood.format.read_parquet_ranged(cache, abs_uri, [], [])? } catch {
+            e => fail .Format(e)
+        }
+        let rpos: i64 = 0
+        for ch in pq_res.chunks {
+            for r in 0..ch.row_count {
+                out_cols[0].push_i64(df.begin_snapshot)
+                out_cols[1].push_i64(rpos)
+                out_cols[2].push_str("insert")
+                for ci in 0..tbl_schema.len() {
+                    if ci < ch.columns.len() {
+                        out_cols[3 + ci].push_value(ch.columns[ci].get_value(r))
+                    } else {
+                        out_cols[3 + ci].push_null()
+                    }
+                }
+                rpos += 1
+            }
+        }
+    }
+
+    // 2. Deleted rows from positional delete files created in (start_snap, end_snap]
+    for dl in st.delete_files {
+        if dl.table_id != tbl.table_id { continue }
+        if dl.begin_snapshot <= start_snap || dl.begin_snapshot > end_snap { continue }
+        let del_uri = st.resolve_data_uri(dl.path, dl.path_is_relative)
+        let dres = try { duckblood.format.read_parquet_ranged(cache, del_uri, [], [])? } catch {
+            e => fail .Format(e)
+        }
+        let del_set: Set<u64> = Set.new()
+        let pcol: u64 = if dres.schema.len() >= 2 { 1 } else { 0 }
+        for dch in dres.chunks {
+            for r in 0..dch.row_count {
+                if dch.columns[pcol].get_value(r) is .Int64(p) && p >= 0 {
+                    let _ = del_set.insert(p.to_u64())
+                }
+            }
+        }
+        if del_set.is_empty() { continue }
+        // Locate target data file to emit the deleted row payloads!
+        let df_opt: Option<DataFile> = for df in st.data_files {
+            if df.file_id == dl.data_file_id { break .Some(df.clone()) }
+        } else {
+            .None
+        }
+        if df_opt is .Some(df) {
+            let abs_uri = st.resolve_data_uri(df.path, df.path_is_relative)
+            let pq_res = try { duckblood.format.read_parquet_ranged(cache, abs_uri, [], [])? } catch {
+                e => fail .Format(e)
+            }
+            let rpos: u64 = 0
+            for ch in pq_res.chunks {
+                for r in 0..ch.row_count {
+                    if del_set.contains(rpos) {
+                        out_cols[0].push_i64(dl.begin_snapshot)
+                        out_cols[1].push_i64(rpos.to_i64())
+                        out_cols[2].push_str("delete")
+                        for ci in 0..tbl_schema.len() {
+                            if ci < ch.columns.len() {
+                                out_cols[3 + ci].push_value(ch.columns[ci].get_value(r))
+                            } else {
+                                out_cols[3 + ci].push_null()
+                            }
+                        }
+                    }
+                    rpos += 1
+                }
+            }
+        }
+    }
+
+    let flat = duckblood.vector.DataChunk.from_columns(move out_cols)
+    let chunks: Vec<duckblood.vector.DataChunk> = if flat.row_count > 0 { [move flat] } else { [] }
+    (out_schema, chunks)
 }
