@@ -96,3 +96,154 @@ test "sqlite memfs write list read query replace and multi-table roundtrip" {
     assert c4[0].row_count == 1
     assert c4[0].columns[0].get_value(0).key_eq(.Int64(102))
 }
+
+test "sqlite streaming statement 2048-row multi-chunk pulls and dynamic type widening" {
+    // 1. Write 5,000 rows and verify streaming 2048-row chunk boundaries (2048 + 2048 + 904)
+    let n: u64 = 5000
+    let schema = duckblood.vector.Schema.new([
+        duckblood.vector.ColumnDef { name: "id", ty: .Int64 },
+        duckblood.vector.ColumnDef { name: "val", ty: .Float64 },
+        duckblood.vector.ColumnDef { name: "tag", ty: .Varchar },
+    ])
+    let c_id = duckblood.vector.ColumnVector.with_capacity(.Int64, n)
+    let c_val = duckblood.vector.ColumnVector.with_capacity(.Float64, n)
+    let c_tag = duckblood.vector.ColumnVector.with_capacity(.Varchar, n)
+    for i in 0..n {
+        c_id.push_i64(i.to_i64())
+        c_val.push_f64(i.to_f64() * 0.5)
+        c_tag.push_str("row_$i")
+    }
+    let big_chunk = duckblood.vector.DataChunk.from_columns([move c_id, move c_val, move c_tag])
+    let bytes = write_sqlite_table_bytes(.None, "big", schema, [move big_chunk], true)?
+
+    let (s_scan, ch_scan) = sqlite_scan_bytes(bytes.view_of(), "big")?
+    assert s_scan.len() == 3
+    assert s_scan.columns[0].ty == .Int64 && s_scan.columns[1].ty == .Float64 && s_scan.columns[2].ty == .Varchar
+    assert ch_scan.len() == 3
+    assert ch_scan[0].row_count == 2048
+    assert ch_scan[1].row_count == 2048
+    assert ch_scan[2].row_count == 904
+    assert ch_scan[0].columns[0].get_value(0).key_eq(.Int64(0))
+    assert ch_scan[0].columns[0].get_value(2047).key_eq(.Int64(2047))
+    assert ch_scan[1].columns[0].get_value(0).key_eq(.Int64(2048))
+    assert ch_scan[1].columns[2].get_value(2047).key_eq(.Varchar("row_4095"))
+    assert ch_scan[2].columns[0].get_value(903).key_eq(.Int64(4999))
+    assert ch_scan[2].columns[1].get_value(903).key_eq(.Float64(2499.5))
+
+    // Empty result set keeps exact column schema and zero chunks
+    let (s_empty, ch_empty) = sqlite_query_bytes(bytes.view_of(), "SELECT id, val, tag FROM big WHERE id < 0")?
+    assert s_empty.len() == 3 && ch_empty.is_empty()
+
+    // Error on invalid SQL properly finishes linear Statement and returns .Err(.Sqlite)
+    assert (try sqlite_query_bytes(bytes.view_of(), "SELECT * FROM no_such_table")) is .Err(.Sqlite { .. })
+
+    // 2. Dynamic type widening across 2048-row chunk boundaries (NULL/Int -> Float64 and Int -> Varchar)
+    let dyn_bytes: Vec<u8> = provide { std.sys.MemFs } {
+        {
+            let db = bsqlite.Database.open_rw("/dyn.sqlite")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE dyn (id INTEGER, num_col, mix_col, all_null)")?
+            let _ = db.exec("BEGIN")?
+            let st = db.prepare("INSERT INTO dyn VALUES (?, ?, ?, NULL)")?
+            let step_res = try {
+                for i in 0u64..2200 {
+                    st.bind(1, .Int(i.to_i64()))?
+                    if i < 2048 {
+                        st.bind(2, if i == 0 { .Null } else { .Int(i.to_i64()) })?
+                        st.bind(3, .Int(i.to_i64()))?
+                    } else if i == 2100 {
+                        st.bind(2, .Real(3.25))?
+                        st.bind(3, .Text(std.bytes.of_str("late_str")))?
+                    } else {
+                        st.bind(2, .Int(i.to_i64()))?
+                        st.bind(3, .Int(i.to_i64()))?
+                    }
+                    while st.step(mut db)? is .Row {}
+                    st.reset(mut db)?
+                }
+            }
+            let fin_res = try finish_stmt(move st, mut db)
+            if step_res is .Err(e) { fail e }
+            if fin_res is .Err(e) { fail e }
+            let _ = db.exec("COMMIT")?
+        }
+        std.sys.Fs.read("/dyn.sqlite")?
+    }
+    let (ds, dchunks) = sqlite_scan_bytes(dyn_bytes.view_of(), "dyn")?
+    assert ds.columns[1].ty == .Float64
+    assert ds.columns[2].ty == .Varchar
+    assert ds.columns[3].ty == .Varchar
+    assert dchunks.len() == 2 && dchunks[0].row_count == 2048 && dchunks[1].row_count == 152
+    assert dchunks[0].columns[1].ty == .Float64
+    assert dchunks[0].columns[1].get_value(0) is .Null
+    assert dchunks[0].columns[1].get_value(10).key_eq(.Float64(10.0))
+    assert dchunks[1].columns[1].get_value(52).key_eq(.Float64(3.25))
+    assert dchunks[0].columns[2].ty == .Varchar
+    assert dchunks[1].columns[2].get_value(52).key_eq(.Varchar("late_str"))
+    assert dchunks[0].columns[3].get_value(0) is .Null
+}
+
+test "sqlite direct on-disk file DDL DML WAL pushdown and multi-chunk scan" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "duckblood_sq_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = std.path.join(tmp.path(), "direct.sqlite")
+
+        // 1. Direct DDL + WAL + transactional DML pushdown via `sqlite_execute_file`
+        let o1 = sqlite_execute_file(
+            db_path,
+            "PRAGMA journal_mode = WAL; CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT, price REAL, active BOOLEAN); BEGIN; INSERT INTO items VALUES (1, 'axe', 12.5, 1), (2, 'bow', 25.0, 0), (3, 'cup', 4.75, 1); COMMIT;",
+        )?
+        assert o1.total_changes == 3 && o1.last_insert_rowid == 3
+
+        // Confirm WAL journal mode is active on disk
+        let (_, jm_chunks) = sqlite_query_file(db_path, "PRAGMA journal_mode")?
+        assert jm_chunks.len() == 1 && jm_chunks[0].row_count == 1
+        assert jm_chunks[0].columns[0].get_value(0).key_eq(.Varchar("wal"))
+
+        // Inspect tables and stream-scan directly from disk
+        let tbls = sqlite_tables_file(db_path)?
+        assert tbls.len() == 1 && tbls[0].name == "items" && tbls[0].table_type == "table"
+
+        let (s1, c1) = sqlite_scan_file(db_path, "items")?
+        assert s1.len() == 4 && s1.columns[3].ty == .Bool
+        assert c1.len() == 1 && c1[0].row_count == 3
+        assert c1[0].columns[1].get_value(0).key_eq(.Varchar("axe"))
+        assert c1[0].columns[3].get_value(1).key_eq(.Bool(false))
+
+        // 2. UPDATE + DELETE + VIEW pushdown via `sqlite_execute_file`
+        let o2 = sqlite_execute_file(
+            db_path,
+            "BEGIN; UPDATE items SET price = price + 2.5 WHERE id = 1; DELETE FROM items WHERE id = 2; CREATE VIEW active_items AS SELECT id, label, price FROM items WHERE active = 1; COMMIT;",
+        )?
+        assert o2.total_changes == 2
+
+        let tbls2 = sqlite_tables_file(db_path)?
+        assert tbls2.len() == 2 && tbls2[0].name == "active_items" && tbls2[0].table_type == "view"
+
+        let (_, v_chunks) = sqlite_query_file(db_path, "SELECT id, label, price FROM active_items ORDER BY id")?
+        assert v_chunks.len() == 1 && v_chunks[0].row_count == 2
+        assert v_chunks[0].columns[2].get_value(0).key_eq(.Float64(15.0))
+        assert v_chunks[0].columns[1].get_value(1).key_eq(.Varchar("cup"))
+
+        // 3. Direct on-disk multi-chunk `write_sqlite_table_file` + streaming `sqlite_scan_file`
+        let big_schema = duckblood.vector.Schema.new([
+            duckblood.vector.ColumnDef { name: "k", ty: .Int64 },
+            duckblood.vector.ColumnDef { name: "v", ty: .Varchar },
+        ])
+        let ck = duckblood.vector.ColumnVector.with_capacity(.Int64, 2600)
+        let cv = duckblood.vector.ColumnVector.with_capacity(.Varchar, 2600)
+        for i in 0u64..2600 {
+            ck.push_i64(i.to_i64())
+            cv.push_str("k_$i")
+        }
+        let ch = duckblood.vector.DataChunk.from_columns([move ck, move cv])
+        write_sqlite_table_file(db_path, "bulk_rows", big_schema, [move ch], true)?
+
+        let (_, bulk_chunks) = sqlite_scan_file(db_path, "bulk_rows")?
+        assert bulk_chunks.len() == 2
+        assert bulk_chunks[0].row_count == 2048
+        assert bulk_chunks[1].row_count == 552
+        assert bulk_chunks[1].columns[0].get_value(551).key_eq(.Int64(2599))
+    }
+}
