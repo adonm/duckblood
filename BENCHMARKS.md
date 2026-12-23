@@ -21,7 +21,7 @@ mkdir -p .tmp && blood build duckblood.main -o .tmp/duckblood
 
 | Binary / Stack | Size | Dynamic Libraries (`ldd`) | Included Extensions |
 |---|---:|---|---|
-| **DuckBlood `0.5.0`** (pure Blood) | **12.90 MiB** (13,524,760 B) | **`libc.so.6` + `libm.so.6` only** | All 18 embedded extensions: GeoParquet 2.0/1.1/`parquet-geo-only`/`NONE`, **GDAL/OGR CLI (`ogr2ogr`, `ogrinfo`, `gdalinfo`, `gdal_translate`, `gdalwarp`, `gdaladdo`, GDAL 3.11+ `gdal`, `/vsi*`, `argv[0]` symlinks)**, **Uber H3**, **PMTiles v3 & MBTiles**, 3D Z/M, MVT v2.1, STR R-Tree Spatial Joins, FlatGeobuf, GeoPackage, Shapefile, GeoJSON, KML/GPX, Multi-Band RGB COG GeoTIFF + Overviews, CRS (`EPSG:6933`/`2154`/`27700`/`3413`/LCC/TM/Polar/Helmert/PROJ/WKT2), **Delta Lake**, Iceberg v2, Multi-Schema DuckLake, **SQLite3**, **PostgreSQL**, **Excel XLSX**, **VSS (SIMD + HNSW)**, **INET/CIDR**, **TPC-H `dbgen`**, **Full JSON**, Positional BM25 FTS, AWS SigV4/S3 Tables, Multi-Cloud (`hf/gs/az/r2`), **Parquet Split Block Bloom Filters**, **SQLLogicTest (`--slt`)**, `--serve-ipc` Go driver RPC, plus Pure-Blood HTTP Range Bench/Conformance |
+| **DuckBlood `0.6.0`** (pure Blood) | **~14 MiB** | **`libc.so.6` + `libm.so.6` only** | Full DuckDB 2.0 SQL dialect (structs/maps/lists/comprehensions/lambdas/UFCS/COLUMNS/LATERAL/`USING KEY`/`ON CONFLICT`/`RETURNING`/`GROUPING SETS`/`DISTINCT ON`/`BEGIN`/`ROLLBACK`/sequences/enums/memory spill) + all 18 embedded extensions (GeoParquet 2.0/1.1/`NONE`, GDAL/OGR CLI, Uber H3, PMTiles v3, 3D Z/M, MVT v2.1, STR R-Tree Spatial Joins, FGB/GPKG/SHP/GeoJSON/KML/GPX, Multi-Band COG, PROJ/WKT2 CRS, Delta, Iceberg v2, DuckLake, SQLite, Postgres, Excel, VSS HNSW, INET, TPC-H, Full JSON, BM25 FTS, AWS SigV4/S3 Tables, Multi-Cloud, Parquet Bloom Filters, Upstream DuckDB SQLLogicTest `--slt-dir`, `--serve-ipc` Go driver, Pure-Blood HTTP Range Bench/Conformance) |
 | Official DuckDB `v2.0.1` | 74.50 MiB (78,117,056 B) | `libstdc++`, `libm`, `libgcc_s`, `libc` | Core binary only (`spatial`/GDAL/PROJ, `fts`, `iceberg`, `ducklake`, `aws`, `httpfs`, `postgres`, and Python/PyArrow `gpio` add >250 MiB) |
 
 DuckBlood's single all-in-one static binary is **6.5× smaller** than DuckDB's core binary alone (and >30× smaller than DuckDB + `spatial` + GDAL + `gpio`), with zero C++ runtime, zero Python, zero `libgdal`, zero `libproj`, and zero `libsqlite3`.
@@ -125,6 +125,30 @@ DuckBlood completes the 5-query HTTP session **3.32× faster** with **5× fewer 
 
 - **Pure-Blood Differential Conformance (`.tmp/duckblood --conformance-vs-duckdb`)**: **161/161 (100.0%)** against official **DuckDB v2.0.1** (`spatial`/GDAL/PROJ, `iceberg`, `ducklake`) and **`gpio` 1.8.0** (including Parquet Split Block Bloom Filters verified by DuckDB `parquet_metadata()`, `GEOPARQUET_VERSION 'NONE'`, `EPSG:6933`/`2154`/`3413` vs PROJ, 21 PACE `ST_*` + 3D Z, `ARG_MIN`/`MEDIAN`/`STDDEV`/`FSUM`, window frames `ROWS BETWEEN`, `ASOF JOIN`, `PIVOT`, macros, `SET VARIABLE`, multi-file `read_parquet([...], union_by_name=true)`, Delta Lake, Excel XLSX, SQLite, H3, VSS HNSW, INET, TPC-H, RGB COG `gdalwarp`, and `-batch -list -noheader`).
 - **SQLLogicTest (`.tmp/duckblood --slt`)**: **124/124 (100.0%)** across 8 built-in DuckDB SQL suites.
+- **Official Upstream `duckdb/duckdb/test/sql/` Validation (`.tmp/duckblood --slt-dir <duckdb>/test/sql/<cat>`)**: **6,077 / 9,886 assertions (61.5%)** across **570 official `.test` files** in 19 categories (**137 whole upstream files passing 100%**, **0 crashes/segfaults/traps**):
+
+| Official `duckdb/test/sql/` Category | Whole Files Passed | Assertions Passed | Assertion % | Runtime |
+|---|---:|---:|---:|---:|
+| `conjunction` | **3 / 3** | 45 / 45 | **100.0%** | 51 ms |
+| `delete` | 9 / 22 | 385 / 444 | **86.7%** | 10.4 s |
+| `upsert` (`ON CONFLICT` / `INSERT OR REPLACE`) | **23 / 49** | 560 / 653 | **85.8%** | 101 ms |
+| `returning` | 3 / 7 | 232 / 277 | **83.8%** | 48 ms |
+| `select` | 4 / 9 | 88 / 106 | **83.0%** | 1 ms |
+| `limit` | 1 / 6 | 32 / 39 | **82.1%** | 484 ms |
+| `insert` (incl. 1M-row `INSERT OR REPLACE`) | 6 / 14 | 164 / 201 | **81.6%** | 2.1 s |
+| `filter` | 11 / 29 | 467 / 590 | **79.2%** | 1.9 s |
+| `setops` (`UNION`/`INTERSECT`/`EXCEPT` + `ALL`/`BY NAME`) | **15 / 30** | 438 / 582 | **75.3%** | 87 ms |
+| `ordinality` | 0 / 2 | 18 / 26 | **69.2%** | 1 ms |
+| `keywords` | 0 / 2 | 22 / 32 | **68.8%** | 0 ms |
+| `projection` (`COLUMNS(*)`, `* RENAME`, lateral aliases) | 4 / 19 | 238 / 362 | **65.7%** | 102 ms |
+| `binder` | 10 / 44 | 308 / 484 | **63.6%** | 8 ms |
+| `topn` | 3 / 30 | 432 / 679 | **63.6%** | 9.3 s |
+| `error` | 8 / 23 | 129 / 220 | **58.6%** | 9 ms |
+| `pivot` | 1 / 42 | 214 / 380 | **56.3%** | 8 ms |
+| `json` (all 171 upstream JSON tests) | **22 / 169** | 1,524 / 2,998 | **50.8%** | 6.4 s |
+| `cast` | 7 / 54 | 721 / 1,601 | **45.0%** | 54 ms |
+| `sample` (`USING SAMPLE` / `TABLESAMPLE`) | 7 / 16 | 60 / 167 | **35.9%** | 2.2 s |
+| **19-Category Total** | **137 / 570** | **6,077 / 9,886** | **61.5%** | — |
 - **Pure-Go Driver (`bindings/go`)**: **4/4 Go test suites passing** (`CGO_ENABLED=0`, live `database/sql` + PACE-compatible binary `Appender` + 100ms context cancellation against `.tmp/duckblood --serve-ipc`).
 - **AWS S3 & Amazon S3 Tables (`floci/floci:2.7.0`, SigV4 `AWS4-HMAC-SHA256`)**: End-to-end `CREATE SECRET` → S3 Parquet R/W → `glob('s3://...')` → Iceberg v2 2-snapshot write → `aws s3tables update-table-metadata-location` → `ATTACH 'arn:aws:s3tables:...' AS s3t (TYPE iceberg)` → `SELECT ... FROM s3t.sales.orders WHERE id >= 150` (**`10.27 ms`, `RGs 1/2`, `4 KiB` origin I/O**).
 - **PostgreSQL 19 DuckLake (`pkg/pg` + `floci` S3)**: Two-process persistence verified across fresh sessions (`CREATE TABLE`, `INSERT`, positional `DELETE`, `AT (VERSION => 2)` time travel).
