@@ -1,0 +1,2904 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Vectorized Hash Aggregate + HLL + Quantiles + Welford + Neumaier FSUM
+// ============================================================================
+
+priv const DUCKBLOOD_HLL_PRECISION: u8 = 12u8
+priv const DUCKBLOOD_KLL_K: u16 = 200u16
+priv const DUCKBLOOD_SKETCH_SEED: u64 = 42u64
+priv const DUCKBLOOD_KLL_EXACT_LIMIT: u64 = 200u64
+priv const DUCKBLOOD_TOPK_EXACT_LIMIT: u64 = 10_000u64
+
+priv fn hll_new_checked() -> sketch.HyperLogLog fails { Error } {
+    try { sketch.HyperLogLog.new(DUCKBLOOD_HLL_PRECISION, DUCKBLOOD_SKETCH_SEED)? } catch {
+        e => fail .Exec { message: "failed to initialize HyperLogLog sketch: $e" }
+    }
+}
+
+priv fn pack_multi_col_row_json(ch: duckblood.vector.DataChunk, r: u64) -> duckblood.vector.Value {
+    let parts: Vec<str> = Vec.with_capacity(ch.columns.len())
+    for c in 0..ch.columns.len() {
+        parts.push(value_to_nested_json_str(ch.columns[c].get_value(r)))
+    }
+    .Varchar("[${std.text.join(parts, ",")}]")
+}
+
+priv fn hll_sketch_new() -> Option<sketch.HyperLogLog> {
+    (try sketch.HyperLogLog.new(DUCKBLOOD_HLL_PRECISION, DUCKBLOOD_SKETCH_SEED)).ok()
+}
+
+priv fn kll_sketch_new() -> Option<sketch.Kll> {
+    (try sketch.Kll.new(DUCKBLOOD_KLL_K, DUCKBLOOD_SKETCH_SEED)).ok()
+}
+
+priv fn cm_sketch_new() -> Option<sketch.CountMin> {
+    (try sketch.CountMin.with_dimensions(2048u64, 5u64, DUCKBLOOD_SKETCH_SEED)).ok()
+}
+
+priv fn quantile_from_sorted_f64(sorted: [f64], q_in: f64) -> f64 {
+    let n = sorted.len()
+    if n == 1 { return sorted[0] }
+    let q = if q_in < 0.0 { 0.0 } else if q_in > 1.0 { 1.0 } else { q_in }
+    let pos = q * (n - 1).to_f64()
+    let lo = std.f64.floor(pos).to_u64()
+    let hi = std.num.min(std.f64.ceil(pos).to_u64(), n - 1)
+    let frac = pos - lo.to_f64()
+    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+}
+
+priv struct OrderedAggRow {
+    val1: duckblood.vector.Value
+    val2: duckblood.vector.Value
+    order_keys: Vec<duckblood.vector.Value>
+}
+
+priv struct AggState {
+    kind: str
+    distinct: bool
+    collation: str = ""
+    count: u64 = 0
+    sum_i64: i64 = 0
+    sum_f64: f64 = 0.0
+    is_float: bool = false
+    has_val: bool = false
+    min_val: duckblood.vector.Value = .Null
+    max_val: duckblood.vector.Value = .Null
+    first_val: duckblood.vector.Value = .Null
+    last_val: duckblood.vector.Value = .Null
+    arg_best_ord: duckblood.vector.Value = .Null
+    arg_best_val: duckblood.vector.Value = .Null
+    nums: Vec<f64> = []
+    all_vals: Vec<duckblood.vector.Value> = []
+    quantile_q: f64 = 0.5
+    prod_f64: f64 = 1.0
+    bit_and_acc: i64 = -1
+    bit_or_acc: i64 = 0
+    bit_xor_acc: i64 = 0
+    biv_n: u64 = 0
+    biv_mx: f64 = 0.0
+    biv_my: f64 = 0.0
+    biv_sxx: f64 = 0.0
+    biv_syy: f64 = 0.0
+    biv_cxy: f64 = 0.0
+    welford_n: u64 = 0
+    welford_mean: f64 = 0.0
+    welford_m2: f64 = 0.0
+    neumaier_sum: f64 = 0.0
+    neumaier_comp: f64 = 0.0
+    hll: Vec<sketch.HyperLogLog> = []
+    kll: Vec<sketch.Kll> = []
+    kll_overflowed: bool = false
+    quantile_qs: Vec<f64> = []
+    cm: Vec<sketch.CountMin> = []
+    topk_counts: Map<str, u64> = Map.new()
+    topk_vals: Map<str, duckblood.vector.Value> = Map.new()
+    topk_min_count: u64 = 0
+    has_arg2: bool = false
+    bool_and_acc: bool = true
+    bool_or_acc: bool = false
+    str_parts: Vec<str> = []
+    str_sep: str = ","
+    json_items: Vec<str> = []
+    seen_distinct: Vec<duckblood.vector.Value> = []
+    seen_distinct_ht: Map<u64, Vec<u64>> = Map.new()
+    bbox_acc: Option<duckblood.geo.BBox> = .None
+    geom_acc: Vec<duckblood.geo.Geometry> = []
+    mvt_feats: Vec<duckblood.geo.MvtFeature> = []
+    mvt_extent: u32 = 4096u32
+    order_by: Vec<duckblood.sql.OrderItem> = []
+    ordered_rows: Vec<OrderedAggRow> = []
+    hist_bins_raw: Option<duckblood.vector.Value> = .None
+    hist_type_hint: str = ""
+}
+
+priv fn agg_state_new(
+    kind: str,
+    distinct: bool,
+    sep: str,
+    mvt_extent: u32,
+    quantile_q: f64,
+    order_by: [duckblood.sql.OrderItem],
+) -> AggState {
+    let ob: Vec<duckblood.sql.OrderItem> = Vec.with_capacity(order_by.len())
+    for o in order_by { ob.push(o) }
+    AggState {
+        kind: kind.clone()
+        distinct
+        str_sep: sep.clone()
+        mvt_extent
+        quantile_q
+        order_by: move ob
+    }
+}
+
+priv fn is_bivariate_agg(name: str) -> bool {
+    name == "CORR" || name == "COVAR_POP" || name == "COVAR_SAMP"
+        || name == "REGR_SLOPE" || name == "REGR_INTERCEPT" || name == "REGR_COUNT"
+        || name == "REGR_R2" || name == "REGR_AVGX" || name == "REGR_AVGY"
+        || name == "REGR_SXX" || name == "REGR_SYY" || name == "REGR_SXY"
+}
+
+priv fn agg_state_update_pair(
+    mut st: AggState,
+    val1: duckblood.vector.Value,
+    val2: duckblood.vector.Value,
+    star_arg: bool,
+) {
+    if st.kind == "COMBINE_AGGR" && st.has_arg2 {
+        st.has_val = true
+        st.count += 1
+        st.ordered_rows.push(OrderedAggRow { val1: val1.clone(), val2: val2.clone(), order_keys: [] })
+        return
+    }
+    if st.kind == "LTTB" {
+        agg_lttb_update(mut st, val1, val2)
+        return
+    }
+    if st.kind == "VARIANT_GROUP_OBJECT" {
+        st.has_val = true
+        st.count += 1
+        st.ordered_rows.push(OrderedAggRow { val1: val1.clone(), val2: val2.clone(), order_keys: [] })
+        return
+    }
+    if st.kind == "ARG_MIN" || st.kind == "MIN_BY" || st.kind == "ARGMIN"
+        || st.kind == "ARG_MAX" || st.kind == "MAX_BY" || st.kind == "ARGMAX"
+    {
+        if val1 is .Null || val2 is .Null { return }
+        if !st.has_val {
+            st.has_val = true
+            st.arg_best_val = val1.clone()
+            st.arg_best_ord = val2.clone()
+        } else {
+            let better = if st.kind == "ARG_MIN" || st.kind == "MIN_BY" || st.kind == "ARGMIN" {
+                val2.cmp_sql(st.arg_best_ord) is .Less
+            } else {
+                val2.cmp_sql(st.arg_best_ord) is .Greater
+            }
+            if better {
+                st.arg_best_val = val1.clone()
+                st.arg_best_ord = val2.clone()
+            }
+        }
+        st.count += 1
+        return
+    }
+    if st.kind == "ARG_MIN_NULLS_LAST" || st.kind == "ARG_MAX_NULLS_LAST" {
+        if val1 is .Null { return }
+        if !st.has_val {
+            st.has_val = true
+            st.arg_best_val = val1.clone()
+            st.arg_best_ord = val2.clone()
+        } else if !(val2 is .Null) {
+            let better = if st.arg_best_ord is .Null {
+                true
+            } else if st.kind == "ARG_MIN_NULLS_LAST" {
+                val2.cmp_sql(st.arg_best_ord) is .Less
+            } else {
+                val2.cmp_sql(st.arg_best_ord) is .Greater
+            }
+            if better {
+                st.arg_best_val = val1.clone()
+                st.arg_best_ord = val2.clone()
+            }
+        }
+        st.count += 1
+        return
+    }
+    if st.kind == "ARG_MIN_NULL" || st.kind == "ARG_MAX_NULL" {
+        if val2 is .Null { return }
+        if !st.has_val {
+            st.has_val = true
+            st.arg_best_val = val1.clone()
+            st.arg_best_ord = val2.clone()
+        } else {
+            let better = if st.kind == "ARG_MIN_NULL" {
+                val2.cmp_sql(st.arg_best_ord) is .Less
+            } else {
+                val2.cmp_sql(st.arg_best_ord) is .Greater
+            }
+            if better {
+                st.arg_best_val = val1.clone()
+                st.arg_best_ord = val2.clone()
+            }
+        }
+        st.count += 1
+        return
+    }
+    if is_bivariate_agg(st.kind) || st.kind == "WEIGHTED_AVG" || st.kind == "WAVG" {
+        let .Some(y) = value_to_f64(val1) else { return }
+        let .Some(x) = value_to_f64(val2) else { return }
+        st.has_val = true
+        st.count += 1
+        st.biv_n += 1
+        let nf = st.biv_n.to_f64()
+        let dx = x - st.biv_mx
+        let dy = y - st.biv_my
+        st.biv_mx += dx / nf
+        st.biv_my += dy / nf
+        let dx2 = x - st.biv_mx
+        let dy2 = y - st.biv_my
+        st.biv_sxx += dx * dx2
+        st.biv_syy += dy * dy2
+        st.biv_cxy += dx * dy2
+        return
+    }
+    if st.kind == "HISTOGRAM_EXACT" || (st.kind == "HISTOGRAM" && st.has_arg2) {
+        if st.hist_bins_raw.is_none() && !(val2 is .Null) {
+            st.hist_bins_raw = .Some(val2.clone())
+        }
+        st.has_val = true
+        if !(val1 is .Null) {
+            if st.distinct && !agg_seen_distinct_insert(mut st, val1.clone()) { return }
+            st.count += 1
+            st.all_vals.push(val1.clone())
+        }
+        return
+    }
+    if st.kind == "JSON_GROUP_OBJECT" {
+        if val1 is .Null { return }
+        st.has_val = true
+        st.count += 1
+        let pair = "${std.json.encode(val1.to_display_str())}:${value_to_json_str(val2)}"
+        st.json_items.push(move pair)
+        return
+    }
+    agg_state_update(mut st, val1, star_arg)
+}
+
+priv fn agg_seen_distinct_insert(mut st: AggState, move val: duckblood.vector.Value) -> bool {
+    let h = val.hash_u64()
+    if st.seen_distinct_ht.get_view(h) is .Some(bkt) {
+        for bi in 0..bkt.len() {
+            let idx = bkt[bi]
+            if st.seen_distinct[idx].key_eq(val) { return false }
+        }
+        let new_idx = st.seen_distinct.len()
+        st.seen_distinct.push(move val)
+        let nb = st.seen_distinct_ht.remove(h) ?? []
+        nb.push(new_idx)
+        st.seen_distinct_ht.insert(h, move nb)
+        return true
+    }
+    let new_idx = st.seen_distinct.len()
+    st.seen_distinct.push(move val)
+    st.seen_distinct_ht.insert(h, [new_idx])
+    true
+}
+
+priv fn agg_state_update(mut st: AggState, val: duckblood.vector.Value, star_arg: bool) {
+    if star_arg {
+        st.count += 1
+        return
+    }
+    // `LIST` / `ARRAY_AGG` / `JSON_GROUP_ARRAY` / `VARIANT_GROUP_ARRAY` MUST preserve NULL elements!
+    if st.kind == "LIST" || st.kind == "ARRAY_AGG" || st.kind == "JSON_GROUP_ARRAY" || st.kind == "VARIANT_GROUP_ARRAY" {
+        if st.distinct && !agg_seen_distinct_insert(mut st, val.clone()) { return }
+        st.count += 1
+        st.has_val = true
+        if st.kind == "JSON_GROUP_ARRAY" {
+            st.json_items.push(value_to_json_str(val))
+        } else {
+            st.json_items.push(value_to_nested_json_str(val))
+        }
+        return
+    }
+    // `FIRST` / `ARBITRARY` / `LAST` preserve NULLs (unlike `ANY_VALUE` which ignores NULLs)!
+    if st.kind == "FIRST" || st.kind == "ARBITRARY" || st.kind == "LAST" {
+        if st.distinct && !agg_seen_distinct_insert(mut st, val.clone()) { return }
+        st.count += 1
+        if !st.has_val {
+            st.has_val = true
+            st.first_val = val.clone()
+            st.last_val = val.clone()
+        } else {
+            st.last_val = val.clone()
+        }
+        return
+    }
+    if st.kind == "COUNT_IF" || st.kind == "COUNTIF" {
+        if val is .Bool(true) {
+            st.count += 1
+            st.has_val = true
+        }
+        return
+    }
+    if val is .Null { return }
+    if st.distinct {
+        let cmp_v: duckblood.vector.Value = if !st.collation.is_empty() && val is .Varchar(sv) {
+            .Varchar(apply_collation_key(sv, st.collation))
+        } else {
+            val.clone()
+        }
+        if !agg_seen_distinct_insert(mut st, move cmp_v) { return }
+    }
+    st.count += 1
+    if st.kind == "APPROX_COUNT_DISTINCT" {
+        st.has_val = true
+        if st.hll.is_empty() {
+            if hll_sketch_new() is .Some(h) { st.hll.push(move h) }
+        }
+        if !st.hll.is_empty() {
+            st.hll[0].add_u64(val.hash_u64())
+        }
+        return
+    }
+    if st.kind == "COMBINE_AGGR" {
+        st.has_val = true
+        st.all_vals.push(val.clone())
+        return
+    }
+    if st.kind == "APPROX_QUANTILE" || st.kind == "RESERVOIR_QUANTILE" {
+        agg_kll_insert(mut st, val)
+        return
+    }
+    if st.kind == "APPROX_TOP_K" {
+        st.has_val = true
+        agg_topk_insert(mut st, val)
+        return
+    }
+    if st.kind == "ST_EXTENT_AGG" {
+        if value_to_bbox_fast(val) is .Some(b) {
+            st.has_val = true
+            st.bbox_acc = match st.bbox_acc {
+                .Some(cur) => .Some(cur.union(b))
+                .None => .Some(b)
+            }
+        }
+        return
+    }
+    if st.kind == "ST_COLLECT" || st.kind == "ST_UNION_AGG" {
+        if (try value_to_geom(val)).ok() is .Some(.Some(g)) {
+            st.has_val = true
+            st.geom_acc.push(move g)
+        }
+        return
+    }
+    if st.kind == "ST_ASMVT" {
+        if (try value_to_geom(val)).ok() is .Some(.Some(g)) {
+            st.has_val = true
+            let fid = st.mvt_feats.len() + 1
+            st.mvt_feats.push(duckblood.geo.MvtFeature { id: .Some(fid), geom: move g, props: [] })
+        }
+        return
+    }
+    let was_first = !st.has_val
+    if was_first {
+        st.has_val = true
+        st.first_val = val.clone()
+        st.last_val = val.clone()
+        st.min_val = val.clone()
+        st.max_val = val.clone()
+    } else {
+        st.last_val = val.clone()
+        if val.cmp_sql(st.min_val) is .Less { st.min_val = val.clone() }
+        if val.cmp_sql(st.max_val) is .Greater { st.max_val = val.clone() }
+    }
+    if st.kind == "SUM" || st.kind == "AVG" || st.kind == "MEAN" {
+        match val {
+            .Int64(x) => {
+                if st.is_float {
+                    st.sum_f64 += x.to_f64()
+                } else {
+                    st.sum_i64 = st.sum_i64.wrapping_add(x)
+                }
+            }
+            .Float64(f) => {
+                if !st.is_float {
+                    st.sum_f64 = st.sum_i64.to_f64()
+                    st.is_float = true
+                }
+                st.sum_f64 += f
+            }
+            .Varchar(_) => {
+                if st.kind == "SUM" {
+                    st.all_vals.push(val.clone())
+                }
+            }
+            _ => {}
+        }
+    } else if st.kind == "FSUM" || st.kind == "KAHAN_SUM" || st.kind == "SUMKAHAN" || st.kind == "SUM_KAHAN"
+        || st.kind == "FAVG" || st.kind == "KAHAN_AVG"
+    {
+        if value_to_f64(val) is .Some(x) {
+            let t = st.neumaier_sum + x
+            if st.neumaier_sum.abs() >= x.abs() {
+                st.neumaier_comp += (st.neumaier_sum - t) + x
+            } else {
+                st.neumaier_comp += (x - t) + st.neumaier_sum
+            }
+            st.neumaier_sum = t
+        }
+    } else if st.kind == "PRODUCT" {
+        if value_to_f64(val) is .Some(x) {
+            st.prod_f64 = st.prod_f64 * x
+        }
+    } else if st.kind == "BIT_AND" || st.kind == "BIT_OR" || st.kind == "BIT_XOR" {
+        let iv_opt: Option<i64> = match val {
+            .Int64(x) => .Some(x)
+            .Float64(f) => .Some(f.to_i64())
+            _ => .None
+        }
+        if iv_opt is .Some(x) {
+            if was_first {
+                st.bit_and_acc = x
+                st.bit_or_acc = x
+                st.bit_xor_acc = x
+            } else {
+                st.bit_and_acc = st.bit_and_acc & x
+                st.bit_or_acc = st.bit_or_acc | x
+                st.bit_xor_acc = st.bit_xor_acc ^ x
+            }
+        }
+    } else if st.kind == "MODE" || st.kind == "QUANTILE_DISC" || st.kind == "PERCENTILE_DISC" || st.kind == "QUANTILE"
+        || st.kind == "ENTROPY" || st.kind == "HISTOGRAM" || st.kind == "HISTOGRAM_EXACT" || st.kind == "BITSTRING_AGG" || st.kind == "SUM_NO_OVERFLOW"
+    {
+        st.all_vals.push(val.clone())
+    } else if st.kind == "MEDIAN" {
+        st.all_vals.push(val.clone())
+        if value_to_f64(val) is .Some(x) {
+            st.nums.push(x)
+        }
+    } else if st.kind == "QUANTILE_CONT" || st.kind == "PERCENTILE_CONT"
+        || st.kind == "SKEWNESS" || st.kind == "KURTOSIS" || st.kind == "KURTOSIS_POP" || st.kind == "MAD"
+        || st.kind == "GEOMEAN" || st.kind == "GEOMETRIC_MEAN"
+    {
+        if value_to_f64(val) is .Some(x) {
+            st.nums.push(x)
+        } else if st.kind == "QUANTILE_CONT" || st.kind == "PERCENTILE_CONT" || st.kind == "MAD" {
+            st.all_vals.push(val.clone())
+        }
+    } else if st.kind == "STDDEV" || st.kind == "STDDEV_SAMP" || st.kind == "STDDEV_POP"
+        || st.kind == "VARIANCE" || st.kind == "VAR_SAMP" || st.kind == "VAR_POP" || st.kind == "SEM"
+    {
+        if value_to_f64(val) is .Some(x) {
+            st.welford_n += 1
+            let delta = x - st.welford_mean
+            st.welford_mean += delta / st.welford_n.to_f64()
+            let delta2 = x - st.welford_mean
+            st.welford_m2 += delta * delta2
+        }
+    } else if st.kind == "BOOL_AND" || st.kind == "EVERY" || st.kind == "BOOL_OR" {
+        if value_to_bool_opt(val) is .Some(b) {
+            st.bool_and_acc = st.bool_and_acc && b
+            st.bool_or_acc = st.bool_or_acc || b
+        }
+    } else if st.kind == "STRING_AGG" || st.kind == "GROUP_CONCAT" || st.kind == "LISTAGG" {
+        st.str_parts.push(val.to_display_str())
+    } else if st.kind == "LIST" || st.kind == "ARRAY_AGG" || st.kind == "JSON_GROUP_ARRAY" {
+        st.json_items.push(value_to_json_str(val))
+    }
+}
+
+priv fn quote_hist_key_if_needed(s: str) -> str {
+    if s.is_empty() { return "''" }
+    if s == "[]" || (s.starts_with("[") && s.ends_with("]")) { return s.clone() }
+    if s.contains(":") || s.contains(" ") || s.contains(",") || s.contains("=") || s.contains("{") || s.contains("}") || s.contains("'") {
+        return "'${s.replace("'", "''")}'"
+    }
+    s.clone()
+}
+
+priv fn format_hist_key_display(v: duckblood.vector.Value, force_float: bool) -> str {
+    match v {
+        .Float64(f) => {
+            if std.f64.is_nan(f) { return "nan" }
+            if std.f64.is_infinite(f) { return if f < 0.0 { "-inf" } else { "inf" } }
+            let s = duckblood.vector.format_f64_clean(f)
+            if !s.contains(".") && !s.contains("e") && !s.contains("E") { "$s.0" } else { s }
+        }
+        .Int64(x) => if force_float { "$x.0" } else { "$x" }
+        .Varchar(s) => {
+            if s.is_empty() { return "''" }
+            if s == "[]" || (s.starts_with("[") && s.ends_with("]")) { return s.clone() }
+            if force_float {
+                if (try std.num.parse_f64(s.trim())).ok() is .Some(f) {
+                    let fs = duckblood.vector.format_f64_clean(f)
+                    if !fs.contains(".") && !fs.contains("e") && !fs.contains("E") { return "$fs.0" }
+                    return fs
+                }
+            }
+            quote_hist_key_if_needed(s)
+        }
+        _ => quote_hist_key_if_needed(v.to_display_str())
+    }
+}
+
+priv fn format_duckdb_map_pairs(pairs: [(str, u64)]) -> str {
+    let parts: Vec<str> = Vec.with_capacity(pairs.len())
+    for p in pairs {
+        parts.push("${p.0}=${p.1}")
+    }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+priv fn hist_infer_other_key(
+    vals: [duckblood.vector.Value],
+    bins: [duckblood.vector.Value],
+    type_hint: str,
+) -> (str, bool) {
+    let up_h = duckblood.sql.to_upper_ascii(type_hint.trim())
+    let any_list = false
+    let any_float = up_h == "DOUBLE" || up_h == "FLOAT" || up_h == "REAL" || up_h == "FLOAT4" || up_h == "FLOAT8"
+    let any_date_ts = up_h == "DATE" || up_h.starts_with("TIMESTAMP")
+    let any_str = up_h.starts_with("VARCHAR") || up_h == "TEXT" || up_h == "STRING"
+    let any_int = false
+    let max_dec_scale: u64 = 0
+    for v in vals {
+        match v {
+            .Float64(_) => { any_float = true }
+            .Date(_) | .Timestamp(_) => { any_date_ts = true }
+            .Int64(_) => { any_int = true }
+            .Varchar(s) => {
+                let tr = s.trim()
+                if tr.starts_with("[") && tr.ends_with("]") { any_list = true }
+                else { any_str = true }
+            }
+            _ => {}
+        }
+    }
+    for b in bins {
+        match b {
+            .Float64(f) => {
+                let fs = duckblood.vector.format_f64_clean(f)
+                if (try fs.find(".")).ok() is .Some(dp) && !fs.contains("e") && !fs.contains("E") {
+                    let sc = fs.len() - dp - 1
+                    if sc > max_dec_scale { max_dec_scale = sc }
+                }
+                if !any_int { any_float = true }
+            }
+            .Date(_) | .Timestamp(_) => { any_date_ts = true }
+            .Varchar(s) => {
+                let tr = s.trim()
+                if tr.starts_with("[") && tr.ends_with("]") { any_list = true }
+                else if !any_date_ts && !any_float && !any_int { any_str = true }
+            }
+            _ => {}
+        }
+    }
+    if any_list { return ("[]", false) }
+    if any_date_ts { return ("infinity", false) }
+    if any_str && !any_float && !any_int { return ("''", false) }
+    // Integer promoted to DECIMAL(11, s) when bins contain decimal literal (e.g. `histogram_exact(1::INTEGER, [0.6])`)
+    if any_int && max_dec_scale > 0 && !any_float && (up_h == "INT" || up_h == "INTEGER" || up_h == "INT4" || up_h == "INT32") {
+        let out = std.bytes.Bytes.new()
+        let int_digits: u64 = 10
+        for _i in 0..int_digits { out.push_byte('9') }
+        out.push_byte('.')
+        for _i in 0..max_dec_scale { out.push_byte('9') }
+        return (out.to_str() ?? "9999999999.9", false)
+    }
+    if any_float { return ("inf", true) }
+    if up_h == "INT" || up_h == "INTEGER" || up_h == "INT4" || up_h == "INT32" || up_h == "VALUES_INT32" {
+        return ("2147483647", false)
+    }
+    if up_h == "SMALLINT" || up_h == "INT2" || up_h == "INT16" { return ("32767", false) }
+    if up_h == "TINYINT" || up_h == "INT1" { return ("127", false) }
+    ("9223372036854775807", false)
+}
+
+priv fn finalize_histogram_binned(st: AggState) -> duckblood.vector.Value fails { Error } {
+    let raw_bins = match st.hist_bins_raw {
+        .Some(v) => v
+        .None => return .Null
+    }
+    let parsed_bins: Vec<duckblood.vector.Value> = match raw_bins {
+        .Varchar(s) => match parse_json_list(s.trim()) {
+            .Some(xs) => xs
+            .None => fail .Bind { message: "Binder Error: histogram bins must be a list" }
+        }
+        _ => fail .Bind { message: "Binder Error: histogram bins must be a list" }
+    }
+    // Type compatibility check: if input values are lists, bins must contain lists too!
+    let val_is_list = for v in st.all_vals {
+        if v is .Varchar(s) && s.trim().starts_with("[") && s.trim().ends_with("]") {
+            break true
+        }
+    } else {
+        false
+    }
+    if val_is_list {
+        for b in parsed_bins {
+            let b_is_list = b is .Varchar(bs) && bs.trim().starts_with("[") && bs.trim().ends_with("]")
+            if !b_is_list {
+                fail .Bind { message: "Binder Error: Cannot deduce template type 'T' for histogram_exact" }
+            }
+        }
+    }
+    // Sort and deduplicate non-null bins
+    let clean_bins: Vec<duckblood.vector.Value> = []
+    for b in parsed_bins {
+        if b is .Null { continue }
+        clean_bins.push(b.clone())
+    }
+    clean_bins.sort_by { a, b => a.cmp_sql(b) }
+    let uniq_bins: Vec<duckblood.vector.Value> = []
+    for b in clean_bins {
+        let dup = for u in uniq_bins {
+            if u.key_eq(b) { break true }
+        } else {
+            false
+        }
+        if !dup { uniq_bins.push(b.clone()) }
+    }
+    let counts: Vec<u64> = Vec.with_capacity(uniq_bins.len())
+    for _i in 0..uniq_bins.len() { counts.push(0) }
+    let other_cnt: u64 = 0
+    let is_exact = st.kind == "HISTOGRAM_EXACT"
+    for v in st.all_vals {
+        if v is .Null { continue }
+        if is_exact {
+            let hit: u64 = std.u64.MAX
+            for bi in 0..uniq_bins.len() {
+                let eq = if v.key_eq(uniq_bins[bi]) {
+                    true
+                } else {
+                    v.to_display_str() == uniq_bins[bi].to_display_str()
+                }
+                if eq {
+                    hit = bi
+                    break
+                }
+            }
+            if hit != std.u64.MAX {
+                counts[hit] += 1
+            } else {
+                other_cnt += 1
+            }
+        } else {
+            // Range-binned `histogram(x, bins)`: first bin `b` with `v <= b`
+            let hit: u64 = std.u64.MAX
+            for bi in 0..uniq_bins.len() {
+                if !(v.cmp_sql(uniq_bins[bi]) is .Greater) {
+                    hit = bi
+                    break
+                }
+            }
+            if hit != std.u64.MAX {
+                counts[hit] += 1
+            } else {
+                other_cnt += 1
+            }
+        }
+    }
+    let (other_key, force_float) = hist_infer_other_key(st.all_vals.view_of(), uniq_bins.view_of(), st.hist_type_hint)
+    let pairs: Vec<(str, u64)> = Vec.with_capacity(uniq_bins.len() + 1)
+    for bi in 0..uniq_bins.len() {
+        let k_disp = format_hist_key_display(uniq_bins[bi], force_float)
+        if other_cnt > 0 && k_disp == other_key {
+            fail .Exec { message: "Invalid Input Error: Bin value collides with the key of the \"other values\" bucket" }
+        }
+        pairs.push((move k_disp, counts[bi]))
+    }
+    if other_cnt > 0 {
+        pairs.push((move other_key, other_cnt))
+    }
+    .Varchar(format_duckdb_map_pairs(pairs.view_of()))
+}
+
+priv fn finalize_histogram_unbinned(st: AggState) -> duckblood.vector.Value {
+    if st.all_vals.is_empty() { return .Null }
+    let uniq: Vec<duckblood.vector.Value> = []
+    let cnts: Vec<u64> = []
+    for v in st.all_vals {
+        let hit: u64 = std.u64.MAX
+        for i in 0..uniq.len() {
+            if uniq[i].key_eq(v) {
+                hit = i
+                break
+            }
+        }
+        if hit == std.u64.MAX {
+            uniq.push(v.clone())
+            cnts.push(1)
+        } else {
+            cnts[hit] += 1
+        }
+    }
+    let idx: Vec<u64> = Vec.with_capacity(uniq.len())
+    for i in 0..uniq.len() { idx.push(i) }
+    idx.sort_by { a, b => uniq[a].cmp_sql(uniq[b]) }
+    let pairs: Vec<(str, u64)> = Vec.with_capacity(idx.len())
+    for i in idx {
+        pairs.push((format_hist_key_display(uniq[i], false), cnts[i]))
+    }
+    .Varchar(format_duckdb_map_pairs(pairs.view_of()))
+}
+
+priv fn agg_state_finalize_checked(st: AggState) -> duckblood.vector.Value fails { Error } {
+    if st.kind == "HISTOGRAM_EXACT" || (st.kind == "HISTOGRAM" && st.has_arg2) {
+        return finalize_histogram_binned(st)?
+    }
+    if st.kind == "HISTOGRAM" {
+        return finalize_histogram_unbinned(st)
+    }
+    if st.kind == "SUM" && !st.all_vals.is_empty() && st.sum_i64 == 0 && !st.is_float {
+        let dec_scale: u64 = if parse_decimal_type_width_scale(st.hist_type_hint) is .Some((_, sc)) {
+            sc
+        } else {
+            let max_sc: u64 = 0
+            for v in st.all_vals {
+                if v is .Varchar(sv) {
+                    let t = sv.trim()
+                    if (try t.find(".")) is .Ok(dot) {
+                        let frac_len = t.len() - dot - 1
+                        if frac_len > max_sc { max_sc = frac_len }
+                    }
+                }
+            }
+            max_sc
+        }
+        return agg_decimal_sum_checked(st.all_vals.view_of(), dec_scale)?
+    }
+    let out = agg_state_finalize(st)
+    if out is .Varchar(s) && s.starts_with("{\"__agg\":\"__ERROR__\"") {
+        let sb: [u8] = s
+        let msg_opt: Option<str> = try { .Some(std.json.Cursor.new(sb).field("message")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+        if msg_opt is .Some(msg) {
+            fail .Exec { message: move msg }
+        }
+    }
+    out
+}
+
+priv fn agg_state_finalize(st: AggState) -> duckblood.vector.Value {
+    if !st.order_by.is_empty() {
+        let rows = st.ordered_rows.clone()
+        let ob = st.order_by.clone()
+        rows.sort_by { a, b => cmp_value_rows(a.order_keys.view_of(), b.order_keys.view_of(), ob.view_of()) }
+        let replayed = agg_state_new(st.kind, st.distinct, st.str_sep, st.mvt_extent, st.quantile_q, [])
+        replayed.has_arg2 = st.has_arg2
+        replayed.quantile_qs = st.quantile_qs.clone()
+        replayed.hist_bins_raw = st.hist_bins_raw.clone()
+        replayed.hist_type_hint = st.hist_type_hint.clone()
+        for r in rows {
+            agg_state_update_pair(mut replayed, r.val1, r.val2, false)
+        }
+        return agg_state_finalize(replayed)
+    }
+    if st.kind == "HISTOGRAM_EXACT" || (st.kind == "HISTOGRAM" && st.has_arg2) {
+        return (try finalize_histogram_binned(st)).ok() ?? .Null
+    }
+    if st.kind == "HISTOGRAM" {
+        return finalize_histogram_unbinned(st)
+    }
+    if try_finalize_ext_agg(st) is .Some(ext_v) {
+        return ext_v
+    }
+    if st.kind == "COUNT" || st.kind == "COUNT_STAR" {
+        return .Int64(st.count.to_i64())
+    }
+    if st.kind == "COUNT_IF" || st.kind == "COUNTIF" {
+        return .Int64(st.count.to_i64())
+    }
+    if st.kind == "REGR_COUNT" {
+        return .Int64(st.biv_n.to_i64())
+    }
+    if st.kind == "APPROX_COUNT_DISTINCT" {
+        if st.hll.is_empty() { return .Int64(0) }
+        return .Int64(std.f64.round(st.hll[0].estimate_ertl()).to_i64())
+    }
+    if st.kind == "JSON_GROUP_ARRAY" {
+        return .Varchar("[${std.text.join(st.json_items, ",")}]")
+    }
+    if st.kind == "JSON_GROUP_OBJECT" {
+        return .Varchar("{${std.text.join(st.json_items, ",")}}")
+    }
+    if st.kind == "ST_ASMVT" {
+        let layer_name = if st.str_sep.is_empty() || st.str_sep == "," { "default" } else { st.str_sep.clone() }
+        let bytes = duckblood.geo.encode_mvt_layer(layer_name, st.mvt_extent, st.mvt_feats.view_of())
+        return .Blob(move bytes)
+    }
+    if !st.has_val { return .Null }
+    if st.kind == "ST_EXTENT_AGG" {
+        return match st.bbox_acc {
+            .Some(b) => .Blob(duckblood.geo.encode_wkb(duckblood.geo.st_make_envelope(b.min_x, b.min_y, b.max_x, b.max_y)))
+            .None => .Null
+        }
+    }
+    if st.kind == "ST_COLLECT" || st.kind == "ST_UNION_AGG" {
+        if st.geom_acc.is_empty() { return .Null }
+        let acc = st.geom_acc[0].clone()
+        for i in 1..st.geom_acc.len() {
+            acc = duckblood.geo.st_union(acc, st.geom_acc[i])
+        }
+        return .Blob(duckblood.geo.encode_wkb(acc))
+    }
+    if st.kind == "SUM" {
+        if st.is_float { return .Float64(st.sum_f64) }
+        return .Int64(st.sum_i64)
+    }
+    if st.kind == "FSUM" || st.kind == "KAHAN_SUM" || st.kind == "SUMKAHAN" || st.kind == "SUM_KAHAN" {
+        return .Float64(st.neumaier_sum + st.neumaier_comp)
+    }
+    if st.kind == "PRODUCT" {
+        return .Float64(st.prod_f64)
+    }
+    if st.kind == "BIT_AND" { return .Int64(st.bit_and_acc) }
+    if st.kind == "BIT_OR" { return .Int64(st.bit_or_acc) }
+    if st.kind == "BIT_XOR" { return .Int64(st.bit_xor_acc) }
+    if st.kind == "AVG" {
+        let total = if st.is_float { st.sum_f64 } else { st.sum_i64.to_f64() }
+        return .Float64(total / st.count.to_f64())
+    }
+    if st.kind == "MIN" { return st.min_val.clone() }
+    if st.kind == "MAX" { return st.max_val.clone() }
+    if st.kind == "FIRST" || st.kind == "ANY_VALUE" { return st.first_val.clone() }
+    if st.kind == "LAST" { return st.last_val.clone() }
+    if st.kind == "ARG_MIN" || st.kind == "MIN_BY" || st.kind == "ARG_MAX" || st.kind == "MAX_BY"
+        || st.kind == "ARG_MIN_NULL" || st.kind == "ARG_MAX_NULL"
+    {
+        return st.arg_best_val.clone()
+    }
+    if st.kind == "MODE" {
+        if st.all_vals.is_empty() { return .Null }
+        let uniq: Vec<duckblood.vector.Value> = []
+        let cnts: Vec<u64> = []
+        for v in st.all_vals {
+            let hit_i: u64 = std.u64.MAX
+            for i in 0..uniq.len() {
+                if uniq[i].key_eq(v) {
+                    hit_i = i
+                    break
+                }
+            }
+            if hit_i == std.u64.MAX {
+                uniq.push(v.clone())
+                cnts.push(1)
+            } else {
+                cnts[hit_i] += 1
+            }
+        }
+        let best_i: u64 = 0
+        for i in 1..cnts.len() {
+            if cnts[i] > cnts[best_i] { best_i = i }
+        }
+        return uniq[best_i].clone()
+    }
+    if st.kind == "QUANTILE_DISC" || st.kind == "PERCENTILE_DISC" || st.kind == "QUANTILE" {
+        if st.all_vals.is_empty() { return .Null }
+        let sorted = st.all_vals.clone()
+        sorted.sort_by { a, b => a.cmp_sql(b) }
+        let q = if st.quantile_q < 0.0 { 0.0 } else if st.quantile_q > 1.0 { 1.0 } else { st.quantile_q }
+        let idx: u64 = if q <= 0.0 {
+            0
+        } else {
+            let c = std.f64.ceil(q * sorted.len().to_f64()).to_u64()
+            if c == 0 { 0 } else { std.num.min(c - 1, sorted.len() - 1) }
+        }
+        return sorted[idx].clone()
+    }
+    if st.kind == "MEDIAN" {
+        if st.all_vals.is_empty() && st.nums.is_empty() { return .Null }
+        let all_numeric = !st.all_vals.is_empty() && for v in st.all_vals {
+            if !(v is .Int64 || v is .Float64) { break false }
+        } else {
+            true
+        }
+        if all_numeric && !st.nums.is_empty() {
+            let sorted = st.nums.clone()
+            sorted.sort_by { a, b => duckblood.vector.cmp_f64_total(a, b) }
+            return .Float64(quantile_from_sorted_f64(sorted.view_of(), 0.5))
+        }
+        if !st.all_vals.is_empty() {
+            let sorted_v = st.all_vals.clone()
+            sorted_v.sort_by { a, b => a.cmp_sql(b) }
+            return sorted_v[(sorted_v.len() - 1) / 2].clone()
+        }
+        let sorted = st.nums.clone()
+        sorted.sort_by { a, b => duckblood.vector.cmp_f64_total(a, b) }
+        return .Float64(quantile_from_sorted_f64(sorted.view_of(), 0.5))
+    }
+    if st.kind == "MAD" {
+        if st.nums.is_empty() { return .Null }
+        let sorted = st.nums.clone()
+        sorted.sort_by { a, b => duckblood.vector.cmp_f64_total(a, b) }
+        let med = quantile_from_sorted_f64(sorted.view_of(), 0.5)
+        let devs: Vec<f64> = Vec.with_capacity(sorted.len())
+        for x in sorted {
+            let d = x - med
+            devs.push(if d < 0.0 { -d } else { d })
+        }
+        devs.sort_by { a, b => duckblood.vector.cmp_f64_total(a, b) }
+        return .Float64(quantile_from_sorted_f64(devs.view_of(), 0.5))
+    }
+    if st.kind == "QUANTILE_CONT" || st.kind == "PERCENTILE_CONT" {
+        if st.nums.is_empty() { return .Null }
+        let sorted = st.nums.clone()
+        sorted.sort_by { a, b => duckblood.vector.cmp_f64_total(a, b) }
+        return .Float64(quantile_from_sorted_f64(sorted.view_of(), st.quantile_q))
+    }
+    if st.kind == "SKEWNESS" {
+        let nn = st.nums.len()
+        if nn < 3 { return .Null }
+        let nf = nn.to_f64()
+        let mean: f64 = 0.0
+        for x in st.nums { mean += x }
+        mean /= nf
+        let m2: f64 = 0.0
+        let m3: f64 = 0.0
+        for x in st.nums {
+            let d = x - mean
+            let d2 = d * d
+            m2 += d2
+            m3 += d2 * d
+        }
+        if m2 == 0.0 { return .Null }
+        let g1 = (m3 / nf) / std.f64.pow(m2 / nf, 1.5)
+        let adj = std.f64.sqrt(nf * (nf - 1.0)) / (nf - 2.0)
+        return .Float64(adj * g1)
+    }
+    if st.kind == "KURTOSIS" || st.kind == "KURTOSIS_POP" {
+        let nn = st.nums.len()
+        if st.kind == "KURTOSIS" && nn < 4 { return .Null }
+        if nn == 0 { return .Null }
+        let nf = nn.to_f64()
+        let mean: f64 = 0.0
+        for x in st.nums { mean += x }
+        mean /= nf
+        let m2: f64 = 0.0
+        let m4: f64 = 0.0
+        for x in st.nums {
+            let d = x - mean
+            let d2 = d * d
+            m2 += d2
+            m4 += d2 * d2
+        }
+        if m2 == 0.0 { return .Null }
+        let raw_k = (nf * m4) / (m2 * m2) - 3.0
+        if st.kind == "KURTOSIS_POP" { return .Float64(raw_k) }
+        let excess = ((nf - 1.0) / ((nf - 2.0) * (nf - 3.0))) * ((nf + 1.0) * raw_k + 6.0)
+        return .Float64(excess)
+    }
+    if st.kind == "COVAR_POP" {
+        if st.biv_n == 0 { return .Null }
+        return .Float64(st.biv_cxy / st.biv_n.to_f64())
+    }
+    if st.kind == "COVAR_SAMP" {
+        if st.biv_n < 2 { return .Null }
+        return .Float64(st.biv_cxy / (st.biv_n - 1).to_f64())
+    }
+    if st.kind == "CORR" {
+        if st.biv_n < 2 || st.biv_sxx <= 0.0 || st.biv_syy <= 0.0 { return .Null }
+        return .Float64(st.biv_cxy / std.f64.sqrt(st.biv_sxx * st.biv_syy))
+    }
+    if st.kind == "REGR_SLOPE" {
+        if st.biv_n < 2 || st.biv_sxx == 0.0 { return .Null }
+        return .Float64(st.biv_cxy / st.biv_sxx)
+    }
+    if st.kind == "REGR_INTERCEPT" {
+        if st.biv_n < 2 || st.biv_sxx == 0.0 { return .Null }
+        return .Float64(st.biv_my - (st.biv_cxy / st.biv_sxx) * st.biv_mx)
+    }
+    if st.kind == "REGR_R2" {
+        if st.biv_n < 2 || st.biv_sxx == 0.0 { return .Null }
+        if st.biv_syy == 0.0 { return .Float64(1.0) }
+        let r = st.biv_cxy / std.f64.sqrt(st.biv_sxx * st.biv_syy)
+        return .Float64(r * r)
+    }
+    if st.kind == "REGR_AVGX" {
+        if st.biv_n == 0 { return .Null }
+        return .Float64(st.biv_mx)
+    }
+    if st.kind == "REGR_AVGY" {
+        if st.biv_n == 0 { return .Null }
+        return .Float64(st.biv_my)
+    }
+    if st.kind == "REGR_SXX" {
+        if st.biv_n == 0 { return .Null }
+        return .Float64(st.biv_sxx)
+    }
+    if st.kind == "REGR_SYY" {
+        if st.biv_n == 0 { return .Null }
+        return .Float64(st.biv_syy)
+    }
+    if st.kind == "REGR_SXY" {
+        if st.biv_n == 0 { return .Null }
+        return .Float64(st.biv_cxy)
+    }
+    if st.kind == "VAR_POP" {
+        if st.welford_n == 0 { return .Null }
+        return .Float64(st.welford_m2 / st.welford_n.to_f64())
+    }
+    if st.kind == "STDDEV_POP" {
+        if st.welford_n == 0 { return .Null }
+        return .Float64(std.f64.sqrt(st.welford_m2 / st.welford_n.to_f64()))
+    }
+    if st.kind == "VARIANCE" || st.kind == "VAR_SAMP" {
+        if st.welford_n < 2 { return .Null }
+        return .Float64(st.welford_m2 / (st.welford_n - 1).to_f64())
+    }
+    if st.kind == "STDDEV" || st.kind == "STDDEV_SAMP" {
+        if st.welford_n < 2 { return .Null }
+        return .Float64(std.f64.sqrt(st.welford_m2 / (st.welford_n - 1).to_f64()))
+    }
+    if st.kind == "BOOL_AND" || st.kind == "EVERY" { return .Bool(st.bool_and_acc) }
+    if st.kind == "BOOL_OR" { return .Bool(st.bool_or_acc) }
+    if st.kind == "LIST" || st.kind == "ARRAY_AGG" {
+        return .Varchar("[${std.text.join(st.json_items, ",")}]")
+    }
+    if st.kind == "STRING_AGG" || st.kind == "GROUP_CONCAT" {
+        return .Varchar(std.text.join(st.str_parts, st.str_sep))
+    }
+    .Null
+}
+
+priv struct AggSpec {
+    expr_id: duckblood.sql.ExprId
+    name: str
+    arg_expr: Option<duckblood.sql.ExprId>
+    arg2_expr: Option<duckblood.sql.ExprId>
+    filter_expr: Option<duckblood.sql.ExprId>
+    sep: str
+    mvt_extent: u32
+    quantile_q: f64
+    quantile_qs: Vec<f64> = []
+    order_by: Vec<duckblood.sql.OrderItem>
+    distinct: bool
+    star_arg: bool
+    export_state: bool = false
+}
+
+priv fn exec_is_aggregate_name(name: str) -> bool {
+    is_aggregate_name(name) || name == "HISTOGRAM_EXACT"
+}
+
+priv fn exec_expr_has_aggregate(arena: duckblood.sql.AstArena, eid: duckblood.sql.ExprId) -> bool {
+    if expr_has_aggregate(arena, eid) { return true }
+    let stack: Vec<duckblood.sql.ExprId> = [eid]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        match arena.exprs[cur.raw.to_u64()] {
+            .FuncCall { name, args, named_args, filter, order_by, .. } => {
+                if name == "HISTOGRAM_EXACT" { return true }
+                for a in args { stack.push(a) }
+                for na in named_args { stack.push(na.1) }
+                if filter is .Some(f) { stack.push(f) }
+                for o in order_by { stack.push(o.expr) }
+            }
+            .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. }
+                | .Collate { expr, .. } | .DynamicInterval { amount: expr, .. } => stack.push(expr)
+            .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+                stack.push(right)
+                stack.push(left)
+            }
+            .ListLit(elems) | .TupleLit(elems) => {
+                for el in elems { stack.push(el) }
+            }
+            .StructLit(fields) => {
+                for f in fields { stack.push(f.1) }
+            }
+            .MapLit(pairs) => {
+                for pr in pairs {
+                    stack.push(pr.0)
+                    stack.push(pr.1)
+                }
+            }
+            .Between { expr, lo, hi, .. } => {
+                stack.push(hi)
+                stack.push(lo)
+                stack.push(expr)
+            }
+            .InList { expr, items, .. } => {
+                stack.push(expr)
+                for it in items { stack.push(it) }
+            }
+            .Case { operand, whens, else_expr } => {
+                if operand is .Some(o) { stack.push(o) }
+                for w in whens {
+                    stack.push(w.0)
+                    stack.push(w.1)
+                }
+                if else_expr is .Some(el) { stack.push(el) }
+            }
+            .Window { .. } => {}
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn agg_needs_arg2(name: str) -> bool {
+    name == "ARG_MIN" || name == "MIN_BY" || name == "ARGMIN"
+        || name == "ARG_MAX" || name == "MAX_BY" || name == "ARGMAX"
+        || name == "ARG_MIN_NULL" || name == "ARG_MAX_NULL"
+        || name == "ARG_MIN_NULLS_LAST" || name == "ARG_MAX_NULLS_LAST"
+        || name == "WEIGHTED_AVG" || name == "WAVG"
+        || name == "COMBINE_AGGR"
+        || name == "HISTOGRAM_EXACT" || name == "HISTOGRAM"
+        || name == "LTTB" || name == "VARIANT_GROUP_OBJECT"
+        || name == "JSON_GROUP_OBJECT" || is_bivariate_agg(name)
+}
+
+priv fn collect_agg_specs(
+    arena: duckblood.sql.AstArena,
+    eid: duckblood.sql.ExprId,
+    mut specs: Vec<AggSpec>,
+) {
+    let stack: Vec<duckblood.sql.ExprId> = [eid]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        match arena.exprs[cur.raw.to_u64()] {
+            .FuncCall { name, args, distinct, star_arg, filter, order_by, export_state, .. } => {
+                if exec_is_aggregate_name(name) || name == "COUNT_IF" {
+                    let exists = for s in specs {
+                        if s.expr_id == cur { break true }
+                    } else {
+                        false
+                    }
+                    if exists { continue }
+                    let arg0: Option<duckblood.sql.ExprId> = if !args.is_empty() { .Some(args[0]) } else { .None }
+                    let arg2: Option<duckblood.sql.ExprId> = if agg_needs_arg2(name) && args.len() >= 2 {
+                        .Some(args[1])
+                    } else {
+                        .None
+                    }
+                    let sep = if args.len() >= 2 && arena.exprs[args[1].raw.to_u64()] is .LiteralStr(sv) {
+                        sv.clone()
+                    } else if name == "ST_ASMVT" {
+                        "default"
+                    } else {
+                        ","
+                    }
+                    let mvt_extent: u32 = if name == "ST_ASMVT" && args.len() >= 3 {
+                        let ev = (expr_to_const_f64(arena, args[2]) ?? 4096.0).to_i64()
+                        if ev > 0 { ev.to_u32() } else { 4096u32 }
+                    } else {
+                        4096u32
+                    }
+                    let is_q_agg = name == "QUANTILE_CONT" || name == "PERCENTILE_CONT"
+                        || name == "QUANTILE_DISC" || name == "PERCENTILE_DISC" || name == "QUANTILE"
+                        || name == "APPROX_QUANTILE" || name == "RESERVOIR_QUANTILE"
+                    let quantile_q: f64 = if is_q_agg && args.len() >= 2 {
+                        agg_expr_const_f64(arena, args[1]) ?? 0.5
+                    } else if name == "APPROX_TOP_K" && args.len() >= 2 {
+                        agg_expr_const_f64(arena, args[1]) ?? 5.0
+                    } else if name == "LTTB" && args.len() >= 3 {
+                        agg_expr_const_f64(arena, args[2]) ?? 2.0
+                    } else {
+                        0.5
+                    }
+                    let quantile_qs: Vec<f64> = if is_q_agg && args.len() >= 2 {
+                        agg_expr_const_f64_list(arena, args[1]) ?? []
+                    } else {
+                        []
+                    }
+                    let eff_agg_name = if name == "COUNT_STAR" { "COUNT" } else { name.clone() }
+                    let eff_star_arg = star_arg || name == "COUNT_STAR" || (name == "COUNT" && args.is_empty())
+                    if (eff_agg_name == "MIN" || eff_agg_name == "MAX") && args.len() == 1 {
+                        if arena.exprs[args[0].raw.to_u64()] is .Collate { expr: inner_c, collation: coll_s } {
+                            let cu = duckblood.sql.to_upper_ascii(coll_s.trim())
+                            if !cu.is_empty() && cu != "C" && cu != "BINARY" && cu != "POSIX" {
+                                eff_agg_name = if eff_agg_name == "MIN" { "ARG_MIN" } else { "ARG_MAX" }
+                                arg0 = .Some(inner_c)
+                                arg2 = .Some(args[0])
+                            }
+                        }
+                    }
+                    specs.push(AggSpec {
+                        expr_id: cur
+                        name: move eff_agg_name
+                        arg_expr: arg0
+                        arg2_expr: arg2
+                        filter_expr: filter
+                        sep
+                        mvt_extent
+                        quantile_q
+                        quantile_qs: move quantile_qs
+                        order_by: order_by.clone()
+                        distinct
+                        star_arg: eff_star_arg
+                        export_state
+                    })
+                    continue
+                }
+                let i = args.len()
+                while i > 0 {
+                    i -= 1
+                    stack.push(args[i])
+                }
+            }
+            .ListLit(elems) | .TupleLit(elems) => {
+                let i = elems.len()
+                while i > 0 {
+                    i -= 1
+                    stack.push(elems[i])
+                }
+            }
+            .StructLit(fields) => {
+                let i = fields.len()
+                while i > 0 {
+                    i -= 1
+                    stack.push(fields[i].1)
+                }
+            }
+            .MapLit(pairs) => {
+                let i = pairs.len()
+                while i > 0 {
+                    i -= 1
+                    stack.push(pairs[i].1)
+                    stack.push(pairs[i].0)
+                }
+            }
+            .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. } | .Collate { expr, .. } =>
+                stack.push(expr)
+            .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+                stack.push(right)
+                stack.push(left)
+            }
+            .InList { expr, items, .. } => {
+                let i = items.len()
+                while i > 0 {
+                    i -= 1
+                    stack.push(items[i])
+                }
+                stack.push(expr)
+            }
+            .Between { expr, lo, hi, .. } => {
+                stack.push(hi)
+                stack.push(lo)
+                stack.push(expr)
+            }
+            .Case { operand, whens, else_expr } => {
+                if else_expr is .Some(el) { stack.push(el) }
+                let i = whens.len()
+                while i > 0 {
+                    i -= 1
+                    stack.push(whens[i].1)
+                    stack.push(whens[i].0)
+                }
+                if operand is .Some(o) { stack.push(o) }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn eval_post_agg_expr(
+    arena: duckblood.sql.AstArena,
+    eid: duckblood.sql.ExprId,
+    select_items: [duckblood.sql.SelectItem],
+    group_exprs: [duckblood.sql.ExprId],
+    all_group_exprs: [duckblood.sql.ExprId],
+    group_vals: [duckblood.vector.Value],
+    agg_specs: [AggSpec],
+    agg_vals: [duckblood.vector.Value],
+    sq_cache: SubqueryCache,
+) -> duckblood.vector.Value fails { Error } {
+    eval_post_agg_expr_depth(
+        arena, eid, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, 0u32,
+    )?
+}
+
+priv fn expr_structurally_eq(
+    arena: duckblood.sql.AstArena,
+    a: duckblood.sql.ExprId,
+    b: duckblood.sql.ExprId,
+    depth: u32,
+) -> bool {
+    if a == b { return true }
+    if depth >= 32u32 { return false }
+    let nd = depth + 1u32
+    match (arena.exprs[a.raw.to_u64()], arena.exprs[b.raw.to_u64()]) {
+        (.LiteralNull, .LiteralNull) => true
+        (.LiteralBool(x), .LiteralBool(y)) => x == y
+        (.LiteralInt(x), .LiteralInt(y)) => x == y
+        (.LiteralFloat(x), .LiteralFloat(y)) => x == y
+        (.LiteralStr(x), .LiteralStr(y)) => x == y
+        (.LiteralDate(x), .LiteralDate(y)) => x == y
+        (.LiteralTimestamp(x), .LiteralTimestamp(y)) => x == y
+        (.PositionalCol(x), .PositionalCol(y)) => x == y
+        (.ColumnRef { table: ta, name: na }, .ColumnRef { table: tb, name: nb }) => {
+            let na_u = duckblood.sql.to_upper_ascii(na)
+            let nb_u = duckblood.sql.to_upper_ascii(nb)
+            if na_u != nb_u { return false }
+            if ta.is_empty() || tb.is_empty() { return true }
+            duckblood.sql.to_upper_ascii(ta) == duckblood.sql.to_upper_ascii(tb)
+        }
+        (.Unary { op: oa, expr: ea }, .Unary { op: ob, expr: eb }) =>
+            oa == ob && expr_structurally_eq(arena, ea, eb, nd)
+        (.Binary { op: oa, left: la, right: ra }, .Binary { op: ob, left: lb, right: rb }) =>
+            oa == ob && expr_structurally_eq(arena, la, lb, nd) && expr_structurally_eq(arena, ra, rb, nd)
+        (.Cast { expr: ea, target_type: ta, try_cast: ca }, .Cast { expr: eb, target_type: tb, try_cast: cb }) =>
+            ca == cb && duckblood.sql.to_upper_ascii(ta) == duckblood.sql.to_upper_ascii(tb)
+                && expr_structurally_eq(arena, ea, eb, nd)
+        (.Try(ea), .Try(eb)) => expr_structurally_eq(arena, ea, eb, nd)
+        (.Subscript { expr: ea, index: ia }, .Subscript { expr: eb, index: ib }) =>
+            expr_structurally_eq(arena, ea, eb, nd) && expr_structurally_eq(arena, ia, ib, nd)
+        (.FieldAccess { expr: ea, field: fa }, .FieldAccess { expr: eb, field: fb }) =>
+            duckblood.sql.to_upper_ascii(fa) == duckblood.sql.to_upper_ascii(fb)
+                && expr_structurally_eq(arena, ea, eb, nd)
+        (.Collate { expr: ea, collation: ca }, .Collate { expr: eb, collation: cb }) =>
+            duckblood.sql.to_upper_ascii(ca) == duckblood.sql.to_upper_ascii(cb)
+                && expr_structurally_eq(arena, ea, eb, nd)
+        (.FuncCall { name: na, args: aa, distinct: da, star_arg: sa, .. }, .FuncCall { name: nb, args: ab, distinct: db, star_arg: sb, .. }) => {
+            if na != nb || da != db || sa != sb || aa.len() != ab.len() { return false }
+            for i in 0..aa.len() {
+                if !expr_structurally_eq(arena, aa[i], ab[i], nd) { return false }
+            }
+            true
+        }
+        (.Case { operand: oa, whens: wa, else_expr: ea }, .Case { operand: ob, whens: wb, else_expr: eb }) => {
+            if wa.len() != wb.len() { return false }
+            let op_ok = match (oa, ob) {
+                (.Some(x), .Some(y)) => expr_structurally_eq(arena, x, y, nd)
+                (.None, .None) => true
+                _ => false
+            }
+            if !op_ok { return false }
+            for i in 0..wa.len() {
+                if !expr_structurally_eq(arena, wa[i].0, wb[i].0, nd)
+                    || !expr_structurally_eq(arena, wa[i].1, wb[i].1, nd)
+                {
+                    return false
+                }
+            }
+            match (ea, eb) {
+                (.Some(x), .Some(y)) => expr_structurally_eq(arena, x, y, nd)
+                (.None, .None) => true
+                _ => false
+            }
+        }
+        (.Subquery(qa), .Subquery(qb)) =>
+            qa == qb || reconstruct_query_sql_inner(arena, qa, 0u32) == reconstruct_query_sql_inner(arena, qb, 0u32)
+        _ => arena.exprs[a.raw.to_u64()] == arena.exprs[b.raw.to_u64()]
+    }
+}
+
+priv fn eval_post_agg_expr_depth(
+    arena: duckblood.sql.AstArena,
+    eid: duckblood.sql.ExprId,
+    select_items: [duckblood.sql.SelectItem],
+    group_exprs: [duckblood.sql.ExprId],
+    all_group_exprs: [duckblood.sql.ExprId],
+    group_vals: [duckblood.vector.Value],
+    agg_specs: [AggSpec],
+    agg_vals: [duckblood.vector.Value],
+    sq_cache: SubqueryCache,
+    depth: u32,
+) -> duckblood.vector.Value fails { Error } {
+    if depth > 24u32 {
+        fail .Bind { message: "cyclic alias reference in HAVING/ORDER BY" }
+    }
+    if arena.exprs[eid.raw.to_u64()] is .FuncCall { name, args, .. }
+        && (name == "GROUPING" || name == "GROUPING_ID")
+    {
+        let all_check = if !all_group_exprs.is_empty() { all_group_exprs } else { group_exprs }
+        if all_check.is_empty() {
+            fail .Bind { message: "Binder Error: GROUPING statement cannot be used without groups" }
+        }
+        if args.len() > 63 {
+            fail .Bind { message: "Binder Error: GROUPING statement cannot have more than 63 arguments" }
+        }
+        let mask: i64 = 0
+        if args.is_empty() {
+            for ae in all_check {
+                let in_cur = for ge in group_exprs {
+                    if expr_structurally_eq(arena, ge, ae, 0u32) { break true }
+                } else {
+                    false
+                }
+                mask = (mask << 1) | (if in_cur { 0 } else { 1 })
+            }
+            return .Int64(mask)
+        }
+        for a in args {
+            let resolved_a = a
+            if arena.exprs[a.raw.to_u64()] is .ColumnRef { table: at, name: an } && at.is_empty() {
+                let direct_hit = for ae in all_check {
+                    if expr_structurally_eq(arena, ae, a, 0u32) { break true }
+                } else {
+                    false
+                }
+                if !direct_hit {
+                    let a_up = duckblood.sql.to_upper_ascii(an)
+                    for it in select_items {
+                        if !it.alias.is_empty() && duckblood.sql.to_upper_ascii(it.alias) == a_up {
+                            resolved_a = it.expr
+                            break
+                        }
+                    }
+                }
+            }
+            let valid = for ae in all_check {
+                if expr_structurally_eq(arena, ae, resolved_a, 0u32) { break true }
+            } else {
+                false
+            }
+            if !valid {
+                fail .Bind { message: "Binder Error: GROUPING argument must be a grouping column" }
+            }
+            let in_cur = for ge in group_exprs {
+                if expr_structurally_eq(arena, ge, resolved_a, 0u32) { break true }
+            } else {
+                false
+            }
+            mask = (mask << 1) | (if in_cur { 0 } else { 1 })
+        }
+        return .Int64(mask)
+    }
+    for i in 0..agg_specs.len() {
+        if agg_specs[i].expr_id == eid {
+            return agg_vals[i].clone()
+        }
+    }
+    for i in 0..group_exprs.len() {
+        if expr_structurally_eq(arena, group_exprs[i], eid, 0u32) {
+            return group_vals[i].clone()
+        }
+    }
+    for i in 0..all_group_exprs.len() {
+        if expr_structurally_eq(arena, all_group_exprs[i], eid, 0u32) {
+            return .Null
+        }
+    }
+    // Resolve SELECT alias references inside HAVING / ORDER BY (`ORDER BY tot DESC`),
+    // and check correlated outer column values (`sq_cache.outer_vals`)!
+    if arena.exprs[eid.raw.to_u64()] is .ColumnRef { table, name } {
+        let up_col = duckblood.sql.to_upper_ascii(name)
+        if !table.is_empty() {
+            let up_tbl = duckblood.sql.to_upper_ascii(table)
+            if sq_cache.outer_vals.lookup("$up_tbl.$up_col") is .Some(ov) {
+                return ov
+            }
+        } else {
+            for it in select_items {
+                if !it.alias.is_empty() && duckblood.sql.to_upper_ascii(it.alias) == up_col && it.expr != eid {
+                    return eval_post_agg_expr_depth(
+                        arena,
+                        it.expr,
+                        select_items,
+                        group_exprs,
+                        all_group_exprs,
+                        group_vals,
+                        agg_specs,
+                        agg_vals,
+                        sq_cache,
+                        depth + 1u32,
+                    )?
+                }
+            }
+            if sq_cache.outer_vals.lookup(up_col) is .Some(ov) {
+                return ov
+            }
+        }
+        fail .Bind { message: "column '$name' must appear in the GROUP BY clause or be used in an aggregate function" }
+    }
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralNull => .Null
+        .LiteralBool(b) => .Bool(b)
+        .LiteralInt(i) => .Int64(i)
+        .LiteralFloat(s) => .Float64((try std.num.parse_f64(s)).ok() ?? 0.0)
+        .LiteralStr(s) => .Varchar(s.clone())
+        .LiteralDate(s) => .Date(duckblood.vector.parse_date_days(s) ?? 0)
+        .LiteralTimestamp(s) => .Timestamp(match parse_timestamp_us_str(s) {
+            .Some((u, _)) => u
+            .None => 0
+        })
+        .LiteralInterval { months, days, micros } => .Varchar(format_interval(months, days, micros))
+        .ListLit(elems) | .TupleLit(elems) => {
+            let parts: Vec<str> = Vec.with_capacity(elems.len())
+            for el in elems {
+                let v = eval_post_agg_expr_depth(arena, el, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+                parts.push(value_to_nested_json_str(v))
+            }
+            .Varchar("[${std.text.join(parts, ",")}]")
+        }
+        .StructLit(fields) => {
+            let pairs: Vec<(str, duckblood.vector.Value)> = Vec.with_capacity(fields.len())
+            for f in fields {
+                let v = eval_post_agg_expr_depth(arena, f.1, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+                pairs.push((f.0.clone(), move v))
+            }
+            .Varchar(format_json_object_nested(pairs.view_of()))
+        }
+        .MapLit(pairs) => {
+            let out_pairs: Vec<(str, duckblood.vector.Value)> = Vec.with_capacity(pairs.len())
+            for p in pairs {
+                let kv = eval_post_agg_expr_depth(arena, p.0, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+                let vv = eval_post_agg_expr_depth(arena, p.1, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+                out_pairs.push((kv.to_display_str(), move vv))
+            }
+            .Varchar(format_json_object_nested(out_pairs.view_of()))
+        }
+        .Subquery(qid) => sq_cache.scalars.lookup(qid) ?? .Null
+        .Exists { query, negated } => {
+            let found = sq_cache.exists.lookup(query) ?? false
+            .Bool(if negated { !found } else { found })
+        }
+        .InSubquery { expr, query, negated } => {
+            let x = eval_post_agg_expr_depth(arena, expr, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+            let .Some(vlist) = sq_cache.lists.get_view(query) else { return .Bool(negated) }
+            if vlist.is_empty() { return .Bool(negated) }
+            if x is .Null { return .Null }
+            let matched = false
+            let saw_null = false
+            for vi in 0..vlist.len() {
+                let iv = vlist[vi]
+                if iv is .Null { saw_null = true }
+                else if eq_value_deep(x, iv) {
+                    matched = true
+                    break
+                }
+            }
+            if matched { .Bool(!negated) } else if saw_null { .Null } else { .Bool(negated) }
+        }
+        .QuantifiedCmp { op, is_all, left, right_expr, right_query } => {
+            let lv = eval_post_agg_expr_depth(arena, left, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+            if right_query is .Some(qid) {
+                return match sq_cache.lists.get_view(qid) {
+                    .Some(rlist) => eval_quantified_cmp_row(op, is_all, lv, rlist.view_of())
+                    .None => .Bool(is_all)
+                }
+            }
+            let .Some(reid) = right_expr else { return .Bool(is_all) }
+            let rv = eval_post_agg_expr_depth(arena, reid, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+            if rv is .Null { return .Null }
+            if rv is .Varchar(rs) && parse_json_list(rs.trim()) is .Some(elems) {
+                eval_quantified_cmp_row(op, is_all, lv, elems.view_of())
+            } else {
+                eval_quantified_cmp_row(op, is_all, lv, [rv])
+            }
+        }
+        .Try(inner) => {
+            let res = try eval_post_agg_expr_depth(arena, inner, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)
+            match move res {
+                .Ok(v) => v
+                .Err(_) => .Null
+            }
+        }
+        .Unary { op, expr } => {
+            let v = eval_post_agg_expr_depth(arena, expr, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+            eval_unary_scalar_checked(op, v)?
+        }
+        .Binary { op, left, right } => {
+            if op is .Add || op is .Sub {
+                if extract_interval_expr(arena, right) is .Some((mo, dy, us)) {
+                    let lv = eval_post_agg_expr_depth(arena, left, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+                    return eval_add_interval(lv, mo, dy, us, op is .Sub)
+                }
+                if op is .Add && extract_interval_expr(arena, left) is .Some((mo, dy, us)) {
+                    let rv = eval_post_agg_expr_depth(arena, right, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+                    return eval_add_interval(rv, mo, dy, us, false)
+                }
+            }
+            let lv = eval_post_agg_expr_depth(arena, left, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+            let rv = eval_post_agg_expr_depth(arena, right, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+            if (op is .Eq || op is .Ne || op is .Lt || op is .Le || op is .Gt || op is .Ge)
+                && lv is .Varchar(sl) && rv is .Varchar(sr)
+            {
+                let coll = match arena.exprs[left.raw.to_u64()] {
+                    .Collate { collation, .. } => duckblood.sql.to_upper_ascii(collation.trim())
+                    _ => match arena.exprs[right.raw.to_u64()] {
+                        .Collate { collation, .. } => duckblood.sql.to_upper_ascii(collation.trim())
+                        _ => ""
+                    }
+                }
+                if !coll.is_empty() {
+                    let c = apply_collation_key(sl, coll).cmp(apply_collation_key(sr, coll))
+                    return .Bool(match op {
+                        .Eq => c is .Equal
+                        .Ne => !(c is .Equal)
+                        .Lt => c is .Less
+                        .Le => !(c is .Greater)
+                        .Gt => c is .Greater
+                        .Ge => !(c is .Less)
+                        _ => false
+                    })
+                }
+            }
+            if (op is .IntDiv || op is .Mod)
+                && duckblood.sql.to_upper_ascii((sq_cache.settings.lookup("ERROR_ON_DIVISION_BY_ZERO") ?? "true").trim()) != "FALSE"
+                && !(lv is .Null)
+                && bd_parse_value(rv) is .Some((_, rdig, _))
+                && bd_is_zero(rdig.view_of())
+            {
+                fail .Exec { message: "Out of Range Error: Division by zero" }
+            }
+            eval_binary_scalar_checked(op, lv, rv)?
+        }
+        .Cast { expr, target_type, try_cast } => {
+            let v = eval_post_agg_expr_depth(arena, expr, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+            if agg_cast_state_struct_preserve_inf(v, target_type) is .Some(preserved) {
+                preserved
+            } else if strict_cast_to_sql_type(v, target_type, try_cast)? is .Some(sv) {
+                sv
+            } else {
+                let .Some(lt) = duckblood.vector.LogicalType.parse(target_type) else {
+                    fail .Bind { message: "unknown SQL type '$target_type'" }
+                }
+                eval_cast_value(v, lt, try_cast)?
+            }
+        }
+        .FieldAccess { expr, field } => {
+            let v = eval_post_agg_expr_depth(arena, expr, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+            eval_field_access_scalar(v, field)
+        }
+        .Collate { expr, .. } => {
+            eval_post_agg_expr_depth(arena, expr, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+        }
+        .Subscript { expr, index } => {
+            let bv = eval_post_agg_expr_depth(arena, expr, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+            let iv = eval_post_agg_expr_depth(arena, index, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+            eval_subscript_scalar(bv, iv)
+        }
+        .Between { expr, lo, hi, negated } => {
+            let x = eval_post_agg_expr_depth(arena, expr, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+            let a = eval_post_agg_expr_depth(arena, lo, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+            let b = eval_post_agg_expr_depth(arena, hi, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+            if x is .Null || a is .Null || b is .Null {
+                .Null
+            } else {
+                let inside = !(x.cmp_sql(a) is .Less) && !(x.cmp_sql(b) is .Greater)
+                .Bool(if negated { !inside } else { inside })
+            }
+        }
+        .InList { expr, items, negated } => {
+            let x = eval_post_agg_expr_depth(arena, expr, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+            if x is .Null {
+                if items.is_empty() { .Bool(negated) } else { .Null }
+            } else {
+                let matched = false
+                let saw_null = false
+                for it in items {
+                    let iv = eval_post_agg_expr_depth(arena, it, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+                    if iv is .Null { saw_null = true }
+                    else if x.key_eq(iv) {
+                        matched = true
+                        break
+                    }
+                }
+                if matched { .Bool(!negated) } else if saw_null { .Null } else { .Bool(negated) }
+            }
+        }
+        .FuncCall { name, args, named_args, .. } => {
+            if sq_cache.settings.get_view("__MACRO__$name") is .Some(mjson) {
+                if (try std.json.decode<StoredMacro>(mjson)).ok() is .Some(mac) && !mac.is_table {
+                    let (m_arena, body_eid) = try {
+                        duckblood.sql.parse_expr_sql(mac.body_sql)?
+                    } catch {
+                        e => fail .Sql(e)
+                    }
+                    let m_defs: Vec<duckblood.vector.ColumnDef> = []
+                    let m_quals: Vec<str> = []
+                    let m_cols: Vec<duckblood.vector.ColumnVector> = []
+                    let empty_fts: Map<str, duckblood.fts.Index> = Map.new()
+                    let dummy_sc = EvalScope.from_schema(duckblood.vector.Schema.new([]), "")
+                    let dummy_ch = duckblood.vector.DataChunk { columns: [], row_count: 1 }
+                    for pi in 0..mac.params.len() {
+                        let pdef = mac.params[pi]
+                        let up_p = duckblood.sql.to_upper_ascii(pdef.name)
+                        let bound_v: Option<duckblood.vector.Value> = .None
+                        for na in named_args {
+                            if na.0 == up_p {
+                                bound_v = .Some(eval_post_agg_expr_depth(arena, na.1, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?)
+                                break
+                            }
+                        }
+                        if bound_v.is_none() && pi < args.len() {
+                            bound_v = .Some(eval_post_agg_expr_depth(arena, args[pi], select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?)
+                        }
+                        if bound_v.is_none() && !pdef.default_sql.is_empty() {
+                            let (da, de) = try { duckblood.sql.parse_expr_sql(pdef.default_sql)? } catch { e => fail .Sql(e) }
+                            let vc = eval_expr_chunk_full(da, de, dummy_sc, dummy_ch, empty_fts, sq_cache)?
+                            bound_v = .Some(vc.get_value(0))
+                        }
+                        let .Some(val) = bound_v else {
+                            fail .Bind { message: "macro '$name' missing required argument '${pdef.name}'" }
+                        }
+                        let cv = duckblood.vector.ColumnVector.constant(val, 1)
+                        m_defs.push(duckblood.vector.ColumnDef { name: pdef.name.clone(), ty: cv.ty })
+                        m_quals.push("")
+                        m_cols.push(move cv)
+                    }
+                    let m_sc = EvalScope { schema: duckblood.vector.Schema.new(move m_defs), qualifiers: move m_quals }
+                    let m_ch = duckblood.vector.DataChunk { columns: move m_cols, row_count: 1 }
+                    let res_c = eval_expr_chunk_full(m_arena, body_eid, m_sc, m_ch, empty_fts, sq_cache)?
+                    return res_c.get_value(0)
+                }
+            }
+            let av: Vec<duckblood.vector.Value> = Vec.with_capacity(args.len())
+            for a in args {
+                av.push(eval_post_agg_expr_depth(arena, a, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?)
+            }
+            if eval_exec_special_scalar(name, av.view_of()) is .Some(sp_v) {
+                return sp_v
+            }
+            let empty_fts: Map<str, duckblood.fts.Index> = Map.new()
+            eval_scalar_func_full(name, av.view_of(), empty_fts, sq_cache)?
+        }
+        .Case { operand, whens, else_expr } => {
+            let op_v: Option<duckblood.vector.Value> = if operand is .Some(o) {
+                .Some(eval_post_agg_expr_depth(arena, o, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?)
+            } else {
+                .None
+            }
+            for w in whens {
+                let cv = eval_post_agg_expr_depth(arena, w.0, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+                let hit = if op_v is .Some(ov) {
+                    !(ov is .Null) && !(cv is .Null) && ov.key_eq(cv)
+                } else {
+                    cv is .Bool(true)
+                }
+                if hit {
+                    return eval_post_agg_expr_depth(arena, w.1, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+                }
+            }
+            if else_expr is .Some(el) {
+                return eval_post_agg_expr_depth(arena, el, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+            }
+            .Null
+        }
+        _ => .Null
+    }
+}
+
+priv fn expr_default_name(arena: duckblood.sql.AstArena, eid: duckblood.sql.ExprId, idx: u64) -> str {
+    let cur = eid
+    for _step in 0..200 {
+        match arena.exprs[cur.raw.to_u64()] {
+            .ColumnRef { name, .. } => return name.clone()
+            .FuncCall { name, .. } => return to_lower_ascii(name)
+            .Window { func, .. } => cur = func
+            _ => return "col$idx"
+        }
+    }
+    "col$idx"
+}
+
+/// Fast-path SIMD reduction of a single non-distinct aggregate over one chunk column.
+priv fn simd_update_global_agg(mut st: AggState, col: duckblood.vector.ColumnVector, star_arg: bool) {
+    if star_arg {
+        st.count += col.len
+        return
+    }
+    if col.validity.all_valid && !st.distinct && col.len > 0 {
+        if st.kind == "COUNT" {
+            st.count += col.len
+            return
+        }
+        if (st.kind == "SUM" || st.kind == "AVG") && col.ty is .Int64 && !st.is_float {
+            let part = duckblood.vector.simd_sum_i64(col.ints.view_of())
+            st.sum_i64 = st.sum_i64.wrapping_add(part)
+            st.count += col.len
+            st.has_val = true
+            return
+        }
+        if (st.kind == "SUM" || st.kind == "AVG") && col.ty is .Float64 {
+            if !st.is_float {
+                st.sum_f64 = st.sum_i64.to_f64()
+                st.is_float = true
+            }
+            st.sum_f64 += duckblood.vector.simd_sum_f64(col.floats.view_of())
+            st.count += col.len
+            st.has_val = true
+            return
+        }
+        if (st.kind == "MIN" || st.kind == "MAX") && col.ty is .Int64 {
+            if duckblood.vector.simd_min_max_i64(col.ints.view_of()) is .Some((lo, hi)) {
+                if !st.has_val {
+                    st.min_val = .Int64(lo)
+                    st.max_val = .Int64(hi)
+                    st.has_val = true
+                } else {
+                    if duckblood.vector.Value.Int64(lo).cmp_sql(st.min_val) is .Less { st.min_val = .Int64(lo) }
+                    if duckblood.vector.Value.Int64(hi).cmp_sql(st.max_val) is .Greater { st.max_val = .Int64(hi) }
+                }
+                st.count += col.len
+                return
+            }
+        }
+        if (st.kind == "MIN" || st.kind == "MAX") && col.ty is .Float64 {
+            if duckblood.vector.simd_min_max_f64(col.floats.view_of()) is .Some((lo, hi)) {
+                if !st.has_val {
+                    st.min_val = .Float64(lo)
+                    st.max_val = .Float64(hi)
+                    st.has_val = true
+                } else {
+                    if duckblood.vector.Value.Float64(lo).cmp_sql(st.min_val) is .Less { st.min_val = .Float64(lo) }
+                    if duckblood.vector.Value.Float64(hi).cmp_sql(st.max_val) is .Greater { st.max_val = .Float64(hi) }
+                }
+                st.count += col.len
+                return
+            }
+        }
+    }
+    for r in 0..col.len {
+        agg_state_update(mut st, col.get_value(r), false)
+    }
+}
+
+priv struct GroupEntry {
+    keys: Vec<duckblood.vector.Value>
+    aggs: Vec<AggState>
+    rep_vals: Vec<duckblood.vector.Value> = []
+}
+
+priv fn cmp_value_rows(
+    va_row: [duckblood.vector.Value],
+    vb_row: [duckblood.vector.Value],
+    ord_items: [duckblood.sql.OrderItem],
+) -> Ordering {
+    for i in 0..ord_items.len() {
+        let va = va_row[i]
+        let vb = vb_row[i]
+        let an = va is .Null
+        let bn = vb is .Null
+        if an && bn { continue }
+        if an { return if ord_items[i].nulls_first { .Less } else { .Greater } }
+        if bn { return if ord_items[i].nulls_first { .Greater } else { .Less } }
+        let c = va.cmp_sql(vb)
+        if !(c is .Equal) {
+            return if ord_items[i].desc {
+                match c {
+                    .Less => .Greater
+                    .Greater => .Less
+                    .Equal => .Equal
+                }
+            } else {
+                c
+            }
+        }
+    }
+    .Equal
+}
+
+priv fn effective_nulls_first(settings: Map<str, str>, item: duckblood.sql.OrderItem) -> bool {
+    if item.nulls_specified {
+        return item.nulls_first
+    }
+    if settings.get_view("DEFAULT_NULL_ORDER") is .Some(raw) {
+        let up = duckblood.sql.to_upper_ascii(raw.trim()).replace(" ", "_")
+        if up == "NULLS_FIRST" { return true }
+        if up == "NULLS_LAST" { return false }
+        if up == "NULLS_FIRST_ON_ASC_LAST_ON_DESC" { return !item.desc }
+        if up == "NULLS_LAST_ON_ASC_FIRST_ON_DESC" { return item.desc }
+    }
+    item.nulls_first
+}
+
+priv fn resolve_order_items(
+    settings: Map<str, str>,
+    items: [duckblood.sql.OrderItem],
+) -> Vec<duckblood.sql.OrderItem> {
+    let out: Vec<duckblood.sql.OrderItem> = Vec.with_capacity(items.len())
+    for it in items {
+        let nf = effective_nulls_first(settings, it)
+        out.push(duckblood.sql.OrderItem {
+            expr: it.expr
+            desc: it.desc
+            nulls_first: nf
+            nulls_specified: true
+        })
+    }
+    out
+}
+
+priv fn infer_agg_expr_type(
+    arena: duckblood.sql.AstArena,
+    eid: duckblood.sql.ExprId,
+    scope: EvalScope,
+) -> duckblood.vector.LogicalType {
+    if arena.exprs[eid.raw.to_u64()] is .FuncCall { name, export_state, .. } {
+        if export_state || name == "LTTB" { return .Varchar }
+        if name == "PRODUCT" || name == "SKEWNESS" || name == "KURTOSIS" || name == "KURTOSIS_POP"
+            || name == "CORR" || name == "COVAR_POP" || name == "COVAR_SAMP"
+            || name == "REGR_SLOPE" || name == "REGR_INTERCEPT" || name == "REGR_R2"
+            || name == "REGR_AVGX" || name == "REGR_AVGY" || name == "REGR_SXX"
+            || name == "REGR_SYY" || name == "REGR_SXY"
+            || name == "KAHAN_SUM" || name == "SUMKAHAN" || name == "SUM_KAHAN"
+        {
+            return .Float64
+        }
+        if name == "BIT_AND" || name == "BIT_OR" || name == "BIT_XOR" || name == "REGR_COUNT"
+            || name == "GROUPING" || name == "GROUPING_ID"
+        {
+            return .Int64
+        }
+        if name == "EVERY" { return .Bool }
+        if name == "HISTOGRAM" || name == "HISTOGRAM_EXACT" { return .Varchar }
+    }
+    infer_expr_type(arena, eid, scope)
+}
+
+priv fn resolve_group_expr_checked(
+    arena: duckblood.sql.AstArena,
+    g: duckblood.sql.ExprId,
+    items: [duckblood.sql.SelectItem],
+    scope: EvalScope,
+) -> (duckblood.sql.ExprId, Option<u64>) fails { Error } {
+    if arena.exprs[g.raw.to_u64()] is .ColumnRef { table, name }
+        && table.is_empty()
+        && scope.resolve_column("", name).is_none()
+    {
+        let target = duckblood.sql.to_upper_ascii(name)
+        for idx in 0..items.len() {
+            let it = items[idx]
+            if !it.alias.is_empty() && duckblood.sql.to_upper_ascii(it.alias) == target {
+                if exec_expr_has_aggregate(arena, it.expr) {
+                    fail .Bind { message: "Binder Error: GROUP BY clause cannot contain aggregates!" }
+                }
+                return (it.expr, .Some(idx))
+            }
+        }
+    } else if arena.exprs[g.raw.to_u64()] is .LiteralInt(pos1) {
+        if pos1 < 1 || pos1.to_u64() > items.len() {
+            fail .Bind { message: "Binder Error: GROUP BY term out of range - should be between 1 and ${items.len()}" }
+        }
+        let idx = (pos1 - 1).to_u64()
+        if exec_expr_has_aggregate(arena, items[idx].expr) {
+            fail .Bind { message: "Binder Error: GROUP BY clause cannot contain aggregates!" }
+        }
+        return (items[idx].expr, .Some(idx))
+    } else if arena.exprs[g.raw.to_u64()] is .PositionalCol(pos1) {
+        if pos1 < 1 || pos1 > items.len() {
+            fail .Bind { message: "Binder Error: GROUP BY term out of range - should be between 1 and ${items.len()}" }
+        }
+        let idx = pos1 - 1
+        if exec_expr_has_aggregate(arena, items[idx].expr) {
+            fail .Bind { message: "Binder Error: GROUP BY clause cannot contain aggregates!" }
+        }
+        return (items[idx].expr, .Some(idx))
+    }
+    if exec_expr_has_aggregate(arena, g) {
+        fail .Bind { message: "Binder Error: GROUP BY clause cannot contain aggregates!" }
+    }
+    (g, .None)
+}
+
+priv fn resolve_group_expr(
+    arena: duckblood.sql.AstArena,
+    g: duckblood.sql.ExprId,
+    items: [duckblood.sql.SelectItem],
+    scope: EvalScope,
+) -> duckblood.sql.ExprId {
+    if arena.exprs[g.raw.to_u64()] is .ColumnRef { table, name }
+        && table.is_empty()
+        && scope.resolve_column("", name).is_none()
+    {
+        let target = duckblood.sql.to_upper_ascii(name)
+        for it in items {
+            if !it.alias.is_empty() && duckblood.sql.to_upper_ascii(it.alias) == target {
+                return it.expr
+            }
+        }
+    } else if arena.exprs[g.raw.to_u64()] is .LiteralInt(pos1) {
+        if pos1 >= 1 && pos1.to_u64() <= items.len() {
+            return items[(pos1 - 1).to_u64()].expr
+        }
+    } else if arena.exprs[g.raw.to_u64()] is .PositionalCol(pos1) {
+        if pos1 >= 1 && pos1 <= items.len() {
+            return items[pos1 - 1].expr
+        }
+    }
+    g
+}
+
+priv fn expr_has_grouping_fn(arena: duckblood.sql.AstArena, eid: duckblood.sql.ExprId) -> bool {
+    let stack: Vec<duckblood.sql.ExprId> = [eid]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        match arena.exprs[cur.raw.to_u64()] {
+            .FuncCall { name, args, .. } => {
+                if name == "GROUPING" || name == "GROUPING_ID" { return true }
+                for a in args { stack.push(a) }
+            }
+            .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. } | .Collate { expr, .. } =>
+                stack.push(expr)
+            .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+                stack.push(right)
+                stack.push(left)
+            }
+            .Between { expr, lo, hi, .. } => {
+                stack.push(hi)
+                stack.push(lo)
+                stack.push(expr)
+            }
+            .InList { expr, items, .. } => {
+                stack.push(expr)
+                for it in items { stack.push(it) }
+            }
+            .ListLit(elems) | .TupleLit(elems) => {
+                for el in elems { stack.push(el) }
+            }
+            .Case { operand, whens, else_expr } => {
+                if operand is .Some(o) { stack.push(o) }
+                for w in whens {
+                    stack.push(w.0)
+                    stack.push(w.1)
+                }
+                if else_expr is .Some(el) { stack.push(el) }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn expr_has_non_win_ignore_nulls(arena: duckblood.sql.AstArena, eid: duckblood.sql.ExprId) -> bool {
+    let stack: Vec<duckblood.sql.ExprId> = [eid]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        match arena.exprs[cur.raw.to_u64()] {
+            .Window { .. } => {}
+            .FuncCall { args, ignore_nulls, .. } => {
+                if ignore_nulls { return true }
+                for a in args { stack.push(a) }
+            }
+            .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. } | .Collate { expr, .. } =>
+                stack.push(expr)
+            .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+                stack.push(right)
+                stack.push(left)
+            }
+            .Between { expr, lo, hi, .. } => {
+                stack.push(hi)
+                stack.push(lo)
+                stack.push(expr)
+            }
+            .InList { expr, items, .. } => {
+                stack.push(expr)
+                for it in items { stack.push(it) }
+            }
+            .ListLit(elems) | .TupleLit(elems) => {
+                for el in elems { stack.push(el) }
+            }
+            .Case { operand, whens, else_expr } => {
+                if operand is .Some(o) { stack.push(o) }
+                for w in whens {
+                    stack.push(w.0)
+                    stack.push(w.1)
+                }
+                if else_expr is .Some(el) { stack.push(el) }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn build_group_outer_vals(
+    arena: duckblood.sql.AstArena,
+    scope: EvalScope,
+    group_exprs: [duckblood.sql.ExprId],
+    group_vals: [duckblood.vector.Value],
+    rep_vals: [duckblood.vector.Value],
+    base_outer: Map<str, duckblood.vector.Value>,
+) -> Map<str, duckblood.vector.Value> {
+    let m = base_outer.clone()
+    // Expose columns referenced by non-trivial GROUP BY expressions (e.g. `o.created_at::date`) from representative group row!
+    if !rep_vals.is_empty() {
+        let gb_all = false
+        let gb_cols: Set<str> = Set.new()
+        for ge in group_exprs {
+            collect_expr_cols(arena, ge, mut gb_all, mut gb_cols)
+        }
+        for ci in 0..std.num.min(scope.schema.len(), rep_vals.len()) {
+            let col_up = duckblood.sql.to_upper_ascii(scope.schema.columns[ci].name)
+            if gb_all || gb_cols.contains(col_up) {
+                let rv = rep_vals[ci]
+                let q = duckblood.sql.to_upper_ascii(scope.qualifiers[ci])
+                if !q.is_empty() { m.insert("$q.$col_up", rv.clone()) }
+                m.insert(col_up, rv.clone())
+            }
+        }
+    }
+    for gi in 0..std.num.min(group_exprs.len(), group_vals.len()) {
+        if arena.exprs[group_exprs[gi].raw.to_u64()] is .ColumnRef { table, name } {
+            let v = group_vals[gi]
+            let col_up = duckblood.sql.to_upper_ascii(name)
+            if !table.is_empty() {
+                m.insert("${duckblood.sql.to_upper_ascii(table)}.$col_up", v.clone())
+            } else if scope.resolve_column("", name) is .Some(ci) {
+                let q = duckblood.sql.to_upper_ascii(scope.qualifiers[ci])
+                if !q.is_empty() {
+                    m.insert("$q.$col_up", v.clone())
+                }
+            }
+            m.insert(col_up, v.clone())
+        }
+    }
+    m
+}
+
+priv fn exec_grouping_sets(
+    mut eng: Engine,
+    arena: duckblood.sql.AstArena,
+    stmt: duckblood.sql.SelectStmt,
+    scope: EvalScope,
+    chunks: [duckblood.vector.DataChunk],
+    sq_cache: SubqueryCache,
+    ctes: Map<str, TableData>,
+    outer_vals: Map<str, duckblood.vector.Value>,
+    corr_queries: Set<duckblood.sql.QueryId>,
+) -> (duckblood.vector.Schema, Vec<duckblood.vector.DataChunk>) needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { Error } {
+    if stmt.grouping_sets.len() > 65535 {
+        fail .Bind { message: "Binder Error: Maximum grouping set count of 65535 exceeded" }
+    }
+    // Collect union of all grouping expressions across base `group_by` and every grouping set,
+    // deduplicating structurally equal terms AND tracking per-SELECT-item identity when two
+    // SELECT items compute identical expressions (e.g. `SELECT a%2 AS x, a%2 AS y ... GROUPING SETS ((1), (2))`)!
+    let base_gb: Vec<duckblood.sql.ExprId> = []
+    let base_item_ids: Vec<u64> = []
+    let last_item_for_expr: Vec<(duckblood.sql.ExprId, u64)> = []
+    let all_item_indices: Set<u64> = Set.new()
+    for g in stmt.group_by {
+        let (rg, idx_opt) = resolve_group_expr_checked(arena, g, stmt.items.view_of(), scope)?
+        base_gb.push(rg)
+        if idx_opt is .Some(ii) {
+            base_item_ids.push(ii)
+            let _ = all_item_indices.insert(ii)
+            last_item_for_expr.push((rg, ii))
+        }
+    }
+    let all_gb: Vec<duckblood.sql.ExprId> = []
+    for rg in base_gb {
+        let dup = for prev in all_gb {
+            if expr_structurally_eq(arena, prev, rg, 0u32) { break true }
+        } else {
+            false
+        }
+        if !dup { all_gb.push(rg) }
+    }
+    let resolved_sets_gb: Vec<Vec<duckblood.sql.ExprId>> = Vec.with_capacity(stmt.grouping_sets.len())
+    let resolved_sets_items: Vec<Set<u64>> = Vec.with_capacity(stmt.grouping_sets.len())
+    for gs in stmt.grouping_sets {
+        let cur_gb = base_gb.clone()
+        let cur_items: Set<u64> = Set.new()
+        for bi in base_item_ids { let _ = cur_items.insert(bi) }
+        for g in gs {
+            let (rg, idx_opt) = resolve_group_expr_checked(arena, g, stmt.items.view_of(), scope)?
+            let dup_cur = for prev in cur_gb {
+                if expr_structurally_eq(arena, prev, rg, 0u32) { break true }
+            } else {
+                false
+            }
+            if !dup_cur { cur_gb.push(rg) }
+            if idx_opt is .Some(ii) {
+                let _ = cur_items.insert(ii)
+                let _ = all_item_indices.insert(ii)
+                last_item_for_expr.push((rg, ii))
+            } else {
+                // Raw expression text joins the SELECT entry bound last before it!
+                let k = last_item_for_expr.len()
+                while k > 0 {
+                    k -= 1
+                    if expr_structurally_eq(arena, last_item_for_expr[k].0, rg, 0u32) {
+                        let _ = cur_items.insert(last_item_for_expr[k].1)
+                        break
+                    }
+                }
+            }
+            let dup_all = for prev in all_gb {
+                if expr_structurally_eq(arena, prev, rg, 0u32) { break true }
+            } else {
+                false
+            }
+            if !dup_all { all_gb.push(rg) }
+        }
+        resolved_sets_gb.push(move cur_gb)
+        resolved_sets_items.push(move cur_items)
+    }
+
+    // Only enforce distinct SELECT-item NULL masking when two DIFFERENT bound SELECT items have structurally equal expressions!
+    let has_dup_item_expr = false
+    let bound_list = all_item_indices.items_view()
+    for i in 0..bound_list.len() {
+        for j in (i + 1)..bound_list.len() {
+            if expr_structurally_eq(arena, stmt.items[bound_list[i]].expr, stmt.items[bound_list[j]].expr, 0u32) {
+                has_dup_item_expr = true
+                break
+            }
+        }
+        if has_dup_item_expr { break }
+    }
+    let mask_all_items: Set<u64> = if has_dup_item_expr { all_item_indices } else { Set.new() }
+
+    let resolved_ob = resolve_order_items(sq_cache.settings, stmt.order_by.view_of())
+    let do_sort_here = !resolved_ob.is_empty() && !stmt.distinct && stmt.distinct_on.is_empty() && !stmt.order_by_all
+
+    let set_schemas: Vec<duckblood.vector.Schema> = Vec.with_capacity(resolved_sets_gb.len())
+    let set_chunks: Vec<Vec<duckblood.vector.DataChunk>> = Vec.with_capacity(resolved_sets_gb.len())
+    let all_ord_rows: Vec<Vec<duckblood.vector.Value>> = []
+    for si in 0..resolved_sets_gb.len() {
+        let sub_stmt = stmt.clone()
+        sub_stmt.group_by = resolved_sets_gb[si].clone()
+        sub_stmt.group_by_all = false
+        sub_stmt.grouping_sets = []
+        sub_stmt.order_by_all = false
+        if !do_sort_here { sub_stmt.order_by = [] }
+        let (sc, chs, s_ord) = exec_hash_aggregate_set(
+            mut eng,
+            arena,
+            sub_stmt,
+            scope,
+            chunks,
+            sq_cache,
+            all_gb.view_of(),
+            mask_all_items,
+            resolved_sets_items[si],
+            do_sort_here,
+            false,
+            true,
+            ctes,
+            outer_vals,
+            corr_queries,
+        )?
+        set_schemas.push(move sc)
+        set_chunks.push(move chs)
+        if do_sort_here {
+            for r in move s_ord { all_ord_rows.push(move r) }
+        }
+    }
+    if set_schemas.is_empty() {
+        return (duckblood.vector.Schema.new([]), [])
+    }
+    // Promote column types across grouping sets (e.g. Null in () set + Int64 in (a) set -> Int64)
+    let out_defs = set_schemas[0].columns.clone()
+    for si in 1..set_schemas.len() {
+        for ci in 0..std.num.min(out_defs.len(), set_schemas[si].len()) {
+            out_defs[ci].ty = promote_logical_type(out_defs[ci].ty, set_schemas[si].columns[ci].ty)
+        }
+    }
+    for ci in 0..out_defs.len() {
+        if out_defs[ci].ty is .Null { out_defs[ci].ty = .Varchar }
+    }
+    let out_schema = duckblood.vector.Schema.new(move out_defs)
+    let all_chunks: Vec<duckblood.vector.DataChunk> = []
+    for si in 0..set_chunks.len() {
+        let need_conv = set_schemas[si] != out_schema
+        for ch in set_chunks[si] {
+            if ch.row_count == 0 { continue }
+            if need_conv {
+                let n = ch.row_count
+                let cols: Vec<duckblood.vector.ColumnVector> = Vec.with_capacity(out_schema.len())
+                for ci in 0..out_schema.len() {
+                    let dst_ty = out_schema.columns[ci].ty
+                    if ci < ch.columns.len() && ch.columns[ci].ty == dst_ty {
+                        cols.push(ch.columns[ci].clone())
+                    } else {
+                        let cv = duckblood.vector.ColumnVector.with_capacity(dst_ty, n)
+                        for r in 0..n {
+                            if ci < ch.columns.len() { cv.push_value(ch.columns[ci].get_value(r)) } else { cv.push_null() }
+                        }
+                        cols.push(move cv)
+                    }
+                }
+                all_chunks.push(duckblood.vector.DataChunk { columns: move cols, row_count: n })
+            } else {
+                all_chunks.push(ch.clone())
+            }
+        }
+    }
+    if do_sort_here {
+        let flat = flatten_chunks(out_schema, all_chunks.view_of())
+        if flat.row_count > 1 && all_ord_rows.len() == flat.row_count {
+            let idx: Vec<u64> = Vec.with_capacity(flat.row_count)
+            for r in 0..flat.row_count { idx.push(r) }
+            idx.sort_by { a, b => cmp_value_rows(all_ord_rows[a].view_of(), all_ord_rows[b].view_of(), resolved_ob.view_of()) }
+            let sel = duckblood.vector.SelectionVector.with_capacity(flat.row_count)
+            for r in idx { sel.indices.push(r.to_u32()) }
+            flat = flat.apply_selection(sel)
+        }
+        return (out_schema, chunkify(flat))
+    }
+    (out_schema, all_chunks)
+}
+
+priv fn exec_hash_aggregate(
+    mut eng: Engine,
+    arena: duckblood.sql.AstArena,
+    stmt: duckblood.sql.SelectStmt,
+    scope: EvalScope,
+    chunks: [duckblood.vector.DataChunk],
+    sq_cache: SubqueryCache,
+    ctes: Map<str, TableData>,
+    outer_vals: Map<str, duckblood.vector.Value>,
+    corr_queries: Set<duckblood.sql.QueryId>,
+) -> (duckblood.vector.Schema, Vec<duckblood.vector.DataChunk>) needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { Error } {
+    if !stmt.grouping_sets.is_empty() {
+        return exec_grouping_sets(mut eng, arena, stmt, scope, chunks, sq_cache, ctes, outer_vals, corr_queries)?
+    }
+    exec_hash_aggregate_ext(mut eng, arena, stmt, scope, chunks, sq_cache, [], ctes, outer_vals, corr_queries)?
+}
+
+priv fn exec_hash_aggregate_ext(
+    mut eng: Engine,
+    arena: duckblood.sql.AstArena,
+    stmt: duckblood.sql.SelectStmt,
+    scope: EvalScope,
+    chunks: [duckblood.vector.DataChunk],
+    sq_cache: SubqueryCache,
+    all_group_exprs: [duckblood.sql.ExprId],
+    ctes: Map<str, TableData>,
+    outer_vals: Map<str, duckblood.vector.Value>,
+    corr_queries: Set<duckblood.sql.QueryId>,
+) -> (duckblood.vector.Schema, Vec<duckblood.vector.DataChunk>) needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { Error } {
+    let resolved_ob = resolve_order_items(sq_cache.settings, stmt.order_by.view_of())
+    let do_sort_here = !resolved_ob.is_empty() && !stmt.distinct && stmt.distinct_on.is_empty() && !stmt.order_by_all
+    let (sc, chs, _) = exec_hash_aggregate_set(
+        mut eng,
+        arena,
+        stmt,
+        scope,
+        chunks,
+        sq_cache,
+        all_group_exprs,
+        Set.new(),
+        Set.new(),
+        do_sort_here,
+        do_sort_here,
+        false,
+        ctes,
+        outer_vals,
+        corr_queries,
+    )?
+    (sc, chs)
+}
+
+priv fn exec_hash_aggregate_set(
+    mut eng: Engine,
+    arena: duckblood.sql.AstArena,
+    stmt: duckblood.sql.SelectStmt,
+    scope: EvalScope,
+    chunks: [duckblood.vector.DataChunk],
+    sq_cache: SubqueryCache,
+    all_group_exprs: [duckblood.sql.ExprId],
+    mask_all_items: Set<u64>,
+    active_items: Set<u64>,
+    collect_ord_rows: bool,
+    apply_sort_now: bool,
+    already_resolved_gb: bool,
+    ctes: Map<str, TableData>,
+    outer_vals: Map<str, duckblood.vector.Value>,
+    corr_queries: Set<duckblood.sql.QueryId>,
+) -> (duckblood.vector.Schema, Vec<duckblood.vector.DataChunk>, Vec<Vec<duckblood.vector.Value>>) needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { Error } {
+    let fts_indexes = eng.fts_indexes.clone()
+    let agg_specs: Vec<AggSpec> = []
+    for it in stmt.items { collect_agg_specs(arena, it.expr, mut agg_specs) }
+    if stmt.having is .Some(h) { collect_agg_specs(arena, h, mut agg_specs) }
+    for o in stmt.order_by { collect_agg_specs(arena, o.expr, mut agg_specs) }
+    for ai in 0..agg_specs.len() {
+        agg_validate_sketch_spec(arena, agg_specs[ai])?
+        if !agg_specs[ai].order_by.is_empty() {
+            agg_specs[ai].order_by = resolve_order_items(sq_cache.settings, agg_specs[ai].order_by.view_of())
+        }
+    }
+
+    // Resolve DuckDB `GROUP BY ALL`, positional `GROUP BY 1, 2`, and SELECT-list aliases!
+    let eff_group_by: Vec<duckblood.sql.ExprId> = []
+    if stmt.group_by_all {
+        for it in stmt.items {
+            if !exec_expr_has_aggregate(arena, it.expr) && !expr_has_window(arena, it.expr) {
+                eff_group_by.push(it.expr)
+            }
+        }
+    } else if already_resolved_gb {
+        for g in stmt.group_by {
+            if expr_has_window(arena, g) {
+                fail .Bind { message: "Binder Error: GROUP BY clause cannot contain window functions!" }
+            }
+            eff_group_by.push(g)
+        }
+    } else {
+        for g in stmt.group_by {
+            let (rg, _) = resolve_group_expr_checked(arena, g, stmt.items.view_of(), scope)?
+            if expr_has_window(arena, rg) {
+                fail .Bind { message: "Binder Error: GROUP BY clause cannot contain window functions!" }
+            }
+            let dup = for prev in eff_group_by {
+                if expr_structurally_eq(arena, prev, rg, 0u32) { break true }
+            } else {
+                false
+            }
+            if !dup { eff_group_by.push(rg) }
+        }
+    }
+
+    let ngroups = eff_group_by.len()
+    let naggs = agg_specs.len()
+    let groups: Vec<GroupEntry> = []
+
+    if ngroups == 0 {
+        // Global ungrouped SIMD fast-path (with FILTER, 2-arg aggs, and agg ORDER BY support)!
+        let states: Vec<AggState> = Vec.with_capacity(naggs)
+        for s in agg_specs {
+            let st = agg_state_new(s.name, s.distinct, s.sep, s.mvt_extent, s.quantile_q, s.order_by.view_of())
+            st.has_arg2 = s.arg2_expr.is_some()
+            st.quantile_qs = s.quantile_qs.clone()
+            if s.distinct && s.arg_expr is .Some(ae) {
+                let ac = lookup_col_collation(eng, scope, ae, arena)
+                if ac.is_empty() && expr_is_string_typed_hint(arena, ae, scope) {
+                    ac = duckblood.sql.to_upper_ascii((eng.settings.lookup("DEFAULT_COLLATION") ?? "").trim())
+                }
+                if !ac.is_empty() && ac != "C" && ac != "BINARY" && ac != "POSIX" {
+                    st.collation = ac
+                }
+            }
+            if s.name == "HISTOGRAM_EXACT" || (s.name == "HISTOGRAM" && s.arg2_expr.is_some()) {
+                st.hist_type_hint = infer_hist_arg_type_hint(eng, arena, s.arg_expr, scope)
+            }
+            states.push(move st)
+        }
+        for ci in 0..chunks.len() {
+            let ch = chunks[ci]
+            for ai in 0..naggs {
+                let sp = agg_specs[ai]
+                let has_ob = !sp.order_by.is_empty()
+                if sp.filter_expr.is_some() || sp.arg2_expr.is_some() || has_ob {
+                    let fcol_opt: Option<duckblood.vector.ColumnVector> = if sp.filter_expr is .Some(fe) {
+                        .Some(eval_expr_chunk_full(arena, fe, scope, ch, fts_indexes, sq_cache)?)
+                    } else {
+                        .None
+                    }
+                    let arg1_opt: Option<duckblood.vector.ColumnVector> = if !sp.star_arg && sp.arg_expr is .Some(ae) {
+                        .Some(eval_expr_chunk_full(arena, ae, scope, ch, fts_indexes, sq_cache)?)
+                    } else {
+                        .None
+                    }
+                    let arg2_opt: Option<duckblood.vector.ColumnVector> = if sp.arg2_expr is .Some(ae2) {
+                        .Some(eval_expr_chunk_full(arena, ae2, scope, ch, fts_indexes, sq_cache)?)
+                    } else {
+                        .None
+                    }
+                    let ob_cols: Vec<duckblood.vector.ColumnVector> = Vec.with_capacity(sp.order_by.len())
+                    for o in sp.order_by {
+                        ob_cols.push(eval_expr_chunk_full(arena, o.expr, scope, ch, fts_indexes, sq_cache)?)
+                    }
+                    for r in 0..ch.row_count {
+                        if fcol_opt is .Some(fc) && !(fc.get_value(r) is .Bool(true)) { continue }
+                        let v1: duckblood.vector.Value = if arg1_opt is .Some(ac1) { ac1.get_value(r) } else { .Null }
+                        let v2: duckblood.vector.Value = if arg2_opt is .Some(ac2) { ac2.get_value(r) } else { .Null }
+                        if has_ob {
+                            let ok: Vec<duckblood.vector.Value> = Vec.with_capacity(ob_cols.len())
+                            for oc in ob_cols { ok.push(oc.get_value(r)) }
+                            states[ai].ordered_rows.push(OrderedAggRow { val1: move v1, val2: move v2, order_keys: move ok })
+                        } else if sp.star_arg {
+                            states[ai].count += 1
+                        } else {
+                            agg_state_update_pair(mut states[ai], v1, v2, false)
+                        }
+                    }
+                } else if sp.star_arg {
+                    states[ai].count += ch.row_count
+                } else if sp.arg_expr is .Some(ae) {
+                    let arg_col = eval_expr_chunk_full(arena, ae, scope, ch, fts_indexes, sq_cache)?
+                    simd_update_global_agg(mut states[ai], arg_col, false)
+                }
+            }
+        }
+        groups.push(GroupEntry { keys: [], aggs: move states })
+    } else {
+        // Vectorized Hash Group-By (with full column & expression COLLATE support)!
+        let gb_alias_colls: Map<str, str> = Map.new()
+        if stmt.from is .Some(ftr) {
+            collect_from_alias_colls(eng, arena, ftr, mut gb_alias_colls, 0u32)
+        }
+        let group_colls: Vec<str> = Vec.with_capacity(ngroups)
+        let any_group_coll = false
+        let def_coll_gb = duckblood.sql.to_upper_ascii((eng.settings.lookup("DEFAULT_COLLATION") ?? "").trim())
+        for gi in 0..ngroups {
+            let gc = lookup_col_collation_with_aliases(eng, scope, eff_group_by[gi], arena, gb_alias_colls)
+            if gc.is_empty() && !def_coll_gb.is_empty() && expr_is_string_typed_hint(arena, eff_group_by[gi], scope) {
+                gc = def_coll_gb.clone()
+            }
+            if !gc.is_empty() && gc != "C" && gc != "BINARY" && gc != "POSIX" { any_group_coll = true }
+            group_colls.push(move gc)
+        }
+        let ht: Map<u64, Vec<u64>> = Map.new()
+        let group_norm_keys: Vec<Vec<duckblood.vector.Value>> = []
+        for ci in 0..chunks.len() {
+            let ch = chunks[ci]
+            if ch.row_count == 0 { continue }
+            let key_cols: Vec<duckblood.vector.ColumnVector> = Vec.with_capacity(ngroups)
+            let norm_key_cols: Vec<duckblood.vector.ColumnVector> = Vec.with_capacity(if any_group_coll { ngroups } else { 0 })
+            let hashes: Vec<u64> = []
+            for gi in 0..ngroups {
+                let kc = eval_expr_chunk_full(arena, eff_group_by[gi], scope, ch, fts_indexes, sq_cache)?
+                let gc = group_colls[gi]
+                if any_group_coll {
+                    if !gc.is_empty() && gc != "C" && gc != "BINARY" && gc != "POSIX" && kc.ty is .Varchar {
+                        let nkc = duckblood.vector.ColumnVector.with_capacity(.Varchar, kc.len)
+                        for r in 0..kc.len {
+                            match kc.get_value(r) {
+                                .Varchar(sv) => nkc.push_str(apply_collation_key(sv, gc))
+                                other => nkc.push_value(other)
+                            }
+                        }
+                        duckblood.vector.hash_column_into(nkc, mut hashes, gi > 0)
+                        norm_key_cols.push(move nkc)
+                    } else {
+                        duckblood.vector.hash_column_into(kc, mut hashes, gi > 0)
+                        norm_key_cols.push(kc.clone())
+                    }
+                } else {
+                    duckblood.vector.hash_column_into(kc, mut hashes, gi > 0)
+                }
+                key_cols.push(move kc)
+            }
+            let arg_cols: Vec<Option<duckblood.vector.ColumnVector>> = Vec.with_capacity(naggs)
+            let arg2_cols: Vec<Option<duckblood.vector.ColumnVector>> = Vec.with_capacity(naggs)
+            let filter_cols: Vec<Option<duckblood.vector.ColumnVector>> = Vec.with_capacity(naggs)
+            let ob_col_lists: Vec<Vec<duckblood.vector.ColumnVector>> = Vec.with_capacity(naggs)
+            for ai in 0..naggs {
+                if agg_specs[ai].star_arg {
+                    arg_cols.push(.None)
+                } else if agg_specs[ai].arg_expr is .Some(ae) {
+                    arg_cols.push(.Some(eval_expr_chunk_full(arena, ae, scope, ch, fts_indexes, sq_cache)?))
+                } else {
+                    arg_cols.push(.None)
+                }
+                if agg_specs[ai].arg2_expr is .Some(ae2) {
+                    arg2_cols.push(.Some(eval_expr_chunk_full(arena, ae2, scope, ch, fts_indexes, sq_cache)?))
+                } else {
+                    arg2_cols.push(.None)
+                }
+                if agg_specs[ai].filter_expr is .Some(fe) {
+                    filter_cols.push(.Some(eval_expr_chunk_full(arena, fe, scope, ch, fts_indexes, sq_cache)?))
+                } else {
+                    filter_cols.push(.None)
+                }
+                let obc: Vec<duckblood.vector.ColumnVector> = Vec.with_capacity(agg_specs[ai].order_by.len())
+                for o in agg_specs[ai].order_by {
+                    obc.push(eval_expr_chunk_full(arena, o.expr, scope, ch, fts_indexes, sq_cache)?)
+                }
+                ob_col_lists.push(move obc)
+            }
+
+            for r in 0..ch.row_count {
+                let h = hashes[r]
+                let row_keys: Vec<duckblood.vector.Value> = Vec.with_capacity(ngroups)
+                let row_norm: Vec<duckblood.vector.Value> = Vec.with_capacity(if any_group_coll { ngroups } else { 0 })
+                for gi in 0..ngroups {
+                    row_keys.push(key_cols[gi].get_value(r))
+                    if any_group_coll { row_norm.push(norm_key_cols[gi].get_value(r)) }
+                }
+                let found_gid: u64 = std.u64.MAX
+                if ht.get_view(h) is .Some(bucket) {
+                    for bi in 0..bucket.len() {
+                        let gid = bucket[bi]
+                        let same = for gi in 0..ngroups {
+                            let eq_k = if any_group_coll {
+                                group_norm_keys[gid][gi].key_eq(row_norm[gi])
+                            } else {
+                                groups[gid].keys[gi].key_eq(row_keys[gi])
+                            }
+                            if !eq_k { break false }
+                        } else {
+                            true
+                        }
+                        if same {
+                            found_gid = gid
+                            break
+                        }
+                    }
+                }
+                if found_gid == std.u64.MAX {
+                    found_gid = groups.len()
+                    let init_aggs: Vec<AggState> = Vec.with_capacity(naggs)
+                    for ai in 0..naggs {
+                        let st = agg_state_new(
+                            agg_specs[ai].name,
+                            agg_specs[ai].distinct,
+                            agg_specs[ai].sep,
+                            agg_specs[ai].mvt_extent,
+                            agg_specs[ai].quantile_q,
+                            agg_specs[ai].order_by.view_of(),
+                        )
+                        st.has_arg2 = agg_specs[ai].arg2_expr.is_some()
+                        st.quantile_qs = agg_specs[ai].quantile_qs.clone()
+                        if agg_specs[ai].distinct && agg_specs[ai].arg_expr is .Some(ae) {
+                            let ac = lookup_col_collation(eng, scope, ae, arena)
+                            if !ac.is_empty() && ac != "C" && ac != "BINARY" && ac != "POSIX" {
+                                st.collation = ac
+                            }
+                        }
+                        if agg_specs[ai].name == "HISTOGRAM_EXACT"
+                            || (agg_specs[ai].name == "HISTOGRAM" && agg_specs[ai].arg2_expr.is_some())
+                        {
+                            st.hist_type_hint = infer_hist_arg_type_hint(eng, arena, agg_specs[ai].arg_expr, scope)
+                        }
+                        init_aggs.push(move st)
+                    }
+                    let r_rep: Vec<duckblood.vector.Value> = if !corr_queries.is_empty() {
+                        let rv: Vec<duckblood.vector.Value> = Vec.with_capacity(ch.columns.len())
+                        for sci in 0..ch.columns.len() { rv.push(ch.columns[sci].get_value(r)) }
+                        rv
+                    } else {
+                        []
+                    }
+                    groups.push(GroupEntry { keys: move row_keys, aggs: move init_aggs, rep_vals: move r_rep })
+                    if any_group_coll { group_norm_keys.push(move row_norm) }
+                    if ht.get_view(h) is .Some(_) {
+                        let b = ht.remove(h) ?? []
+                        b.push(found_gid)
+                        ht.insert(h, move b)
+                    } else {
+                        ht.insert(h, [found_gid])
+                    }
+                }
+                for ai in 0..naggs {
+                    if filter_cols[ai] is .Some(fc) {
+                        if !(fc.get_value(r) is .Bool(true)) { continue }
+                    }
+                    if !agg_specs[ai].order_by.is_empty() {
+                        let v1: duckblood.vector.Value = if arg_cols[ai] is .Some(ac) { ac.get_value(r) } else { .Null }
+                        let v2: duckblood.vector.Value = if arg2_cols[ai] is .Some(ac2) { ac2.get_value(r) } else { .Null }
+                        let ok: Vec<duckblood.vector.Value> = Vec.with_capacity(ob_col_lists[ai].len())
+                        for oc in ob_col_lists[ai] { ok.push(oc.get_value(r)) }
+                        groups[found_gid].aggs[ai].ordered_rows.push(OrderedAggRow {
+                            val1: move v1
+                            val2: move v2
+                            order_keys: move ok
+                        })
+                    } else if agg_specs[ai].star_arg {
+                        groups[found_gid].aggs[ai].count += 1
+                    } else if arg_cols[ai] is .Some(ac) {
+                        let v2: duckblood.vector.Value = if arg2_cols[ai] is .Some(ac2) { ac2.get_value(r) } else { .Null }
+                        agg_state_update_pair(mut groups[found_gid].aggs[ai], ac.get_value(r), v2, false)
+                    }
+                }
+            }
+        }
+    }
+
+    // Build output schema and project finalized aggregate rows (applying HAVING & aggregate ORDER BY).
+    let nitems = stmt.items.len()
+    let out_defs: Vec<duckblood.vector.ColumnDef> = Vec.with_capacity(nitems)
+    let out_cols: Vec<duckblood.vector.ColumnVector> = Vec.with_capacity(nitems)
+    let col_typed: Vec<bool> = Vec.with_capacity(nitems)
+    for i in 0..nitems {
+        let it = stmt.items[i]
+        let cname = if it.alias.is_empty() { expr_default_name(arena, it.expr, i) } else { it.alias.clone() }
+        let ty = infer_agg_expr_type(arena, it.expr, scope)
+        out_defs.push(duckblood.vector.ColumnDef { name: move cname, ty })
+        out_cols.push(duckblood.vector.ColumnVector.with_capacity(ty, groups.len()))
+        col_typed.push(false)
+    }
+
+    let resolved_ob = resolve_order_items(sq_cache.settings, stmt.order_by.view_of())
+    let do_sort_here = collect_ord_rows && !resolved_ob.is_empty()
+    let ord_rows: Vec<Vec<duckblood.vector.Value>> = []
+    let has_corr = !corr_queries.is_empty()
+
+    for gid in 0..groups.len() {
+        let fin_aggs: Vec<duckblood.vector.Value> = Vec.with_capacity(naggs)
+        for ai in 0..naggs {
+            if agg_specs[ai].export_state {
+                fin_aggs.push(export_agg_state_json(groups[gid].aggs[ai]))
+            } else {
+                fin_aggs.push(agg_state_finalize_checked(groups[gid].aggs[ai])?)
+            }
+        }
+        let grp_outer = if has_corr {
+            build_group_outer_vals(
+                arena,
+                scope,
+                eff_group_by.view_of(),
+                groups[gid].keys.view_of(),
+                groups[gid].rep_vals.view_of(),
+                outer_vals,
+            )
+        } else {
+            Map.new()
+        }
+        if stmt.having is .Some(hav_id) {
+            let hv = if has_corr {
+                let hrefs = collect_expr_subquery_refs(arena, hav_id)
+                if has_any_corr(hrefs, corr_queries) {
+                    let hav_sq = eval_row_corr_sq(mut eng, arena, hrefs, corr_queries, ctes, grp_outer, sq_cache)?
+                    eval_post_agg_expr(
+                        arena,
+                        hav_id,
+                        stmt.items.view_of(),
+                        eff_group_by.view_of(),
+                        all_group_exprs,
+                        groups[gid].keys.view_of(),
+                        agg_specs.view_of(),
+                        fin_aggs.view_of(),
+                        hav_sq,
+                    )?
+                } else {
+                    eval_post_agg_expr(
+                        arena,
+                        hav_id,
+                        stmt.items.view_of(),
+                        eff_group_by.view_of(),
+                        all_group_exprs,
+                        groups[gid].keys.view_of(),
+                        agg_specs.view_of(),
+                        fin_aggs.view_of(),
+                        sq_cache,
+                    )?
+                }
+            } else {
+                eval_post_agg_expr(
+                    arena,
+                    hav_id,
+                    stmt.items.view_of(),
+                    eff_group_by.view_of(),
+                    all_group_exprs,
+                    groups[gid].keys.view_of(),
+                    agg_specs.view_of(),
+                    fin_aggs.view_of(),
+                    sq_cache,
+                )?
+            }
+            if !(hv is .Bool(true)) { continue }
+        }
+        let proj_vals: Vec<duckblood.vector.Value> = Vec.with_capacity(nitems)
+        for i in 0..nitems {
+            let v = if !mask_all_items.is_empty() && mask_all_items.contains(i) && !active_items.contains(i) {
+                duckblood.vector.Value.Null
+            } else if has_corr {
+                let irefs = collect_expr_subquery_refs(arena, stmt.items[i].expr)
+                if has_any_corr(irefs, corr_queries) {
+                    let item_sq = eval_row_corr_sq(mut eng, arena, irefs, corr_queries, ctes, grp_outer, sq_cache)?
+                    eval_post_agg_expr(
+                        arena,
+                        stmt.items[i].expr,
+                        stmt.items.view_of(),
+                        eff_group_by.view_of(),
+                        all_group_exprs,
+                        groups[gid].keys.view_of(),
+                        agg_specs.view_of(),
+                        fin_aggs.view_of(),
+                        item_sq,
+                    )?
+                } else {
+                    eval_post_agg_expr(
+                        arena,
+                        stmt.items[i].expr,
+                        stmt.items.view_of(),
+                        eff_group_by.view_of(),
+                        all_group_exprs,
+                        groups[gid].keys.view_of(),
+                        agg_specs.view_of(),
+                        fin_aggs.view_of(),
+                        sq_cache,
+                    )?
+                }
+            } else {
+                eval_post_agg_expr(
+                    arena,
+                    stmt.items[i].expr,
+                    stmt.items.view_of(),
+                    eff_group_by.view_of(),
+                    all_group_exprs,
+                    groups[gid].keys.view_of(),
+                    agg_specs.view_of(),
+                    fin_aggs.view_of(),
+                    sq_cache,
+                )?
+            }
+            if has_corr && !stmt.items[i].alias.is_empty() {
+                grp_outer.insert(duckblood.sql.to_upper_ascii(stmt.items[i].alias), v.clone())
+            }
+            if !col_typed[i] && !(v is .Null) {
+                col_typed[i] = true
+                if v.ty() != out_defs[i].ty {
+                    let prev_len = out_cols[i].len
+                    out_defs[i].ty = v.ty()
+                    let rebuilt = duckblood.vector.ColumnVector.with_capacity(v.ty(), groups.len())
+                    for _k in 0..prev_len { rebuilt.push_null() }
+                    out_cols[i] = move rebuilt
+                }
+            }
+            out_cols[i].push_value(v)
+            proj_vals.push(move v)
+        }
+        if do_sort_here {
+            let ov: Vec<duckblood.vector.Value> = Vec.with_capacity(resolved_ob.len())
+            for oi in 0..resolved_ob.len() {
+                let oe = resolved_ob[oi].expr
+                if arena.exprs[oe.raw.to_u64()] is .LiteralInt(pos1)
+                    && pos1 >= 1
+                    && pos1.to_u64() <= nitems
+                {
+                    ov.push(proj_vals[(pos1 - 1).to_u64()].clone())
+                } else if arena.exprs[oe.raw.to_u64()] is .PositionalCol(pos1)
+                    && pos1 >= 1
+                    && pos1 <= nitems
+                {
+                    ov.push(proj_vals[pos1 - 1].clone())
+                } else {
+                    let ob_v = if has_corr {
+                        let orefs = collect_expr_subquery_refs(arena, oe)
+                        if has_any_corr(orefs, corr_queries) {
+                            let ob_sq = eval_row_corr_sq(mut eng, arena, orefs, corr_queries, ctes, grp_outer, sq_cache)?
+                            eval_post_agg_expr(
+                                arena,
+                                oe,
+                                stmt.items.view_of(),
+                                eff_group_by.view_of(),
+                                all_group_exprs,
+                                groups[gid].keys.view_of(),
+                                agg_specs.view_of(),
+                                fin_aggs.view_of(),
+                                ob_sq,
+                            )?
+                        } else {
+                            eval_post_agg_expr(
+                                arena,
+                                oe,
+                                stmt.items.view_of(),
+                                eff_group_by.view_of(),
+                                all_group_exprs,
+                                groups[gid].keys.view_of(),
+                                agg_specs.view_of(),
+                                fin_aggs.view_of(),
+                                sq_cache,
+                            )?
+                        }
+                    } else {
+                        eval_post_agg_expr(
+                            arena,
+                            oe,
+                            stmt.items.view_of(),
+                            eff_group_by.view_of(),
+                            all_group_exprs,
+                            groups[gid].keys.view_of(),
+                            agg_specs.view_of(),
+                            fin_aggs.view_of(),
+                            sq_cache,
+                        )?
+                    }
+                    ov.push(move ob_v)
+                }
+            }
+            ord_rows.push(move ov)
+        }
+    }
+    let out_schema = duckblood.vector.Schema.new(move out_defs)
+    let flat = duckblood.vector.DataChunk.from_columns(move out_cols)
+    if apply_sort_now && do_sort_here && flat.row_count > 1 {
+        let idx: Vec<u64> = Vec.with_capacity(flat.row_count)
+        for r in 0..flat.row_count { idx.push(r) }
+        idx.sort_by { a, b => cmp_value_rows(ord_rows[a].view_of(), ord_rows[b].view_of(), resolved_ob.view_of()) }
+        let sel = duckblood.vector.SelectionVector.with_capacity(flat.row_count)
+        for r in idx { sel.indices.push(r.to_u32()) }
+        flat = flat.apply_selection(sel)
+    }
+    (out_schema, chunkify(flat), ord_rows)
+}
+
