@@ -1,9 +1,11 @@
 namespace duckblood.format
 
 // ============================================================================
-// Pure-Blood Thrift TCompactProtocol Encoder + Parquet Writer
+// Pure-Blood Thrift TCompactProtocol Encoder + Parquet Writer (V1 & V2)
 // Produces valid, DuckDB-2.0.1-readable Apache Parquet files with ZSTD/Snappy/
-// Uncompressed compression and per-row-group min/max Statistics for pruning.
+// GZIP/LZ4_RAW/Uncompressed compression, KV_METADATA, FIELD_IDS, PARQUET_VERSION
+// V1|V2, DICTIONARY_SIZE_LIMIT, COMPRESSION_LEVEL, Bloom Filters, GeoParquet,
+// per-row-group exact Statistics, and clean empty 0-row Parquet files.
 // ============================================================================
 
 priv fn t_write_varint(mut out: std.bytes.Bytes, val: u64) {
@@ -66,6 +68,26 @@ priv fn t_write_str(mut out: std.bytes.Bytes, s: str) {
     t_write_binary(mut out, b)
 }
 
+priv fn pw_ascii_upper(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'a' && c <= 'z' { out.push_byte(c - 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn pw_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? s.clone()
+}
+
 priv fn parquet_physical_code(ty: duckblood.vector.LogicalType) -> i32 {
     match ty {
         .Bool => 0
@@ -83,6 +105,23 @@ priv fn parquet_codec_code(c: ParquetCodec) -> i32 {
         .Gzip => 2
         .Zstd => 6
         .Lz4Raw => 7
+    }
+}
+
+priv fn validate_compression_level(codec: ParquetCodec, level: i32) fails { Error } {
+    if level == 0 { return }
+    match codec {
+        .Zstd => if level < 1 || level > 22 {
+            fail .Parquet { message: "Invalid compression level $level for ZSTD (valid range 1..22)" }
+        }
+        .Gzip => if level < 1 || level > 9 {
+            fail .Parquet { message: "Invalid compression level $level for GZIP (valid range 1..9)" }
+        }
+        .Uncompressed | .Snappy | .Lz4Raw => {
+            if level < 0 {
+                fail .Parquet { message: "Invalid negative compression level $level" }
+            }
+        }
     }
 }
 
@@ -124,8 +163,9 @@ pub struct ParquetGeoColumnSpec {
     pub is_geography: bool = false
 }
 
-/// Extended options for `write_parquet_bytes_with_options` (GeoParquet 1.1/2.0 metadata,
-/// nested `bbox` struct, and native Parquet `GEOMETRY`/`GEOGRAPHY` + `GeospatialStatistics`).
+/// Extended options for `write_parquet_bytes_with_options`:
+/// supports `KV_METADATA`, `COMPRESSION_LEVEL`, `DICTIONARY_SIZE_LIMIT`, `FIELD_IDS`,
+/// `PARQUET_VERSION 'V1'|'V2'`, GeoParquet 1.1/2.0 metadata, nested `bbox`, and Bloom Filters.
 @derive(Eq, Show)
 pub struct ParquetWriteOptions {
     pub codec: ParquetCodec = .Zstd
@@ -134,6 +174,10 @@ pub struct ParquetWriteOptions {
     pub bbox_struct: Option<BboxStructSpec> = .None
     pub geo_column: Option<ParquetGeoColumnSpec> = .None
     pub write_bloom_filter: bool = false
+    pub compression_level: i32 = 0
+    pub dictionary_size_limit: i64 = -1
+    pub field_ids: Map<str, i32> = Map.new()
+    pub parquet_version: str = "V1"
 }
 
 priv struct WrittenChunk {
@@ -158,11 +202,13 @@ priv struct WrittenRowGroup {
     chunks: Vec<WrittenChunk>
 }
 
-/// Encode RLE definition levels (all values in 0 or 1) with leading 4-byte LE byte length.
-priv fn encode_rle_def_levels(validity: duckblood.vector.ValidityMask, len: u64, mut out: std.bytes.Bytes) {
+/// Encode raw RLE definition levels (all values in 0 or 1) WITHOUT leading 4-byte length.
+priv fn encode_rle_def_levels_raw(validity: duckblood.vector.ValidityMask, len: u64) -> Vec<u8> {
     let rle = std.bytes.Bytes.new()
+    if len == 0 {
+        return []
+    }
     if validity.all_valid {
-        // Single RLE run of `len` 1s: header = (len << 1), value = 1u8.
         t_write_varint(mut rle, len << 1)
         rle.push_byte(1u8)
     } else {
@@ -180,20 +226,101 @@ priv fn encode_rle_def_levels(validity: duckblood.vector.ValidityMask, len: u64,
             i += run
         }
     }
+    std.bytes.Bytes.into_vec(move rle)
+}
+
+/// Encode RLE definition levels (all values in 0 or 1) with leading 4-byte LE byte length (V1 page).
+priv fn encode_rle_def_levels(validity: duckblood.vector.ValidityMask, len: u64, mut out: std.bytes.Bytes) {
+    let rle = encode_rle_def_levels_raw(validity, len)
     out.push_u32_le(rle.len().to_u32())
     out.push_bytes(rle.view_of())
 }
 
-/// Try dictionary-encoding low-cardinality `Varchar` columns (`<= 256` distinct values, >= 2x reuse)
-/// as a `DICTIONARY_PAGE` (PLAIN) + `DATA_PAGE` (`RLE_DICTIONARY`, encoding 8).
-/// Returns `.Some((dict_page_bytes, data_page_bytes, total_uncomp, stats))` when worthwhile.
+/// Build Thrift `PageHeader` for DataPage V1 (`page_type = 0`).
+priv fn encode_data_page_v1_header(
+    uncomp_len: u64,
+    comp_len: u64,
+    num_values: u64,
+    encoding: i32,
+) -> Vec<u8> {
+    let ph = std.bytes.Bytes.new()
+    let lf: i16 = 0i16
+    t_write_field_hdr(mut ph, mut lf, 1i16, 5u8)
+    t_write_i32(mut ph, 0) // DATA_PAGE
+    t_write_field_hdr(mut ph, mut lf, 2i16, 5u8)
+    t_write_i32(mut ph, uncomp_len.to_i32())
+    t_write_field_hdr(mut ph, mut lf, 3i16, 5u8)
+    t_write_i32(mut ph, comp_len.to_i32())
+    t_write_field_hdr(mut ph, mut lf, 5i16, 12u8)
+    let dlf: i16 = 0i16
+    t_write_field_hdr(mut ph, mut dlf, 1i16, 5u8)
+    t_write_i32(mut ph, num_values.to_i32())
+    t_write_field_hdr(mut ph, mut dlf, 2i16, 5u8)
+    t_write_i32(mut ph, encoding)
+    t_write_field_hdr(mut ph, mut dlf, 3i16, 5u8)
+    t_write_i32(mut ph, 3) // RLE def level encoding
+    t_write_field_hdr(mut ph, mut dlf, 4i16, 5u8)
+    t_write_i32(mut ph, 3) // RLE rep level encoding
+    ph.push_byte(0u8)
+    ph.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move ph)
+}
+
+/// Build Thrift `PageHeader` for DataPage V2 (`page_type = 3`, field 8 `DataPageHeaderV2`).
+priv fn encode_data_page_v2_header(
+    uncomp_total_len: u64,
+    comp_total_len: u64,
+    num_values: u64,
+    num_nulls: u64,
+    num_rows: u64,
+    encoding: i32,
+    def_levels_byte_len: u64,
+    is_compressed: bool,
+) -> Vec<u8> {
+    let ph = std.bytes.Bytes.new()
+    let lf: i16 = 0i16
+    t_write_field_hdr(mut ph, mut lf, 1i16, 5u8)
+    t_write_i32(mut ph, 3) // DATA_PAGE_V2
+    t_write_field_hdr(mut ph, mut lf, 2i16, 5u8)
+    t_write_i32(mut ph, uncomp_total_len.to_i32())
+    t_write_field_hdr(mut ph, mut lf, 3i16, 5u8)
+    t_write_i32(mut ph, comp_total_len.to_i32())
+    t_write_field_hdr(mut ph, mut lf, 8i16, 12u8)
+    let v2lf: i16 = 0i16
+    t_write_field_hdr(mut ph, mut v2lf, 1i16, 5u8)
+    t_write_i32(mut ph, num_values.to_i32())
+    t_write_field_hdr(mut ph, mut v2lf, 2i16, 5u8)
+    t_write_i32(mut ph, num_nulls.to_i32())
+    t_write_field_hdr(mut ph, mut v2lf, 3i16, 5u8)
+    t_write_i32(mut ph, num_rows.to_i32())
+    t_write_field_hdr(mut ph, mut v2lf, 4i16, 5u8)
+    t_write_i32(mut ph, encoding)
+    t_write_field_hdr(mut ph, mut v2lf, 5i16, 5u8)
+    t_write_i32(mut ph, def_levels_byte_len.to_i32())
+    t_write_field_hdr(mut ph, mut v2lf, 6i16, 5u8)
+    t_write_i32(mut ph, 0) // rep_levels_byte_len = 0
+    t_write_field_hdr(mut ph, mut v2lf, 7i16, if is_compressed { 1u8 } else { 2u8 })
+    ph.push_byte(0u8)
+    ph.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move ph)
+}
+
+/// Try dictionary-encoding low-cardinality `Varchar` columns as a `DICTIONARY_PAGE` (PLAIN)
+/// + `DATA_PAGE` / `DATA_PAGE_V2` (`RLE_DICTIONARY`, encoding 8).
+/// Respects `dictionary_size_limit`: 0 disables dictionary encoding; > 0 caps dictionary bytes.
 priv fn try_encode_dict_varchar_chunk(
     col: duckblood.vector.ColumnVector,
     codec: ParquetCodec,
+    dictionary_size_limit: i64,
+    use_v2: bool,
 ) -> Option<(Vec<u8>, Vec<u8>, u64, ColumnStats)> fails { Error } {
+    if dictionary_size_limit == 0 { return .None }
     if !(col.ty is .Varchar) || col.len < 16 { return .None }
+    let max_dict_bytes: u64 = if dictionary_size_limit > 0 { dictionary_size_limit.to_u64() } else { 1_048_576 }
+    let max_distinct: u64 = if dictionary_size_limit > 0 { 65535 } else { 256 }
     let dict_map: Map<str, u32> = Map.new()
     let dict_vals: Vec<str> = []
+    let dict_raw_bytes: u64 = 0
     let indices: Vec<u32> = Vec.with_capacity(col.len)
     let stats = ColumnStats { has_null_count: true }
     let have_mm = false
@@ -216,10 +343,14 @@ priv fn try_encode_dict_varchar_chunk(
         if dict_map.lookup(s) is .Some(id) {
             indices.push(id)
         } else {
-            if dict_vals.len() >= 256 { return .None }
+            let entry_bytes = 4 + s.len()
+            if dict_vals.len() >= max_distinct || dict_raw_bytes + entry_bytes > max_dict_bytes {
+                return .None
+            }
             let nid = dict_vals.len().to_u32()
             dict_map.insert(s.clone(), nid)
             dict_vals.push(s.clone())
+            dict_raw_bytes += entry_bytes
             indices.push(nid)
         }
     }
@@ -257,9 +388,8 @@ priv fn try_encode_dict_varchar_chunk(
     let dict_hdr_len = dph.len()
     dph.push_bytes(dict_comp.view_of())
 
-    // 2. Encode DATA_PAGE with RLE_DICTIONARY (encoding 8): def levels + bit_width + RLE runs
-    let page = std.bytes.Bytes.new()
-    encode_rle_def_levels(col.validity, col.len, mut page)
+    // 2. Encode RLE_DICTIONARY indices stream (bit_width byte + RLE runs)
+    let idx_buf = std.bytes.Bytes.new()
     let max_id = (dict_vals.len() - 1).to_u32()
     let bw: u8 = if max_id == 0u32 {
         0u8
@@ -269,40 +399,60 @@ priv fn try_encode_dict_varchar_chunk(
         while v > 0u32 { b_cnt += 1u8; v >>= 1u32 }
         b_cnt
     }
-    page.push_byte(bw)
+    let byte_w: u64 = (bw.to_u64() + 7) / 8
+    idx_buf.push_byte(bw)
     if bw > 0u8 {
         let i: u64 = 0
         while i < indices.len() {
             let val = indices[i]
             let run: u64 = 1
             while i + run < indices.len() && indices[i + run] == val { run += 1 }
-            t_write_varint(mut page, run << 1)
-            page.push_byte(val.to_u8())
+            t_write_varint(mut idx_buf, run << 1)
+            for j in 0..byte_w {
+                idx_buf.push_byte(((val >> (j * 8).to_u32()) & 0xFFu32).to_u8())
+            }
             i += run
         }
     }
+
+    if use_v2 {
+        let def_raw = encode_rle_def_levels_raw(col.validity, col.len)
+        let is_comp = !(codec is .Uncompressed)
+        let idx_comp = compress_page_bytes(codec, idx_buf.view_of())?
+        let uncomp_total = def_raw.len() + idx_buf.len()
+        let comp_total = def_raw.len() + idx_comp.len()
+        let hdr = encode_data_page_v2_header(
+            uncomp_total,
+            comp_total,
+            col.len,
+            stats.null_count,
+            col.len,
+            8, // RLE_DICTIONARY
+            def_raw.len(),
+            is_comp,
+        )
+        let data_hdr_len = hdr.len()
+        let ph = std.bytes.Bytes.with_capacity(data_hdr_len + comp_total)
+        ph.push_bytes(hdr.view_of())
+        ph.push_bytes(def_raw.view_of())
+        ph.push_bytes(idx_comp.view_of())
+        let total_uncomp = dict_hdr_len + dict_raw.len() + data_hdr_len + uncomp_total
+        return .Some((
+            std.bytes.Bytes.into_vec(move dph),
+            std.bytes.Bytes.into_vec(move ph),
+            total_uncomp,
+            move stats,
+        ))
+    }
+
+    let page = std.bytes.Bytes.new()
+    encode_rle_def_levels(col.validity, col.len, mut page)
+    page.push_bytes(idx_buf.view_of())
     let data_comp = compress_page_bytes(codec, page.view_of())?
-    let ph = std.bytes.Bytes.new()
-    let plf: i16 = 0i16
-    t_write_field_hdr(mut ph, mut plf, 1i16, 5u8)
-    t_write_i32(mut ph, 0) // DATA_PAGE
-    t_write_field_hdr(mut ph, mut plf, 2i16, 5u8)
-    t_write_i32(mut ph, page.len().to_i32())
-    t_write_field_hdr(mut ph, mut plf, 3i16, 5u8)
-    t_write_i32(mut ph, data_comp.len().to_i32())
-    t_write_field_hdr(mut ph, mut plf, 5i16, 12u8)
-    let dlf2: i16 = 0i16
-    t_write_field_hdr(mut ph, mut dlf2, 1i16, 5u8)
-    t_write_i32(mut ph, col.len.to_i32())
-    t_write_field_hdr(mut ph, mut dlf2, 2i16, 5u8)
-    t_write_i32(mut ph, 8) // RLE_DICTIONARY
-    t_write_field_hdr(mut ph, mut dlf2, 3i16, 5u8)
-    t_write_i32(mut ph, 3) // RLE def levels
-    t_write_field_hdr(mut ph, mut dlf2, 4i16, 5u8)
-    t_write_i32(mut ph, 3) // RLE rep levels
-    ph.push_byte(0u8)
-    ph.push_byte(0u8)
-    let data_hdr_len = ph.len()
+    let hdr = encode_data_page_v1_header(page.len(), data_comp.len(), col.len, 8)
+    let data_hdr_len = hdr.len()
+    let ph = std.bytes.Bytes.with_capacity(data_hdr_len + data_comp.len())
+    ph.push_bytes(hdr.view_of())
     ph.push_bytes(data_comp.view_of())
 
     let total_uncomp = dict_hdr_len + dict_raw.len() + data_hdr_len + page.len()
@@ -317,15 +467,15 @@ priv fn try_encode_dict_varchar_chunk(
 priv fn encode_column_page_and_stats(
     col: duckblood.vector.ColumnVector,
     codec: ParquetCodec,
+    use_v2: bool,
 ) -> (Vec<u8>, u64, ColumnStats) fails { Error } {
-    let page = std.bytes.Bytes.new()
+    let val_buf = std.bytes.Bytes.new()
     let stats = ColumnStats { has_null_count: true }
     let n = col.len
 
-    // All written columns use OPTIONAL repetition (max_def_level = 1) for full NULL compatibility.
-    encode_rle_def_levels(col.validity, n, mut page)
-
     let have_mm = false
+    let min_b = true
+    let max_b = false
     let min_i: i64 = 0
     let max_i: i64 = 0
     let min_f: f64 = 0.0
@@ -342,19 +492,28 @@ priv fn encode_column_page_and_stats(
         }
         match col.ty {
             .Bool => {
-                if col.bools[r] != 0u8 {
+                let bv = col.bools[r] != 0u8
+                if bv {
                     bool_byte |= 1u8 << bool_bits
                 }
                 bool_bits += 1u8
                 if bool_bits == 8u8 {
-                    page.push_byte(bool_byte)
+                    val_buf.push_byte(bool_byte)
                     bool_byte = 0u8
                     bool_bits = 0u8
+                }
+                if !have_mm {
+                    min_b = bv
+                    max_b = bv
+                    have_mm = true
+                } else {
+                    if !bv { min_b = false }
+                    if bv { max_b = true }
                 }
             }
             .Date => {
                 let v = col.ints[r]
-                page.push_u32_le(v.to_i32().to_u32())
+                val_buf.push_u32_le(v.to_i32().to_u32())
                 if !have_mm {
                     min_i = v
                     max_i = v
@@ -366,7 +525,7 @@ priv fn encode_column_page_and_stats(
             }
             .Int64 | .Timestamp => {
                 let v = col.ints[r]
-                page.push_u64_le(v.to_u64())
+                val_buf.push_u64_le(v.to_u64())
                 if !have_mm {
                     min_i = v
                     max_i = v
@@ -378,7 +537,7 @@ priv fn encode_column_page_and_stats(
             }
             .Float64 => {
                 let v = col.floats[r]
-                page.push_u64_le(std.f64.to_bits(v))
+                val_buf.push_u64_le(std.f64.to_bits(v))
                 if !std.f64.is_nan(v) {
                     if !have_mm {
                         min_f = v
@@ -393,8 +552,8 @@ priv fn encode_column_page_and_stats(
             .Varchar => {
                 let s = col.strs[r]
                 let b: [u8] = s
-                page.push_u32_le(b.len().to_u32())
-                page.push_bytes(b)
+                val_buf.push_u32_le(b.len().to_u32())
+                val_buf.push_bytes(b)
                 if !have_mm {
                     min_s = s.clone()
                     max_s = s.clone()
@@ -406,21 +565,29 @@ priv fn encode_column_page_and_stats(
             }
             .Blob => {
                 let b = col.blobs[r].view_of()
-                page.push_u32_le(b.len().to_u32())
-                page.push_bytes(b)
+                val_buf.push_u32_le(b.len().to_u32())
+                val_buf.push_bytes(b)
             }
             .Null => {
-                page.push_u32_le(0u32)
+                val_buf.push_u32_le(0u32)
             }
         }
     }
     if col.ty is .Bool && bool_bits > 0u8 {
-        page.push_byte(bool_byte)
+        val_buf.push_byte(bool_byte)
     }
 
     if have_mm {
         stats.has_min_max = true
+        stats.min_is_exact = true
+        stats.max_is_exact = true
+        stats.has_min_is_exact = true
+        stats.has_max_is_exact = true
         match col.ty {
+            .Bool => {
+                stats.min_bytes = [if min_b { 1u8 } else { 0u8 }]
+                stats.max_bytes = [if max_b { 1u8 } else { 0u8 }]
+            }
             .Date => {
                 let b1 = std.bytes.Bytes.with_capacity(4)
                 b1.push_u32_le(min_i.to_i32().to_u32())
@@ -453,33 +620,40 @@ priv fn encode_column_page_and_stats(
         }
     }
 
+    if use_v2 {
+        let def_raw = encode_rle_def_levels_raw(col.validity, n)
+        let is_comp = !(codec is .Uncompressed)
+        let comp_vals = compress_page_bytes(codec, val_buf.view_of())?
+        let uncomp_total = def_raw.len() + val_buf.len()
+        let comp_total = def_raw.len() + comp_vals.len()
+        let hdr = encode_data_page_v2_header(
+            uncomp_total,
+            comp_total,
+            n,
+            stats.null_count,
+            n,
+            0, // PLAIN
+            def_raw.len(),
+            is_comp,
+        )
+        let hdr_len = hdr.len()
+        let ph = std.bytes.Bytes.with_capacity(hdr_len + comp_total)
+        ph.push_bytes(hdr.view_of())
+        ph.push_bytes(def_raw.view_of())
+        ph.push_bytes(comp_vals.view_of())
+        let total_uncomp = hdr_len + uncomp_total
+        return (std.bytes.Bytes.into_vec(move ph), total_uncomp, move stats)
+    }
+
+    let page = std.bytes.Bytes.new()
+    encode_rle_def_levels(col.validity, n, mut page)
+    page.push_bytes(val_buf.view_of())
     let uncomp_len = page.len()
     let comp_payload = compress_page_bytes(codec, page.view_of())?
-
-    // Encode Thrift PageHeader (DataPage V1).
-    let ph = std.bytes.Bytes.new()
-    let lf: i16 = 0i16
-    t_write_field_hdr(mut ph, mut lf, 1i16, 5u8)
-    t_write_i32(mut ph, 0) // DATA_PAGE
-    t_write_field_hdr(mut ph, mut lf, 2i16, 5u8)
-    t_write_i32(mut ph, uncomp_len.to_i32())
-    t_write_field_hdr(mut ph, mut lf, 3i16, 5u8)
-    t_write_i32(mut ph, comp_payload.len().to_i32())
-    t_write_field_hdr(mut ph, mut lf, 5i16, 12u8)
-    // DataPageHeader struct
-    let dlf: i16 = 0i16
-    t_write_field_hdr(mut ph, mut dlf, 1i16, 5u8)
-    t_write_i32(mut ph, n.to_i32())
-    t_write_field_hdr(mut ph, mut dlf, 2i16, 5u8)
-    t_write_i32(mut ph, 0) // PLAIN
-    t_write_field_hdr(mut ph, mut dlf, 3i16, 5u8)
-    t_write_i32(mut ph, 3) // RLE def level encoding
-    t_write_field_hdr(mut ph, mut dlf, 4i16, 5u8)
-    t_write_i32(mut ph, 3) // RLE rep level encoding
-    ph.push_byte(0u8) // stop DataPageHeader
-    ph.push_byte(0u8) // stop PageHeader
-
-    let hdr_len = ph.len()
+    let hdr = encode_data_page_v1_header(uncomp_len, comp_payload.len(), n, 0)
+    let hdr_len = hdr.len()
+    let ph = std.bytes.Bytes.with_capacity(hdr_len + comp_payload.len())
+    ph.push_bytes(hdr.view_of())
     ph.push_bytes(comp_payload.view_of())
     let total_uncomp = hdr_len + uncomp_len
     (std.bytes.Bytes.into_vec(move ph), total_uncomp, move stats)
@@ -660,7 +834,7 @@ priv fn write_schema_element_thrift(
     if is_root || num_children > 0 {
         t_write_field_hdr(mut out, mut lf, 5i16, 5u8)
         t_write_i32(mut out, num_children)
-        if !is_root && field_id > 0 {
+        if !is_root && field_id >= 0 {
             t_write_field_hdr(mut out, mut lf, 9i16, 5u8)
             t_write_i32(mut out, field_id)
         }
@@ -675,12 +849,11 @@ priv fn write_schema_element_thrift(
             t_write_field_hdr(mut out, mut lf, 6i16, 5u8)
             t_write_i32(mut out, 10) // TIMESTAMP_MICROS
         }
-        if field_id > 0 {
+        if field_id >= 0 {
             t_write_field_hdr(mut out, mut lf, 9i16, 5u8)
             t_write_i32(mut out, field_id)
         }
         if geo_spec is .Some(gs) {
-            // Parquet SchemaElement field 10: logicalType (LogicalType union)
             t_write_field_hdr(mut out, mut lf, 10i16, 12u8)
             let ulf: i16 = 0i16
             let variant_fid: i16 = if gs.is_geography { 18i16 } else { 17i16 }
@@ -691,12 +864,39 @@ priv fn write_schema_element_thrift(
                 t_write_str(mut out, gs.crs)
             }
             if gs.is_geography {
-                // EdgeInterpolationAlgorithm.SPHERICAL = 0
                 t_write_field_hdr(mut out, mut ilf, 2i16, 5u8)
                 t_write_i32(mut out, 0)
             }
-            out.push_byte(0u8) // stop GeometryType/GeographyType
-            out.push_byte(0u8) // stop LogicalType union
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+        } else if ty is .Varchar {
+            // LogicalType.STRING (field 1)
+            t_write_field_hdr(mut out, mut lf, 10i16, 12u8)
+            let ulf: i16 = 0i16
+            t_write_field_hdr(mut out, mut ulf, 1i16, 12u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+        } else if ty is .Date {
+            // LogicalType.DATE (field 6)
+            t_write_field_hdr(mut out, mut lf, 10i16, 12u8)
+            let ulf: i16 = 0i16
+            t_write_field_hdr(mut out, mut ulf, 6i16, 12u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+        } else if ty is .Timestamp {
+            // LogicalType.TIMESTAMP (field 8: isAdjustedToUTC=false, unit=MICROS(2))
+            t_write_field_hdr(mut out, mut lf, 10i16, 12u8)
+            let ulf: i16 = 0i16
+            t_write_field_hdr(mut out, mut ulf, 8i16, 12u8)
+            let tlf: i16 = 0i16
+            t_write_field_hdr(mut out, mut tlf, 1i16, 2u8) // bool false
+            t_write_field_hdr(mut out, mut tlf, 2i16, 12u8) // TimeUnit union
+            let unlf: i16 = 0i16
+            t_write_field_hdr(mut out, mut unlf, 2i16, 12u8) // MICROS
+            out.push_byte(0u8) // stop MicroSeconds
+            out.push_byte(0u8) // stop TimeUnit
+            out.push_byte(0u8) // stop TimestampType
+            out.push_byte(0u8) // stop LogicalType
         }
     }
     out.push_byte(0u8)
@@ -714,7 +914,6 @@ priv fn write_key_value_thrift(mut out: std.bytes.Bytes, key: str, value: str) {
 priv fn write_stats_thrift(mut out: std.bytes.Bytes, st: ColumnStats) {
     let lf: i16 = 0i16
     if st.has_min_max {
-        // Legacy Parquet 1.0 max/min (fields 1, 2) for PyArrow/gpio/legacy readers
         t_write_field_hdr(mut out, mut lf, 1i16, 8u8)
         t_write_binary(mut out, st.max_bytes.view_of())
         t_write_field_hdr(mut out, mut lf, 2i16, 8u8)
@@ -725,11 +924,12 @@ priv fn write_stats_thrift(mut out: std.bytes.Bytes, st: ColumnStats) {
         t_write_i64(mut out, st.null_count.to_i64())
     }
     if st.has_min_max {
-        // Modern Parquet 2.x max_value/min_value (fields 5, 6)
         t_write_field_hdr(mut out, mut lf, 5i16, 8u8)
         t_write_binary(mut out, st.max_bytes.view_of())
         t_write_field_hdr(mut out, mut lf, 6i16, 8u8)
         t_write_binary(mut out, st.min_bytes.view_of())
+        t_write_field_hdr(mut out, mut lf, 7i16, 1u8) // is_max_value_exact = true
+        t_write_field_hdr(mut out, mut lf, 8i16, 1u8) // is_min_value_exact = true
     }
     out.push_byte(0u8)
 }
@@ -737,7 +937,6 @@ priv fn write_stats_thrift(mut out: std.bytes.Bytes, st: ColumnStats) {
 priv fn write_geo_stats_thrift(mut out: std.bytes.Bytes, gs: GeospatialStats) {
     let lf: i16 = 0i16
     if gs.has_bbox {
-        // Field 1: BoundingBox struct (1:xmin, 2:xmax, 3:ymin, 4:ymax; double = wire type 7)
         t_write_field_hdr(mut out, mut lf, 1i16, 12u8)
         let blf: i16 = 0i16
         t_write_field_hdr(mut out, mut blf, 1i16, 7u8)
@@ -748,26 +947,23 @@ priv fn write_geo_stats_thrift(mut out: std.bytes.Bytes, gs: GeospatialStats) {
         t_write_f64(mut out, gs.ymin())
         t_write_field_hdr(mut out, mut blf, 4i16, 7u8)
         t_write_f64(mut out, gs.ymax())
-        out.push_byte(0u8) // stop BoundingBox
+        out.push_byte(0u8)
     }
     if !gs.geo_types.is_empty() {
-        // Field 2: geospatial_types list<i32>
         t_write_field_hdr(mut out, mut lf, 2i16, 9u8)
         t_write_list_hdr(mut out, 5u8, gs.geo_types.len())
         for tc in gs.geo_types {
             t_write_i32(mut out, tc)
         }
     }
-    out.push_byte(0u8) // stop GeospatialStatistics
+    out.push_byte(0u8)
 }
 
 priv fn write_column_chunk_thrift(mut out: std.bytes.Bytes, ch: WrittenChunk) {
     let lf: i16 = 0i16
     let file_off = if ch.has_dict_page { ch.dict_page_offset } else { ch.data_page_offset }
-    // field 2: file_offset
     t_write_field_hdr(mut out, mut lf, 2i16, 6u8)
     t_write_i64(mut out, file_off.to_i64())
-    // field 3: meta_data (ColumnMetaData)
     t_write_field_hdr(mut out, mut lf, 3i16, 12u8)
     let mlf: i16 = 0i16
     t_write_field_hdr(mut out, mut mlf, 1i16, 5u8)
@@ -816,8 +1012,8 @@ priv fn write_column_chunk_thrift(mut out: std.bytes.Bytes, ch: WrittenChunk) {
         t_write_field_hdr(mut out, mut mlf, 17i16, 12u8)
         write_geo_stats_thrift(mut out, ch.geo_stats)
     }
-    out.push_byte(0u8) // stop ColumnMetaData
-    out.push_byte(0u8) // stop ColumnChunk
+    out.push_byte(0u8)
+    out.push_byte(0u8)
 }
 
 priv fn maybe_write_column_bloom(
@@ -846,8 +1042,20 @@ priv fn maybe_write_column_bloom(
     (off, payload.len())
 }
 
+priv fn lookup_custom_field_id(field_ids: Map<str, i32>, col_name: str) -> Option<i32> {
+    if field_ids.lookup(col_name) is .Some(v) { return .Some(v) }
+    let target = pw_ascii_lower(col_name)
+    let keys = field_ids.keys_view()
+    for i in 0..keys.len() {
+        if pw_ascii_lower(keys[i]) == target {
+            return field_ids.lookup(keys[i])
+        }
+    }
+    .None
+}
+
 /// Write `schema` and `chunks` to an Apache Parquet byte buffer with configurable `row_group_rows`
-/// and `codec` (`.Zstd`, `.Snappy`, `.Gzip`, or `.Uncompressed`).
+/// and `codec` (`.Zstd`, `.Snappy`, `.Gzip`, `.Lz4Raw`, or `.Uncompressed`).
 pub fn write_parquet_bytes(
     schema: duckblood.vector.Schema,
     chunks: [duckblood.vector.DataChunk],
@@ -861,13 +1069,24 @@ pub fn write_parquet_bytes(
     )?
 }
 
-/// Write `schema` and `chunks` to Apache Parquet with optional Thrift `key_value_metadata`
-/// (e.g. GeoParquet 1.1 `"geo"` JSON) and nested `bbox` struct grouping.
+/// Write `schema` and `chunks` to Apache Parquet with full DuckDB writer options:
+/// `KV_METADATA`, `COMPRESSION_LEVEL`, `DICTIONARY_SIZE_LIMIT`, `FIELD_IDS`,
+/// `PARQUET_VERSION 'V1'|'V2'`, GeoParquet 1.1/2.0 metadata, nested `bbox`, and Bloom Filters.
 pub fn write_parquet_bytes_with_options(
     schema: duckblood.vector.Schema,
     chunks: [duckblood.vector.DataChunk],
     options: ParquetWriteOptions,
 ) -> Vec<u8> fails { Error } {
+    validate_compression_level(options.codec, options.compression_level)?
+    let ver_up = pw_ascii_upper(options.parquet_version.trim())
+    let use_v2 = if ver_up == "V2" || ver_up == "2" {
+        true
+    } else if ver_up.is_empty() || ver_up == "V1" || ver_up == "1" {
+        false
+    } else {
+        fail .Parquet { message: "Invalid PARQUET_VERSION '${options.parquet_version}' (expected 'V1' or 'V2')" }
+    }
+
     let rg_cap = std.num.max(options.row_group_rows, 1)
     let codec = options.codec
     let file = std.bytes.Bytes.new()
@@ -906,10 +1125,11 @@ pub fn write_parquet_bytes_with_options(
         combined.append(chunks[i])
     }
 
+    // Empty 0-row Parquet files cleanly write 0 row groups (`num_rows = 0`, valid schema + KV metadata).
     let written_rgs: Vec<WrittenRowGroup> = []
     let total_rows = combined.row_count
     let off: u64 = 0
-    while off < total_rows || (total_rows == 0 && written_rgs.is_empty()) {
+    while off < total_rows {
         let take = std.num.min(rg_cap, total_rows - off)
         let rg_slice = combined.slice_rows(off, take)
         let rg_chunks: Vec<WrittenChunk> = Vec.with_capacity(leaf_col_indices.len())
@@ -922,7 +1142,9 @@ pub fn write_parquet_bytes_with_options(
             } else {
                 GeospatialStats {}
             }
-            if try_encode_dict_varchar_chunk(col, codec)? is .Some((dict_bytes, data_bytes, total_uncomp, stats)) {
+            if try_encode_dict_varchar_chunk(col, codec, options.dictionary_size_limit, use_v2)?
+                is .Some((dict_bytes, data_bytes, total_uncomp, stats))
+            {
                 let dict_off = file.len()
                 file.push_bytes(dict_bytes.view_of())
                 let data_off = file.len()
@@ -947,7 +1169,7 @@ pub fn write_parquet_bytes_with_options(
                 })
             } else {
                 let data_off = file.len()
-                let (page_bytes, total_uncomp, stats) = encode_column_page_and_stats(col, codec)?
+                let (page_bytes, total_uncomp, stats) = encode_column_page_and_stats(col, codec, use_v2)?
                 let comp_len = page_bytes.len()
                 file.push_bytes(page_bytes.view_of())
                 let (bf_off, bf_len) = maybe_write_column_bloom(mut file, col, options.write_bloom_filter)
@@ -972,7 +1194,6 @@ pub fn write_parquet_bytes_with_options(
             total_byte_size: rg_uncomp
             chunks: move rg_chunks
         })
-        if total_rows == 0 { break }
         off += take
     }
 
@@ -980,7 +1201,7 @@ pub fn write_parquet_bytes_with_options(
     let footer = std.bytes.Bytes.new()
     let lf: i16 = 0i16
     t_write_field_hdr(mut footer, mut lf, 1i16, 5u8)
-    t_write_i32(mut footer, 1)
+    t_write_i32(mut footer, if use_v2 { 2 } else { 1 })
     t_write_field_hdr(mut footer, mut lf, 2i16, 9u8)
     let schema_elem_count: u64 = if options.bbox_struct.is_some() {
         1 + non_bbox_count + 5
@@ -993,34 +1214,51 @@ pub fn write_parquet_bytes_with_options(
         schema.len().to_i32()
     }
     t_write_list_hdr(mut footer, 12u8, schema_elem_count)
-    write_schema_element_thrift(mut footer, "duckblood_schema", true, root_children, 0, 0, .Null, .None)
+    write_schema_element_thrift(mut footer, "duckblood_schema", true, root_children, -1, 0, .Null, .None)
+    let has_custom_fids = !options.field_ids.is_empty()
     let next_fid: i32 = 1
     for li in 0..non_bbox_count {
         let ci = leaf_col_indices[li]
+        let cname = schema.columns[ci].name
         let gspec: Option<ParquetGeoColumnSpec> = match options.geo_column {
             .Some(gs) if gs.col_idx == ci => .Some(gs.clone())
             _ => .None
         }
+        let col_fid: i32 = if has_custom_fids {
+            lookup_custom_field_id(options.field_ids, cname) ?? -1
+        } else {
+            let assigned = next_fid
+            next_fid += 1
+            assigned
+        }
         write_schema_element_thrift(
             mut footer,
-            schema.columns[ci].name,
+            cname,
             false,
             0,
-            next_fid,
+            col_fid,
             1,
             schema.columns[ci].ty,
             gspec,
         )
-        next_fid += 1
     }
     if options.bbox_struct is .Some(bs) {
-        let grp_fid = next_fid
-        next_fid += 1
+        let grp_fid: i32 = if has_custom_fids {
+            lookup_custom_field_id(options.field_ids, bs.struct_name) ?? -1
+        } else {
+            let assigned = next_fid
+            next_fid += 1
+            assigned
+        }
         write_schema_element_thrift(mut footer, bs.struct_name, false, 4, grp_fid, 1, .Null, .None)
         let bnames: [str; 4] = ["xmin", "ymin", "xmax", "ymax"]
         for bi in 0..4 {
-            write_schema_element_thrift(mut footer, bnames[bi], false, 0, next_fid, 0, .Float64, .None)
-            next_fid += 1
+            let bf_fid: i32 = if has_custom_fids { -1 } else {
+                let assigned = next_fid
+                next_fid += 1
+                assigned
+            }
+            write_schema_element_thrift(mut footer, bnames[bi], false, 0, bf_fid, 0, .Float64, .None)
         }
     }
     t_write_field_hdr(mut footer, mut lf, 3i16, 6u8)
@@ -1049,7 +1287,7 @@ pub fn write_parquet_bytes_with_options(
         }
     }
     t_write_field_hdr(mut footer, mut lf, 6i16, 8u8)
-    t_write_str(mut footer, "duckblood 0.3.0")
+    t_write_str(mut footer, "duckblood 0.9.0")
     footer.push_byte(0u8)
 
     let footer_len = footer.len().to_u32()
