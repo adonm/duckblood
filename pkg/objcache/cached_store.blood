@@ -12,6 +12,7 @@ pub struct CacheStats {
     pub archive_index_misses: u64
     pub aux_hits: u64
     pub aux_misses: u64
+    pub readahead_prefetches: u64 = 0
     pub coalesced_heads: u64
     pub coalesced_fills: u64
     pub range_requests: u64
@@ -109,7 +110,7 @@ pub fn ObjectCache.clear(c: ObjectCache) {
 
 priv fn core_stats(core: CacheCore) -> CacheStats {
     let blk = core.blocks.stats()
-    let (mh, mm, nh, ah, am, xh, xm) = std.sync.Mutex.with(core.meta, { mut st =>
+    let (mh, mm, nh, ah, am, xh, xm, ra) = std.sync.Mutex.with(core.meta, { mut st =>
         (
             st.meta_hits,
             st.meta_misses,
@@ -118,6 +119,7 @@ priv fn core_stats(core: CacheCore) -> CacheStats {
             st.archive_index_misses,
             st.aux_hits,
             st.aux_misses,
+            st.readahead_prefetches,
         )
     })
     let (ch, cf) = std.sync.Mutex.with(core.flights, { mut fl =>
@@ -133,6 +135,7 @@ priv fn core_stats(core: CacheCore) -> CacheStats {
         archive_index_misses: am
         aux_hits: xh
         aux_misses: xm
+        readahead_prefetches: ra
         coalesced_heads: ch
         coalesced_fills: cf
         range_requests: core.range_requests.load(.Relaxed)
@@ -166,10 +169,22 @@ pub fn ObjectCache.get_aux(c: ObjectCache, uri: str, etag: str, aux_tag: str) ->
     c.core.with { core => get_aux_core(core, k) }
 }
 
+priv fn evict_quarter_str_map<V>(mut m: Map<str, V>) {
+    let drop_n = std.num.max(m.len() / 4, 1)
+    let to_drop: Vec<str> = Vec.with_capacity(drop_n)
+    let ks = m.keys_view()
+    for i in 0..std.num.min(drop_n, ks.len()) {
+        to_drop.push(ks[i].clone())
+    }
+    for k in to_drop {
+        let _ = m.shift_remove(k)
+    }
+}
+
 priv fn put_aux_core(core: CacheCore, k: str, data: Vec<u8>) {
     std.sync.Mutex.with(core.meta, { mut st =>
         if st.aux_blobs.len() >= 2048 {
-            st.aux_blobs = Map.new()
+            evict_quarter_str_map(mut st.aux_blobs)
         }
         st.aux_blobs.insert(k.clone(), data.clone())
     })
@@ -248,7 +263,7 @@ priv fn lookup_meta_cached(
 priv fn store_meta_positive(core: CacheCore, uri: str, meta: duckblood.vfs.ObjectMeta, now_ns: u64) {
     std.sync.Mutex.with(core.meta, { mut st =>
         if st.metas.len() >= 8192 {
-            st.metas = Map.new()
+            evict_quarter_str_map(mut st.metas)
         }
         st.metas.insert(uri.clone(), .Positive { meta: meta.clone(), cached_at_ns: now_ns })
     })
@@ -257,9 +272,34 @@ priv fn store_meta_positive(core: CacheCore, uri: str, meta: duckblood.vfs.Objec
 priv fn store_meta_not_found(core: CacheCore, uri: str, now_ns: u64) {
     std.sync.Mutex.with(core.meta, { mut st =>
         if st.metas.len() >= 8192 {
-            st.metas = Map.new()
+            evict_quarter_str_map(mut st.metas)
         }
         st.metas.insert(uri.clone(), .NotFound { cached_at_ns: now_ns })
+    })
+}
+
+/// Track sequential access per URI and return the adaptive readahead window (0..8 blocks).
+priv fn record_readahead_core(core: CacheCore, uri_hash: u64, req_start: u64, req_end: u64, step: u64) -> u64 {
+    std.sync.Mutex.with(core.meta, { mut st =>
+        if st.readaheads.len() >= 1024 {
+            let ks = st.readaheads.keys_view()
+            let drop_n = std.num.max(ks.len() / 4, 1)
+            let drop_keys: Vec<u64> = Vec.with_capacity(drop_n)
+            for i in 0..std.num.min(drop_n, ks.len()) { drop_keys.push(ks[i]) }
+            for k in drop_keys { let _ = st.readaheads.shift_remove(k) }
+        }
+        let next_seq: u64 = if st.readaheads.lookup(uri_hash) is .Some(prev) {
+            if req_start >= prev.last_end && req_start <= prev.last_end + step {
+                if prev.seq_blocks == 0 { 1 } else { std.num.min(prev.seq_blocks * 2, 8) }
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+        st.readaheads.insert(uri_hash, ReadaheadEntry { last_end: req_end, seq_blocks: next_seq })
+        if next_seq > 0 { st.readahead_prefetches += next_seq }
+        next_seq
     })
 }
 
@@ -396,9 +436,26 @@ priv fn read_physical_range(
     }
 
     let cached_blocks_count = needed.len() - missing.len()
+    let step = std.num.max(cfg.chunk_size, 4096)
+    let ra_blocks = c.core.with { core =>
+        record_readahead_core(core, uri_hash, clamped.offset, clamped.offset + clamped.length, step)
+    }
     if !missing.is_empty() {
+        let fetch_list = missing.clone()
+        if ra_blocks > 0 && !needed.is_empty() {
+            let max_blk = (meta.size - 1) / step
+            let last_needed = needed[needed.len() - 1]
+            let max_extra = std.num.min(ra_blocks, std.num.max(cfg.max_coalesced_fetch / step, 1))
+            for k in 1..=max_extra {
+                let nb = last_needed + k
+                if nb > max_blk { break }
+                let bk = BlockKey { uri_hash, etag_hash, block_idx: nb.to_i64() }
+                let already = c.core.with { core => core.blocks.get(bk).is_some() }
+                if !already { fetch_list.push(nb) }
+            }
+        }
         let spans = coalesce_missing_blocks(
-            missing.view_of(),
+            fetch_list.view_of(),
             meta.size,
             cfg.chunk_size,
             cfg.coalesce_gap_bytes,
@@ -555,7 +612,7 @@ priv fn lookup_archive_index_core(core: CacheCore, cache_key: str) -> Option<duc
 priv fn store_archive_index_core(core: CacheCore, cache_key: str, built: duckblood.vfs.ArchiveIndex) {
     std.sync.Mutex.with(core.meta, { mut st =>
         if st.archive_indexes.len() >= 256 {
-            st.archive_indexes = Map.new()
+            evict_quarter_str_map(mut st.archive_indexes)
         }
         st.archive_indexes.insert(cache_key.clone(), built.clone())
     })
@@ -608,16 +665,38 @@ priv fn build_tar_index_ranged(
 ) -> duckblood.vfs.ArchiveIndex needs { duckblood.vfs.ObjectStore, std.tasks.Tasks } fails { duckblood.vfs.Error } {
     let members: Vec<duckblood.vfs.ArchiveMember> = []
     let by_path: Map<str, u64> = Map.new()
+    let pending_long_path: Option<str> = .None
     let off: u64 = 0
     while off + 512 <= meta.size {
         let hdr = read_physical_range(c, meta, duckblood.vfs.ByteRange { offset: off, length: 512 })?
-        let .Some((member, next_off)) = duckblood.vfs.parse_tar_header(hdr.view_of(), off) else {
+        let .Some((member, tflag, next_off)) = duckblood.vfs.parse_tar_header_ext(hdr.view_of(), off) else {
             break
         }
-        if !member.path.is_empty() {
-            let idx = members.len()
-            by_path.insert(member.path.clone(), idx)
-            members.push(move member)
+        if tflag == 'x' && member.uncomp_size > 0 && member.uncomp_size <= 65536 {
+            let pax = read_physical_range(
+                c,
+                meta,
+                duckblood.vfs.ByteRange { offset: member.data_offset, length: member.uncomp_size },
+            )?
+            pending_long_path = duckblood.vfs.parse_pax_path(pax.view_of())
+        } else if tflag == 'L' && member.uncomp_size > 0 && member.uncomp_size <= 65536 {
+            let lname = read_physical_range(
+                c,
+                meta,
+                duckblood.vfs.ByteRange { offset: member.data_offset, length: member.uncomp_size },
+            )?
+            let p = duckblood.vfs.parse_gnu_longname(lname.view_of())
+            if !p.is_empty() { pending_long_path = .Some(p) }
+        } else {
+            if pending_long_path is .Some(lp) && (tflag == 0u8 || tflag == '0') {
+                member.path = lp.clone()
+                pending_long_path = .None
+            }
+            if !member.path.is_empty() {
+                let idx = members.len()
+                by_path.insert(member.path.clone(), idx)
+                members.push(move member)
+            }
         }
         if next_off <= off { break }
         off = next_off
@@ -671,6 +750,30 @@ priv fn read_seekable_zstd_range(
     out
 }
 
+priv fn load_nonseekable_tar_zst_bytes(
+    c: ObjectCache,
+    meta: duckblood.vfs.ObjectMeta,
+) -> Vec<u8> needs { duckblood.vfs.ObjectStore, std.tasks.Tasks } fails { duckblood.vfs.Error } {
+    let bk = BlockKey {
+        uri_hash: hash_str64("${meta.uri}#tar_zst_stream")
+        etag_hash: hash_str64(meta.etag)
+        block_idx: WHOLE_FILE_BLOCK
+    }
+    let cached = c.core.with { core => core.blocks.get(bk) }
+    if move cached is .Some(b) {
+        return b
+    }
+    let comp = read_physical_range(c, meta, duckblood.vfs.ByteRange { offset: 0, length: meta.size })?
+    let max_out: u64 = std.num.max(meta.size * 16, 64 * 1024 * 1024)
+    let decomp = try { std.compress.zstd.decompress(comp.view_of(), max_out)? } catch {
+        e => fail duckblood.vfs.Error.Archive {
+            message: "non-seekable tar.zst decompress failed: ${std.text.show(e)}"
+        }
+    }
+    c.core.with { core => core.blocks.put(bk, decomp.clone()) }
+    decomp
+}
+
 priv fn build_tar_zst_index_ranged(
     c: ObjectCache,
     meta: duckblood.vfs.ObjectMeta,
@@ -678,7 +781,52 @@ priv fn build_tar_zst_index_ranged(
     let tail_len = std.num.min(meta.size, 65536)
     let tail_off = meta.size - tail_len
     let tail = read_physical_range(c, meta, duckblood.vfs.ByteRange { offset: tail_off, length: tail_len })?
-    let parsed = duckblood.vfs.parse_seekable_zstd_table(meta.size, tail_off, tail.view_of())?
+    let parsed_res = try duckblood.vfs.parse_seekable_zstd_table(meta.size, tail_off, tail.view_of())
+    if parsed_res is .Err(_) {
+        // Streaming fallback for standard non-seekable `.tar.zst` archives (no 0x8F92EAB1 seek table).
+        let decomp = load_nonseekable_tar_zst_bytes(c, meta)?
+        let dv = decomp.view_of()
+        let members: Vec<duckblood.vfs.ArchiveMember> = []
+        let by_path: Map<str, u64> = Map.new()
+        let pending_long_path: Option<str> = .None
+        let off: u64 = 0
+        while off + 512 <= dv.len() {
+            let .Some((member, tflag, next_off)) = duckblood.vfs.parse_tar_header_ext(dv[off..(off + 512)], off) else {
+                break
+            }
+            if tflag == 'x' && member.data_offset + member.uncomp_size <= dv.len() {
+                pending_long_path = duckblood.vfs.parse_pax_path(dv[member.data_offset..(member.data_offset + member.uncomp_size)])
+            } else if tflag == 'L' && member.data_offset + member.uncomp_size <= dv.len() {
+                let p = duckblood.vfs.parse_gnu_longname(dv[member.data_offset..(member.data_offset + member.uncomp_size)])
+                if !p.is_empty() { pending_long_path = .Some(p) }
+            } else {
+                if pending_long_path is .Some(lp) && (tflag == 0u8 || tflag == '0') {
+                    member.path = lp.clone()
+                    pending_long_path = .None
+                }
+                if !member.path.is_empty() {
+                    let idx = members.len()
+                    by_path.insert(member.path.clone(), idx)
+                    members.push(move member)
+                }
+            }
+            if next_off <= off { break }
+            off = next_off
+        }
+        return duckblood.vfs.ArchiveIndex {
+            kind: .TarZst
+            archive_size: meta.size
+            archive_etag: meta.etag.clone()
+            members
+            by_path
+            seek_frames: []
+            seek_total_decomp: dv.len()
+        }
+    }
+    let parsed = match move parsed_res {
+        .Ok(p) => p
+        .Err(e) => fail e
+    }
     let (frames, total_decomp) = match move parsed {
         .Ok(res) => res
         .Err(table_range) => {
@@ -699,16 +847,30 @@ priv fn build_tar_zst_index_ranged(
 
     let members: Vec<duckblood.vfs.ArchiveMember> = []
     let by_path: Map<str, u64> = Map.new()
+    let pending_long_path: Option<str> = .None
     let off: u64 = 0
     while off + 512 <= total_decomp {
         let hdr = read_seekable_zstd_range(c, meta, frames.view_of(), off, 512)?
-        let .Some((member, next_off)) = duckblood.vfs.parse_tar_header(hdr.view_of(), off) else {
+        let .Some((member, tflag, next_off)) = duckblood.vfs.parse_tar_header_ext(hdr.view_of(), off) else {
             break
         }
-        if !member.path.is_empty() {
-            let idx = members.len()
-            by_path.insert(member.path.clone(), idx)
-            members.push(move member)
+        if tflag == 'x' && member.uncomp_size > 0 && member.uncomp_size <= 65536 {
+            let pax = read_seekable_zstd_range(c, meta, frames.view_of(), member.data_offset, member.uncomp_size)?
+            pending_long_path = duckblood.vfs.parse_pax_path(pax.view_of())
+        } else if tflag == 'L' && member.uncomp_size > 0 && member.uncomp_size <= 65536 {
+            let lname = read_seekable_zstd_range(c, meta, frames.view_of(), member.data_offset, member.uncomp_size)?
+            let p = duckblood.vfs.parse_gnu_longname(lname.view_of())
+            if !p.is_empty() { pending_long_path = .Some(p) }
+        } else {
+            if pending_long_path is .Some(lp) && (tflag == 0u8 || tflag == '0') {
+                member.path = lp.clone()
+                pending_long_path = .None
+            }
+            if !member.path.is_empty() {
+                let idx = members.len()
+                by_path.insert(member.path.clone(), idx)
+                members.push(move member)
+            }
         }
         if next_off <= off { break }
         off = next_off
@@ -784,6 +946,16 @@ priv fn read_archive_member_range(
             return read_physical_range(c, outer_meta, abs_range)?
         }
         .TarZst => {
+            if idx.seek_frames.is_empty() {
+                // Non-seekable streaming `.tar.zst` fallback served from S3-FIFO cached decompressed tar.
+                let decomp = load_nonseekable_tar_zst_bytes(c, outer_meta)?
+                let dv = decomp.view_of()
+                let abs_start = mem.data_offset + clamped.offset
+                let abs_end = std.num.min(abs_start + clamped.length, dv.len())
+                let out: Vec<u8> = Vec.with_capacity(if abs_end > abs_start { abs_end - abs_start } else { 0 })
+                for i in abs_start..abs_end { out.push(dv[i]) }
+                return out
+            }
             // Frame-level random access via Seekable Zstd jump table!
             return read_seekable_zstd_range(
                 c,
@@ -832,6 +1004,9 @@ priv fn read_archive_member_range(
                     duckblood.vfs.ByteRange { offset: data_off, length: mem.comp_size },
                 )?
                 let d = duckblood.vfs.decode_zip_payload(mem.method, comp.view_of(), mem.uncomp_size)?
+                if mem.crc32 != 0u32 {
+                    duckblood.vfs.verify_zip_crc32(d.view_of(), mem.crc32)?
+                }
                 c.core.with { core => core.blocks.put(whole_key, d.clone()) }
                 d
             }
@@ -963,6 +1138,18 @@ pub fn ObjectCache.put(
         store_meta_positive(core, raw_uri, meta.clone(), now_ns)
     }
     meta
+}
+
+/// Delete an object from the underlying store and invalidate cached metadata.
+pub fn ObjectCache.delete(
+    c: ObjectCache,
+    raw_uri: str,
+) needs { duckblood.vfs.ObjectStore, std.sys.Clock } fails { duckblood.vfs.Error } {
+    duckblood.vfs.ObjectStore.delete(raw_uri)?
+    let now_ns = std.sys.Clock.now()
+    c.core.with { core =>
+        store_meta_not_found(core, raw_uri, now_ns)
+    }
 }
 
 /// List objects under `prefix`, transparently supporting archive virtual folder listings (`batch.zip/`).

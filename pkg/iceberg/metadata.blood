@@ -59,6 +59,7 @@ pub struct DataFileEntry {
     pub file_size_bytes: i64
     pub lower_bounds: Map<i32, Vec<u8>> = Map.new()
     pub upper_bounds: Map<i32, Vec<u8>> = Map.new()
+    pub partition_values: Map<str, str> = Map.new()
 }
 
 /// Result of an Iceberg table scan with pruning & cache telemetry.
@@ -284,6 +285,24 @@ priv fn parse_bounds_map(val_opt: Option<AvroVal>) -> Map<i32, Vec<u8>> {
     out
 }
 
+priv fn parse_partition_values(val_opt: Option<AvroVal>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let .Some(val) = val_opt else { return out }
+    if val is .Record(fields) {
+        for f in fields {
+            let vstr: Option<str> = match f.1 {
+                .Str(s) => .Some(s.clone())
+                .Long(i) => .Some("$i")
+                .Bool(b) => .Some(if b { "true" } else { "false" })
+                .Double(d) => .Some(duckblood.vector.format_f64_clean(d))
+                _ => .None
+            }
+            if vstr is .Some(s) { out.insert(f.0.clone(), move s) }
+        }
+    }
+    out
+}
+
 priv fn parse_manifest_entries(recs: [AvroVal]) -> Vec<DataFileEntry> {
     let out: Vec<DataFileEntry> = Vec.with_capacity(recs.len())
     for r in recs {
@@ -297,6 +316,7 @@ priv fn parse_manifest_entries(recs: [AvroVal]) -> Vec<DataFileEntry> {
         let fsz = if df.field("file_size_in_bytes") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
         let lower_bounds = parse_bounds_map(df.field("lower_bounds"))
         let upper_bounds = parse_bounds_map(df.field("upper_bounds"))
+        let partition_values = parse_partition_values(df.field("partition"))
         if !fpath.is_empty() {
             out.push(DataFileEntry {
                 status
@@ -307,6 +327,7 @@ priv fn parse_manifest_entries(recs: [AvroVal]) -> Vec<DataFileEntry> {
                 file_size_bytes: fsz
                 lower_bounds
                 upper_bounds
+                partition_values
             })
         }
     }
@@ -354,6 +375,23 @@ priv fn data_file_may_match(
     for f in filters {
         if f.col_idx >= meta.fields.len() { continue }
         let field = meta.fields[f.col_idx]
+        // 1. Identity partition-value pruning (`data_file.partition.<col>`)
+        if df.partition_values.lookup(field.name) is .Some(pval_s) {
+            let pv = duckblood.vector.Value.Varchar(pval_s).cast_to(field.ty)
+            let target = f.value.cast_to(field.ty)
+            if !(pv is .Null) && !(target is .Null) {
+                let cmp = pv.cmp_sql(target)
+                match f.op {
+                    .Eq => if !(cmp is .Equal) { return false }
+                    .Ne => if cmp is .Equal { return false }
+                    .Gt => if !(cmp is .Greater) { return false }
+                    .Ge => if cmp is .Less { return false }
+                    .Lt => if !(cmp is .Less) { return false }
+                    .Le => if cmp is .Greater { return false }
+                }
+            }
+        }
+        // 2. Manifest column lower/upper bounds pruning (keyed by Iceberg field_id!)
         let .Some(lb) = df.lower_bounds.get_view(field.id) else { continue }
         let .Some(ub) = df.upper_bounds.get_view(field.id) else { continue }
         let .Some(lo) = decode_iceberg_bound(field.ty, lb.view_of()) else { continue }
@@ -372,6 +410,31 @@ priv fn data_file_may_match(
         }
     }
     true
+}
+
+priv fn ice_upper(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'a' && c <= 'z' { out.push_byte(c - 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Resolve an Iceberg table field to its physical leaf column index in a specific Parquet data file
+/// using Iceberg `field_id` first (schema evolution: renamed/reordered columns!) and name fallback.
+priv fn resolve_parquet_leaf_for_field(footer: duckblood.format.ParquetFooter, field: Field) -> Option<u64> {
+    if field.id > 0i32 {
+        for li in 0..footer.leaves.len() {
+            if footer.leaves[li].field_id == field.id { return .Some(li) }
+        }
+    }
+    let target = ice_upper(field.name)
+    for li in 0..footer.leaves.len() {
+        if ice_upper(footer.leaves[li].name) == target { return .Some(li) }
+    }
+    .None
 }
 
 /// Scan an Apache Iceberg v2 table (at latest snapshot or explicit `snapshot_id` for time travel),
@@ -477,6 +540,15 @@ pub fn scan_iceberg_table(
     let rg_pruned: u64 = 0
     let rows_deleted: u64 = 0
     let all_chunks: Vec<duckblood.vector.DataChunk> = []
+    let req_fields: Vec<Field> = if projected_cols.is_empty() {
+        meta.fields.clone()
+    } else {
+        let v: Vec<Field> = Vec.with_capacity(projected_cols.len())
+        for ci in projected_cols {
+            if ci < meta.fields.len() { v.push(meta.fields[ci].clone()) }
+        }
+        v
+    }
 
     for df in data_files {
         if !data_file_may_match(meta, df, filters) {
@@ -484,27 +556,82 @@ pub fn scan_iceberg_table(
             continue
         }
         let has_deletes = deleted_by_file.contains(df.file_path)
+        // Resolve Iceberg `field_id` schema evolution mapping against this specific Parquet file!
+        let (pfooter, _, _) = try {
+            duckblood.format.read_parquet_footer(cache, df.file_path)?
+        } catch {
+            e => fail .Format(e)
+        }
+        let file_proj: Vec<u64> = []
+        let out_to_file_pos: Vec<Option<u64>> = Vec.with_capacity(req_fields.len())
+        let needs_remap = false
+        for ri in 0..req_fields.len() {
+            if resolve_parquet_leaf_for_field(pfooter, req_fields[ri]) is .Some(leaf_i) {
+                let fp_idx = file_proj.len()
+                file_proj.push(leaf_i)
+                out_to_file_pos.push(.Some(fp_idx))
+                if leaf_i != ri { needs_remap = true }
+            } else {
+                // Evolved column added after this Parquet file was written -> fill NULLs!
+                out_to_file_pos.push(.None)
+                needs_remap = true
+            }
+        }
+        // Ensure at least one leaf is scanned to get accurate row counts if all requested columns are evolved NULLs.
+        if file_proj.is_empty() && !pfooter.leaves.is_empty() {
+            file_proj.push(0)
+            needs_remap = true
+        }
         let scan_filters: Vec<duckblood.format.RowGroupFilter> = if has_deletes {
             // Preserve exact row positions within the file when applying positional deletes.
             []
         } else {
             let v: Vec<duckblood.format.RowGroupFilter> = []
-            for f in filters { v.push(duckblood.format.RowGroupFilter { col_idx: f.col_idx, op: f.op, value: f.value.clone() }) }
+            for f in filters {
+                if f.col_idx < meta.fields.len() {
+                    if resolve_parquet_leaf_for_field(pfooter, meta.fields[f.col_idx]) is .Some(leaf_i) {
+                        v.push(duckblood.format.RowGroupFilter {
+                            col_idx: leaf_i
+                            op: f.op
+                            value: f.value.clone()
+                            geo_bbox: f.geo_bbox
+                        })
+                    }
+                }
+            }
             v
         }
         let pq_res = try {
-            duckblood.format.read_parquet_ranged(cache, df.file_path, projected_cols, scan_filters.view_of())?
+            duckblood.format.read_parquet_ranged(cache, df.file_path, file_proj.view_of(), scan_filters.view_of())?
         } catch {
             e => fail .Format(e)
         }
         rg_total += pq_res.row_groups_total
         rg_pruned += pq_res.row_groups_pruned
+
+        let remapped_chunks: Vec<duckblood.vector.DataChunk> = if !needs_remap {
+            pq_res.chunks
+        } else {
+            let out_c: Vec<duckblood.vector.DataChunk> = Vec.with_capacity(pq_res.chunks.len())
+            for ch in pq_res.chunks {
+                let cols: Vec<duckblood.vector.ColumnVector> = Vec.with_capacity(req_fields.len())
+                for ri in 0..req_fields.len() {
+                    match out_to_file_pos[ri] {
+                        .Some(fp_idx) if fp_idx < ch.columns.len() => cols.push(ch.columns[fp_idx].clone())
+                        _ => cols.push(duckblood.vector.ColumnVector.constant(.Null, ch.row_count))
+                    }
+                }
+                out_c.push(duckblood.vector.DataChunk.from_columns(move cols))
+            }
+            out_c
+        }
+
         if !has_deletes {
-            for ch in move pq_res.chunks { all_chunks.push(move ch) }
+            for ch in move remapped_chunks { all_chunks.push(move ch) }
         } else {
             let del_set = deleted_by_file.get_view(df.file_path)
             let row_pos: u64 = 0
-            for ch in pq_res.chunks {
+            for ch in remapped_chunks {
                 let sel = duckblood.vector.SelectionVector.with_capacity(ch.row_count)
                 for r in 0..ch.row_count {
                     let is_del = if del_set is .Some(ds) { ds.contains(row_pos) } else { false }

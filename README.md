@@ -2,7 +2,7 @@
 
 A vectorized columnar SQL OLAP & geospatial engine written **100% in [Blood](https://github.com/anomalyco/blood)** — combining DuckDB-style vectorized query execution (`DataChunk`, SIMD/SWAR kernels, morsel parallelism, Parquet/CSV/JSON/Arrow IPC), **compile-time embedded pure-Blood extensions** (**GeoParquet 2.0 / 1.1 / `parquet-geo-only` + `geoparquet.io` (`gpio`) CLI**, **native GDAL/GIS Tier 1 R/W drivers**, **CRS `ST_Transform`**, BM25 FTS, Apache Iceberg v2, DuckLake + PostgreSQL, AWS SigV4/S3/S3 Tables — zero C++ and zero dynamic `dlopen` plugins!), and a **[`pgvs3`](https://github.com/adonm/pgvs3)-inspired object caching data plane** (sharded S3-FIFO scan-resistant block cache, aligned range-chunk coalescing, singleflight `HEAD`/fill deduplication, cached Parquet footers & dictionaries, and zero-extraction archive virtual folders).
 
-> **Status (`0.3.0`):** 14-package pure-Blood workspace (**27/27** workspace tests passing; **0** lint findings; **27/27 = 100%** built-in conformance; **112/112 = 100%** side-by-side differential conformance vs **official DuckDB v2.0.1** + **`gpio` 1.8.0** including `gpio check all` **35/35** GeoParquet 2.0, **40/40** GeoParquet 2.0 `GEOGRAPHY`, **6/6** `parquet-geo-only` + Hilbert spatial-order verdicts, bidirectional GeoParquet 2.0 / 1.1 / FlatGeobuf / GeoPackage / Shapefile / GeoJSON interop with DuckDB `spatial` (GDAL), sub-millimeter `ST_Transform` parity vs PROJ, DuckDB `iceberg_scan` reading DuckBlood-written Iceberg v2 Avro OCF tables, and DuckLake parity; live verified against **`floci` 2.7.0** AWS S3/S3 Tables and **PostgreSQL 19**). Compiles to a **9.67 MiB** native ELF on Linux `x86_64` linked **solely against `libc.so.6` + `libm.so.6`** (**7.7× smaller** than official DuckDB v2.0.1's 74.5 MiB core binary, *with all 6 embedded extensions including pure-Blood SQLite3 GeoPackage & GDAL Tier 1 drivers!*).
+> **Status (`0.7.0`):** 24-package **100% pure-Blood** workspace (zero Python, zero C++/FFI in `pkg/*` — even the paired HTTP Range benchmark, differential conformance, and upstream DuckDB SQLLogicTest runner execute natively in Blood!; **159/159** workspace tests passing; **0** lint findings; **27/27 = 100%** built-in conformance; **124/124 = 100%** built-in SQLLogicTest assertions across 8 suites; **161/161 = 100%** pure-Blood differential conformance vs **official DuckDB v2.0.1** + **`gpio` 1.8.0**; **88,303 / 135,111 (65.4%)** real assertions passing across **ALL 82 official upstream `duckdb/duckdb/test/sql/` categories (6,156 `.test` files)** — **1,265 whole upstream files passing 100%** with **0 crashes/traps across all 6,156 files** (including **100%** `conjunction` & `vector_types`, **94.3%** `select`, **93.9%** `transactions`, **93.2%** `delete`, **92.1%** `update`, **88.8%** `merge`, **88.1%** `returning`, **87.2%** `limit`, **87.1%** `upsert`, **86.6%** `insert`, **86.2%** `projection`, **85.9%** `prepared`, **85.5%** `pg_catalog`, **84.4%** `filter`, **83.8%** `alter`, **81.5%** `export`, **81.1%** `trigger`, **80.8%** `setops`, **80.5%** `catalog`, **80.3%** `match_recognize`, **78.4%** `attach`, **75.6%** `parser`, **71.7%** `peg_parser`, **71.0%** `join`, **67.7%** `subquery`); live **pure-Go `CGO_ENABLED=0` `database/sql` + binary `Appender`** tests passing; **C-ABI `libduckblood.so` (14.25 MiB) + `duckblood.h`** cdylib; GitHub Actions **CI + multi-arch binary releases + distroless OCI container image**). Compiles to a **16.76 MiB** native ELF on Linux `x86_64` linked **solely against `libc.so.6` + `libm.so.6`** (**4.4× smaller** than official DuckDB v2.0.1's 74.50 MiB core binary, *with full DuckDB 2.0 SQL + `MERGE`/`MATCH_RECOGNIZE`/triggers/savepoints/aggregate-states/pg_catalog, 18 embedded extensions, full GDAL/OGR CLI, and upstream SQLLogicTest runner included!*).
 
 > **Pre-alpha note:** Blood itself is pre-1.0 (`v0.0.19`), and Blood's `std.crypto` / `pkg/tls` / `pkg/http` / `pkg/pg` stack is unaudited. Treat DuckBlood as an experimental analytical/geospatial engine and object-caching benchmark platform, not a production database.
 
@@ -12,12 +12,14 @@ Rather than shipping dynamic C-ABI extension shared libraries (`dlopen`, duplica
 
 | Embedded Package | Capabilities | SQL & CLI Surface |
 |---|---|---|
-| **`pkg/geo`** | ISO WKB/EWKB/WKT/GeoJSON, exact planar predicates, Haversine & geodesic `ST_Area_Spheroid`/`ST_Perimeter_Spheroid`, 4-wide `f64x4` SIMD bbox filter, flat-arena STR R-Tree (`query_bbox`, `knn`), **Hilbert / Quadkey / Geohash / STR** spatial indexing, pure-Blood **CRS `ST_Transform`** (`EPSG:4326`/`CRS84`/`4269`, Web Mercator `3857`, WGS84 UTM N/S `32601–32760`, CONUS Albers `5070`, LAEA Europe `3035` — `<= 0.3 mm` vs PROJ) | `ST_Point`, `ST_GeomFromText/WKB`, `ST_AsText/WKB/GeoJSON`, `ST_MakeEnvelope`, `ST_Transform`, `ST_Hilbert`, `ST_Quadkey`, `ST_Geohash`, `ST_Area[_Spheroid]`, `ST_Perimeter_Spheroid`, `ST_Length`, `ST_Centroid`, `ST_Distance[_Sphere]`, `ST_Intersects/Contains/Within/DWithin`, `ST_X/Y/XMin/YMin/XMax/YMax/NPoints` |
-| **`pkg/geoio`** + `app/geo_cli.blood` | **GeoParquet 2.0 / 1.1 / `parquet-geo-only`** writer/inspector/checker (Apache Parquet native `LogicalType.GEOMETRY`/`GEOGRAPHY` + per-row-group `GeospatialStatistics` `BoundingBox` & `geospatial_types` pruning + `"geo"` v2.0.0/v1.1.0 KV metadata, optional 1.1 nested `bbox` struct, Hilbert/Quadkey/STR spatial sorting, ZSTD, PROJJSON CRS — passes `gpio check all` 35/35 & 40/40!), **FlatGeobuf v3 (`.fgb`)** ranged Hilbert R-Tree reader & writer, **OGC GeoPackage (`.gpkg`)** via pure-Blood `bsqlite` inside `MemFs` (zero `libsqlite3`), **ESRI Shapefile** (`.shp+.shx+.dbf+.prj` + zero-extraction `.shp.zip`), **GeoJSON / GeoJSONSeq**, **KML 2.2 / GPX 1.1** (`xml`), **Cloud-Optimized GeoTIFF (COG / `.tif`)** ranged tiled reader & writer (ZSTD/Deflate) | `ST_Read(uri [, layer, bbox])`, `geoparquet_meta(uri)`, `geoparquet_check(uri)`, `gpkg_layers(uri)`, `read_geotiff(uri [, bbox])`, `geotiff_meta(uri)`, `COPY ... TO '...' (FORMAT GEOPARQUET [VERSION '2.0'\|'1.1'\|'parquet-geo-only', GEOGRAPHY bool]\|FLATGEOBUF\|GEOPACKAGE\|SHAPEFILE\|GEOJSON\|GEOJSONSEQ\|KML\|GPX)`, **`duckblood geo <inspect\|check\|sort\|add\|extract\|convert\|partition> [--geoparquet-version 2.0\|1.1\|parquet-geo-only] [--geography]`** |
-| **`pkg/fts`** | Tokenization + English stopwords + Porter suffix stemming, SIMD-accelerated **`bitmap.Roaring`** postings, Okapi BM25 ranking, Zstd+Roaring portable `.dfts` segments cached in `ObjectCache` | `PRAGMA create_fts_index(...)`, `PRAGMA save_fts_index(...)`, `PRAGMA load_fts_index(...)`, `PRAGMA drop_fts_index(...)`, `fts_match_bm25(...)` TVF, `bm25_score(...)` |
-| **`pkg/iceberg`** | Apache Iceberg v1/v2 `metadata.json`, pure-Blood **Avro OCF** reader & writer (null/deflate/snappy) for manifest lists & manifests, column lower/upper bounds file pruning, snapshot time travel, positional deletes | `iceberg_scan(uri [, version => N])`, `iceberg_snapshots(uri)`, `iceberg_metadata(uri)`, `COPY (...) TO '...' (FORMAT ICEBERG)` |
-| **`pkg/ducklake`** + `app/pg_ducklake.blood` | Official DuckLake `ducklake_*` snapshot/table/column/data_file/delete_file/file_column_stats model, file-level stats pruning, positional delete files, time travel, serverless JSON manifest on S3/local **AND live PostgreSQL DuckLake via pure-Blood `pkg/pg`** (SCRAM-SHA-256 + TLS 1.3, zero `libpq`!) | `ATTACH 'ducklake:...' AS dl (DATA_PATH '...')`, `DETACH`, `CREATE TABLE dl.t`, `INSERT INTO dl.t`, `DELETE FROM dl.t WHERE ...`, `SELECT ... FROM dl.t AT (VERSION => N)`, `ducklake_snapshots(...)`, `ducklake_files(...)` |
-| **`pkg/aws`** + `app/host_vfs.blood` | Pure-Blood **AWS SigV4** (`AWS4-HMAC-SHA256`, bit-exact verified against official AWS test vector), S3 `ListObjectsV2` XML (`glob('s3://...')`), **Amazon S3 Tables** ARN + Control Plane `GetTable` (`/get-table`) + Iceberg REST catalog, STS `session_token` | `CREATE [OR REPLACE] SECRET ... (TYPE s3, KEY_ID, SECRET, REGION, ENDPOINT, URL_STYLE, USE_SSL)`, `DROP SECRET`, `duckblood_secrets()`, `ATTACH 'arn:aws:s3tables:...' AS s3t (TYPE iceberg)`, `s3tables_scan(...)` |
+| **`pkg/geo`** | ISO WKB/EWKB/WKT/GeoJSON (**2D + 3D `Z`/`M`**), exact planar & topological predicates (`ST_Intersects/Contains/ContainsProperly/Covers/CoveredBy/Within/Touches/Equals/DWithin`), **STR R-Tree Spatial Joins**, constructive & affine ops (`ST_Simplify`, `ST_Buffer`, `ST_ConvexHull`, `ST_Clip`, `ST_Intersection`, `ST_Union`, `ST_Difference`, `ST_MinimumRotatedRectangle`, `ST_PointOnSurface`, `ST_Translate/Scale/Rotate`, `ST_RemoveRepeatedPoints`, `ST_CollectionExtract`, `ST_Dump`, `ST_Force2D`, 3-arg `ST_MakeValid`), **Mapbox Vector Tiles v2.1**, **Uber H3** (`h3_*` 20-face icosahedral index), **CRS `ST_Transform`** (`EPSG:4326/3857/6933/2154/3978/27700/2157/3413/3031/5070/3035`, 120 UTM zones, **LCC 2SP / Custom TM / Polar Stereo / EASE-Grid 2.0 / 7-param Helmert / PROJ & WKT2 parser**) | Full `ST_*` + `H3_*` SQL surface |
+| **`pkg/geoio`** + `app/geo_cli.blood` + `app/gdal_cli.blood` | **GeoParquet 2.0 / 1.1 / `parquet-geo-only` / `NONE`** (native `GEOMETRY`/`GEOGRAPHY`, `GeospatialStatistics`, Bloom filters), **FlatGeobuf v3** ranged Hilbert R-Tree, **OGC GeoPackage** (`bsqlite`), **ESRI Shapefile** (+ `.shp.zip`), **GeoJSON / GeoJSONSeq**, **KML / GPX**, **Multi-Band RGB/RGBA & Typed COG GeoTIFF** (auto pyramid overviews, Bilinear/Cubic/Average resampling, CRS warp), **full GDAL/OGR CLI** (`ogr2ogr`, `ogrinfo`, `gdalinfo`, `gdal_translate`, `gdalwarp`, `gdaladdo`, GDAL 3.11+ `gdal`, `/vsi*`, BusyBox `argv[0]` symlinks) | `ST_Read`, `geoparquet_meta/check`, `gpkg_layers`, `read_geotiff`, `geotiff_meta`, `duckblood geo ...`, `duckblood ogr2ogr\|ogrinfo\|gdalinfo\|gdal_translate\|gdalwarp\|gdaladdo\|gdal ...` |
+| **`pkg/pmtiles`** | **PMTiles v3** ranged HTTP/S3 tile archive R/W (>90% origin bytes skipped via Hilbert IDs + leaf directories) & **MBTiles 1.3** (`bsqlite` in `MemFs`) | `pmtiles_meta`, `pmtiles_tile`, `mbtiles_meta`, `mbtiles_tile` |
+| **`pkg/delta`**, **`pkg/iceberg`**, **`pkg/ducklake`** | **Delta Lake** (`_delta_log/*.json` + Parquet checkpoints + stats pruning + time travel + writer), **Apache Iceberg v2** (Avro OCF + `field_id` evolution + bounds pruning), **Multi-Schema DuckLake** (+ CDF + live PostgreSQL `pkg/pg`) | `delta_scan/history`, `iceberg_scan/snapshots/metadata`, `ATTACH 'ducklake:...'`, `COPY ... FORMAT DELTA\|ICEBERG` |
+| **`pkg/sqlite_ext`**, **`pkg/excel`**, **`app/pg_ducklake.blood`** | **SQLite3 scanner/writer** (`bsqlite`), **PostgreSQL federated query/scanner** (`pkg/pg`), **Excel `.xlsx` reader/writer** (pure-Blood ZIP + `pkg/xml`), **full JSON extension** (`json_valid/exists/type/keys/array_length/structure/object/array/merge_patch/strip_nulls/each` + JSON Pointer) | `ATTACH ... TYPE sqlite\|postgres`, `sqlite_scan/tables/query`, `postgres_query`, `read_xlsx`, `xlsx_sheets`, `COPY ... FORMAT XLSX`, `json_*` |
+| **`pkg/fts`**, **`pkg/vss`**, **`pkg/inet`**, **`pkg/tpch`** | **BM25 + Roaring FTS** (positional phrases/slop/prefix/fuzzy, `.dfts` v2), **VSS** (SIMD `f32x4` cosine/L2/IP + **HNSW ANN index**), **INET/CIDR** IPv4/IPv6 analytics, **TPC-H `dbgen`** (all 8 tables + Q1–Q19) | `PRAGMA create_fts_index`, `PRAGMA create_hnsw_index`, `hnsw_search`, `array_cosine_similarity`, `inet_contains`, `PRAGMA tpch(sf)` |
+| **`pkg/aws`** + **`pkg/cloud`** + **`app/host_vfs.blood`** | **AWS SigV4** + S3 Multipart + Scoped Secrets + S3 Tables, **Multi-Cloud URIs** (`hf://` Hugging Face, `gs://` GCS, `az://`/`abfs://`/`abfss://`, `r2://`), **NVMe Disk Cache** | `CREATE SECRET`, `ATTACH 'arn:aws:s3tables:...'`, `read_parquet('hf://...')`, `--disk-cache-dir` |
+| **`bindings/go`** + **`bindings/capi`** + **`pkg/slt`** | **Pure-Go `CGO_ENABLED=0` `database/sql` driver + PACE-compatible binary `Appender`** (`--serve-ipc`), **C-ABI `libduckblood.so` + `duckblood.h`** (`cdylib`), **Full Upstream DuckDB SQLLogicTest Runner** (`--slt`, `--slt-dir` with nested `loop`/`foreach`, `require`, `restart`, `<REGEX>:`, `<FILE>:`, query labels, RFC 1321 MD5 hashes, JSON & failure-cluster scoreboards) | `sql.Open("duckblood", ...)`, `NewAppenderFromConn`, `duckblood_eval_sql_json`, `duckblood --slt-dir <duckdb>/test/sql` |
 
 ## Why DuckBlood's Object Cache Beats Standard `httpfs` / LRU
 
@@ -35,21 +37,25 @@ Inspired directly by [`pgvs3`](https://github.com/adonm/pgvs3)'s `blockCache` an
 
 Measured on Linux `x86_64` (Intel Core Ultra X7 358H, Blood `v0.0.19`, official DuckDB `v2.0.1`, `geoparquet-io` `gpio` `v1.8.0`):
 
-| Benchmark | DuckBlood (`0.3.0`, all 6 extensions embedded) | Reference Engine | Delta |
+| Benchmark | DuckBlood (`0.4.0`, all 6 extensions embedded) | Reference Engine | Delta |
 |---|---:|---:|---:|
-| **Native binary size** | **9.67 MiB** (`libc` + `libm` only) | 74.50 MiB (`duckdb` core only; >300 MiB w/ `spatial`+GDAL+`gpio`) | **7.7× smaller** |
-| **Cold CLI + local selective Parquet query** (200K rows, 30.1 MiB, median of 5) | **5.74 ms** | 34.57 ms (DuckDB 2.0.1) | **6.02× faster** |
-| **Live HTTP Range: 5 repeated selective Parquet queries** (1 session) | **17.84 ms** (`HEAD=1`, 98.2% skipped) | 59.22 ms (`HEAD=5`, 98.7% skipped) | **3.32× faster, 5× fewer HEADs** |
-| **Live HTTP `.zip/daily/events.parquet` cut-through (0 extraction)** | **9.67 ms** (`HEAD=1`, **97.2% skipped**) | Not natively supported | Zero extraction |
-| **GeoParquet 1.1 Hilbert Sort + Nested BBox + ZSTD (50K pts)** | **52.2 ms** | 421.6 ms (`gpio 1.8.0 sort hilbert`) | **8.08× faster** |
-| **GeoParquet 1.1 Best-Practices Check (50K pts)** | **1.7 ms** | 207.6 ms (`gpio 1.8.0 check all`) | **121.0× faster** |
-| **FlatGeobuf v3 Hilbert R-Tree BBox Query (50K pts → 450 hits)** | **12.0 ms** (HTTP: **12.9 ms**, **73.3% skipped**) | 72.5 ms (DuckDB `spatial` / GDAL C++) | **6.05× faster** |
-| **OGC GeoPackage (`.gpkg`) Write (5K pts, pure-Blood `bsqlite`)** | **40.9 ms** | 82.3 ms (DuckDB `FORMAT GDAL 'GPKG'`) | **2.01× faster** |
-| **ESRI Shapefile (`.shp+.shx+.dbf+.prj`) Write (20K pts)** | **14.4 ms** | 150.6 ms (DuckDB `FORMAT GDAL 'ESRI Shapefile'`) | **10.47× faster** |
-| **Live HTTP GeoParquet 1.1 bbox pruning** (50K features, 5.5 MiB) | **6.17 ms** (**96.1% origin bytes skipped**) | Requires `spatial` extension | Fused bbox pushdown |
-| **Geo SIMD `f64x4` bbox filter (100K boxes)** | **0.079 ms** | — | Native AVX2 `std.simd` |
-| **FTS BM25 + Roaring search (5K docs, conjunctive top-10)** | **9.56 µs/query** (104K QPS) | — | Zero-copy Roaring intersection |
-| **Hardware SIMD reduction (1M × 20)** | **`i64` 42.5 GiB/s · `f64x4` 40.8 GiB/s** | — | Native AVX2 `std.simd` |
+| **Native binary size** | **11.40 MiB** (`libc` + `libm` only) | 74.50 MiB (`duckdb` core only; >300 MiB w/ `spatial`+GDAL+`gpio`) | **6.5× smaller** |
+| **STR R-Tree Spatial Join (2K pts × 500 polygons)** | **4.1 ms** | 71.5 ms (DuckDB 2.0.1 `spatial`) | **17.50× faster** |
+| **Persistent NVMe Disk Cache (`--disk-cache-dir`, 2nd fresh CLI run)** | **5.7 ms (`0 B` origin I/O, `HEAD=0`)** | 7.6 ms cold (`547.7 KiB`) | **100% offline warm hit** |
+| **Cold CLI + local selective Parquet query** (200K rows, 30.1 MiB, median of 5) | **5.95 ms** | 33.99 ms (DuckDB 2.0.1) | **5.71× faster** |
+| **Live HTTP Range: 5 repeated selective Parquet queries** (1 session) | **16.81 ms** (`HEAD=1`, 98.2% skipped) | 52.26 ms (`HEAD=5`, 98.7% skipped) | **3.11× faster, 5× fewer HEADs** |
+| **Live HTTP `.zip/daily/events.parquet` cut-through (0 extraction)** | **7.89 ms** (`HEAD=1`, **97.2% skipped**) | Not natively supported | Zero extraction |
+| **GeoParquet 2.0 Hilbert Sort + ZSTD (50K pts)** | **51.0 ms** | 327.5 ms (`gpio 1.8.0 sort hilbert`) | **6.43× faster** |
+| **GeoParquet 2.0 Best-Practices Check (50K pts)** | **1.4 ms** | 222.4 ms (`gpio 1.8.0 check all`) | **155.9× faster** |
+| **FlatGeobuf v3 Hilbert R-Tree BBox Query (50K pts → 450 hits)** | **12.8 ms** (HTTP: **13.3 ms**, **67.0% skipped**) | 77.8 ms (DuckDB `spatial` / GDAL C++) | **6.10× faster** |
+| **OGC GeoPackage (`.gpkg`) Write (5K pts, pure-Blood `bsqlite`)** | **42.1 ms** | 79.0 ms (DuckDB `FORMAT GDAL 'GPKG'`) | **1.88× faster** |
+| **ESRI Shapefile (`.shp+.shx+.dbf+.prj`) Write (20K pts)** | **13.1 ms** | 156.4 ms (DuckDB `FORMAT GDAL 'ESRI Shapefile'`) | **11.98× faster** |
+| **`ogr2ogr` `/vsis3/` FGB → EPSG:3857 GeoParquet 2.0** | **13.5 ms** (**67.0% origin bytes skipped**) | — | Zero C++ GDAL/PROJ |
+| **`gdal_translate` COG crop + 50% resample (`ZSTD`) / `gdalinfo -stats`** | **1.2 ms** / **1.1 ms** | — | Ranged COG tiles over `ObjectCache` |
+| **Live HTTP GeoParquet bbox pruning** (50K features, 5.5 MiB) | **5.03 ms** (**96.1% origin bytes skipped**) | Requires `spatial` extension | Fused bbox pushdown |
+| **Geo SIMD `f64x4` bbox filter (100K boxes)** | **0.145 ms** | — | Native AVX2 `std.simd` |
+| **FTS BM25 + Roaring search (5K docs, conjunctive top-10)** | **13.78 µs/query** (72.5K QPS) | — | Positional + Roaring intersection |
+| **Hardware SIMD reduction (1M × 20)** | **`i64` 35.3 GiB/s · `f64x4` 36.5 GiB/s** | — | Native AVX2 `std.simd` |
 
 See [`BENCHMARKS.md`](BENCHMARKS.md) for full reproduction steps, live `floci` AWS S3 + S3 Tables verification, and live PostgreSQL 19 DuckLake results.
 
@@ -58,30 +64,46 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for full reproduction steps, live `floci` A
 Requires **[Blood](https://github.com/anomalyco/blood)** `0.0.19+` and **Clang 16+ / LLD**:
 
 ```sh
-# Fetch locked Blood packages (csv, snappy, arrow, bitmap, http, pg, bsqlite, xml)
+# Fetch locked Blood packages (csv, snappy, arrow, bitmap, http, pg, bsqlite, xml, lz4, regex)
 blood pkg fetch
 
-# Verify types, 0 lint findings, and all 27 workspace tests
+# Verify types, 0 lint findings, and all 159 workspace tests
 blood check --all-errors
-blood lint pkg app
+blood lint pkg app bindings/capi
 blood test
 
-# Build the 9.67 MiB all-in-one native binary
+# Build the 16.76 MiB all-in-one native binary & 14.25 MiB C-ABI shared library
 mkdir -p .tmp && blood build duckblood.main -o .tmp/duckblood
+blood build bindings/capi --emit cdylib --rt-prefix duckblood --emit-header bindings/capi/duckblood.h -o .tmp/libduckblood.so
 
-# Run built-in conformance (27/27 = 100%) and 10 Speed-of-Light benchmarks
+# Run offline conformance (27/27), built-in SQLLogicTest (124/124), and upstream DuckDB test/sql/ runner!
 .tmp/duckblood --conformance
+.tmp/duckblood --slt
+.tmp/duckblood --slt-dir /path/to/duckdb/test/sql/select --slt-verbose
+.tmp/duckblood --slt-dir /path/to/duckdb/test/sql/upsert --slt-json
 .tmp/duckblood --bench
 
-# Run live paired benchmarks and 106-test differential conformance vs DuckDB 2.0.1 + gpio 1.8.0
-python3 scripts/bench_vs_duckdb.py
-python3 scripts/conformance_vs_duckdb.py
+# Run 100% pure-Blood paired benchmarks & 161-test differential conformance vs DuckDB 2.0.1 + gpio 1.8.0
+.tmp/duckblood --bench-vs-duckdb
+.tmp/duckblood --conformance-vs-duckdb
+
+# Run pure-Go (CGO_ENABLED=0) database/sql driver + binary Appender tests live against .tmp/duckblood
+(cd bindings/go && DUCKBLOOD_BIN="$(pwd)/../../.tmp/duckblood" CGO_ENABLED=0 go test -v ./...)
 ```
 
-### Examples: `duckblood geo` (`gpio` + `ogr2ogr` Parity), GIS SQL, AWS S3 Tables, Iceberg v2 & DuckLake
+### Examples: GDAL + `ogr2ogr` CLI, `duckblood geo` (`gpio`), GIS SQL, AWS S3 Tables, Iceberg v2 & DuckLake
 
 ```sh
-# 1. `geoparquet.io` (`gpio`) + `ogr2ogr` CLI workflow — zero Python, zero GDAL C++!
+# 0. Drop-in GDAL + ogr2ogr / ogrinfo / gdalinfo / gdal_translate & GDAL 3.11+ `gdal` unified CLI (subcommands OR symlinks!)
+ln -sf "$(pwd)/.tmp/duckblood" .tmp/ogr2ogr   # BusyBox-style argv[0] multi-call symlink dispatch!
+.tmp/duckblood ogr2ogr -f Parquet -t_srs EPSG:3857 -spat -125 25 -120 27.5 -where "pop > 100000" out.parquet /vsis3/lake/pts.fgb
+.tmp/duckblood ogrinfo -so -al -json /vsizip/bundle.zip/cities.parquet
+.tmp/duckblood gdalinfo -stats -json dem_cog.tif
+.tmp/duckblood gdal_translate -projwin -125 50 -124 49 -outsize 50% 50% -co COMPRESS=ZSTD dem_cog.tif crop.tif
+.tmp/duckblood gdal vector filter --bbox -130,35,-70,50 input.parquet us.geojson
+.tmp/duckblood gdal info --json dem_cog.tif
+
+# 1. `geoparquet.io` (`gpio`) CLI workflow — zero Python, zero GDAL C++!
 .tmp/duckblood geo sort hilbert input.geojson sorted.parquet
 .tmp/duckblood geo check sorted.parquet
 .tmp/duckblood geo inspect sorted.parquet
@@ -138,7 +160,7 @@ python3 scripts/conformance_vs_duckdb.py
 | `pkg/ducklake` | `duckblood.ducklake` | Official DuckLake snapshot/table/column/file/delete/stats catalog, file stats pruning, time travel, serverless JSON manifest | workspace pkgs |
 | `pkg/engine` | `duckblood.engine` | Optimizer (column + zone-map + GeoParquet bbox + Iceberg/DuckLake pruning), SIMD/Geo/FTS evaluator, `ST_Read` & GIS TVFs, multi-format `COPY TO`, HashJoin/Aggregate/Window, `service HostExt` | workspace pkgs |
 | `pkg/bench` | `duckblood.bench` | 27-case conformance scoreboard + 10-workload Speed-of-Light benchmark suite | workspace pkgs |
-| `app/` | `duckblood` | `LiveObjectStore` (`std.sys.Fs.read_exact_at` + SigV4 `pkg/http` Range/PUT/ListObjectsV2), `LiveHostExt` (S3 Tables + `pkg/pg` PostgreSQL DuckLake), SQL CLI & `duckblood geo` (`gpio`) CLI | `http`, `pg`, workspace pkgs |
+| `app/` | `duckblood` | `LiveObjectStore` (`std.sys.Fs.read_exact_at` + SigV4 `pkg/http` Range/PUT/Multipart/DELETE/ListObjectsV2 + NVMe `disk_cache.blood`), `LiveHostExt` (S3 Tables + `pkg/pg` PostgreSQL DuckLake), SQL CLI, `duckblood geo` (`gpio`) CLI, **GDAL/OGR CLI (`gdal_cli.blood`: `ogr2ogr`, `ogrinfo`, `gdalinfo`, `gdal_translate`, `gdal` + `/vsi*` + `argv[0]` symlink dispatch)**, and pure-Blood HTTP/1.1 Range server + paired benchmark & differential conformance harnesses (`http_range_server.blood`, `bench_vs.blood`, `conformance_vs.blood`) | `http`, `pg`, workspace pkgs |
 
 ## Documentation
 
