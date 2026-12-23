@@ -1,0 +1,2193 @@
+namespace duckblood
+
+// ============================================================================
+// Pure-Blood RFC 9112 HTTP/1.1 Protocol Server Engine (`--serve`)
+// Hosts BOTH Chargewire 1.0 (`/chargewire*`) AND DuckDB Quack v3 (`/`, `/quack`)
+// simultaneously on a single TCP port with 100% pure Blood, zero FFI/unsafe,
+// level-triggered `std.sys.Poll` idle keep-alive multiplexing, and structured
+// `std.tasks.Tasks` worker concurrency.
+// ============================================================================
+
+pub const PROTO_DEFAULT_HOST: str = "127.0.0.1"
+pub const PROTO_DEFAULT_PORT: u16 = 9494u16
+pub const PROTO_MAX_HEADER_BYTES: u64 = 65_536
+pub const PROTO_MAX_JSON_BODY_BYTES: u64 = 67_108_864
+pub const PROTO_MAX_CHUNK_LINE_BYTES: u64 = 4096
+pub const PROTO_MAX_TRAILER_BYTES: u64 = 16_384
+pub const PROTO_MAX_CONNS: u64 = 2048
+pub const PROTO_COALESCE_LIMIT: u64 = 262_144
+
+pub const QUACK_BANNER: str = "This is a DuckDB Quack RPC endpoint. Use ATTACH 'quack:...' to connect here.\n"
+
+priv const TOKEN_LISTENER: u64 = 1
+priv const TOKEN_WAKER: u64 = 2
+priv const TOKEN_SIGNAL: u64 = 3
+priv const TOKEN_CONN_BASE: u64 = 10
+
+// ============================================================================
+// Protocol-Agnostic Wire Request / Response Types
+// ============================================================================
+
+/// Protocol-agnostic HTTP/1.1 request delivered to Chargewire and Quack handlers.
+pub struct HttpWireReq {
+    pub method: str
+    pub target: str
+    pub path: str
+    pub query: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+    pub close_requested: bool
+}
+
+/// Protocol-agnostic HTTP/1.1 response returned by Chargewire and Quack handlers.
+pub struct HttpWireResp {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+    pub close_conn: bool = false
+}
+
+/// Case-insensitive ASCII header lookup returning the first matching header value.
+pub fn HttpWireReq.header(req: HttpWireReq, name: str) -> Option<str> {
+    let want = ascii_lower(name)
+    for (k, v) in req.headers {
+        if ascii_lower(k) == want {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// Case-insensitive ASCII header lookup returning all matching header values in order.
+pub fn HttpWireReq.header_all(req: HttpWireReq, name: str) -> Vec<str> {
+    let want = ascii_lower(name)
+    let out: Vec<str> = []
+    for (k, v) in req.headers {
+        if ascii_lower(k) == want {
+            out.push(v.clone())
+        }
+    }
+    out
+}
+
+/// Returns `true` if `resp` already carries a header matching `name` (ASCII case-insensitive).
+pub fn HttpWireResp.has_header(resp: HttpWireResp, name: str) -> bool {
+    let want = ascii_lower(name)
+    for (k, _) in resp.headers {
+        if ascii_lower(k) == want {
+            return true
+        }
+    }
+    false
+}
+
+/// Appends a header pair to `resp` and returns it.
+pub fn HttpWireResp.with_header(move resp: HttpWireResp, name: str, value: str) -> HttpWireResp {
+    resp.headers.push((name.clone(), value.clone()))
+    move resp
+}
+
+/// Constructs an empty-body response with the given status code.
+pub fn HttpWireResp.empty(status: u16) -> HttpWireResp {
+    HttpWireResp { status, headers: [], body: [], close_conn: false }
+}
+
+/// Constructs a UTF-8 plain text response.
+pub fn HttpWireResp.text(status: u16, body: str) -> HttpWireResp {
+    HttpWireResp {
+        status
+        headers: [("Content-Type", "text/plain; charset=utf-8")]
+        body: std.bytes.of_str(body)
+        close_conn: false
+    }
+}
+
+/// Constructs a UTF-8 JSON response.
+pub fn HttpWireResp.json(status: u16, body: str) -> HttpWireResp {
+    HttpWireResp {
+        status
+        headers: [
+            ("Content-Type", "application/json"),
+            ("X-Content-Type-Options", "nosniff"),
+        ]
+        body: std.bytes.of_str(body)
+        close_conn: false
+    }
+}
+
+// ============================================================================
+// Server Configuration & Shared State
+// ============================================================================
+
+/// Configuration for the dual-protocol Chargewire 1.0 + DuckDB Quack v3 HTTP/1.1 server.
+@derive(Eq, Show)
+pub struct ProtoServerConfig {
+    pub host: str = PROTO_DEFAULT_HOST
+    pub port: u16 = PROTO_DEFAULT_PORT
+    pub username: str = "chargewire"
+    pub password: str = ""
+    pub token: str = ""
+    pub no_auth: bool = false
+    pub default_catalog: str = "memory"
+    pub cors_origin: str = ""
+    pub drain_seconds: u64 = 5
+    pub session_idle_timeout_seconds: u64 = 300
+    pub token_lifetime_seconds: u64 = 3600
+    pub result_retention_seconds: u64 = 300
+    pub health_check_query: str = "SELECT 1"
+    pub max_header_bytes: u64 = PROTO_MAX_HEADER_BYTES
+    pub max_json_body_bytes: u64 = PROTO_MAX_JSON_BODY_BYTES
+    pub idle_conn_timeout_seconds: u64 = 60
+    pub workers: u64 = 16
+}
+
+pub fn ProtoServerConfig.default() -> ProtoServerConfig {
+    ProtoServerConfig {}
+}
+
+/// Shared runtime state protected by atomics and `std.sync.Mutex` across all server workers.
+pub struct ProtoServerState {
+    pub config: ProtoServerConfig
+    pub engine: std.sync.Mutex<duckblood.engine.Engine>
+    pub stop: std.sync.Atomic<bool>
+    pub active_conns: std.sync.Atomic<u64>
+    pub active_requests: std.sync.Atomic<u64>
+    pub total_requests: std.sync.Atomic<u64>
+    pub req_seq: std.sync.Atomic<u64>
+    pub req_prefix: str
+}
+
+pub fn ProtoServerState.new(
+    cfg: ProtoServerConfig,
+    move eng: duckblood.engine.Engine,
+    req_prefix: str,
+) -> ProtoServerState {
+    ProtoServerState {
+        config: cfg.clone()
+        engine: std.sync.Mutex.new(move eng)
+        stop: std.sync.Atomic.new(false)
+        active_conns: std.sync.Atomic.new(0u64)
+        active_requests: std.sync.Atomic.new(0u64)
+        total_requests: std.sync.Atomic.new(0u64)
+        req_seq: std.sync.Atomic.new(0u64)
+        req_prefix: req_prefix.clone()
+    }
+}
+
+pub fn ProtoServerState.release(move s: ProtoServerState) {
+    let ProtoServerState {
+        config: _,
+        engine,
+        stop: _,
+        active_conns: _,
+        active_requests: _,
+        total_requests: _,
+        req_seq: _,
+        req_prefix: _,
+    } = move s
+    let eng = std.sync.Mutex.into_inner(move engine)
+    duckblood.engine.Engine.release(move eng)
+}
+
+/// Marks the server for graceful shutdown.
+pub fn ProtoServerState.request_shutdown(s: ProtoServerState) {
+    s.stop.store(true, .Release)
+}
+
+/// Generates a unique `Chargewire-Request-Id` for the next request.
+pub fn ProtoServerState.next_request_id(s: ProtoServerState) -> str {
+    let n = s.req_seq.fetch_add(1u64, .Relaxed) + 1u64
+    "cw-${s.req_prefix}-$n"
+}
+
+priv fn release_shared_state(move st: std.sync.Shared<ProtoServerState>) {
+    std.sync.Shared.release_with(move st) { move s => ProtoServerState.release(move s) }
+}
+
+// ============================================================================
+// Dual-Protocol Router Service & Merge Hooks
+// ============================================================================
+
+/// Shareable request dispatch service so production serves `DefaultProtoRouter`
+/// (`dispatch_proto_request`) while transport tests can inject custom routers.
+pub shareable service ProtoRouter default DefaultProtoRouter {
+    fn handle(state: ProtoServerState, req: HttpWireReq, req_id: str) -> HttpWireResp
+}
+
+/// Production router layer dispatching to `dispatch_proto_request`.
+/// At merge time, add `needs { duckblood.vfs.ObjectStore, duckblood.engine.HostExt, std.sys.Clock, std.sys.Random, std.tasks.Tasks }`
+/// as required by `pkg/quack` and `pkg/chargewire`.
+pub layer DefaultProtoRouter: ProtoRouter {
+    fn handle(state: ProtoServerState, req: HttpWireReq, req_id: str) -> HttpWireResp {
+        dispatch_proto_request(state, req, req_id)
+    }
+}
+
+/// Hook for DuckDB Quack v3 RPC requests (`POST /quack`).
+/// Wire `pkg/quack` handler here at merge time.
+pub fn handle_quack_request(
+    _state: ProtoServerState,
+    req: HttpWireReq,
+    req_id: str,
+) -> HttpWireResp {
+    problem_json_resp(
+        ProblemSpec {
+            status: 501u16
+            code: "not_implemented"
+            title: "Not implemented"
+            detail: "Quack RPC endpoint (${req.method} ${req.path}) awaiting pkg/quack wiring"
+        },
+        req_id,
+        false,
+    )
+}
+
+/// Hook for Chargewire 1.0 API requests (`/chargewire` and `/chargewire/*`).
+/// Wire `pkg/chargewire` handler here at merge time.
+pub fn handle_chargewire_request(
+    _state: ProtoServerState,
+    req: HttpWireReq,
+    req_id: str,
+) -> HttpWireResp {
+    problem_json_resp(
+        ProblemSpec {
+            status: 501u16
+            code: "not_implemented"
+            title: "Not implemented"
+            detail: "Chargewire endpoint (${req.method} ${req.path}) awaiting pkg/chargewire wiring"
+        },
+        req_id,
+        false,
+    )
+}
+
+/// Dual-protocol router dispatching both DuckDB Quack v3 (`/`, `/quack`)
+/// and Chargewire 1.0 (`/chargewire*`) on the same port.
+pub fn dispatch_proto_request(
+    state: ProtoServerState,
+    req: HttpWireReq,
+    req_id: str,
+) -> HttpWireResp {
+    if req.path == "/" && (req.method == "GET" || req.method == "HEAD") {
+        return HttpWireResp {
+            status: 200u16
+            headers: [
+                ("Content-Type", "text/plain; charset=utf-8"),
+                ("X-Content-Type-Options", "nosniff"),
+            ]
+            body: std.bytes.of_str(QUACK_BANNER)
+            close_conn: false
+        }
+    }
+    if req.path == "/quack" && req.method == "OPTIONS" {
+        return quack_options_resp()
+    }
+    if req.path == "/quack" && req.method == "POST" {
+        return handle_quack_request(state, req, req_id)
+    }
+    if req.path == "/chargewire" || req.path.starts_with("/chargewire/") {
+        return handle_chargewire_request(state, req, req_id)
+    }
+    problem_json_resp(
+        ProblemSpec {
+            status: 404u16
+            code: "not_found"
+            title: "Not found"
+            detail: "No route matches ${req.method} ${req.path}"
+        },
+        req_id,
+        false,
+    )
+}
+
+// ============================================================================
+// RFC 9457 Problem+JSON & CORS Helpers
+// ============================================================================
+
+priv fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, v: u8) {
+    let digits: [u8] = "0123456789abcdef"
+    out.push_byte(digits[(v >> 4).to_u64()])
+    out.push_byte(digits[(v & 15u8).to_u64()])
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    out.push_byte('"')
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == 8u8 {
+            out.push_str("\\b")
+        } else if c == 12u8 {
+            out.push_str("\\f")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < 32u8 {
+            out.push_str("\\u00")
+            push_hex_byte(mut out, c)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Structured RFC 9457 / Chargewire problem detail parameters.
+@derive(Eq, Show)
+pub struct ProblemSpec {
+    pub status: u16
+    pub code: str
+    pub title: str
+    pub detail: str
+}
+
+/// Builds an RFC 9457 / Chargewire `application/problem+json` response with
+/// `X-Content-Type-Options: nosniff` and `Chargewire-Request-Id`.
+pub fn problem_json_resp(
+    spec: ProblemSpec,
+    req_id: str,
+    close_conn: bool,
+) -> HttpWireResp {
+    let out = std.bytes.Bytes.with_capacity(192 + spec.detail.len() + spec.title.len() + spec.code.len())
+    out.push_str("{\"type\":")
+    push_json_str(mut out, "urn:chargewire:error:${spec.code}")
+    out.push_str(",\"title\":")
+    push_json_str(mut out, spec.title)
+    out.push_str(",\"status\":")
+    out.push_u64(spec.status.to_u64())
+    out.push_str(",\"detail\":")
+    push_json_str(mut out, spec.detail)
+    out.push_str(",\"code\":")
+    push_json_str(mut out, spec.code)
+    out.push_byte('}')
+
+    HttpWireResp {
+        status: spec.status
+        headers: [
+            ("Content-Type", "application/problem+json"),
+            ("X-Content-Type-Options", "nosniff"),
+            ("Chargewire-Request-Id", req_id.clone()),
+        ]
+        body: std.bytes.Bytes.into_vec(move out)
+        close_conn
+    }
+}
+
+/// Builds the Quack `OPTIONS /quack` 204 CORS preflight response.
+pub fn quack_options_resp() -> HttpWireResp {
+    HttpWireResp {
+        status: 204u16
+        headers: [
+            ("Access-Control-Allow-Origin", "*"),
+            ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+            ("Access-Control-Allow-Headers", "*"),
+        ]
+        body: []
+        close_conn: false
+    }
+}
+
+/// Builds a CORS preflight `204 No Content` response for `--cors-origin`.
+priv fn cors_preflight_resp(cors_origin: str, req: HttpWireReq) -> HttpWireResp {
+    let allow_hdrs = match req.header("Access-Control-Request-Headers") {
+        .Some(v) if !v.trim().is_empty() => v.trim()
+        _ => "Authorization, Content-Type, Chargewire-Request-Id, Idempotency-Key, Accept"
+    }
+    let hdrs: Vec<(str, str)> = [
+        ("Access-Control-Allow-Origin", cors_origin.clone()),
+        ("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD"),
+        ("Access-Control-Allow-Headers", allow_hdrs),
+        ("Access-Control-Max-Age", "86400"),
+    ]
+    if cors_origin != "*" {
+        hdrs.push(("Vary", "Origin"))
+    }
+    HttpWireResp {
+        status: 204u16
+        headers: move hdrs
+        body: []
+        close_conn: false
+    }
+}
+
+priv fn apply_cors_headers(cors_origin: str, move resp: HttpWireResp) -> HttpWireResp {
+    if cors_origin.is_empty() {
+        return move resp
+    }
+    if !resp.has_header("Access-Control-Allow-Origin") {
+        resp.headers.push(("Access-Control-Allow-Origin", cors_origin.clone()))
+        if cors_origin != "*" && !resp.has_header("Vary") {
+            resp.headers.push(("Vary", "Origin"))
+        }
+    }
+    move resp
+}
+
+// ============================================================================
+// Address & CLI Host:Port Parsing
+// ============================================================================
+
+/// Parses a `HOST:PORT`, `[IPv6]:PORT`, `:PORT`, `PORT`, or `HOST` listen spec.
+pub fn parse_host_port(spec: str, default_host: str, default_port: u16) -> (str, u16) {
+    let s = spec.trim()
+    if s.is_empty() {
+        return (default_host.clone(), default_port)
+    }
+    // Bracketed IPv6: `[::1]:9494` or `[::1]`
+    if s.starts_with("[") {
+        if (try s.find("]")).ok() is .Some(close) {
+            let host = s[1..close].clone()
+            if close + 1 < s.len() && s.byte(close + 1) == ':' {
+                let pstr = s[(close + 2)..]
+                if (try std.num.parse_u64(pstr)).ok() is .Some(p) && p <= 65535 {
+                    return (host, p.to_u16())
+                }
+            }
+            return (host, default_port)
+        }
+    }
+    // Single colon: `host:port` or `:port` (skip bare IPv6 with multiple colons)
+    let b: [u8] = s
+    let colon_count: u64 = 0
+    let last_colon: u64 = std.u64.MAX
+    for i in 0..b.len() {
+        if b[i] == ':' {
+            colon_count += 1
+            last_colon = i
+        }
+    }
+    if colon_count == 1 {
+        let host_part = s[0..last_colon].trim()
+        let port_part = s[(last_colon + 1)..].trim()
+        let host = if host_part.is_empty() { default_host.clone() } else { host_part }
+        let port = match (try std.num.parse_u64(port_part)).ok() {
+            .Some(p) if p <= 65535 => p.to_u16()
+            _ => default_port
+        }
+        return (host, port)
+    }
+    if colon_count == 0 {
+        if (try std.num.parse_u64(s)).ok() is .Some(p) && p <= 65535 {
+            return (default_host.clone(), p.to_u16())
+        }
+    }
+    (s, default_port)
+}
+
+/// Resolves a configured listen host + port into a `std.sys.SocketAddr`.
+pub fn parse_bind_addr(host: str, port: u16) -> std.sys.SocketAddr fails { std.Malformed } {
+    let h = host.trim()
+    if h.is_empty() || h == "localhost" || h == "127.0.0.1" {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    if h == "0.0.0.0" || h == "*" {
+        return std.sys.SocketAddr.unspecified(port)
+    }
+    if h == "::1" || h == "[::1]" {
+        return std.sys.SocketAddr.localhost_v6(port)
+    }
+    if h == "::" || h == "[::]" {
+        return std.sys.SocketAddr.unspecified_v6(port)
+    }
+    let clean = if h.starts_with("[") && h.ends_with("]") && h.len() >= 2 {
+        h[1..(h.len() - 1)].clone()
+    } else {
+        h
+    }
+    std.sys.SocketAddr.parse_ip(clean, port)?
+}
+
+// ============================================================================
+// RFC 9112 Wire Parsing & Validation
+// ============================================================================
+
+priv fn is_http_tchar(c: u8) -> bool {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+        return true
+    }
+    c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\''
+        || c == '*' || c == '+' || c == '-' || c == '.' || c == '^'
+        || c == '_' || c == '`' || c == '|' || c == '~'
+}
+
+priv fn is_valid_token(bs: [u8]) -> bool {
+    if bs.is_empty() { return false }
+    for i in 0..bs.len() {
+        if !is_http_tchar(bs[i]) { return false }
+    }
+    true
+}
+
+priv fn is_hex_digit(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn hex_val(c: u8) -> u64 {
+    if c >= '0' && c <= '9' {
+        (c - '0').to_u64()
+    } else if c >= 'a' && c <= 'f' {
+        (c - 'a').to_u64() + 10u64
+    } else {
+        (c - 'A').to_u64() + 10u64
+    }
+}
+
+priv fn trim_ows_range(bs: [u8]) -> (u64, u64) {
+    let start: u64 = 0
+    let end = bs.len()
+    while start < end && (bs[start] == ' ' || bs[start] == '\t') {
+        start += 1
+    }
+    while end > start && (bs[end - 1] == ' ' || bs[end - 1] == '\t') {
+        end -= 1
+    }
+    (start, end)
+}
+
+priv fn find_crlf_crlf(bs: [u8]) -> Option<u64> {
+    if bs.len() < 4 { return .None }
+    for i in 0..(bs.len() - 3) {
+        if bs[i] == 13u8 && bs[i + 1] == 10u8 && bs[i + 2] == 13u8 && bs[i + 3] == 10u8 {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+priv fn split_request_target(target: str) -> (str, str) {
+    // Handle absolute-form URIs (`http://host:port/path?q`) per RFC 9112 §3.2.2
+    let work = if target.starts_with("http://") || target.starts_with("https://") {
+        let after_scheme = if target.starts_with("https://") { target[8..] } else { target[7..] }
+        match (try after_scheme.find("/")).ok() {
+            .Some(slash) => after_scheme[slash..].clone()
+            .None => {
+                match (try after_scheme.find("?")).ok() {
+                    .Some(q) => "/${after_scheme[q..]}"
+                    .None => "/"
+                }
+            }
+        }
+    } else {
+        target.clone()
+    }
+    match (try work.find("?")).ok() {
+        .Some(qpos) => {
+            let p = work[0..qpos].clone()
+            let q = work[(qpos + 1)..].clone()
+            (p, q)
+        }
+        .None => (work, "")
+    }
+}
+
+/// Returns `true` for streaming Arrow / upload / Quack endpoints where the 64 MiB JSON body limit
+/// must NOT apply (unbounded upload streams).
+pub fn is_unbounded_body_request(path: str, content_type: str) -> bool {
+    if path == "/quack" || path.starts_with("/quack/") {
+        return true
+    }
+    if path.contains("/ingest") || path.contains("/parts/") {
+        return true
+    }
+    let semi = (try content_type.find(";")).ok() ?? content_type.len()
+    let media = ascii_lower(content_type[0..semi].trim())
+    if media == "application/vnd.apache.arrow.stream"
+        || media.starts_with("application/vnd.apache.arrow")
+    {
+        return true
+    }
+    if path.contains("/execute") && media == "application/octet-stream" {
+        return true
+    }
+    false
+}
+
+@derive(Copy)
+priv enum BodyMode {
+    Empty
+    ContentLength { len: u64 }
+    Chunked
+}
+
+priv struct ParsedHead {
+    method: str
+    target: str
+    path: str
+    query: str
+    headers: Vec<(str, str)>
+    close_requested: bool
+    expect_100: bool
+    body_mode: BodyMode
+    content_type: str
+}
+
+priv enum HeadError {
+    Eof
+    HeadersTooLarge
+    BadRequest { detail: str }
+    ExpectationFailed { detail: str }
+}
+
+priv fn parse_content_length_strict(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let b: [u8] = s
+    let val: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10u64 { return .None }
+        val = val * 10u64 + d
+    }
+    .Some(val)
+}
+
+priv fn header_has_token(val: str, token_lower: str) -> bool {
+    let parts = val.split(",")
+    for p in parts {
+        if ascii_lower(p.trim()) == token_lower {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_head_bytes(raw_head: [u8]) -> Result<ParsedHead, HeadError> {
+    // Reject NUL bytes anywhere in header block
+    for i in 0..raw_head.len() {
+        if raw_head[i] == 0u8 {
+            return .Err(.BadRequest { detail: "NUL byte in request headers" })
+        }
+    }
+
+    // Split strictly on CRLF (`\r\n`) and reject bare LF or bare CR
+    let lines: Vec<(u64, u64)> = []
+    let line_start: u64 = 0
+    let idx: u64 = 0
+    while idx < raw_head.len() {
+        let c = raw_head[idx]
+        if c == 10u8 {
+            return .Err(.BadRequest { detail: "Bare LF in request header section" })
+        }
+        if c == 13u8 {
+            if idx + 1 >= raw_head.len() || raw_head[idx + 1] != 10u8 {
+                return .Err(.BadRequest { detail: "Bare CR in request header section" })
+            }
+            lines.push((line_start, idx))
+            idx += 2
+            line_start = idx
+            continue
+        }
+        idx += 1
+    }
+    if line_start < raw_head.len() {
+        lines.push((line_start, raw_head.len()))
+    }
+    if lines.is_empty() {
+        return .Err(.BadRequest { detail: "Empty request line" })
+    }
+
+    // Parse request line: METHOD SP REQUEST-TARGET SP HTTP-VERSION
+    let (rl_s, rl_e) = lines[0]
+    let rl_bytes = raw_head[rl_s..rl_e]
+    let sp1: u64 = std.u64.MAX
+    let sp2: u64 = std.u64.MAX
+    for i in 0..rl_bytes.len() {
+        let c = rl_bytes[i]
+        if c == ' ' {
+            if sp1 == std.u64.MAX {
+                sp1 = i
+            } else if sp2 == std.u64.MAX {
+                sp2 = i
+            } else {
+                return .Err(.BadRequest { detail: "Malformed request line" })
+            }
+        } else if c < 32u8 || c == 127u8 {
+            return .Err(.BadRequest { detail: "Control character in request line" })
+        }
+    }
+    if sp1 == std.u64.MAX || sp2 == std.u64.MAX || sp1 == 0 || sp2 <= sp1 + 1 || sp2 + 1 >= rl_bytes.len() {
+        return .Err(.BadRequest { detail: "Malformed request line" })
+    }
+    let method_bs = rl_bytes[0..sp1]
+    if !is_valid_token(method_bs) {
+        return .Err(.BadRequest { detail: "Invalid HTTP method token" })
+    }
+    let method = (try std.text.from_utf8_slice(method_bs)).ok() ?? ""
+    let target_bs = rl_bytes[(sp1 + 1)..sp2]
+    let target = match (try std.text.from_utf8_slice(target_bs)) {
+        .Ok(s) => s
+        .Err(_) => return .Err(.BadRequest { detail: "Invalid UTF-8 in request target" })
+    }
+    let ver_bs = rl_bytes[(sp2 + 1)..]
+    let version = (try std.text.from_utf8_slice(ver_bs)).ok() ?? ""
+    let is_http10 = if version == "HTTP/1.1" {
+        false
+    } else if version == "HTTP/1.0" {
+        true
+    } else {
+        return .Err(.BadRequest { detail: "Unsupported HTTP version '$version'" })
+    }
+
+    let (path, query) = split_request_target(target)
+
+    // Parse header lines
+    let headers: Vec<(str, str)> = Vec.with_capacity(if lines.len() > 1 { lines.len() - 1 } else { 0 })
+    let has_te = false
+    let te_chunked = false
+    let cl_val: Option<u64> = .None
+    let conn_close = false
+    let conn_keep_alive = false
+    let expect_100 = false
+    let content_type = ""
+
+    for li in 1..lines.len() {
+        let (ls, le) = lines[li]
+        let lb = raw_head[ls..le]
+        if lb.is_empty() { continue }
+        // RFC 9112 §5.2 forbids obs-fold (leading whitespace)
+        if lb[0] == ' ' || lb[0] == '\t' {
+            return .Err(.BadRequest { detail: "Obsolete header line folding is not permitted" })
+        }
+        let colon: u64 = std.u64.MAX
+        for i in 0..lb.len() {
+            if lb[i] == ':' {
+                colon = i
+                break
+            }
+        }
+        if colon == std.u64.MAX || colon == 0 {
+            return .Err(.BadRequest { detail: "Malformed header line" })
+        }
+        let name_bs = lb[0..colon]
+        // Strict RFC 9112 §5.1: no whitespace between field-name and colon
+        if !is_valid_token(name_bs) {
+            return .Err(.BadRequest { detail: "Invalid header field name" })
+        }
+        let val_raw = lb[(colon + 1)..]
+        let (vs, ve) = trim_ows_range(val_raw)
+        let name = (try std.text.from_utf8_slice(name_bs)).ok() ?? ""
+        let val = std.text.from_utf8_lossy(val_raw[vs..ve])
+        let k = ascii_lower(name)
+
+        if k == "content-length" {
+            // Multiple values in a single header line (comma-separated) or multiple headers
+            let parts = val.split(",")
+            for p in parts {
+                let .Some(parsed) = parse_content_length_strict(p) else {
+                    return .Err(.BadRequest { detail: "Invalid Content-Length header" })
+                }
+                match cl_val {
+                    .Some(prev) if prev != parsed => {
+                        return .Err(.BadRequest { detail: "Conflicting Content-Length headers" })
+                    }
+                    _ => { cl_val = .Some(parsed) }
+                }
+            }
+        } else if k == "transfer-encoding" {
+            has_te = true
+            let codings = val.split(",")
+            let saw_any = false
+            for c in codings {
+                let ct = ascii_lower(c.trim())
+                if ct.is_empty() { continue }
+                saw_any = true
+                if ct == "chunked" {
+                    if te_chunked {
+                        return .Err(.BadRequest { detail: "Duplicate chunked Transfer-Encoding" })
+                    }
+                    te_chunked = true
+                } else {
+                    return .Err(.BadRequest { detail: "Unsupported Transfer-Encoding '$ct'" })
+                }
+            }
+            if !saw_any {
+                return .Err(.BadRequest { detail: "Empty Transfer-Encoding header" })
+            }
+        } else if k == "connection" {
+            if header_has_token(val, "close") { conn_close = true }
+            if header_has_token(val, "keep-alive") { conn_keep_alive = true }
+        } else if k == "expect" {
+            let low_exp = ascii_lower(val.trim())
+            if low_exp == "100-continue" {
+                expect_100 = true
+            } else if !low_exp.is_empty() {
+                return .Err(.ExpectationFailed { detail: "Unsupported Expect value '$val'" })
+            }
+        } else if k == "content-type" {
+            content_type = val.clone()
+        }
+
+        headers.push((move name, move val))
+    }
+
+    // RFC 9112 §6.3: reject requests carrying both Transfer-Encoding and Content-Length
+    if has_te && cl_val.is_some() {
+        return .Err(.BadRequest { detail: "Request must not contain both Transfer-Encoding and Content-Length" })
+    }
+
+    let body_mode: BodyMode = if has_te {
+        if !te_chunked {
+            return .Err(.BadRequest { detail: "Transfer-Encoding must end with chunked" })
+        }
+        .Chunked
+    } else if cl_val is .Some(n) && n > 0 {
+        .ContentLength { len: n }
+    } else {
+        .Empty
+    }
+
+    let close_requested = if is_http10 { !conn_keep_alive || conn_close } else { conn_close }
+
+    .Ok(ParsedHead {
+        method
+        target
+        path
+        query
+        headers
+        close_requested
+        expect_100
+        body_mode
+        content_type
+    })
+}
+
+priv fn read_request_head(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    max_header_bytes: u64,
+) -> Result<ParsedHead, HeadError> needs { std.sys.Net } {
+    loop {
+        if find_crlf_crlf(buf.view_of()) is .Some(hend) {
+            if hend > max_header_bytes {
+                return .Err(.HeadersTooLarge)
+            }
+            let parsed = parse_head_bytes(buf.view_range(0, hend - 4))
+            buf.consume(hend)
+            return move parsed
+        }
+        // Header terminator not yet present: if buffered bytes already reach the limit,
+        // headers are guaranteed to exceed `max_header_bytes`.
+        if buf.len() >= max_header_bytes {
+            return .Err(.HeadersTooLarge)
+        }
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, 16_384)? } catch {
+            std.sys.IoError { .. } => return .Err(.Eof)
+        }
+        if n == 0 {
+            return .Err(.Eof)
+        }
+    }
+}
+
+// ============================================================================
+// Request Body Decoding (Content-Length + Full RFC 9112 Chunked Decoder)
+// ============================================================================
+
+priv enum BodyError {
+    Eof
+    BadRequest { detail: str }
+    PayloadTooLarge { detail: str }
+}
+
+priv fn read_exact_body(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    expected_len: u64,
+) -> Result<Vec<u8>, BodyError> needs { std.sys.Net } {
+    let init_cap = std.num.min(expected_len, 1_048_576)
+    let out = std.bytes.Bytes.with_capacity(init_cap)
+    while out.len() < expected_len {
+        let need = expected_len - out.len()
+        if !buf.is_empty() {
+            let take = std.num.min(buf.len(), need)
+            out.push_bytes(buf.view_range(0, take))
+            buf.consume(take)
+            continue
+        }
+        let chunk_want = std.num.max(std.num.min(need, 65_536), 4096)
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, chunk_want)? } catch {
+            std.sys.IoError { .. } => return .Err(.Eof)
+        }
+        if n == 0 {
+            return .Err(.Eof)
+        }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Reads a single strict CRLF-terminated line from `(fd, buf)`, rejecting bare LF, bare CR,
+/// and lines exceeding `max_len` bytes. Consumes the line AND its `\r\n` from `buf`, preserving
+/// all subsequent bytes (including pipelined requests!).
+priv fn read_strict_crlf_line(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    max_len: u64,
+) -> Result<Vec<u8>, BodyError> needs { std.sys.Net } {
+    let scan_pos: u64 = 0
+    loop {
+        let cur = buf.view_of()
+        while scan_pos < cur.len() {
+            let c = cur[scan_pos]
+            if c == 10u8 {
+                return .Err(.BadRequest { detail: "Malformed chunked framing: bare LF" })
+            }
+            if c == 13u8 {
+                if scan_pos + 1 < cur.len() {
+                    if cur[scan_pos + 1] != 10u8 {
+                        return .Err(.BadRequest { detail: "Malformed chunked framing: bare CR" })
+                    }
+                    if scan_pos > max_len {
+                        return .Err(.BadRequest { detail: "Chunk header line exceeds maximum length" })
+                    }
+                    let line_bytes = std.bytes.Bytes.with_capacity(scan_pos)
+                    line_bytes.push_bytes(cur[0..scan_pos])
+                    buf.consume(scan_pos + 2)
+                    return .Ok(std.bytes.Bytes.into_vec(move line_bytes))
+                }
+                // CR is the final buffered byte; need at least one more byte to verify LF.
+                break
+            }
+            if scan_pos >= max_len {
+                return .Err(.BadRequest { detail: "Chunk header line exceeds maximum length" })
+            }
+            scan_pos += 1
+        }
+        let n = try { std.sys.Net.recv_upto(fd, mut buf, 16_384)? } catch {
+            std.sys.IoError { .. } => return .Err(.Eof)
+        }
+        if n == 0 {
+            return .Err(.Eof)
+        }
+    }
+}
+
+priv fn parse_chunk_size_line(line: [u8]) -> Result<u64, BodyError> {
+    if line.is_empty() {
+        return .Err(.BadRequest { detail: "Empty chunk-size line" })
+    }
+    // Reject NUL anywhere in chunk-size / chunk-ext line
+    for i in 0..line.len() {
+        if line[i] == 0u8 {
+            return .Err(.BadRequest { detail: "NUL byte in chunk-size line" })
+        }
+    }
+    // Split optional chunk extensions at first `;`
+    let semi: u64 = line.len()
+    for i in 0..line.len() {
+        if line[i] == ';' {
+            semi = i
+            break
+        }
+    }
+    // Allow optional BWS (`SP`/`HTAB`) only between hex digits and `;` (RFC 9112 §7.1.1)
+    let end = semi
+    if semi < line.len() {
+        while end > 0 && (line[end - 1] == ' ' || line[end - 1] == '\t') {
+            end -= 1
+        }
+    }
+    if end == 0 {
+        return .Err(.BadRequest { detail: "Missing hex chunk size" })
+    }
+    let size: u64 = 0
+    for i in 0..end {
+        let c = line[i]
+        if !is_hex_digit(c) {
+            return .Err(.BadRequest { detail: "Invalid hex digit in chunk size" })
+        }
+        if size > (std.u64.MAX >> 4) {
+            return .Err(.BadRequest { detail: "Chunk size overflow" })
+        }
+        size = (size << 4) | hex_val(c)
+    }
+    .Ok(size)
+}
+
+priv fn read_chunked_body(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    unbounded: bool,
+    max_body_bytes: u64,
+) -> Result<Vec<u8>, BodyError> needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let line = match read_strict_crlf_line(fd, mut buf, PROTO_MAX_CHUNK_LINE_BYTES) {
+            .Ok(l) => l
+            .Err(e) => return .Err(e)
+        }
+        let chunk_size = match parse_chunk_size_line(line.view_of()) {
+            .Ok(sz) => sz
+            .Err(e) => return .Err(e)
+        }
+
+        if chunk_size == 0 {
+            // Read optional trailer field-lines until terminating empty CRLF line
+            let trailer_bytes: u64 = 0
+            loop {
+                let tline = match read_strict_crlf_line(fd, mut buf, PROTO_MAX_CHUNK_LINE_BYTES) {
+                    .Ok(l) => l
+                    .Err(e) => return .Err(e)
+                }
+                if tline.is_empty() {
+                    break
+                }
+                trailer_bytes += tline.len() + 2
+                if trailer_bytes > PROTO_MAX_TRAILER_BYTES {
+                    return .Err(.BadRequest { detail: "Chunked trailer section exceeds limit" })
+                }
+                // Validate trailer field-line syntax (`field-name ":" field-value`)
+                let tb = tline.view_of()
+                let colon: u64 = std.u64.MAX
+                for i in 0..tb.len() {
+                    if tb[i] == ':' {
+                        colon = i
+                        break
+                    }
+                }
+                if colon == std.u64.MAX || !is_valid_token(tb[0..colon]) {
+                    return .Err(.BadRequest { detail: "Malformed chunked trailer header" })
+                }
+            }
+            return .Ok(std.bytes.Bytes.into_vec(move out))
+        }
+
+        if !unbounded {
+            if chunk_size > max_body_bytes || out.len() > max_body_bytes - chunk_size {
+                return .Err(.PayloadTooLarge { detail: "Chunked request body exceeds $max_body_bytes byte limit" })
+            }
+        }
+
+        // Read exact `chunk_size` payload bytes
+        let remaining = chunk_size
+        while remaining > 0 {
+            if !buf.is_empty() {
+                let take = std.num.min(buf.len(), remaining)
+                out.push_bytes(buf.view_range(0, take))
+                buf.consume(take)
+                remaining -= take
+                continue
+            }
+            let want = std.num.max(std.num.min(remaining, 65_536), 4096)
+            let n = try { std.sys.Net.recv_upto(fd, mut buf, want)? } catch {
+                std.sys.IoError { .. } => return .Err(.Eof)
+            }
+            if n == 0 {
+                return .Err(.Eof)
+            }
+        }
+
+        // Strictly verify trailing CRLF immediately after chunk data
+        while buf.len() < 2 {
+            let n = try { std.sys.Net.recv_upto(fd, mut buf, 4096)? } catch {
+                std.sys.IoError { .. } => return .Err(.Eof)
+            }
+            if n == 0 {
+                return .Err(.Eof)
+            }
+        }
+        if buf.byte(0) != 13u8 || buf.byte(1) != 10u8 {
+            return .Err(.BadRequest { detail: "Malformed chunked framing: expected CRLF after chunk payload" })
+        }
+        buf.consume(2)
+    }
+}
+
+// ============================================================================
+// Coalesced HTTP/1.1 Response Encoding & Polite Error Close Drain
+// ============================================================================
+
+priv fn reason_phrase(status: u16) -> str {
+    match status {
+        100u16 => "Continue"
+        200u16 => "OK"
+        201u16 => "Created"
+        202u16 => "Accepted"
+        204u16 => "No Content"
+        206u16 => "Partial Content"
+        301u16 => "Moved Permanently"
+        302u16 => "Found"
+        304u16 => "Not Modified"
+        307u16 => "Temporary Redirect"
+        308u16 => "Permanent Redirect"
+        400u16 => "Bad Request"
+        401u16 => "Unauthorized"
+        403u16 => "Forbidden"
+        404u16 => "Not Found"
+        405u16 => "Method Not Allowed"
+        406u16 => "Not Acceptable"
+        408u16 => "Request Timeout"
+        409u16 => "Conflict"
+        410u16 => "Gone"
+        411u16 => "Length Required"
+        412u16 => "Precondition Failed"
+        413u16 => "Payload Too Large"
+        415u16 => "Unsupported Media Type"
+        416u16 => "Range Not Satisfiable"
+        417u16 => "Expectation Failed"
+        422u16 => "Unprocessable Content"
+        429u16 => "Too Many Requests"
+        431u16 => "Request Header Fields Too Large"
+        500u16 => "Internal Server Error"
+        501u16 => "Not Implemented"
+        502u16 => "Bad Gateway"
+        503u16 => "Service Unavailable"
+        504u16 => "Gateway Timeout"
+        505u16 => "HTTP Version Not Supported"
+        _ => "OK"
+    }
+}
+
+priv fn send_all_vectored(fd: std.os.Fd, hdr: [u8], body: [u8]) -> bool needs { std.sys.Net } {
+    let h_off: u64 = 0
+    let b_off: u64 = 0
+    while h_off < hdr.len() || b_off < body.len() {
+        let a = if h_off < hdr.len() { hdr[h_off..] } else { hdr[hdr.len()..] }
+        let b = if b_off < body.len() { body[b_off..] } else { body[body.len()..] }
+        let n = try { std.sys.Net.send_vectored2(fd, a, b)? } catch {
+            std.sys.IoError { .. } => return false
+        }
+        if n == 0 { return false }
+        let h_rem = hdr.len() - h_off
+        if n <= h_rem {
+            h_off += n
+        } else {
+            h_off = hdr.len()
+            b_off += n - h_rem
+        }
+    }
+    true
+}
+
+/// Encodes and transmits an HTTP/1.1 response using a single coalesced buffer (for <= 256 KiB)
+/// or scatter-gather `writev` (`send_vectored2`) for larger bodies, ensuring zero body bytes
+/// and no `Content-Length` on `204`/`304`/`1xx` responses.
+priv fn send_wire_response(
+    fd: std.os.Fd,
+    req_method: str,
+    resp: HttpWireResp,
+    close_conn: bool,
+) -> bool needs { std.sys.Net } {
+    let no_body_status = resp.status == 204u16
+        || resp.status == 304u16
+        || (resp.status >= 100u16 && resp.status < 200u16)
+    let suppress_body = no_body_status || req_method == "HEAD"
+    let send_body_len = if suppress_body { 0u64 } else { resp.body.len() }
+
+    let cap = 256u64 + if send_body_len <= PROTO_COALESCE_LIMIT { send_body_len } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(cap)
+
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(resp.status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason_phrase(resp.status))
+    out.push_str("\r\n")
+
+    let has_content_length = false
+    for (k, v) in resp.headers {
+        let kl = ascii_lower(k)
+        // Transport owns `Connection` and forbids `Content-Length`/`Transfer-Encoding` on 204/304/1xx
+        if kl == "connection" || kl == "transfer-encoding" {
+            continue
+        }
+        if kl == "content-length" {
+            if no_body_status { continue }
+            has_content_length = true
+        }
+        out.push_str(k)
+        out.push_str(": ")
+        out.push_str(v)
+        out.push_str("\r\n")
+    }
+
+    if !no_body_status && !has_content_length {
+        out.push_str("Content-Length: ")
+        out.push_u64(resp.body.len())
+        out.push_str("\r\n")
+    }
+
+    if close_conn {
+        out.push_str("Connection: close\r\n\r\n")
+    } else {
+        out.push_str("Connection: keep-alive\r\n\r\n")
+    }
+
+    if send_body_len == 0 {
+        return try { std.sys.Net.send(fd, out.view_of())?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    if send_body_len <= PROTO_COALESCE_LIMIT {
+        out.push_bytes(resp.body.view_of())
+        return try { std.sys.Net.send(fd, out.view_of())?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    send_all_vectored(fd, out.view_of(), resp.body.view_of())
+}
+
+/// Lingering half-close drain after sending an early error response (`431`, `413`, `400`, `417`)
+/// so unread bytes from the peer's in-flight request never trigger a TCP `RST` on `close()`.
+priv fn polite_close_drain(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try { std.sys.Net.shutdown_write(fd)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+
+    let scratch = std.bytes.Bytes.with_capacity(8192)
+    let drained: u64 = 0
+    let max_drain: u64 = 524_288
+    let deadline_ns = std.sys.Clock.now() + 25_000_000u64
+
+    let p_res = try std.sys.Poll.open()
+    let poller = match move p_res {
+        .Ok(p) => p
+        .Err(_) => return
+    }
+    defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !reg_ok { return }
+
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    while drained < max_drain {
+        scratch.clear()
+        let r = try std.sys.Net.recv_upto(fd, mut scratch, 8192)
+        match r {
+            .Ok(0) => break
+            .Ok(n) => {
+                drained += n
+                continue
+            }
+            .Err(e) if e.kind == .WouldBlock => {
+                let now = std.sys.Clock.now()
+                if now >= deadline_ns { break }
+                let wait_ns = deadline_ns - now
+                let got = try { std.sys.Poll.wait(mut poller, mut evs, .Some(wait_ns))? } catch {
+                    std.sys.IoError { .. } => break
+                }
+                if got == 0 { break }
+            }
+            .Err(_) => break
+        }
+    }
+    let _ = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// ============================================================================
+// Per-Connection HTTP/1.1 Keep-Alive Worker Execution
+// ============================================================================
+
+priv struct ActiveConn {
+    fd: std.os.Fd
+    buf: std.bytes.Bytes
+}
+
+priv struct IdleConn {
+    fd: std.os.Fd
+    buf: std.bytes.Bytes
+    parked_ns: u64
+}
+
+@derive(Copy)
+priv enum KeepAliveAction {
+    KeepAlive
+    Close
+}
+
+priv fn close_active_conn(move conn: ActiveConn, state: std.sync.Shared<ProtoServerState>) needs { std.sys.Net } {
+    let ActiveConn { fd, buf: _ } = move conn
+    std.sys.Net.close_quiet(move fd)
+    state.with { s => let _ = s.active_conns.fetch_sub(1u64, .Relaxed) }
+}
+
+priv fn close_idle_conn(move conn: IdleConn, state: std.sync.Shared<ProtoServerState>) needs { std.sys.Net } {
+    let IdleConn { fd, buf: _, parked_ns: _ } = move conn
+    std.sys.Net.close_quiet(move fd)
+    state.with { s => let _ = s.active_conns.fetch_sub(1u64, .Relaxed) }
+}
+
+priv fn handle_one_request(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    state: std.sync.Shared<ProtoServerState>,
+) -> KeepAliveAction needs {
+    ProtoRouter,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let (max_hdr, max_json, cors_origin, req_id) = state.with { s =>
+        let _ = s.total_requests.fetch_add(1u64, .Relaxed)
+        (
+            s.config.max_header_bytes,
+            s.config.max_json_body_bytes,
+            s.config.cors_origin.clone(),
+            s.next_request_id(),
+        )
+    }
+
+    let head = match read_request_head(fd, mut buf, max_hdr) {
+        .Ok(h) => h
+        .Err(.Eof) => return .Close
+        .Err(.HeadersTooLarge) => {
+            let err_resp = apply_cors_headers(
+                cors_origin,
+                problem_json_resp(
+                    ProblemSpec {
+                        status: 431u16
+                        code: "headers_too_large"
+                        title: "Request headers too large"
+                        detail: "Request header section exceeds $max_hdr byte limit"
+                    },
+                    req_id,
+                    true,
+                ),
+            )
+            let _ = send_wire_response(fd, "", err_resp, true)
+            polite_close_drain(fd)
+            return .Close
+        }
+        .Err(.ExpectationFailed { detail }) => {
+            let err_resp = apply_cors_headers(
+                cors_origin,
+                problem_json_resp(
+                    ProblemSpec { status: 417u16, code: "expectation_failed", title: "Expectation failed", detail },
+                    req_id,
+                    true,
+                ),
+            )
+            let _ = send_wire_response(fd, "", err_resp, true)
+            polite_close_drain(fd)
+            return .Close
+        }
+        .Err(.BadRequest { detail }) => {
+            let err_resp = apply_cors_headers(
+                cors_origin,
+                problem_json_resp(
+                    ProblemSpec { status: 400u16, code: "bad_request", title: "Bad request", detail },
+                    req_id,
+                    true,
+                ),
+            )
+            let _ = send_wire_response(fd, "", err_resp, true)
+            polite_close_drain(fd)
+            return .Close
+        }
+    }
+
+    let unbounded = is_unbounded_body_request(head.path, head.content_type)
+
+    // Enforce 64 MiB body limit BEFORE sending `100 Continue` for bounded Content-Length requests
+    if head.body_mode is .ContentLength { len } {
+        if !unbounded && len > max_json {
+            let err_resp = apply_cors_headers(
+                cors_origin,
+                problem_json_resp(
+                    ProblemSpec {
+                        status: 413u16
+                        code: "payload_too_large"
+                        title: "Request payload too large"
+                        detail: "Request body of $len bytes exceeds $max_json byte limit"
+                    },
+                    req_id,
+                    true,
+                ),
+            )
+            let _ = send_wire_response(fd, head.method, err_resp, true)
+            polite_close_drain(fd)
+            return .Close
+        }
+    }
+
+    // RFC 9110 §10.1.1: immediately emit `100 Continue` before reading request body
+    if head.expect_100 {
+        let cont: [u8] = "HTTP/1.1 100 Continue\r\n\r\n"
+        let sent_100 = try { std.sys.Net.send(fd, cont)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !sent_100 { return .Close }
+    }
+
+    let body: Vec<u8> = match head.body_mode {
+        .Empty => []
+        .ContentLength { len } => {
+            match read_exact_body(fd, mut buf, len) {
+                .Ok(b) => b
+                .Err(.Eof) => return .Close
+                .Err(.BadRequest { detail }) => {
+                    let err_resp = apply_cors_headers(
+                        cors_origin,
+                        problem_json_resp(
+                            ProblemSpec { status: 400u16, code: "bad_request", title: "Bad request", detail },
+                            req_id,
+                            true,
+                        ),
+                    )
+                    let _ = send_wire_response(fd, head.method, err_resp, true)
+                    polite_close_drain(fd)
+                    return .Close
+                }
+                .Err(.PayloadTooLarge { detail }) => {
+                    let err_resp = apply_cors_headers(
+                        cors_origin,
+                        problem_json_resp(
+                            ProblemSpec { status: 413u16, code: "payload_too_large", title: "Request payload too large", detail },
+                            req_id,
+                            true,
+                        ),
+                    )
+                    let _ = send_wire_response(fd, head.method, err_resp, true)
+                    polite_close_drain(fd)
+                    return .Close
+                }
+            }
+        }
+        .Chunked => {
+            match read_chunked_body(fd, mut buf, unbounded, max_json) {
+                .Ok(b) => b
+                .Err(.Eof) => return .Close
+                .Err(.BadRequest { detail }) => {
+                    let err_resp = apply_cors_headers(
+                        cors_origin,
+                        problem_json_resp(
+                            ProblemSpec { status: 400u16, code: "bad_request", title: "Bad request", detail },
+                            req_id,
+                            true,
+                        ),
+                    )
+                    let _ = send_wire_response(fd, head.method, err_resp, true)
+                    polite_close_drain(fd)
+                    return .Close
+                }
+                .Err(.PayloadTooLarge { detail }) => {
+                    let err_resp = apply_cors_headers(
+                        cors_origin,
+                        problem_json_resp(
+                            ProblemSpec { status: 413u16, code: "payload_too_large", title: "Request payload too large", detail },
+                            req_id,
+                            true,
+                        ),
+                    )
+                    let _ = send_wire_response(fd, head.method, err_resp, true)
+                    polite_close_drain(fd)
+                    return .Close
+                }
+            }
+        }
+    }
+
+    let req = HttpWireReq {
+        method: head.method.clone()
+        target: head.target
+        path: head.path
+        query: head.query
+        headers: head.headers
+        body
+        close_requested: head.close_requested
+    }
+
+    // Handle CORS preflight cleanly before protocol dispatch
+    let raw_resp = if req.method == "OPTIONS" && req.path == "/quack" {
+        quack_options_resp()
+    } else if req.method == "OPTIONS" && !cors_origin.is_empty() {
+        cors_preflight_resp(cors_origin, req)
+    } else {
+        state.with { s => ProtoRouter.handle(s, req, req_id) }
+    }
+
+    let resp = apply_cors_headers(cors_origin, move raw_resp)
+    let stopping = state.with { s => s.stop.load(.Acquire) }
+    let should_close = req.close_requested || resp.close_conn || stopping
+    let ok = send_wire_response(fd, head.method, resp, should_close)
+    if !ok || should_close {
+        .Close
+    } else {
+        .KeepAlive
+    }
+}
+
+priv fn serve_active_conn(
+    move conn: ActiveConn,
+    idle_ch: std.sync.Channel<ActiveConn>,
+    state: std.sync.Shared<ProtoServerState>,
+    waker: std.sys.Waker,
+) needs {
+    ProtoRouter,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let ActiveConn { fd, buf } = move conn
+    loop {
+        if buf.is_empty() {
+            let n = try { std.sys.Net.recv_upto(fd, mut buf, 16_384)? } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            if n == 0 {
+                close_active_conn(ActiveConn { fd: move fd, buf: move buf }, state)
+                return
+            }
+        }
+
+        state.with { s => let _ = s.active_requests.fetch_add(1u64, .AcqRel) }
+        let action = handle_one_request(fd, mut buf, state)
+        let rem = state.with { s => s.active_requests.fetch_sub(1u64, .AcqRel) - 1u64 }
+        let stopping = state.with { s => s.stop.load(.Acquire) }
+        if stopping && rem == 0 {
+            waker.wake()
+        }
+
+        if (action is .Close) || stopping {
+            close_active_conn(ActiveConn { fd: move fd, buf: move buf }, state)
+            return
+        }
+
+        // Fast-path pipelined bytes already in `buf`
+        if !buf.is_empty() {
+            continue
+        }
+
+        // Fast-path immediate next keep-alive request already in kernel socket buffer
+        let avail = (try std.sys.Net.readable(fd)).ok() ?? 0u64
+        if avail > 0 {
+            continue
+        }
+
+        // Park idle keep-alive socket back into the `Poll` reactor without holding a worker thread
+        match idle_ch.try_send(ActiveConn { fd: move fd, buf: move buf }) {
+            .Ok(()) => {
+                waker.wake()
+                return
+            }
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                close_active_conn(move item, state)
+                return
+            }
+        }
+    }
+}
+
+priv fn run_proto_worker(
+    work_ch: std.sync.Channel<ActiveConn>,
+    idle_ch: std.sync.Channel<ActiveConn>,
+    move state: std.sync.Shared<ProtoServerState>,
+    move waker: std.sys.Waker,
+) needs {
+    ProtoRouter,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    defer release_shared_state(move state)
+    defer std.sys.Waker.release(move waker)
+    loop {
+        let next = try work_ch.recv()
+        match move next {
+            .Ok(conn) => serve_active_conn(move conn, idle_ch, state, waker)
+            .Err(_) => break
+        }
+    }
+}
+
+// ============================================================================
+// Poller Accept & Idle Keep-Alive Multiplexer + Graceful Shutdown Drain
+// ============================================================================
+
+priv fn accept_all_pending(
+    listener: std.os.Fd,
+    work_ch: std.sync.Channel<ActiveConn>,
+    state: std.sync.Shared<ProtoServerState>,
+) needs { std.sys.Net } {
+    loop {
+        let acc = try std.sys.Net.accept(listener)
+        match move acc {
+            .Ok(conn_fd) => {
+                let stopping = state.with { s => s.stop.load(.Acquire) }
+                let cur_conns = state.with { s => s.active_conns.load(.Relaxed) }
+                if stopping || cur_conns >= PROTO_MAX_CONNS {
+                    std.sys.Net.close_quiet(move conn_fd)
+                    continue
+                }
+                // Ensure client socket is blocking on both Linux and macOS (TCP_NODELAY already set)
+                let _ = try { std.sys.Net.set_nonblocking(conn_fd, false)?; true } catch {
+                    std.sys.IoError { .. } => false
+                }
+                state.with { s => let _ = s.active_conns.fetch_add(1u64, .Relaxed) }
+                let ac = ActiveConn { fd: move conn_fd, buf: std.bytes.Bytes.with_capacity(4096) }
+                match work_ch.try_send(move ac) {
+                    .Ok(()) => {}
+                    .Err(.Closed { item }) | .Err(.Full { item }) => {
+                        close_active_conn(move item, state)
+                    }
+                }
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn park_returned_idle_conns(
+    mut poller: std.sys.Poller,
+    idle_ch: std.sync.Channel<ActiveConn>,
+    mut idle_slots: Vec<Option<IdleConn>>,
+    mut free_slots: Vec<u64>,
+    state: std.sync.Shared<ProtoServerState>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    loop {
+        match idle_ch.try_recv() {
+            .Ok(conn) => {
+                let stopping = state.with { s => s.stop.load(.Acquire) }
+                if stopping {
+                    close_active_conn(move conn, state)
+                    continue
+                }
+                let slot_id = match (try free_slots.pop()) {
+                    .Ok(id) => id
+                    .Err(_) => {
+                        let id = idle_slots.len_linear()
+                        idle_slots.push_linear(.None)
+                        id
+                    }
+                }
+                let ActiveConn { fd, buf } = move conn
+                let reg_ok = try {
+                    std.sys.Poll.register_fd(
+                        mut poller,
+                        fd.borrow(),
+                        std.sys.Token { raw: TOKEN_CONN_BASE + slot_id },
+                        std.sys.Interest.of(.Readable),
+                    )?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+                if !reg_ok {
+                    std.sys.Net.close_quiet(move fd)
+                    state.with { s => let _ = s.active_conns.fetch_sub(1u64, .Relaxed) }
+                    free_slots.push(slot_id)
+                    continue
+                }
+                let ic = IdleConn { fd: move fd, buf: move buf, parked_ns: now_ns }
+                let prev = std.mem.replace(mut idle_slots[slot_id], .Some(move ic))
+                match move prev {
+                    .Some(old_ic) => close_idle_conn(move old_ic, state)
+                    .None => {}
+                }
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn sweep_expired_idle_conns(
+    mut poller: std.sys.Poller,
+    mut idle_slots: Vec<Option<IdleConn>>,
+    mut free_slots: Vec<u64>,
+    timeout_ns: u64,
+    state: std.sync.Shared<ProtoServerState>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if timeout_ns == 0 { return }
+    let now_ns = std.sys.Clock.now()
+    for slot_id in 0..idle_slots.len_linear() {
+        let expired = match idle_slots[slot_id] {
+            .Some(ic) => now_ns >= ic.parked_ns && (now_ns - ic.parked_ns) >= timeout_ns
+            .None => false
+        }
+        if expired {
+            let taken = std.mem.replace(mut idle_slots[slot_id], .None)
+            match move taken {
+                .Some(ic) => {
+                    let _ = try { std.sys.Poll.deregister_fd(mut poller, ic.fd.borrow())?; true } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    close_idle_conn(move ic, state)
+                    free_slots.push(slot_id)
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn close_all_idle_slots(
+    mut poller: std.sys.Poller,
+    move idle_slots: Vec<Option<IdleConn>>,
+    state: std.sync.Shared<ProtoServerState>,
+) needs { std.sys.Net, std.sys.Poll } {
+    std.Vec.drain_with(move idle_slots) { move slot =>
+        match move slot {
+            .Some(ic) => {
+                let _ = try { std.sys.Poll.deregister_fd(mut poller, ic.fd.borrow())?; true } catch {
+                    std.sys.IoError { .. } => false
+                }
+                close_idle_conn(move ic, state)
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn run_reactor_loop(
+    move listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    work_ch: std.sync.Channel<ActiveConn>,
+    idle_ch: std.sync.Channel<ActiveConn>,
+    state: std.sync.Shared<ProtoServerState>,
+    has_sig_fd: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let idle_slots: Vec<Option<IdleConn>> = Vec.new_linear()
+    let free_slots: Vec<u64> = []
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+    let idle_timeout_ns = state.with { s => s.config.idle_conn_timeout_seconds } * 1_000_000_000u64
+    let last_sweep_ns = std.sys.Clock.now()
+
+    while !(state.with { s => s.stop.load(.Acquire) }) {
+        park_returned_idle_conns(mut poller, idle_ch, mut idle_slots, mut free_slots, state)
+
+        let n_ev = try { std.sys.Poll.wait(mut poller, mut events, .Some(250_000_000u64))? } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+
+        for ei in 0..n_ev {
+            let ev = events[ei]
+            let raw_tok = ev.token.raw
+            if raw_tok == TOKEN_LISTENER {
+                accept_all_pending(listener, work_ch, state)
+            } else if raw_tok == TOKEN_WAKER {
+                // Waker triggered: check `stop` and park any returned idle connections on next iteration
+            } else if has_sig_fd && raw_tok == TOKEN_SIGNAL {
+                state.with { s => s.request_shutdown() }
+            } else if raw_tok >= TOKEN_CONN_BASE {
+                let slot_id = raw_tok - TOKEN_CONN_BASE
+                if slot_id < idle_slots.len_linear() {
+                    let taken = std.mem.replace(mut idle_slots[slot_id], .None)
+                    match move taken {
+                        .Some(ic) => {
+                            let _ = try { std.sys.Poll.deregister_fd(mut poller, ic.fd.borrow())?; true } catch {
+                                std.sys.IoError { .. } => false
+                            }
+                            free_slots.push(slot_id)
+                            if ev.error && !ev.readable {
+                                close_idle_conn(move ic, state)
+                            } else {
+                                let IdleConn { fd, buf, parked_ns: _ } = move ic
+                                let ac = ActiveConn { fd: move fd, buf: move buf }
+                                match work_ch.try_send(move ac) {
+                                    .Ok(()) => {}
+                                    .Err(.Closed { item }) | .Err(.Full { item }) => {
+                                        close_active_conn(move item, state)
+                                    }
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+
+        let now = std.sys.Clock.now()
+        if now >= last_sweep_ns + 5_000_000_000u64 {
+            sweep_expired_idle_conns(mut poller, mut idle_slots, mut free_slots, idle_timeout_ns, state)
+            last_sweep_ns = now
+        }
+    }
+
+    // Graceful shutdown: stop accepting, close all idle connections, and drain active requests
+    let _ = try { std.sys.Poll.deregister_fd(mut poller, listener.borrow())?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Net.close_quiet(move listener)
+    close_all_idle_slots(mut poller, move idle_slots, state)
+
+    // Drain any returned keep-alive connections and wait up to `drain_seconds` for active requests
+    let drain_ns = state.with { s => s.config.drain_seconds } * 1_000_000_000u64
+    let drain_deadline = std.sys.Clock.now() + drain_ns
+    loop {
+        loop {
+            match idle_ch.try_recv() {
+                .Ok(c) => close_active_conn(move c, state)
+                .Err(_) => break
+            }
+        }
+        let in_flight = state.with { s => s.active_requests.load(.Acquire) }
+        if in_flight == 0 { break }
+        let now = std.sys.Clock.now()
+        if now >= drain_deadline { break }
+        let step_ns = std.num.min(drain_deadline - now, 20_000_000u64)
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(step_ns))?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+priv fn run_proto_worker_from_ch(
+    work_ch: std.sync.Channel<ActiveConn>,
+    idle_ch: std.sync.Channel<ActiveConn>,
+    waker_ch: std.sync.Channel<std.sys.Waker>,
+    move state: std.sync.Shared<ProtoServerState>,
+) needs {
+    ProtoRouter,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let wres = try waker_ch.recv()
+    match move wres {
+        .Ok(waker) => run_proto_worker(work_ch, idle_ch, move state, move waker)
+        .Err(_) => release_shared_state(move state)
+    }
+}
+
+priv fn send_waker_or_release(ch: std.sync.Channel<std.sys.Waker>, move w: std.sys.Waker) {
+    match ch.try_send(move w) {
+        .Ok(()) => {}
+        .Err(.Closed { item }) | .Err(.Full { item }) => std.sys.Waker.release(move item)
+    }
+}
+
+priv fn run_scoped_reactor_task(
+    ready_ch: std.sync.Channel<u16>,
+    waker_ch: std.sync.Channel<std.sys.Waker>,
+    shutdown_waker_ch: std.sync.Channel<std.sys.Waker>,
+    worker_count: u64,
+    work_ch: std.sync.Channel<ActiveConn>,
+    idle_ch: std.sync.Channel<ActiveConn>,
+    move state: std.sync.Shared<ProtoServerState>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer release_shared_state(move state)
+    let (host, req_port) = state.with { s => (s.config.host.clone(), s.config.port) }
+    let addr = match (try parse_bind_addr(host, req_port)) {
+        .Ok(a) => a
+        .Err(_) => {
+            let _ = ready_ch.send(0u16)
+            return
+        }
+    }
+    let lres = try std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 128 })
+    let listener = match move lres {
+        .Ok(fd) => fd
+        .Err(_) => {
+            let _ = ready_ch.send(0u16)
+            return
+        }
+    }
+    let bound_port = (try std.sys.Net.local_port(listener)).ok() ?? 0u16
+    if bound_port == 0u16 {
+        std.sys.Net.close_quiet(move listener)
+        let _ = ready_ch.send(0u16)
+        return
+    }
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+
+    let pres = try std.sys.Poll.open()
+    let poller = match move pres {
+        .Ok(p) => p
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            let _ = ready_ch.send(0u16)
+            return
+        }
+    }
+    let wres = try poller.waker(std.sys.Token { raw: TOKEN_WAKER })
+    let waker = match move wres {
+        .Ok(w) => w
+        .Err(_) => {
+            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Net.close_quiet(move listener)
+            let _ = ready_ch.send(0u16)
+            return
+        }
+    }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: TOKEN_LISTENER }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !reg_ok {
+        std.sys.Waker.release(move waker)
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close_quiet(move listener)
+        let _ = ready_ch.send(0u16)
+        return
+    }
+
+    for _wi in 0..worker_count {
+        send_waker_or_release(waker_ch, waker.share())
+    }
+    send_waker_or_release(shutdown_waker_ch, move waker)
+    let _ = ready_ch.send(bound_port)
+
+    run_reactor_loop(move listener, mut poller, work_ch, idle_ch, state, false)
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn make_req_prefix() -> str needs { std.sys.Random, std.sys.Clock } {
+    let raw = match (try std.sys.Random.bytes(6)) {
+        .Ok(bs) => bs
+        .Err(_) => {
+            let ts = std.sys.Clock.now()
+            let b = std.bytes.Bytes.with_capacity(6)
+            b.push_u32_be((ts & 0xffff_ffffu64).to_u32())
+            b.push_u16_be(((ts >> 32) & 0xffffu64).to_u16())
+            std.bytes.Bytes.into_vec(move b)
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2)
+    for i in 0..raw.len() {
+        push_hex_byte(mut out, raw[i])
+    }
+    out.to_str() ?? "000000000000"
+}
+
+// ============================================================================
+// Public Server Runners (Production CLI + Scoped Test Harness)
+// ============================================================================
+
+/// Runs the production dual-protocol HTTP/1.1 server (Chargewire 1.0 + DuckDB Quack v3)
+/// until `SIGINT`/`SIGTERM` is received, then drains active requests up to `cfg.drain_seconds`.
+pub fn run_proto_server(
+    cfg: ProtoServerConfig,
+    move eng: duckblood.engine.Engine,
+) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let addr = match (try parse_bind_addr(cfg.host, cfg.port)) {
+        .Ok(a) => a
+        .Err(_) => {
+            duckblood.engine.Engine.release(move eng)
+            std.sys.Stdio.eprintln("Error: invalid listen host '${cfg.host}'")
+            return 1u8
+        }
+    }
+    let listener = match (try std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 128 })) {
+        .Ok(fd) => fd
+        .Err(e) => {
+            duckblood.engine.Engine.release(move eng)
+            std.sys.Stdio.eprintln("Error: failed to bind ${cfg.host}:${cfg.port}: ${std.text.show(e)}")
+            return 1u8
+        }
+    }
+    let bound_port = (try std.sys.Net.local_port(listener)).ok() ?? cfg.port
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+
+    let poller = match (try std.sys.Poll.open()) {
+        .Ok(p) => p
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            duckblood.engine.Engine.release(move eng)
+            std.sys.Stdio.eprintln("Error: failed to initialize poller: ${std.text.show(e)}")
+            return 1u8
+        }
+    }
+    let waker = match (try poller.waker(std.sys.Token { raw: TOKEN_WAKER })) {
+        .Ok(w) => w
+        .Err(e) => {
+            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Net.close_quiet(move listener)
+            duckblood.engine.Engine.release(move eng)
+            std.sys.Stdio.eprintln("Error: failed to initialize waker: ${std.text.show(e)}")
+            return 1u8
+        }
+    }
+
+    let reg_listener = try {
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: TOKEN_LISTENER }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !reg_listener {
+        std.sys.Waker.release(move waker)
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close_quiet(move listener)
+        duckblood.engine.Engine.release(move eng)
+        std.sys.Stdio.eprintln("Error: failed to register listener with poller")
+        return 1u8
+    }
+
+    // Watch SIGINT + SIGTERM for clean drain shutdown
+    let sig_watcher_opt = (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])).ok()
+    let has_sig_fd = false
+    if sig_watcher_opt is .Some(sw) {
+        if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+            has_sig_fd = try {
+                std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: TOKEN_SIGNAL }, std.sys.Interest.of(.Readable))?
+                true
+            } catch { std.sys.IoError { .. } => false }
+        }
+    }
+
+    let worker_count = std.num.clamp(cfg.workers, 2u64, 32u64)
+    let state = std.sync.Shared.new(ProtoServerState.new(cfg, move eng, make_req_prefix()))
+
+    let work_ch: std.sync.Channel<ActiveConn> = std.sync.Channel.new(0)
+    let idle_ch: std.sync.Channel<ActiveConn> = std.sync.Channel.new(0)
+
+    let host_disp = state.with { s => s.config.host.clone() }
+    std.sys.Stdio.eprintln("DuckBlood protocol server listening on http://$host_disp:$bound_port (Chargewire 1.0 + Quack v3)")
+
+    provide { DefaultProtoRouter } {
+        scope {
+            let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _wi in 0..worker_count {
+                workers.push_linear(fork { run_proto_worker(work_ch, idle_ch, state.share(), waker.share()) })
+            }
+
+            run_reactor_loop(move listener, mut poller, work_ch, idle_ch, state, has_sig_fd)
+
+            std.sync.Channel.close(work_ch)
+            std.sync.Channel.close(idle_ch)
+            std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+        }
+    }
+
+    std.sys.Waker.release(move waker)
+    match move sig_watcher_opt {
+        .Some(sw) => {
+            if std.sys.Signals.poll_fd(sw) is .Some(sfd) {
+                let _ = try { std.sys.Poll.deregister_fd(mut poller, sfd)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            let _ = try { std.sys.Signals.close(move sw)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        .None => {}
+    }
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    std.sync.Channel.close_drain(move work_ch) { move c => close_active_conn(move c, state) }
+    std.sync.Channel.close_drain(move idle_ch) { move c => close_active_conn(move c, state) }
+    release_shared_state(move state)
+    0u8
+}
+
+/// Runs the protocol server on `127.0.0.1:0` (or `cfg.host:cfg.port`) under any provided
+/// `ProtoRouter` layer, invokes `body(bound_port, state)`, then cleanly shuts down and joins
+/// every worker and socket before returning.
+priv fn with_proto_server_router<R>(
+    cfg: ProtoServerConfig,
+    move eng: duckblood.engine.Engine,
+    body: |u16, std.sync.Shared<ProtoServerState>| -> R from { body },
+) -> R needs {
+    ProtoRouter,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let state = std.sync.Shared.new(ProtoServerState.new(cfg, move eng, make_req_prefix()))
+    defer release_shared_state(move state)
+
+    let ready_ch: std.sync.Channel<u16> = std.sync.Channel.new(1)
+    let waker_ch: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new(0)
+    let shutdown_waker_ch: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new(0)
+    let work_ch: std.sync.Channel<ActiveConn> = std.sync.Channel.new(0)
+    let idle_ch: std.sync.Channel<ActiveConn> = std.sync.Channel.new(0)
+
+    let out = scope {
+        let reactor_task = fork {
+            run_scoped_reactor_task(ready_ch, waker_ch, shutdown_waker_ch, 4u64, work_ch, idle_ch, state.share())
+        }
+        let w0 = fork { run_proto_worker_from_ch(work_ch, idle_ch, waker_ch, state.share()) }
+        let w1 = fork { run_proto_worker_from_ch(work_ch, idle_ch, waker_ch, state.share()) }
+        let w2 = fork { run_proto_worker_from_ch(work_ch, idle_ch, waker_ch, state.share()) }
+        let w3 = fork { run_proto_worker_from_ch(work_ch, idle_ch, waker_ch, state.share()) }
+
+        let port = (try ready_ch.recv()).ok() ?? 0u16
+        if port == 0u16 {
+            state.with { s => s.request_shutdown() }
+            match shutdown_waker_ch.try_recv() {
+                .Ok(w) => {
+                    w.wake()
+                    std.sys.Waker.release(move w)
+                }
+                .Err(_) => {}
+            }
+            std.tasks.Task.join_ok(move reactor_task)
+            std.sync.Channel.close(waker_ch)
+            std.sync.Channel.close(work_ch)
+            std.sync.Channel.close(idle_ch)
+            std.tasks.Task.join_ok(move w0)
+            std.tasks.Task.join_ok(move w1)
+            std.tasks.Task.join_ok(move w2)
+            std.tasks.Task.join_ok(move w3)
+            std.sync.Channel.release(move ready_ch)
+            std.sync.Channel.close_drain(move waker_ch) { move w => std.sys.Waker.release(move w) }
+            std.sync.Channel.close_drain(move shutdown_waker_ch) { move w => std.sys.Waker.release(move w) }
+            std.sync.Channel.close_drain(move work_ch) { move c => close_active_conn(move c, state) }
+            std.sync.Channel.close_drain(move idle_ch) { move c => close_active_conn(move c, state) }
+            fail std.sys.io_of(std.os.EADDRINUSE, "proto_server bind failed")
+        }
+
+        let res = body(port, state)
+
+        state.with { s => s.request_shutdown() }
+        match shutdown_waker_ch.try_recv() {
+            .Ok(w) => {
+                w.wake()
+                std.sys.Waker.release(move w)
+            }
+            .Err(_) => {}
+        }
+        std.tasks.Task.join_ok(move reactor_task)
+        std.sync.Channel.close(waker_ch)
+        std.sync.Channel.close(work_ch)
+        std.sync.Channel.close(idle_ch)
+        std.tasks.Task.join_ok(move w0)
+        std.tasks.Task.join_ok(move w1)
+        std.tasks.Task.join_ok(move w2)
+        std.tasks.Task.join_ok(move w3)
+        res
+    }
+
+    std.sync.Channel.release(move ready_ch)
+    std.sync.Channel.close_drain(move waker_ch) { move w => std.sys.Waker.release(move w) }
+    std.sync.Channel.close_drain(move shutdown_waker_ch) { move w => std.sys.Waker.release(move w) }
+    std.sync.Channel.close_drain(move work_ch) { move c => close_active_conn(move c, state) }
+    std.sync.Channel.close_drain(move idle_ch) { move c => close_active_conn(move c, state) }
+    out
+}
+
+/// Runs the production dual-protocol server (`DefaultProtoRouter`) for scoped integration tests.
+priv fn with_proto_server<R>(
+    cfg: ProtoServerConfig,
+    move eng: duckblood.engine.Engine,
+    body: |u16, std.sync.Shared<ProtoServerState>| -> R from { body },
+) -> R needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    provide { DefaultProtoRouter } {
+        with_proto_server_router(cfg, move eng, body)?
+    }
+}
