@@ -5,14 +5,14 @@ Measured on **Intel Core Ultra X7 358H** (16 cores, Linux `x86_64`), **Blood `0.
 ## How to Reproduce
 
 ```sh
-# Build the all-in-one 10.85 MiB binary (GeoParquet 2.0/1.1 + MVT + R-Tree Joins + GDAL Tier 1 + CRS + FTS + Iceberg v2 + DuckLake + Postgres + AWS S3/S3 Tables + NVMe Disk Cache)
+# Build the all-in-one 11.40 MiB binary (GeoParquet 2.0/1.1 + GDAL/OGR CLI + MVT + R-Tree Joins + CRS + FTS + Iceberg v2 + DuckLake + Postgres + AWS S3/S3 Tables + NVMe Disk Cache + Pure-Blood HTTP Range Bench/Conformance)
 mkdir -p .tmp && blood build duckblood.main -o .tmp/duckblood
 .tmp/duckblood --conformance
 .tmp/duckblood --bench
 
-# Live paired benchmarks & 127-test differential conformance vs DuckDB 2.0.1 + gpio 1.8.0
-python3 scripts/bench_vs_duckdb.py
-python3 scripts/conformance_vs_duckdb.py
+# 100% Pure-Blood paired benchmarks (with built-in HTTP/1.1 Range server) & 134-test differential conformance vs DuckDB 2.0.1 + gpio 1.8.0
+.tmp/duckblood --bench-vs-duckdb
+.tmp/duckblood --conformance-vs-duckdb
 ```
 
 ---
@@ -21,10 +21,10 @@ python3 scripts/conformance_vs_duckdb.py
 
 | Binary / Stack | Size | Dynamic Libraries (`ldd`) | Included Extensions |
 |---|---:|---|---|
-| **DuckBlood `0.4.0`** (pure Blood) | **10.85 MiB** (11,380,896 B) | **`libc.so.6` + `libm.so.6` only** | GeoParquet 2.0/1.1/`parquet-geo-only` (`gpio` CLI), MVT v2.1, STR R-Tree Spatial Joins, S2/Hex/KD-Tree, FlatGeobuf, GeoPackage (`bsqlite`), Shapefile (+ `.shp.zip`), GeoJSON, KML/GPX, COG GeoTIFF (LZW/overviews/NoData), CRS `ST_Transform`, Positional/Phrase/Fuzzy BM25 FTS, Iceberg v2 + `field_id` Evolution, Multi-Schema DuckLake + CDF + PostgreSQL (`pkg/pg`), AWS SigV4/Multipart/Scoped Secrets/S3 Tables, Parquet `LZ4_RAW`/`RLE_DICTIONARY`/`BYTE_STREAM_SPLIT`/`DELTA_BYTE_ARRAY`, S3-FIFO + NVMe Disk Cache + ZIP/TAR/tar.zst |
+| **DuckBlood `0.4.0`** (pure Blood) | **11.40 MiB** (11,957,680 B) | **`libc.so.6` + `libm.so.6` only** | GeoParquet 2.0/1.1/`parquet-geo-only` (`gpio` CLI), **GDAL/OGR CLI (`ogr2ogr`, `ogrinfo`, `gdalinfo`, `gdal_translate`, GDAL 3.11+ `gdal`, `/vsi*`, `argv[0]` symlinks)**, MVT v2.1, STR R-Tree Spatial Joins, S2/Hex/KD-Tree, FlatGeobuf, GeoPackage (`bsqlite`), Shapefile (+ `.shp.zip`), GeoJSON, KML/GPX, COG GeoTIFF (LZW/overviews/NoData), CRS `ST_Transform`, Positional/Phrase/Fuzzy BM25 FTS, Iceberg v2 + `field_id` Evolution, Multi-Schema DuckLake + CDF + PostgreSQL (`pkg/pg`), AWS SigV4/Multipart/Scoped Secrets/S3 Tables, Parquet `LZ4_RAW`/`RLE_DICTIONARY`/`BYTE_STREAM_SPLIT`/`DELTA_BYTE_ARRAY`, S3-FIFO + NVMe Disk Cache + ZIP/TAR/tar.zst, plus Pure-Blood HTTP Range Benchmark & Conformance Harnesses |
 | Official DuckDB `v2.0.1` | 74.50 MiB (78,117,056 B) | `libstdc++`, `libm`, `libgcc_s`, `libc` | Core binary only (`spatial`/GDAL/PROJ, `fts`, `iceberg`, `ducklake`, `aws`, `httpfs`, `postgres`, and Python/PyArrow `gpio` add >250 MiB) |
 
-DuckBlood's single all-in-one static binary is **6.9× smaller** than DuckDB's core binary alone (and >30× smaller than DuckDB + `spatial` + `gpio`), with zero C++ runtime, zero `libgdal`, zero `libproj`, and zero `libsqlite3`.
+DuckBlood's single all-in-one static binary is **6.5× smaller** than DuckDB's core binary alone (and >30× smaller than DuckDB + `spatial` + GDAL + `gpio`), with zero C++ runtime, zero Python, zero `libgdal`, zero `libproj`, and zero `libsqlite3`.
 
 ---
 
@@ -107,18 +107,22 @@ DuckBlood completes the 5-query HTTP session **3.32× faster** with **5× fewer 
 
 ---
 
-### G. v0.4 Persistent NVMe Disk Cache & STR R-Tree Spatial Joins
+### G. v0.4 Persistent NVMe Disk Cache, STR R-Tree Spatial Joins & GDAL/OGR CLI (`.tmp/duckblood --bench-vs-duckdb`)
 
 | Workload | DuckBlood `0.4.0` (Pure Blood) | Reference Engine | Delta |
 |---|---:|---:|---:|
-| **STR R-Tree Spatial Join (2,000 pts × 500 polygons, `ST_Intersects`)** | **12.6 ms** | 215.3 ms (DuckDB 2.0.1 `spatial`) | **17.14× faster** |
-| **Persistent NVMe Disk Cache (`--disk-cache-dir`) Cold HTTP CLI Run** | **23.9 ms** (`HEAD=1, RANGE=3, 547.7 KiB`) | — | Populates immutable `(uri, etag, range)` blocks on disk |
-| **Persistent NVMe Disk Cache Warm 2nd Fresh CLI Process** | **11.2 ms** (`HEAD=0, RANGE=0, 0 B origin`) | — | **100% offline disk-tier hit across processes** |
+| **STR R-Tree Spatial Join (2,000 pts × 500 polygons, `ST_Intersects`)** | **4.1 ms** | 71.5 ms (DuckDB 2.0.1 `spatial`) | **17.50× faster** |
+| **Persistent NVMe Disk Cache (`--disk-cache-dir`) Cold HTTP CLI Run** | **7.6 ms** (`HEAD=1, RANGE=3, 547.7 KiB`) | — | Populates immutable `(uri, etag, range)` blocks on disk |
+| **Persistent NVMe Disk Cache Warm 2nd Fresh CLI Process** | **5.7 ms** (`HEAD=0, RANGE=0, 0 B origin`) | — | **100% offline disk-tier hit across processes** |
+| **`ogr2ogr` `/vsis3/` FGB → EPSG:3857 GeoParquet 2.0 (`-spat -t_srs`)** | **13.5 ms** (`2,688 KiB`, **67.0% skipped**) | — | Hilbert R-Tree Range GETs over `ObjectCache` |
+| **`ogrinfo -so -al` GeoParquet 2.0** | **1.4 ms** | — | Zero C++ GDAL |
+| **`gdal_translate` COG `-projwin` + `-outsize 50% 50%` (`ZSTD`)** | **1.2 ms** | — | Ranged COG tile fetch + pure-Blood ZSTD re-encode |
+| **`gdalinfo -stats` COG GeoTIFF** | **1.1 ms** | — | Exact min/max/mean/stddev skipping `GDAL_NODATA` |
 
 ---
 
 ## 4. Differential Conformance & Live Service Verification
 
-- **Differential Conformance (`python3 scripts/conformance_vs_duckdb.py`)**: **127/127 (100.0%)** against official **DuckDB v2.0.1** (`spatial`/GDAL/PROJ, `iceberg`, `ducklake`) and **`gpio` 1.8.0** (`gpio check all` **35/35** GeoParquet 2.0, **40/40** GeoParquet 2.0 `GEOGRAPHY`, **6/6** `parquet-geo-only`, plus Hilbert spatial order verdict, bidirectional `LZ4_RAW`/`RLE_DICTIONARY` Parquet, `FILTER (WHERE ...)`, `QUALIFY`, `LAG`/`LEAD`/`NTILE`, `WITH RECURSIVE`, `UPDATE`/`ALTER TABLE`, `SHA256`, `REGEXP_*`, JSON `->`/`->>`, `DATE_TRUNC`/`DATE_DIFF`, and STR R-Tree Spatial Joins).
+- **Pure-Blood Differential Conformance (`.tmp/duckblood --conformance-vs-duckdb`)**: **134/134 (100.0%)** against official **DuckDB v2.0.1** (`spatial`/GDAL/PROJ, `iceberg`, `ducklake`) and **`gpio` 1.8.0** (`gpio check all` **35/35** GeoParquet 2.0, **40/40** GeoParquet 2.0 `GEOGRAPHY`, **6/6** `parquet-geo-only`, plus Hilbert spatial order verdict, bidirectional `LZ4_RAW`/`RLE_DICTIONARY` Parquet, `FILTER (WHERE ...)`, `QUALIFY`, `LAG`/`LEAD`/`NTILE`, `WITH RECURSIVE`, `UPDATE`/`ALTER TABLE`, `SHA256`, `REGEXP_*`, JSON `->`/`->>`, `DATE_TRUNC`/`DATE_DIFF`, STR R-Tree Spatial Joins, and full **GDAL/OGR CLI (`ogr2ogr`, `ogrinfo`, `gdalinfo`, `gdal_translate`, modern `gdal`, `/vsizip/`, and BusyBox `argv[0]` symlink dispatch)**).
 - **AWS S3 & Amazon S3 Tables (`floci/floci:2.7.0`, SigV4 `AWS4-HMAC-SHA256`)**: End-to-end `CREATE SECRET` → S3 Parquet R/W → `glob('s3://...')` → Iceberg v2 2-snapshot write → `aws s3tables update-table-metadata-location` → `ATTACH 'arn:aws:s3tables:...' AS s3t (TYPE iceberg)` → `SELECT ... FROM s3t.sales.orders WHERE id >= 150` (**`10.27 ms`, `RGs 1/2`, `4 KiB` origin I/O**).
 - **PostgreSQL 19 DuckLake (`pkg/pg` + `floci` S3)**: Two-process persistence verified across fresh sessions (`CREATE TABLE`, `INSERT`, positional `DELETE`, `AT (VERSION => 2)` time travel).

@@ -7,7 +7,7 @@ DuckBlood translates DuckDB's vectorized columnar analytical engine — plus 6 e
 ## 1. Core Architectural Invariants
 
 1. **Zero `unsafe`, zero FFI, zero dynamic extension ABI (`pkg/*`)**:
-   - No raw pointers, no C/C++ bindings, no `dlopen`, no `libgdal`, `libproj`, `libgeos`, `libsqlite3`, `libcurl`, `OpenSSL`, `libpq`, or `libavro`. The final native binary links solely against `libc.so.6` + `libm.so.6` (**10.85 MiB** total).
+   - No raw pointers, no C/C++ bindings, no Python harnesses, no `dlopen`, no `libgdal`, `libproj`, `libgeos`, `libsqlite3`, `libcurl`, `OpenSSL`, `libpq`, or `libavro`. The final native binary links solely against `libc.so.6` + `libm.so.6` (**11.40 MiB** total).
    - Side effects flow strictly through capability-typed Blood services (`duckblood.vfs.ObjectStore`, `duckblood.engine.HostExt`, `std.sys.Clock`, `std.tasks.Tasks`). Even OGC GeoPackage (`.gpkg`) SQLite3 reading and writing via pure-Blood `bsqlite` runs strictly inside `provide { std.sys.MemFs }`, requiring zero host filesystem side effects from callers.
 2. **Compile-time embedded extensions fused with the optimizer and cache**:
    - Embedding `pkg/geo`, `pkg/geoio`, `pkg/fts`, `pkg/iceberg`, `pkg/ducklake`, and `pkg/aws` directly into the workspace eliminates dynamic-plugin marshaling overhead and lets the SQL optimizer push spatial bboxes, FlatGeobuf R-Tree traversals, COG tile selections, Iceberg manifest bounds, and DuckLake column stats down into `ObjectCache` range planning *before* issuing HTTP GETs.
@@ -58,7 +58,8 @@ DuckBlood translates DuckDB's vectorized columnar analytical engine — plus 6 e
 - **ESRI Shapefile (`shapefile.blood`)**: Full `.shp` + `.shx` + `.dbf` (dBASE III/IV) + `.prj` reader & writer (with ESRI clockwise/counter-clockwise ring winding classification) plus zero-extraction `.shp.zip` reading through `ObjectCache.load_archive_index`.
 - **GeoJSON / GeoJSONSeq (`geojson.blood`) & KML 2.2 / GPX 1.1 (`kml_gpx.blood`)**: Streaming `std.json.Cursor` and `xml.Scanner` readers & writers with bbox pushdown.
 - **Cloud-Optimized GeoTIFF (`geotiff.blood`)**: Classic TIFF (42) and BigTIFF (43) IFD parser & COG writer (IFD placed before tile data, Deflate/ZSTD/Uncompressed, horizontal differencing predictor). Computes intersecting tiles from `ModelPixelScaleTag`/`ModelTiepointTag` and issues a single `ObjectCache.read_ranges_batch` call for matching tiles only.
-- **`duckblood geo` CLI (`app/geo_cli.blood`)**: Built-in `gpio` + `ogr2ogr` subcommands (`inspect`, `check`, `sort`, `add`, `extract`, `convert`, `partition`) operating over local files, `s3://`, `http(s)://`, and `.zip` virtual folders.
+- **`duckblood geo` & GDAL/OGR CLI (`app/geo_cli.blood`, `app/gdal_cli.blood`)**: Built-in `gpio` (`inspect`, `check`, `sort`, `add`, `process`, `extract`, `convert`, `partition`) AND full GDAL/OGR CLI surface (`ogr2ogr`, `ogrinfo`, `gdalinfo`, `gdal_translate`, modern GDAL 3.11+ `gdal info|convert|vector|raster`), with GDAL `/vsicurl/`, `/vsis3/`, `/vsizip/`, `/vsitar/` (including chained archive-over-S3/HTTP) path normalization and BusyBox-style `argv[0]` symlink dispatch (`std.os.argv0_bytes()`) over the exact same DuckBlood `Engine` and S3-FIFO + NVMe `ObjectCache`.
+- **Pure-Blood Paired Benchmark & Differential Conformance Harnesses (`app/http_range_server.blood`, `app/bench_vs.blood`, `app/conformance_vs.blood`)**: Instrumented multi-worker pure-Blood HTTP/1.1 Range server (`std.sys.Net` + `std.tasks` + `Channel<std.os.Fd>` + atomic byte/op counters) driving `--bench-vs-duckdb` and 134-test `--conformance-vs-duckdb` directly from the `duckblood` binary with zero Python.
 
 ### Full-Text Search (`pkg/fts`)
 - Lowercase ASCII/UTF-8 tokenizer, English stopword filter, and Porter suffix stemmer.

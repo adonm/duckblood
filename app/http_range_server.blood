@@ -1,0 +1,492 @@
+namespace duckblood
+
+// ============================================================================
+// Pure-Blood Instrumented HTTP/1.1 Range Server + Subprocess Timing Helpers
+// Powers `duckblood --bench-vs-duckdb` & `duckblood --conformance-vs-duckdb`
+// with ZERO Python, ZERO shell scripts, and 100% structured concurrency!
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct RangeServerStats {
+    pub head: u64 = 0
+    pub get: u64 = 0
+    pub range: u64 = 0
+    pub bytes: u64 = 0
+}
+
+pub struct RangeServerState {
+    pub root_dir: str
+    pub stop: std.sync.Atomic<bool>
+    pub head: std.sync.Atomic<u64>
+    pub get: std.sync.Atomic<u64>
+    pub range: std.sync.Atomic<u64>
+    pub bytes: std.sync.Atomic<u64>
+}
+
+pub fn RangeServerState.new(root_dir: str) -> RangeServerState {
+    RangeServerState {
+        root_dir: root_dir.clone()
+        stop: std.sync.Atomic.new(false)
+        head: std.sync.Atomic.new(0u64)
+        get: std.sync.Atomic.new(0u64)
+        range: std.sync.Atomic.new(0u64)
+        bytes: std.sync.Atomic.new(0u64)
+    }
+}
+
+pub fn RangeServerState.reset(st: RangeServerState) {
+    st.head.store(0u64, .Relaxed)
+    st.get.store(0u64, .Relaxed)
+    st.range.store(0u64, .Relaxed)
+    st.bytes.store(0u64, .Relaxed)
+}
+
+pub fn RangeServerState.snapshot(st: RangeServerState) -> RangeServerStats {
+    RangeServerStats {
+        head: st.head.load(.Relaxed)
+        get: st.get.load(.Relaxed)
+        range: st.range.load(.Relaxed)
+        bytes: st.bytes.load(.Relaxed)
+    }
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 { return .None }
+    for i in 0..(buf.len() - 3) {
+        if buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8 {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+priv fn resolve_served_file(root_dir: str, req_target: str) -> Option<str> {
+    let qpos = (try req_target.find("?")).ok() ?? req_target.len()
+    let path_part = req_target[0..qpos].clone()
+    let trimmed = if path_part.starts_with("/") { path_part[1..].clone() } else { path_part }
+    // Strip optional S3 path-style bucket prefix ("lake/")
+    let rel = if trimmed.starts_with("lake/") { trimmed[5..].clone() } else { trimmed }
+    if rel.is_empty() || rel.contains("..") || rel.starts_with("/") {
+        return .None
+    }
+    .Some(std.path.join(root_dir, rel))
+}
+
+priv fn parse_range_header(hdr_val: str, size: u64) -> Option<(u64, u64)> {
+    let low = geo_lower(hdr_val.trim())
+    if !low.starts_with("bytes=") { return .None }
+    let spec = low[6..]
+    let comma = (try spec.find(",")).ok() ?? spec.len()
+    let first = spec[0..comma].trim()
+    let dash = (try first.find("-")).ok() ?? std.u64.MAX
+    if dash == std.u64.MAX || size == 0 { return .None }
+    let a_s = first[0..dash].trim()
+    let b_s = first[(dash + 1)..].trim()
+    let start: u64 = if a_s.is_empty() {
+        let suffix = (try std.num.parse_u64(b_s)).ok() ?? 0
+        if suffix >= size { 0 } else { size - suffix }
+    } else {
+        (try std.num.parse_u64(a_s)).ok() ?? 0
+    }
+    let end: u64 = if b_s.is_empty() || a_s.is_empty() {
+        size - 1
+    } else {
+        std.num.min((try std.num.parse_u64(b_s)).ok() ?? (size - 1), size - 1)
+    }
+    if start > end || start >= size { return .None }
+    .Some((start, end))
+}
+
+priv fn send_simple_status(fd: std.os.Fd, status_line: str) needs { std.sys.Net } {
+    let resp = "HTTP/1.1 $status_line\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    let b: [u8] = resp
+    let _ = try { std.sys.Net.send(fd, b)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn handle_range_conn(
+    move fd: std.os.Fd,
+    move state: std.sync.Shared<RangeServerState>,
+) needs { std.sys.Net, std.sys.Fs } {
+    defer std.sys.Net.close_quiet(move fd)
+    defer std.sync.Shared.release(move state)
+
+    let req_buf = std.bytes.Bytes.with_capacity(1024)
+    let hdr_end: Option<u64> = .None
+    while req_buf.len() < 32768 {
+        let n = try { std.sys.Net.recv_upto(fd, mut req_buf, 4096)? } catch {
+            std.sys.IoError { .. } => 0
+        }
+        if n == 0 { break }
+        hdr_end = find_header_end(req_buf.view_of())
+        if hdr_end.is_some() { break }
+    }
+    let .Some(hend) = hdr_end else { return }
+    let hdr_text = std.text.from_utf8_lossy(req_buf.view_of()[0..hend])
+    let lines = hdr_text.split("\r\n")
+    if lines.is_empty() { return }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2 {
+        send_simple_status(fd, "400 Bad Request")
+        return
+    }
+    let method = duckblood.sql.to_upper_ascii(parts[0].trim())
+    let target = parts[1].trim()
+
+    let range_hdr = ""
+    for li in 1..lines.len() {
+        let ln = lines[li]
+        let colon = (try ln.find(":")).ok() ?? std.u64.MAX
+        if colon != std.u64.MAX {
+            let k = geo_lower(ln[0..colon].trim())
+            if k == "range" {
+                range_hdr = ln[(colon + 1)..].trim()
+            }
+        }
+    }
+
+    let root_dir = state.with { s => s.root_dir.clone() }
+    let .Some(fpath) = resolve_served_file(root_dir, target) else {
+        send_simple_status(fd, "404 Not Found")
+        return
+    }
+    let st_res = try std.sys.Fs.stat(fpath)
+    let st = match st_res {
+        .Ok(s) => s
+        .Err(_) => {
+            send_simple_status(fd, "404 Not Found")
+            return
+        }
+    }
+    let size = st.len
+    let etag = "\"file-${st.inode}-$size\""
+
+    if method == "HEAD" {
+        state.with { s => let _ = s.head.fetch_add(1u64, .Relaxed) }
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Length: $size\r\nETag: $etag\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+        let hb: [u8] = hdr
+        let _ = try { std.sys.Net.send(fd, hb)?; true } catch { std.sys.IoError { .. } => false }
+        return
+    }
+
+    if method != "GET" {
+        send_simple_status(fd, "405 Method Not Allowed")
+        return
+    }
+
+    if !range_hdr.is_empty() {
+        let .Some((start, end)) = parse_range_header(range_hdr, size) else {
+            send_simple_status(fd, "416 Range Not Satisfiable")
+            return
+        }
+        let len = end - start + 1
+        let data_res = try {
+            let f = std.sys.Fs.open(fpath, .Read)?
+            defer std.sys.Fs.close_quiet(move f)
+            std.sys.Fs.read_exact_at(f, start, len)?
+        }
+        let data = match move data_res {
+            .Ok(d) => d
+            .Err(_) => {
+                send_simple_status(fd, "500 Internal Server Error")
+                return
+            }
+        }
+        state.with { s =>
+            let _ = s.range.fetch_add(1u64, .Relaxed)
+            let _ = s.bytes.fetch_add(data.len(), .Relaxed)
+        }
+        let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes $start-$end/$size\r\nContent-Length: ${data.len()}\r\nETag: $etag\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+        let hb: [u8] = hdr
+        let _ = try {
+            std.sys.Net.send(fd, hb)?
+            std.sys.Net.send(fd, data.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        return
+    }
+
+    let full_res = try std.sys.Fs.read(fpath)
+    let data = match move full_res {
+        .Ok(d) => d
+        .Err(_) => {
+            send_simple_status(fd, "500 Internal Server Error")
+            return
+        }
+    }
+    state.with { s =>
+        let _ = s.get.fetch_add(1u64, .Relaxed)
+        let _ = s.bytes.fetch_add(data.len(), .Relaxed)
+    }
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Length: ${data.len()}\r\nETag: $etag\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+    let hb: [u8] = hdr
+    let _ = try {
+        std.sys.Net.send(fd, hb)?
+        std.sys.Net.send(fd, data.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn run_range_worker(
+    conn_ch: std.sync.Channel<std.os.Fd>,
+    move state: std.sync.Shared<RangeServerState>,
+) needs { std.sys.Net, std.sys.Fs } {
+    defer std.sync.Shared.release(move state)
+    loop {
+        let got = try conn_ch.recv()
+        match move got {
+            .Ok(conn) => {
+                let cs = state.share()
+                handle_range_conn(move conn, move cs)
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn run_range_accept_task(
+    port_ch: std.sync.Channel<u16>,
+    conn_ch: std.sync.Channel<std.os.Fd>,
+    move state: std.sync.Shared<RangeServerState>,
+) needs { std.sys.Net } {
+    defer std.sync.Shared.release(move state)
+    let lres = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})
+    let listener = match move lres {
+        .Ok(fd) => fd
+        .Err(_) => {
+            let _ = port_ch.send(0u16)
+            return
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = (try std.sys.Net.local_port(listener)).ok() ?? 0u16
+    let _ = port_ch.send(port)
+    if port == 0u16 { return }
+
+    while !(state.with { s => s.stop.load(.Acquire) }) {
+        let acc = try std.sys.Net.accept(listener)
+        match move acc {
+            .Ok(conn) => {
+                if (state.with { s => s.stop.load(.Acquire) }) {
+                    std.sys.Net.close_quiet(move conn)
+                    break
+                }
+                match conn_ch.send(move conn) {
+                    .Ok(()) => {}
+                    .Err(.Closed { item }) => {
+                        std.sys.Net.close_quiet(move item)
+                        break
+                    }
+                    .Err(.Full { item }) => {
+                        std.sys.Net.close_quiet(move item)
+                    }
+                }
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+/// Start an instrumented pure-Blood HTTP/1.1 Range server on `127.0.0.1:0` serving `root_dir`,
+/// run `body(port, state)`, then cleanly shut down and join all worker tasks!
+pub fn with_range_server<R>(
+    root_dir: str,
+    body: |u16, std.sync.Shared<RangeServerState>| -> R from { body },
+) -> R needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1)
+    let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
+    let state = std.sync.Shared.new(RangeServerState.new(root_dir))
+    defer std.sync.Shared.release(move state)
+
+    let out = scope {
+        let acc_task = fork { run_range_accept_task(port_ch, conn_ch, state.share()) }
+        let w0 = fork { run_range_worker(conn_ch, state.share()) }
+        let w1 = fork { run_range_worker(conn_ch, state.share()) }
+        let w2 = fork { run_range_worker(conn_ch, state.share()) }
+        let w3 = fork { run_range_worker(conn_ch, state.share()) }
+
+        let port = (try port_ch.recv()).ok() ?? 0u16
+        if port == 0u16 {
+            std.sync.Channel.close(conn_ch)
+            std.tasks.Task.join_ok(move acc_task)
+            std.tasks.Task.join_ok(move w0)
+            std.tasks.Task.join_ok(move w1)
+            std.tasks.Task.join_ok(move w2)
+            std.tasks.Task.join_ok(move w3)
+            std.sync.Channel.release(move port_ch)
+            std.sync.Channel.close_drain(move conn_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+            fail std.sys.io_of(std.os.EADDRINUSE, "127.0.0.1:0")
+        }
+
+        let res = body(port, state)
+
+        state.with { s => s.stop.store(true, .Release) }
+        let wake = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+        match move wake {
+            .Ok(wfd) => std.sys.Net.close_quiet(move wfd)
+            .Err(_) => {}
+        }
+        std.tasks.Task.join_ok(move acc_task)
+        std.sync.Channel.close(conn_ch)
+        std.tasks.Task.join_ok(move w0)
+        std.tasks.Task.join_ok(move w1)
+        std.tasks.Task.join_ok(move w2)
+        std.tasks.Task.join_ok(move w3)
+        res
+    }
+    std.sync.Channel.release(move port_ch)
+    std.sync.Channel.close_drain(move conn_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+    out
+}
+
+// ============================================================================
+// Subprocess Runner, PATH Lookup & Numeric Formatting Helpers
+// ============================================================================
+
+@derive(Show)
+pub struct CmdResult {
+    pub exit_code: i32
+    pub stdout: str
+    pub stderr: str
+    pub elapsed_ms: f64
+}
+
+pub fn run_cmd_timed(
+    program: str,
+    args: Vec<str>,
+) -> CmdResult needs { std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let cmd = std.sys.Command {
+        program: program.clone()
+        args: args.clone()
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 120_000_000_000
+    }
+    let res = try std.sys.run_bytes(cmd, 16_777_216)
+    let dt_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+    match move res {
+        .Ok(o) => {
+            let code: i32 = match o.status {
+                .Code { code } => code.to_i32()
+                .Signal { number } => -(number.to_i32())
+                .Unknown => -1i32
+            }
+            CmdResult {
+                exit_code: code
+                stdout: std.text.from_utf8_lossy(o.stdout.view_of())
+                stderr: std.text.from_utf8_lossy(o.stderr.view_of())
+                elapsed_ms: dt_ms
+            }
+        }
+        .Err(e) => CmdResult {
+            exit_code: -1i32
+            stdout: ""
+            stderr: std.text.show(e)
+            elapsed_ms: dt_ms
+        }
+    }
+}
+
+pub fn find_on_path(bin_name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    if path_var.is_empty() { return .None }
+    let dirs = path_var.split(":")
+    for d in dirs {
+        if d.is_empty() { continue }
+        let cand = std.path.join(d, bin_name)
+        if (try std.sys.Fs.exists(cand)).ok() ?? false {
+            if (try std.sys.Fs.stat(cand)).ok() is .Some(st) {
+                if st.len > 0 { return .Some(cand) }
+            }
+        }
+    }
+    .None
+}
+
+pub fn resolve_self_binary() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.os.argv0_bytes() is .Some(b) {
+        let a0 = std.text.from_utf8_lossy(b.view_of()).trim()
+        if !a0.is_empty() {
+            if (try std.sys.Fs.exists(a0)).ok() ?? false {
+                return (try std.sys.Fs.resolve(a0)).ok() ?? a0
+            }
+            if find_on_path(a0) is .Some(p) { return p }
+        }
+    }
+    if (try std.sys.Fs.exists(".tmp/duckblood")).ok() ?? false {
+        return (try std.sys.Fs.resolve(".tmp/duckblood")).ok() ?? ".tmp/duckblood"
+    }
+    ".tmp/duckblood"
+}
+
+pub fn file_size_resolved(path: str) -> u64 needs { std.sys.Fs } {
+    let real = (try std.sys.Fs.resolve(path)).ok() ?? path.clone()
+    if (try std.sys.Fs.stat(real)).ok() is .Some(st) { st.len } else { 0 }
+}
+
+pub fn remove_if_exists(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn median_f64(vals: [f64]) -> f64 {
+    if vals.is_empty() { return 0.0 }
+    let copy: Vec<f64> = Vec.with_capacity(vals.len())
+    for v in vals { copy.push(v) }
+    // Insertion sort (small N = 3..15)
+    for i in 1..copy.len() {
+        let key = copy[i]
+        let j = i
+        while j > 0 && copy[j - 1] > key {
+            copy[j] = copy[j - 1]
+            j -= 1
+        }
+        copy[j] = key
+    }
+    let mid = copy.len() / 2
+    if copy.len() % 2 == 1 {
+        copy[mid]
+    } else {
+        (copy[mid - 1] + copy[mid]) * 0.5
+    }
+}
+
+pub fn fmt_fixed(v: f64, decimals: u64) -> str {
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scale: f64 = if decimals == 0 { 1.0 } else if decimals == 1 { 10.0 } else if decimals == 2 { 100.0 } else { 1000.0 }
+    let scaled = (av * scale + 0.5).to_i64().to_u64()
+    let div = scale.to_i64().to_u64()
+    let whole = scaled / div
+    let frac = scaled % div
+    let sign = if neg { "-" } else { "" }
+    if decimals == 0 { return "$sign$whole" }
+    let frac_s = "$frac"
+    let pad = std.bytes.Bytes.new()
+    pad.push_str(sign)
+    pad.push_u64(whole)
+    pad.push_byte('.')
+    let zeros = if decimals > frac_s.len() { decimals - frac_s.len() } else { 0 }
+    for _z in 0..zeros { pad.push_byte('0') }
+    pad.push_str(frac_s)
+    pad.to_str() ?? "0"
+}
+
+pub fn last_nonempty_line(s: str) -> str {
+    let lines = s.trim().lines()
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let t = lines[i].trim()
+        if !t.is_empty() { return t }
+    }
+    ""
+}
