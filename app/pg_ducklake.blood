@@ -1,0 +1,434 @@
+namespace duckblood
+
+priv fn map_pg_err(e: pg.Error, ctx: str) -> duckblood.engine.Error {
+    .Exec { message: "PostgreSQL DuckLake $ctx failed: ${std.text.show(e)}" }
+}
+
+priv fn pg_sql_quote(s: str) -> str {
+    let escaped = s.replace("'", "''")
+    "'$escaped'"
+}
+
+priv fn pg_cell_str(row: [Option<Vec<u8>>], idx: u64) -> str {
+    if idx >= row.len() { return "" }
+    match row[idx] {
+        .Some(bs) => std.text.from_utf8_lossy(bs.view_of())
+        .None => ""
+    }
+}
+
+priv fn pg_cell_i64(row: [Option<Vec<u8>>], idx: u64, fallback: i64) -> i64 {
+    let s = pg_cell_str(row, idx).trim()
+    if s.is_empty() { return fallback }
+    (try std.num.parse_i64(s)).ok() ?? fallback
+}
+
+priv fn pg_cell_u64(row: [Option<Vec<u8>>], idx: u64, fallback: u64) -> u64 {
+    let s = pg_cell_str(row, idx).trim()
+    if s.is_empty() { return fallback }
+    (try std.num.parse_u64(s)).ok() ?? fallback
+}
+
+priv fn pg_cell_bool(row: [Option<Vec<u8>>], idx: u64, fallback: bool) -> bool {
+    let s = duckblood.sql.to_upper_ascii(pg_cell_str(row, idx).trim())
+    if s.is_empty() { return fallback }
+    s == "T" || s == "TRUE" || s == "1" || s == "YES"
+}
+
+priv fn pg_ensure_ducklake_ddl(mut conn: pg.Conn) needs {
+    std.sys.Net,
+    std.sys.Poll,
+} fails { duckblood.engine.Error } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS ducklake_metadata (
+            key VARCHAR PRIMARY KEY,
+            value VARCHAR
+        );
+        CREATE TABLE IF NOT EXISTS ducklake_snapshot (
+            snapshot_id BIGINT PRIMARY KEY,
+            snapshot_time BIGINT DEFAULT 0,
+            schema_version BIGINT DEFAULT 0,
+            next_catalog_id BIGINT DEFAULT 1,
+            next_file_id BIGINT DEFAULT 1,
+            changes VARCHAR DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS ducklake_schema (
+            schema_id BIGINT PRIMARY KEY,
+            schema_uuid VARCHAR DEFAULT '',
+            begin_snapshot BIGINT,
+            end_snapshot BIGINT,
+            schema_name VARCHAR,
+            path VARCHAR DEFAULT '',
+            path_is_relative BOOLEAN DEFAULT true
+        );
+        CREATE TABLE IF NOT EXISTS ducklake_table (
+            table_id BIGINT PRIMARY KEY,
+            table_uuid VARCHAR DEFAULT '',
+            begin_snapshot BIGINT,
+            end_snapshot BIGINT,
+            schema_id BIGINT DEFAULT 0,
+            table_name VARCHAR,
+            path VARCHAR DEFAULT '',
+            path_is_relative BOOLEAN DEFAULT true
+        );
+        CREATE TABLE IF NOT EXISTS ducklake_column (
+            column_id BIGINT,
+            begin_snapshot BIGINT,
+            end_snapshot BIGINT,
+            table_id BIGINT,
+            column_order BIGINT,
+            column_name VARCHAR,
+            column_type VARCHAR,
+            initial_default VARCHAR,
+            default_value VARCHAR,
+            nulls_allowed BOOLEAN DEFAULT true,
+            parent_column BIGINT,
+            PRIMARY KEY (column_id, begin_snapshot)
+        );
+        CREATE TABLE IF NOT EXISTS ducklake_data_file (
+            data_file_id BIGINT PRIMARY KEY,
+            table_id BIGINT,
+            begin_snapshot BIGINT,
+            end_snapshot BIGINT,
+            file_order BIGINT DEFAULT 0,
+            path VARCHAR,
+            path_is_relative BOOLEAN DEFAULT true,
+            file_format VARCHAR DEFAULT 'parquet',
+            record_count BIGINT DEFAULT 0,
+            file_size_bytes BIGINT DEFAULT 0,
+            footer_size BIGINT DEFAULT 0,
+            row_id_start BIGINT DEFAULT 0,
+            partition_id BIGINT,
+            encryption_key VARCHAR DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS ducklake_delete_file (
+            delete_file_id BIGINT PRIMARY KEY,
+            table_id BIGINT,
+            begin_snapshot BIGINT,
+            end_snapshot BIGINT,
+            data_file_id BIGINT,
+            path VARCHAR,
+            path_is_relative BOOLEAN DEFAULT true,
+            format VARCHAR DEFAULT 'parquet',
+            delete_count BIGINT DEFAULT 0,
+            file_size_bytes BIGINT DEFAULT 0,
+            footer_size BIGINT DEFAULT 0,
+            encryption_key VARCHAR DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS ducklake_file_column_stats (
+            data_file_id BIGINT,
+            table_id BIGINT,
+            column_id BIGINT,
+            column_size_bytes BIGINT DEFAULT 0,
+            value_count BIGINT DEFAULT 0,
+            null_count BIGINT DEFAULT 0,
+            min_value VARCHAR DEFAULT '',
+            max_value VARCHAR DEFAULT '',
+            contains_nan BOOLEAN DEFAULT false,
+            PRIMARY KEY (data_file_id, column_id)
+        );
+    """
+    let _ = try { conn.simple_query(ddl)? } catch { e => fail map_pg_err(e, "DDL bootstrap") }
+}
+
+/// Connect to a live PostgreSQL DuckLake catalog using Blood's 100% pure-Blood `pkg/pg`
+/// (SCRAM-SHA-256 + TLS 1.3, zero `libpq`/FFI) and hydrate the full `CatalogState`.
+pub fn pg_ducklake_load_catalog(
+    pg_url: str,
+    catalog_name: str,
+    data_path_override: str,
+) -> duckblood.ducklake.CatalogState needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { duckblood.engine.Error } {
+    let cfg = try { pg.Config.from_url(pg_url)? } catch { e => fail map_pg_err(e, "URL parse") }
+    let conn = try { pg.connect(cfg)? } catch { e => fail map_pg_err(e, "connect") }
+    defer pg.Conn.close(move conn)
+
+    pg_ensure_ducklake_ddl(mut conn)?
+
+    let data_path = data_path_override.clone()
+    let meta_res = try {
+        conn.simple_query("SELECT key, value FROM ducklake_metadata")?
+    } catch {
+        e => fail map_pg_err(e, "read ducklake_metadata")
+    }
+    if !meta_res.is_empty() {
+        for row in meta_res[0].rows {
+            if pg_cell_str(row.view_of(), 0) == "data_path" && data_path.is_empty() {
+                data_path = pg_cell_str(row.view_of(), 1)
+            }
+        }
+    }
+
+    let state = duckblood.ducklake.CatalogState {
+        catalog_name: catalog_name.clone()
+        catalog_uri: pg_url.clone()
+        data_path
+    }
+
+    // 1. Load snapshots
+    let snap_res = try {
+        conn.simple_query(
+            "SELECT snapshot_id, COALESCE(snapshot_time, 0), COALESCE(schema_version, 0), COALESCE(next_catalog_id, 1), COALESCE(next_file_id, 1), COALESCE(changes, '') FROM ducklake_snapshot ORDER BY snapshot_id ASC",
+        )?
+    } catch {
+        e => fail map_pg_err(e, "read ducklake_snapshot")
+    }
+    if !snap_res.is_empty() {
+        for row in snap_res[0].rows {
+            let sid = pg_cell_i64(row.view_of(), 0, 0)
+            let ts = pg_cell_u64(row.view_of(), 1, 0)
+            let sv = pg_cell_i64(row.view_of(), 2, 0)
+            let ncid = pg_cell_i64(row.view_of(), 3, 1)
+            let nfid = pg_cell_i64(row.view_of(), 4, 1)
+            let chg = pg_cell_str(row.view_of(), 5)
+            state.snapshots.push(duckblood.ducklake.Snapshot {
+                snapshot_id: sid
+                timestamp_ns: ts
+                schema_version: sv
+                changes: move chg
+            })
+            if sid > state.current_snapshot { state.current_snapshot = sid }
+            if sv > state.schema_version { state.schema_version = sv }
+            if ncid > state.next_catalog_id { state.next_catalog_id = ncid }
+            if nfid > state.next_file_id { state.next_file_id = nfid }
+        }
+    }
+
+    // 2. Load tables and columns
+    let cols_by_table: Map<i64, Vec<duckblood.ducklake.LakeColumn>> = Map.new()
+    let col_names_by_id: Map<i64, str> = Map.new()
+    let col_res = try {
+        conn.simple_query(
+            "SELECT table_id, column_id, column_order, column_name, column_type, COALESCE(nulls_allowed, true) FROM ducklake_column ORDER BY table_id ASC, column_order ASC",
+        )?
+    } catch {
+        e => fail map_pg_err(e, "read ducklake_column")
+    }
+    if !col_res.is_empty() {
+        for row in col_res[0].rows {
+            let tid = pg_cell_i64(row.view_of(), 0, 0)
+            let cid = pg_cell_i64(row.view_of(), 1, 0)
+            let cname = pg_cell_str(row.view_of(), 3)
+            let ctype = pg_cell_str(row.view_of(), 4)
+            let nulls = pg_cell_bool(row.view_of(), 5, true)
+            col_names_by_id.insert(cid, cname.clone())
+            let lc = duckblood.ducklake.LakeColumn {
+                column_id: cid
+                name: move cname
+                ty: duckblood.vector.LogicalType.parse(ctype) ?? .Varchar
+                nullable: nulls
+            }
+            if cols_by_table.contains(tid) {
+                let list = cols_by_table.remove(tid) ?? []
+                list.push(move lc)
+                cols_by_table.insert(tid, move list)
+            } else {
+                cols_by_table.insert(tid, [move lc])
+            }
+        }
+    }
+
+    let tbl_res = try {
+        conn.simple_query(
+            "SELECT table_id, table_name, begin_snapshot, COALESCE(end_snapshot, -1), COALESCE(path, '') FROM ducklake_table ORDER BY table_id ASC",
+        )?
+    } catch {
+        e => fail map_pg_err(e, "read ducklake_table")
+    }
+    if !tbl_res.is_empty() {
+        for row in tbl_res[0].rows {
+            let tid = pg_cell_i64(row.view_of(), 0, 0)
+            let tname = pg_cell_str(row.view_of(), 1)
+            let bs = pg_cell_i64(row.view_of(), 2, 0)
+            let es = pg_cell_i64(row.view_of(), 3, -1)
+            let rpath = pg_cell_str(row.view_of(), 4)
+            let tcols = cols_by_table.remove(tid) ?? []
+            state.tables.push(duckblood.ducklake.LakeTable {
+                table_id: tid
+                schema_name: "main"
+                table_name: move tname
+                begin_snapshot: bs
+                end_snapshot: es
+                rel_path: move rpath
+                columns: move tcols
+            })
+            if tid >= state.next_catalog_id { state.next_catalog_id = tid + 1 }
+        }
+    }
+
+    // 3. Load file column statistics
+    let stats_by_file: Map<i64, Vec<duckblood.ducklake.FileColStat>> = Map.new()
+    let st_res = try {
+        conn.simple_query(
+            "SELECT data_file_id, column_id, COALESCE(value_count, 0), COALESCE(null_count, 0), COALESCE(min_value, ''), COALESCE(max_value, '') FROM ducklake_file_column_stats ORDER BY data_file_id ASC, column_id ASC",
+        )?
+    } catch {
+        e => fail map_pg_err(e, "read ducklake_file_column_stats")
+    }
+    if !st_res.is_empty() {
+        for row in st_res[0].rows {
+            let fid = pg_cell_i64(row.view_of(), 0, 0)
+            let cid = pg_cell_i64(row.view_of(), 1, 0)
+            let nc = pg_cell_u64(row.view_of(), 3, 0)
+            let min_s = pg_cell_str(row.view_of(), 4)
+            let max_s = pg_cell_str(row.view_of(), 5)
+            let cname = col_names_by_id.lookup(cid) ?? "col_$cid"
+            let has_mm = !min_s.is_empty() || !max_s.is_empty()
+            let fcs = duckblood.ducklake.FileColStat {
+                column_id: cid
+                col_name: move cname
+                null_count: nc
+                min_val: move min_s
+                max_val: move max_s
+                has_min_max: has_mm
+            }
+            if stats_by_file.contains(fid) {
+                let list = stats_by_file.remove(fid) ?? []
+                list.push(move fcs)
+                stats_by_file.insert(fid, move list)
+            } else {
+                stats_by_file.insert(fid, [move fcs])
+            }
+        }
+    }
+
+    // 4. Load data files
+    let df_res = try {
+        conn.simple_query(
+            "SELECT data_file_id, table_id, begin_snapshot, COALESCE(end_snapshot, -1), path, COALESCE(path_is_relative, true), COALESCE(record_count, 0), COALESCE(file_size_bytes, 0), COALESCE(footer_size, 0) FROM ducklake_data_file ORDER BY data_file_id ASC",
+        )?
+    } catch {
+        e => fail map_pg_err(e, "read ducklake_data_file")
+    }
+    if !df_res.is_empty() {
+        for row in df_res[0].rows {
+            let fid = pg_cell_i64(row.view_of(), 0, 0)
+            let tid = pg_cell_i64(row.view_of(), 1, 0)
+            let bs = pg_cell_i64(row.view_of(), 2, 0)
+            let es = pg_cell_i64(row.view_of(), 3, -1)
+            let p = pg_cell_str(row.view_of(), 4)
+            let rel = pg_cell_bool(row.view_of(), 5, true)
+            let rc = pg_cell_u64(row.view_of(), 6, 0)
+            let fsz = pg_cell_u64(row.view_of(), 7, 0)
+            let foot = pg_cell_u64(row.view_of(), 8, 0)
+            let fstats = stats_by_file.remove(fid) ?? []
+            state.data_files.push(duckblood.ducklake.DataFile {
+                file_id: fid
+                table_id: tid
+                begin_snapshot: bs
+                end_snapshot: es
+                path: move p
+                path_is_relative: rel
+                record_count: rc
+                file_size_bytes: fsz
+                footer_size: foot
+                stats: move fstats
+            })
+            if fid >= state.next_file_id { state.next_file_id = fid + 1 }
+        }
+    }
+
+    // 5. Load delete files
+    let del_res = try {
+        conn.simple_query(
+            "SELECT delete_file_id, table_id, data_file_id, begin_snapshot, COALESCE(end_snapshot, -1), path, COALESCE(path_is_relative, true), COALESCE(delete_count, 0) FROM ducklake_delete_file ORDER BY delete_file_id ASC",
+        )?
+    } catch {
+        e => fail map_pg_err(e, "read ducklake_delete_file")
+    }
+    if !del_res.is_empty() {
+        for row in del_res[0].rows {
+            let did = pg_cell_i64(row.view_of(), 0, 0)
+            let tid = pg_cell_i64(row.view_of(), 1, 0)
+            let dfid = pg_cell_i64(row.view_of(), 2, 0)
+            let bs = pg_cell_i64(row.view_of(), 3, 0)
+            let es = pg_cell_i64(row.view_of(), 4, -1)
+            let p = pg_cell_str(row.view_of(), 5)
+            let rel = pg_cell_bool(row.view_of(), 6, true)
+            let dc = pg_cell_u64(row.view_of(), 7, 0)
+            state.delete_files.push(duckblood.ducklake.DeleteFile {
+                delete_file_id: did
+                table_id: tid
+                data_file_id: dfid
+                begin_snapshot: bs
+                end_snapshot: es
+                path: move p
+                path_is_relative: rel
+                delete_count: dc
+            })
+            if did >= state.next_file_id { state.next_file_id = did + 1 }
+        }
+    }
+
+    state
+}
+
+/// Persist new snapshots, tables, columns, data files, delete files, and file stats
+/// transactionally back into a PostgreSQL DuckLake database using pure-Blood `pkg/pg`.
+pub fn pg_ducklake_sync_catalog(
+    pg_url: str,
+    state: duckblood.ducklake.CatalogState,
+) needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { duckblood.engine.Error } {
+    let cfg = try { pg.Config.from_url(pg_url)? } catch { e => fail map_pg_err(e, "URL parse") }
+    let conn = try { pg.connect(cfg)? } catch { e => fail map_pg_err(e, "connect") }
+    defer pg.Conn.close(move conn)
+
+    pg_ensure_ducklake_ddl(mut conn)?
+
+    let sql = std.bytes.Bytes.new()
+    sql.push_str("BEGIN;\n")
+    sql.push_str("INSERT INTO ducklake_metadata (key, value) VALUES ('version', '0.2') ON CONFLICT (key) DO NOTHING;\n")
+    sql.push_str("INSERT INTO ducklake_metadata (key, value) VALUES ('data_path', ${pg_sql_quote(state.data_path)}) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;\n")
+
+    for sn in state.snapshots {
+        sql.push_str(
+            "INSERT INTO ducklake_snapshot (snapshot_id, snapshot_time, schema_version, next_catalog_id, next_file_id, changes) VALUES (${sn.snapshot_id}, ${sn.timestamp_ns}, ${sn.schema_version}, ${state.next_catalog_id}, ${state.next_file_id}, ${pg_sql_quote(sn.changes)}) ON CONFLICT (snapshot_id) DO NOTHING;\n",
+        )
+    }
+    for tbl in state.tables {
+        let es_sql = if tbl.end_snapshot < 0 { "NULL" } else { "${tbl.end_snapshot}" }
+        sql.push_str(
+            "INSERT INTO ducklake_table (table_id, begin_snapshot, end_snapshot, schema_id, table_name, path, path_is_relative) VALUES (${tbl.table_id}, ${tbl.begin_snapshot}, $es_sql, 0, ${pg_sql_quote(tbl.table_name)}, ${pg_sql_quote(tbl.rel_path)}, true) ON CONFLICT (table_id) DO UPDATE SET end_snapshot = EXCLUDED.end_snapshot;\n",
+        )
+        for ci in 0..tbl.columns.len() {
+            let col = tbl.columns[ci]
+            sql.push_str(
+                "INSERT INTO ducklake_column (column_id, begin_snapshot, end_snapshot, table_id, column_order, column_name, column_type, nulls_allowed) VALUES (${col.column_id}, ${tbl.begin_snapshot}, NULL, ${tbl.table_id}, $ci, ${pg_sql_quote(col.name)}, ${pg_sql_quote(col.ty.label())}, ${if col.nullable { "true" } else { "false" }}) ON CONFLICT (column_id, begin_snapshot) DO NOTHING;\n",
+            )
+        }
+    }
+    for df in state.data_files {
+        let es_sql = if df.end_snapshot < 0 { "NULL" } else { "${df.end_snapshot}" }
+        sql.push_str(
+            "INSERT INTO ducklake_data_file (data_file_id, table_id, begin_snapshot, end_snapshot, path, path_is_relative, file_format, record_count, file_size_bytes, footer_size) VALUES (${df.file_id}, ${df.table_id}, ${df.begin_snapshot}, $es_sql, ${pg_sql_quote(df.path)}, ${if df.path_is_relative { "true" } else { "false" }}, 'parquet', ${df.record_count}, ${df.file_size_bytes}, ${df.footer_size}) ON CONFLICT (data_file_id) DO UPDATE SET end_snapshot = EXCLUDED.end_snapshot;\n",
+        )
+        for st in df.stats {
+            sql.push_str(
+                "INSERT INTO ducklake_file_column_stats (data_file_id, table_id, column_id, value_count, null_count, min_value, max_value) VALUES (${df.file_id}, ${df.table_id}, ${st.column_id}, ${df.record_count}, ${st.null_count}, ${pg_sql_quote(st.min_val)}, ${pg_sql_quote(st.max_val)}) ON CONFLICT (data_file_id, column_id) DO NOTHING;\n",
+            )
+        }
+    }
+    for del in state.delete_files {
+        let es_sql = if del.end_snapshot < 0 { "NULL" } else { "${del.end_snapshot}" }
+        sql.push_str(
+            "INSERT INTO ducklake_delete_file (delete_file_id, table_id, begin_snapshot, end_snapshot, data_file_id, path, path_is_relative, format, delete_count) VALUES (${del.delete_file_id}, ${del.table_id}, ${del.begin_snapshot}, $es_sql, ${del.data_file_id}, ${pg_sql_quote(del.path)}, ${if del.path_is_relative { "true" } else { "false" }}, 'parquet', ${del.delete_count}) ON CONFLICT (delete_file_id) DO UPDATE SET end_snapshot = EXCLUDED.end_snapshot;\n",
+        )
+    }
+    sql.push_str("COMMIT;")
+
+    let batch = sql.to_str() ?? "COMMIT;"
+    let _ = try { conn.simple_query(batch)? } catch { e => fail map_pg_err(e, "commit sync") }
+}

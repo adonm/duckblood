@@ -298,6 +298,57 @@ def main():
             print(f"[4] Live HTTP Scan-Pollution Resilience (4 MiB S3-FIFO cache + {cold_size/1024/1024:.1f} MiB cold full-table scan):")
             print(f"    DuckBlood post-scan hot re-query extra origin bytes: {extra_bytes} B (total time={ms_pol:.2f} ms)")
             print(f"    (0 B proves hot Parquet blocks survived a {cold_size/(4*1024*1024):.1f}x-budget cold scan in S3-FIFO Main queue!)\n")
+
+            # 5. Embedded Extensions: GeoParquet bbox pruning + FTS BM25 + Iceberg v2 + DuckLake (zero dynamic plugins!)
+            geo_pq = tmp_path / "places.geoparquet"
+            run_cmd([str(DUCKBLOOD), "-c", f"""
+                COPY (
+                    SELECT range AS id,
+                           ST_Point(range::DOUBLE, range::DOUBLE) AS geom,
+                           range::DOUBLE AS bbox_xmin, range::DOUBLE AS bbox_ymin,
+                           range::DOUBLE AS bbox_xmax, range::DOUBLE AS bbox_ymax,
+                           'feature_metadata_payload_' || range::VARCHAR || '_0123456789abcdef' AS props
+                    FROM range(50000)
+                ) TO '{geo_pq}' (FORMAT PARQUET, COMPRESSION UNCOMPRESSED, ROW_GROUP_SIZE 5000);
+            """])
+            geo_size = geo_pq.stat().st_size
+            InstrumentedRangeHandler.reset_stats()
+            ms_geo, out_geo = run_cmd([
+                str(DUCKBLOOD),
+                "--s3-endpoint", f"127.0.0.1:{port}",
+                "--range-chunk-kb", "64",
+                "--format", "csv",
+                "-c", "SELECT count(*) FROM read_parquet('s3://lake/places.geoparquet') WHERE ST_Intersects(geom, ST_MakeEnvelope(46000.0, 46000.0, 46100.0, 46100.0))",
+            ])
+            st_geo = InstrumentedRangeHandler.get_stats()
+            assert out_geo.strip().splitlines()[-1] == "101", f"GeoParquet unexpected output: {out_geo}"
+
+            ice_dir = tmp_path / "ice_tbl"
+            ms_ice_w, _ = run_cmd([str(DUCKBLOOD), "-c", f"""
+                COPY (SELECT range AS id, range * 10 AS val FROM range(5000)) TO '{ice_dir}' (FORMAT ICEBERG);
+                COPY (SELECT range + 5000 AS id, (range + 5000) * 10 AS val FROM range(5000)) TO '{ice_dir}' (FORMAT ICEBERG);
+            """])
+            ms_ice_r, out_ice = run_cmd([str(DUCKBLOOD), "--format", "csv", "-c", f"""
+                SELECT count(*), sum(val) FROM iceberg_scan('{ice_dir}') WHERE id >= 9000;
+            """])
+            assert out_ice.strip().splitlines()[-1].startswith("1000,"), f"Iceberg unexpected output: {out_ice}"
+
+            dl_meta = tmp_path / "dl.json"
+            dl_data = tmp_path / "dl_data"
+            ms_dl, out_dl = run_cmd([str(DUCKBLOOD), "--format", "csv", "-c", f"""
+                ATTACH 'ducklake:{dl_meta}' AS dl (DATA_PATH '{dl_data}');
+                CREATE TABLE dl.orders (id BIGINT, amt DOUBLE);
+                INSERT INTO dl.orders VALUES (1, 10.0), (2, 20.0), (3, 30.0);
+                DELETE FROM dl.orders WHERE id = 2;
+                SELECT 'cur' AS ver, count(*) AS cnt FROM dl.orders
+                UNION ALL
+                SELECT 'v2' AS ver, count(*) AS cnt FROM dl.orders AT (VERSION => 2);
+            """])
+
+            print("[5] Embedded Pure-Blood Extensions (GeoParquet + Iceberg v2 + DuckLake, zero dynamic extension downloads):")
+            print(f"    GeoParquet HTTP bbox pruning : {ms_geo:.2f} ms | origin={st_geo['bytes']/1024:.1f} KiB / {geo_size/1024:.1f} KiB ({100.0*(1.0 - st_geo['bytes']/geo_size):.1f}% skipped, 101 hits)")
+            print(f"    Iceberg v2 Avro OCF write+scan: write(2 snaps)={ms_ice_w:.2f} ms | pruned scan={ms_ice_r:.2f} ms ({out_ice.strip().splitlines()[-1]})")
+            print(f"    DuckLake attach+del+timetravel: {ms_dl:.2f} ms\n")
         finally:
             server.shutdown()
 

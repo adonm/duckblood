@@ -1,16 +1,60 @@
 namespace duckblood
 
-/// Configuration for `LiveObjectStore` S3/HTTP routing (supports `pgvs3`, MinIO, AWS S3, and local Fs).
+/// Configuration for `LiveObjectStore` & `LiveHostExt` S3/HTTP/AWS-SigV4 routing
+/// (supports AWS S3, Amazon S3 Tables, `pgvs3`, MinIO, Cloudflare R2, and local Fs).
 @derive(Eq, Show)
 pub struct HostVfsConfig {
     pub s3_endpoint: str = ""
     pub s3_path_style: bool = true
     pub s3_use_ssl: bool = false
+    pub aws_region: str = "us-east-1"
+    pub aws_creds: Option<duckblood.aws.Credentials> = .None
     pub max_response_bytes: u64 = 67_108_864
 }
 
 pub fn HostVfsConfig.default() -> HostVfsConfig {
     HostVfsConfig {}
+}
+
+/// Thread-safe handle allowing SQL `CREATE SECRET` statements to update live S3/SigV4
+/// configuration atomically mid-session.
+pub struct HostVfsHandle {
+    pub inner: std.sync.Shared<std.sync.Mutex<HostVfsConfig>>
+}
+
+pub fn HostVfsHandle.new(move cfg: HostVfsConfig) -> HostVfsHandle {
+    HostVfsHandle { inner: std.sync.Shared.new(std.sync.Mutex.new(move cfg)) }
+}
+
+pub fn HostVfsHandle.release(move h: HostVfsHandle) {
+    std.sync.Shared.release_mutex(move h.inner)
+}
+
+priv fn mutex_read_host_cfg(m: std.sync.Mutex<HostVfsConfig>) -> HostVfsConfig {
+    m.with { c => c.clone() }
+}
+
+priv fn read_host_cfg(shared: std.sync.Shared<std.sync.Mutex<HostVfsConfig>>) -> HostVfsConfig {
+    shared.with { m => mutex_read_host_cfg(m) }
+}
+
+priv fn mutex_apply_secret(m: std.sync.Mutex<HostVfsConfig>, sec: duckblood.aws.S3Secret) {
+    m.with { c =>
+        if !sec.aws_region.is_empty() { c.aws_region = sec.aws_region.clone() }
+        if !sec.endpoint.is_empty() { c.s3_endpoint = sec.endpoint.clone() }
+        c.s3_path_style = sec.path_style
+        c.s3_use_ssl = sec.use_ssl
+        if sec.creds is .Some(cr) {
+            c.aws_creds = .Some(cr.clone())
+        }
+    }
+}
+
+priv fn apply_secret_to_host_cfg(
+    shared: std.sync.Shared<std.sync.Mutex<HostVfsConfig>>,
+    sec: duckblood.aws.S3Secret,
+) {
+    shared.with { m => mutex_apply_secret(m, sec) }
 }
 
 priv fn local_path_of(uri: duckblood.vfs.Uri) -> str {
@@ -49,36 +93,118 @@ priv fn set_hdr(mut req: http.ClientRequest, name: str, value: str) {
     }
 }
 
-priv fn parse_content_range_total(hdr: str) -> Option<u64> {
-    // Parse `bytes 0-1023/1048576` -> 1048576
-    if (try hdr.find("/")).ok() is .Some(slash) {
-        let tail: view str = hdr[(slash + 1)..]
-        let clean = tail.trim()
-        if clean != "*" {
-            return (try std.num.parse_u64(clean)).ok()
+priv fn current_amz_date() -> str needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let unix_secs: u64 = if wall.ns > 0 { (wall.ns / 1_000_000_000).to_u64() } else { 1704067200 }
+    duckblood.aws.format_amz_date(unix_secs)
+}
+
+/// Resolve an S3/HTTP(S) URI to `(full_url, host_header, canonical_path)`.
+priv fn resolve_s3_http_parts(uri: duckblood.vfs.Uri, cfg: HostVfsConfig) -> (str, str, str) {
+    let url = if uri.scheme is .S3 && cfg.s3_endpoint.trim().is_empty() {
+        let proto = if cfg.s3_use_ssl { "https" } else { "http" }
+        let reg_host = if cfg.aws_region.is_empty() || cfg.aws_region == "us-east-1" {
+            "s3.amazonaws.com"
+        } else {
+            "s3.${cfg.aws_region}.amazonaws.com"
         }
+        if cfg.s3_path_style {
+            "$proto://$reg_host/${uri.host}/${uri.path}"
+        } else {
+            "$proto://${uri.host}.$reg_host/${uri.path}"
+        }
+    } else {
+        uri.to_http_url(duckblood.vfs.S3UrlConfig {
+            endpoint: cfg.s3_endpoint.clone()
+            path_style: cfg.s3_path_style
+            use_ssl: cfg.s3_use_ssl
+        })
     }
-    .None
+    let (host, path) = split_http_url_host_path(url)
+    (url, host, path)
 }
 
-priv fn s3_url_cfg(cfg: HostVfsConfig) -> duckblood.vfs.S3UrlConfig {
-    duckblood.vfs.S3UrlConfig {
-        endpoint: cfg.s3_endpoint.clone()
-        path_style: cfg.s3_path_style
-        use_ssl: cfg.s3_use_ssl
+priv fn split_http_url_host_path(url: str) -> (str, str) {
+    let after_scheme: str = if url.starts_with("https://") {
+        let v: view str = url[8..]
+        v.to_owned()
+    } else if url.starts_with("http://") {
+        let v: view str = url[7..]
+        v.to_owned()
+    } else {
+        url.clone()
+    }
+    let no_q: str = if (try after_scheme.find("?")).ok() is .Some(q) {
+        let v: view str = after_scheme[0..q]
+        v.to_owned()
+    } else {
+        after_scheme
+    }
+    if (try no_q.find("/")).ok() is .Some(slash) {
+        let h: view str = no_q[0..slash]
+        let p: view str = no_q[slash..]
+        (h.to_owned(), p.to_owned())
+    } else {
+        (no_q, "/")
     }
 }
 
-/// Live OS + HTTP/S3 `duckblood.vfs.ObjectStore` layer:
+priv struct S3SignTarget {
+    method: str
+    host: str
+    path: str
+    query: str = ""
+}
+
+priv fn apply_sigv4_if_configured(
+    mut req: http.ClientRequest,
+    target: S3SignTarget,
+    extra_headers: [(str, str)],
+    payload_sha256: str,
+    cfg: HostVfsConfig,
+) needs { std.sys.Clock } {
+    let .Some(creds) = cfg.aws_creds else { return }
+    let region_name = if cfg.aws_region.is_empty() { "us-east-1" } else { cfg.aws_region.clone() }
+    let sig_req = duckblood.aws.SigV4Request {
+        method: target.method.clone()
+        aws_region: region_name
+        service: "s3"
+        host: target.host.clone()
+        path: target.path.clone()
+        query: target.query.clone()
+        extra_headers: {
+            let v: Vec<(str, str)> = Vec.with_capacity(extra_headers.len())
+            for eh in extra_headers { v.push((eh.0.clone(), eh.1.clone())) }
+            v
+        }
+        payload_sha256: payload_sha256.clone()
+        amz_date: current_amz_date()
+    }
+    let signed = duckblood.aws.sign_v4(sig_req, creds)
+    set_hdr(mut req, "Authorization", signed.authorization)
+    set_hdr(mut req, "x-amz-date", signed.x_amz_date)
+    set_hdr(mut req, "x-amz-content-sha256", signed.x_amz_content_sha256)
+    if !signed.x_amz_security_token.is_empty() {
+        set_hdr(mut req, "x-amz-security-token", signed.x_amz_security_token)
+    }
+}
+
+/// Live OS + HTTP/S3/SigV4 `duckblood.vfs.ObjectStore` layer:
 /// - Local paths & `file://` use `std.sys.Fs.lstat` + true O(1) positional `std.sys.Fs.read_exact_at`
 ///   and atomic `std.sys.Fs.write_atomic` (zero whole-file reads for ranged Parquet!).
-/// - `s3://`, `http://`, and `https://` use Blood's `pkg/http` (`HEAD`, ranged `GET` with `Range:` header, `PUT`).
-pub layer LiveObjectStore(move cfg: HostVfsConfig): duckblood.vfs.ObjectStore needs {
+/// - `s3://`, `http://`, and `https://` use Blood's `pkg/http` (`HEAD`, ranged `GET`, `PUT`,
+///   and S3 `ListObjectsV2` XML prefix listing), automatically applying pure-Blood AWS SigV4
+///   signing (`AWS4-HMAC-SHA256`) whenever credentials are configured via env vars or `CREATE SECRET`.
+pub layer LiveObjectStore(
+    move cfg_shared: std.sync.Shared<std.sync.Mutex<HostVfsConfig>>,
+): duckblood.vfs.ObjectStore needs {
     std.sys.Fs,
+    std.sys.Clock,
     http.Client,
 } {
     fn head(raw_uri: str) -> duckblood.vfs.ObjectMeta fails { duckblood.vfs.Error } {
         let uri = duckblood.vfs.Uri.parse(raw_uri)?
+        let cfg = read_host_cfg(cfg_shared)
         match uri.scheme {
             .Local | .File => {
                 let p = local_path_of(uri)
@@ -93,8 +219,17 @@ pub layer LiveObjectStore(move cfg: HostVfsConfig): duckblood.vfs.ObjectStore ne
                 }
             }
             .S3 | .Http | .Https => {
-                let url = uri.to_http_url(s3_url_cfg(cfg))
+                let (url, host, path) = resolve_s3_http_parts(uri, cfg)
                 let req = http.ClientRequest.head(url).with_max_response_bytes(1024 * 1024)
+                if uri.scheme is .S3 {
+                    apply_sigv4_if_configured(
+                        mut req,
+                        S3SignTarget { method: "HEAD", host, path },
+                        [],
+                        duckblood.aws.EMPTY_PAYLOAD_SHA256,
+                        cfg,
+                    )
+                }
                 let resp = try { http.Client.execute(req)? } catch { e => fail map_http_err(e) }
                 if resp.status == 404u16 {
                     fail .NotFound { uri: uri.raw }
@@ -118,6 +253,7 @@ pub layer LiveObjectStore(move cfg: HostVfsConfig): duckblood.vfs.ObjectStore ne
     ) -> Vec<u8> fails { duckblood.vfs.Error } {
         let uri = duckblood.vfs.Uri.parse(raw_uri)?
         if range.length == 0 { return [] }
+        let cfg = read_host_cfg(cfg_shared)
         match uri.scheme {
             .Local | .File => {
                 let p = local_path_of(uri)
@@ -131,10 +267,20 @@ pub layer LiveObjectStore(move cfg: HostVfsConfig): duckblood.vfs.ObjectStore ne
                 }
             }
             .S3 | .Http | .Https => {
-                let url = uri.to_http_url(s3_url_cfg(cfg))
+                let (url, host, path) = resolve_s3_http_parts(uri, cfg)
                 let end_inc = range.offset + range.length - 1
+                let range_hdr = "bytes=${range.offset}-$end_inc"
                 let req = http.ClientRequest.get(url).with_max_response_bytes(cfg.max_response_bytes)
-                set_hdr(mut req, "Range", "bytes=${range.offset}-$end_inc")
+                set_hdr(mut req, "Range", range_hdr)
+                if uri.scheme is .S3 {
+                    apply_sigv4_if_configured(
+                        mut req,
+                        S3SignTarget { method: "GET", host, path },
+                        [("range", range_hdr)],
+                        duckblood.aws.EMPTY_PAYLOAD_SHA256,
+                        cfg,
+                    )
+                }
                 let resp = try { http.Client.execute(req)? } catch { e => fail map_http_err(e) }
                 if resp.status == 404u16 {
                     fail .NotFound { uri: uri.raw }
@@ -143,7 +289,6 @@ pub layer LiveObjectStore(move cfg: HostVfsConfig): duckblood.vfs.ObjectStore ne
                     return resp.body
                 }
                 if resp.status == 200u16 {
-                    // Origin ignored Range header; slice requested span safely.
                     let clamped = range.clamp(resp.body.len())?
                     let out: Vec<u8> = Vec.with_capacity(clamped.length)
                     let bv = resp.body.view_of()
@@ -160,14 +305,24 @@ pub layer LiveObjectStore(move cfg: HostVfsConfig): duckblood.vfs.ObjectStore ne
 
     fn read_all(raw_uri: str) -> Vec<u8> fails { duckblood.vfs.Error } {
         let uri = duckblood.vfs.Uri.parse(raw_uri)?
+        let cfg = read_host_cfg(cfg_shared)
         match uri.scheme {
             .Local | .File => {
                 let p = local_path_of(uri)
                 try { std.sys.Fs.read(p)? } catch { e => fail map_io_err(e, raw_uri) }
             }
             .S3 | .Http | .Https => {
-                let url = uri.to_http_url(s3_url_cfg(cfg))
+                let (url, host, path) = resolve_s3_http_parts(uri, cfg)
                 let req = http.ClientRequest.get(url).with_max_response_bytes(cfg.max_response_bytes)
+                if uri.scheme is .S3 {
+                    apply_sigv4_if_configured(
+                        mut req,
+                        S3SignTarget { method: "GET", host, path },
+                        [],
+                        duckblood.aws.EMPTY_PAYLOAD_SHA256,
+                        cfg,
+                    )
+                }
                 let resp = try { http.Client.execute(req)? } catch { e => fail map_http_err(e) }
                 if resp.status == 404u16 { fail .NotFound { uri: uri.raw } }
                 if resp.status >= 400u16 { fail .Http { status: resp.status, message: "GET failed for $url" } }
@@ -179,9 +334,13 @@ pub layer LiveObjectStore(move cfg: HostVfsConfig): duckblood.vfs.ObjectStore ne
 
     fn put(raw_uri: str, data: [u8]) -> duckblood.vfs.ObjectMeta fails { duckblood.vfs.Error } {
         let uri = duckblood.vfs.Uri.parse(raw_uri)?
+        let cfg = read_host_cfg(cfg_shared)
         match uri.scheme {
             .Local | .File => {
                 let p = local_path_of(uri)
+                if (try std.path.parent(p)).ok() is .Some(dir) && !dir.is_empty() {
+                    let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+                }
                 try { std.sys.Fs.write_atomic(p, data)? } catch { e => fail map_io_err(e, raw_uri) }
                 let st = try { std.sys.Fs.lstat(p)? } catch { e => fail map_io_err(e, raw_uri) }
                 duckblood.vfs.ObjectMeta {
@@ -192,12 +351,22 @@ pub layer LiveObjectStore(move cfg: HostVfsConfig): duckblood.vfs.ObjectStore ne
                 }
             }
             .S3 | .Http | .Https => {
-                let url = uri.to_http_url(s3_url_cfg(cfg))
+                let (url, host, path) = resolve_s3_http_parts(uri, cfg)
                 let body: Vec<u8> = Vec.with_capacity(data.len())
                 for i in 0..data.len() { body.push(data[i]) }
                 let req = http.ClientRequest.put(url)
                     .with_bytes_body(move body)
                     .with_max_response_bytes(1024 * 1024)
+                if uri.scheme is .S3 {
+                    let payload_hash = duckblood.aws.sha256_hex(data)
+                    apply_sigv4_if_configured(
+                        mut req,
+                        S3SignTarget { method: "PUT", host, path },
+                        [],
+                        payload_hash,
+                        cfg,
+                    )
+                }
                 let resp = try { http.Client.execute(req)? } catch { e => fail map_http_err(e) }
                 if resp.status >= 400u16 {
                     fail .Http { status: resp.status, message: "PUT failed for $url" }
@@ -216,6 +385,7 @@ pub layer LiveObjectStore(move cfg: HostVfsConfig): duckblood.vfs.ObjectStore ne
 
     fn list_prefix(prefix: str) -> Vec<duckblood.vfs.ObjectEntry> fails { duckblood.vfs.Error } {
         let uri = duckblood.vfs.Uri.parse(prefix)?
+        let cfg = read_host_cfg(cfg_shared)
         match uri.scheme {
             .Local | .File => {
                 let p = local_path_of(uri)
@@ -237,7 +407,117 @@ pub layer LiveObjectStore(move cfg: HostVfsConfig): duckblood.vfs.ObjectStore ne
                 out.sort_by { a, b => a.uri.cmp(b.uri) }
                 out
             }
+            .S3 => {
+                // Execute standard S3 `ListObjectsV2` (`?list-type=2&prefix=...`) signed with SigV4!
+                let bucket_uri = duckblood.vfs.Uri {
+                    raw: "s3://${uri.host}/"
+                    scheme: .S3
+                    host: uri.host.clone()
+                    path: ""
+                }
+                let (base_url, host, canon_path) = resolve_s3_http_parts(bucket_uri, cfg)
+                let enc_prefix = duckblood.aws.aws_uri_encode(uri.path, true)
+                let query_str = "list-type=2&prefix=$enc_prefix"
+                let full_url = "$base_url?$query_str"
+                let req = http.ClientRequest.get(full_url).with_max_response_bytes(cfg.max_response_bytes)
+                apply_sigv4_if_configured(
+                    mut req,
+                    S3SignTarget { method: "GET", host, path: canon_path, query: query_str },
+                    [],
+                    duckblood.aws.EMPTY_PAYLOAD_SHA256,
+                    cfg,
+                )
+                let resp = try { http.Client.execute(req)? } catch { e => fail map_http_err(e) }
+                if resp.status >= 400u16 {
+                    fail .Http { status: resp.status, message: "S3 ListObjectsV2 failed for $full_url" }
+                }
+                let parsed = duckblood.aws.parse_list_objects_v2_xml(resp.body.view_of())
+                let out: Vec<duckblood.vfs.ObjectEntry> = Vec.with_capacity(parsed.objects.len())
+                for obj in parsed.objects {
+                    out.push(duckblood.vfs.ObjectEntry {
+                        uri: "s3://${uri.host}/${obj.key}"
+                        size: obj.size
+                        etag: obj.etag.clone()
+                    })
+                }
+                out
+            }
             _ => []
         }
+    }
+}
+
+/// Live host extension bridge implementing `duckblood.engine.HostExt`:
+/// - Propagates SQL `CREATE SECRET` updates directly into the active SigV4 `LiveObjectStore`.
+/// - Resolves Amazon S3 Tables ARNs via SigV4-signed `GET /tables/{arn}/{ns}/{tbl}` (`s3tables` service).
+/// - Loads & transactionally syncs official PostgreSQL DuckLake catalogs via pure-Blood `pkg/pg`.
+pub layer LiveHostExt(
+    move cfg_shared: std.sync.Shared<std.sync.Mutex<HostVfsConfig>>,
+): duckblood.engine.HostExt needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.Client,
+} {
+    fn apply_secret(secret: duckblood.aws.S3Secret) fails { duckblood.engine.Error } {
+        apply_secret_to_host_cfg(cfg_shared, secret)
+    }
+
+    fn resolve_s3table(
+        arn: duckblood.aws.S3TableBucketArn,
+        ns_name: str,
+        table_name: str,
+    ) -> duckblood.aws.S3TableInfo fails { duckblood.engine.Error } {
+        let cfg = read_host_cfg(cfg_shared)
+        let .Some(creds) = cfg.aws_creds else {
+            fail .Exec {
+                message: "Amazon S3 Tables requires AWS credentials (set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY or run CREATE SECRET)"
+            }
+        }
+        let (url, signed) = duckblood.aws.build_s3tables_get_table_request_with_endpoint(
+            arn,
+            ns_name,
+            table_name,
+            current_amz_date(),
+            creds,
+            duckblood.aws.S3TablesEndpoint {
+                endpoint: cfg.s3_endpoint.clone()
+                use_ssl: cfg.s3_use_ssl
+            },
+        )
+        let req = http.ClientRequest.get(url).with_max_response_bytes(4 * 1024 * 1024)
+        set_hdr(mut req, "Authorization", signed.authorization)
+        set_hdr(mut req, "x-amz-date", signed.x_amz_date)
+        set_hdr(mut req, "x-amz-content-sha256", signed.x_amz_content_sha256)
+        if !signed.x_amz_security_token.is_empty() {
+            set_hdr(mut req, "x-amz-security-token", signed.x_amz_security_token)
+        }
+        let resp = try { http.Client.execute(req)? } catch {
+            e => fail .Vfs(map_http_err(e))
+        }
+        if resp.status >= 400u16 {
+            fail .Exec { message: "S3 Tables GetTable HTTP ${resp.status} for $url" }
+        }
+        try { duckblood.aws.parse_s3table_info_json(resp.body.view_of())? } catch {
+            e => fail .Aws(e)
+        }
+    }
+
+    fn pg_ducklake_load(
+        pg_url: str,
+        catalog_name: str,
+        data_path: str,
+    ) -> duckblood.ducklake.CatalogState fails { duckblood.engine.Error } {
+        pg_ducklake_load_catalog(pg_url, catalog_name, data_path)?
+    }
+
+    fn pg_ducklake_sync(
+        pg_url: str,
+        state: duckblood.ducklake.CatalogState,
+    ) fails { duckblood.engine.Error } {
+        pg_ducklake_sync_catalog(pg_url, state)?
     }
 }

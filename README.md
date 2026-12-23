@@ -1,10 +1,22 @@
 # DuckBlood
 
-A vectorized columnar SQL OLAP engine written **100% in [Blood](https://github.com/anomalyco/blood)** — combining DuckDB-style vectorized query execution (`DataChunk`, SIMD/SWAR kernels, morsel parallelism, Parquet/CSV/JSON/Arrow IPC) with a **[`pgvs3`](https://github.com/adonm/pgvs3)-inspired object caching data plane** (sharded S3-FIFO scan-resistant block cache, aligned range-chunk coalescing, singleflight `HEAD`/fill deduplication, cached Parquet footers & dictionaries, and zero-extraction archive virtual folders).
+A vectorized columnar SQL OLAP engine written **100% in [Blood](https://github.com/anomalyco/blood)** — combining DuckDB-style vectorized query execution (`DataChunk`, SIMD/SWAR kernels, morsel parallelism, Parquet/CSV/JSON/Arrow IPC), **compile-time embedded pure-Blood extensions** (Geo/GeoParquet, BM25 FTS, Apache Iceberg v2, DuckLake + PostgreSQL, AWS SigV4/S3/S3 Tables — zero dynamic `dlopen` plugins!), and a **[`pgvs3`](https://github.com/adonm/pgvs3)-inspired object caching data plane** (sharded S3-FIFO scan-resistant block cache, aligned range-chunk coalescing, singleflight `HEAD`/fill deduplication, cached Parquet footers & dictionaries, and zero-extraction archive virtual folders).
 
-> **Status (`0.1.0`):** 8-package pure-Blood workspace (**15/15** tests passing; **0** lint findings; **17/17 = 100%** built-in conformance; **bit-exact** bidirectional ZSTD/Snappy Parquet interoperability verified against official **DuckDB v2.0.1**). Compiles to a **3.27 MiB** native ELF on Linux `x86_64` linked **solely against `libc.so.6`** (**22.8× smaller** than official DuckDB v2.0.1's 74.5 MiB binary).
+> **Status (`0.2.0`):** 13-package pure-Blood workspace (**24/24** workspace tests passing; **0** lint findings; **24/24 = 100%** built-in conformance; live end-to-end verified against **official DuckDB v2.0.1**, **`floci` 2.7.0** local AWS S3 + S3 Tables, and **PostgreSQL 19**). Compiles to a **4.36 MiB** native ELF on Linux `x86_64` linked **solely against `libc.so.6`** (**17.1× smaller** than official DuckDB v2.0.1's 74.5 MiB core binary, *with all 5 extensions embedded!*).
 
-> **Pre-alpha note:** Blood itself is pre-1.0 (`v0.0.19`), and Blood's `pkg/tls` / `pkg/http` stack is unaudited. Treat DuckBlood as an experimental analytical engine and object-caching benchmark platform, not a production database.
+> **Pre-alpha note:** Blood itself is pre-1.0 (`v0.0.19`), and Blood's `std.crypto` / `pkg/tls` / `pkg/http` / `pkg/pg` stack is unaudited. Treat DuckBlood as an experimental analytical engine and object-caching benchmark platform, not a production database.
+
+## Compile-Time Embedded Extensions (Max Performance, Smallest Binary)
+
+Rather than shipping dynamic C-ABI extension shared libraries (`dlopen`, duplicated Arrow/Parquet/curl/OpenSSL/libpq runtimes, cold-download latency), DuckBlood compiles all 5 major DuckDB extensions directly as pure-Blood workspace packages fused with its S3-FIFO `ObjectCache` and Parquet pushdown optimizer:
+
+| Embedded Package | Capabilities | SQL Surface |
+|---|---|---|
+| **`pkg/geo`** | ISO WKB/EWKB/WKT/GeoJSON, exact planar predicates, Haversine sphere distance, 4-wide `f64x4` SIMD bbox filter, flat-arena STR R-Tree (`query_bbox`, `knn`), **GeoParquet 1.1 bbox row-group & file pruning** | `ST_Point`, `ST_GeomFromText/WKB`, `ST_AsText/WKB/GeoJSON`, `ST_MakeEnvelope`, `ST_Area`, `ST_Length`, `ST_Centroid`, `ST_Distance[_Sphere]`, `ST_Intersects`, `ST_Contains`, `ST_Within`, `ST_DWithin`, `ST_X/Y/XMin/YMin/XMax/YMax/NPoints` |
+| **`pkg/fts`** | Tokenization + English stopwords + Porter suffix stemming, SIMD-accelerated **`bitmap.Roaring`** postings, Okapi BM25 ranking, Zstd+Roaring portable `.dfts` segments cached in `ObjectCache` | `PRAGMA create_fts_index(...)`, `PRAGMA save_fts_index(...)`, `PRAGMA load_fts_index(...)`, `PRAGMA drop_fts_index(...)`, `fts_match_bm25(...)` TVF, `bm25_score(...)` |
+| **`pkg/iceberg`** | Apache Iceberg v1/v2 `metadata.json`, pure-Blood **Avro OCF** reader & writer (null/deflate/snappy) for manifest lists & manifests, column lower/upper bounds file pruning, snapshot time travel, positional deletes | `iceberg_scan(uri [, version => N])`, `iceberg_snapshots(uri)`, `iceberg_metadata(uri)`, `COPY (...) TO '...' (FORMAT ICEBERG)` |
+| **`pkg/ducklake`** + `app/pg_ducklake.blood` | Official DuckLake `ducklake_*` snapshot/table/column/data_file/delete_file/file_column_stats model, file-level stats pruning, positional delete files, time travel, serverless JSON manifest on S3/local **AND live PostgreSQL DuckLake via pure-Blood `pkg/pg`** (SCRAM-SHA-256 + TLS 1.3, zero `libpq`!) | `ATTACH 'ducklake:...' AS dl (DATA_PATH '...')`, `DETACH`, `CREATE TABLE dl.t`, `INSERT INTO dl.t`, `DELETE FROM dl.t WHERE ...`, `SELECT ... FROM dl.t AT (VERSION => N)`, `ducklake_snapshots(...)`, `ducklake_files(...)` |
+| **`pkg/aws`** + `app/host_vfs.blood` | Pure-Blood **AWS SigV4** (`AWS4-HMAC-SHA256`, bit-exact verified against official AWS test vector), S3 `ListObjectsV2` XML (`glob('s3://...')`), **Amazon S3 Tables** ARN + Control Plane `GetTable` (`/get-table`) + Iceberg REST catalog, STS `session_token` | `CREATE [OR REPLACE] SECRET ... (TYPE s3, KEY_ID, SECRET, REGION, ENDPOINT, URL_STYLE, USE_SSL)`, `DROP SECRET`, `duckblood_secrets()`, `ATTACH 'arn:aws:s3tables:...' AS s3t (TYPE iceberg)`, `s3tables_scan(...)` |
 
 ## Why DuckBlood's Object Cache Beats Standard `httpfs` / LRU
 
@@ -16,70 +28,45 @@ Inspired directly by [`pgvs3`](https://github.com/adonm/pgvs3)'s `blockCache` an
 | **Metadata / `HEAD` handling** | Re-`HEAD`s remote HTTP/S3 object on repeated queries (`HEAD=5` for 5 queries) | **TTL metadata + negative tombstone cache + singleflight `HEAD` dedup** (`HEAD=1` for 5 queries) |
 | **Content authority & invalidation** | Mutable file handle caches | **Immutable `(uri_hash, etag_hash, block_idx)` keys** + small whole-file fast path (`block = -1`): zero stale reads, zero invalidation protocol |
 | **Multi-column range reads** | Per-column requests | **Aligned chunk planner + gap-tolerant coalescer + parallel bounded pull window** (`PoolTasks`) |
-| **Parquet-aware caching** | Raw byte buffers | Dedicated **Parquet Thrift footer & decoded dictionary page cache** + **zone-map row-group pruning** + **column projection pruning** |
+| **Parquet & GeoParquet pruning** | Separate plugin boundaries | Unified **Thrift footer & dict cache** + **zone-map**, **GeoParquet 1.1 bbox**, **Iceberg Avro bounds**, and **DuckLake stats** pruning before HTTP GETs |
 | **Archive virtual folders** | Not supported natively over HTTP without download & extraction | **Zero-extraction ranged SQL** inside `.zip` (Store cut-through, Deflate, Zstd method 93), `.tar`, and **Seekable Zstd `.tar.zst`/`.tzst`** (`0x8F92EAB1` jump table) |
 
 ## Measured Numbers (vs Official DuckDB v2.0.1)
 
-Measured on Linux `x86_64` (Blood `v0.0.19`, Clang/LLD, official DuckDB `v2.0.1`), 200,000-row 6-column 10-row-group Parquet dataset (**30.10 MiB**):
+Measured on Linux `x86_64` (Intel Core Ultra X7 358H, Blood `v0.0.19`, official DuckDB `v2.0.1`), 200,000-row 6-column 10-row-group Parquet dataset (**30.10 MiB**):
 
-| Benchmark | DuckBlood (`0.1.0`) | Official DuckDB (`2.0.1`) | Delta |
+| Benchmark | DuckBlood (`0.2.0`, all 5 extensions embedded) | Official DuckDB (`2.0.1`) | Delta |
 |---|---:|---:|---:|
-| **Native binary size** | **3.27 MiB** (`libc.so.6` only) | 74.50 MiB | **22.8× smaller** |
-| **Cold CLI + local selective Parquet query** (median of 5 interleaved runs, bit-exact) | **5.83 ms** | 33.95 ms | **5.82× faster** |
-| **Live HTTP Range: 5 repeated selective queries (1 session)** | **18.06 ms** (`HEAD=1`, `RANGE=3`, 98.2% skipped) | 65.88 ms (`HEAD=5`, `RANGE=3`, 98.7% skipped) | **3.65× faster, 5× fewer HEADs** |
-| **Live HTTP `.zip/daily/events.parquet` cut-through (0 extraction)** | **9.56 ms** (`HEAD=1`, `RANGE=6`, **97.2% skipped**) | Not natively supported | Zero extraction |
+| **Native binary size** | **4.36 MiB** (`libc.so.6` only) | 74.50 MiB (core only) | **17.1× smaller** |
+| **Cold CLI + local selective Parquet query** (median of 5 interleaved runs, bit-exact) | **5.78 ms** | 35.89 ms | **6.20× faster** |
+| **Live HTTP Range: 5 repeated selective queries (1 session)** | **17.23 ms** (`HEAD=1`, `RANGE=3`, 98.2% skipped) | 56.46 ms (`HEAD=5`, `RANGE=3`, 98.7% skipped) | **3.28× faster, 5× fewer HEADs** |
+| **Live HTTP `.zip/daily/events.parquet` cut-through (0 extraction)** | **9.50 ms** (`HEAD=1`, `RANGE=6`, **97.2% skipped**) | Not natively supported | Zero extraction |
+| **Live HTTP GeoParquet 1.1 bbox pruning** (50K features, 5.5 MiB) | **5.49 ms** (**96.1% origin bytes skipped**) | Requires `spatial` extension | Fused bbox pushdown |
 | **Live HTTP scan-pollution resilience** (4 MiB cache + 7.8 MiB cold scan) | **0 B** extra origin I/O on post-scan hot repeat | — | Survived 1.9×-budget cold scan |
-| **Scan-pollution hot-set retention** (40 hot blocks + 5× sequential scan) | **100.0% (40/40)** (S3-FIFO) | 0.0% (0/40) (LRU baseline) | Scan-resistant |
-| **Hardware SIMD reduction (1M × 20)** | **`i64` 41.5–42.5 GiB/s · `f64x4` 39.3–49.9 GiB/s** | — | Native AVX2 `std.simd` |
+| **Geo SIMD `f64x4` bbox filter (100K boxes)** | **0.128 ms** | — | Native AVX2 `std.simd` |
+| **FTS BM25 + Roaring search (5K docs, conjunctive top-10)** | **14.4 µs/query** (69K QPS) | — | Zero-copy Roaring intersection |
+| **Iceberg v2 Avro OCF manifest pruning (5 snaps → 1 file)** | **0.20 ms** (pruned 4/5 files) | Requires `iceberg` + `avro` | Pure-Blood Avro OCF |
+| **Hardware SIMD reduction (1M × 20)** | **`i64` 38.1 GiB/s · `f64x4` 38.6 GiB/s** | — | Native AVX2 `std.simd` |
 
-See [`BENCHMARKS.md`](BENCHMARKS.md) for full reproduction commands and post-scan live HTTP verification.
-
-## Architecture
-
-Every engine package under `pkg/*` is **100% pure, zero-`unsafe`, zero-FFI Blood**. Side effects flow explicitly through capability-typed Blood `service`/`layer`/`needs`/`fails` boundaries:
-
-```text
-  app/host_vfs.blood  (std.sys.Fs positional pread + pkg/http S3/HTTP Range client)
-         │  provides shareable `service duckblood.vfs.ObjectStore`
-         ▼
-  pkg/objcache        16-shard CachePadded S3-FIFO + aligned range coalescer
-                      + singleflight HEAD/fill + TTL/tombstone + footer/dict aux cache
-                      + ZIP / TAR / Seekable Zstd (.tar.zst) archive virtual folders
-         │
-         ▼
-  pkg/format          Ranged Parquet reader/writer (Thrift TCompactProtocol, ZSTD/Snappy/Gzip,
-                      zone-map pruning, column pruning) + CSV (`pkg/csv`) + NDJSON (`std.json.Cursor`) + Arrow IPC (`pkg/arrow`)
-         │
-         ▼
-  pkg/vector          2048-row DataChunk, packed 64-bit ValidityMask, SelectionVector,
-                      hardware AVX2/NEON `std.simd` kernels & vectorized column hashing
-         │
-         ▼
-  pkg/sql + engine    DuckDB-dialect SQL lexer/flat-arena Pratt parser, pushdown/pruning
-                      optimizer, vectorized HashJoin / HashAggregate / Window / CTE / DDL / COPY / EXPLAIN
-         │
-         ▼
-  app/                DuckDB-style Unicode box/CSV/JSON/Markdown CLI & `--s3-endpoint` (pgvs3 compatible)
-```
+See [`BENCHMARKS.md`](BENCHMARKS.md) for full reproduction steps, live `floci` AWS S3 + S3 Tables verification, and live PostgreSQL 19 DuckLake results.
 
 ## Quickstart
 
 Requires **[Blood](https://github.com/anomalyco/blood)** `0.0.19+` and **Clang 16+ / LLD**:
 
 ```sh
-# Fetch locked Blood packages (csv, snappy, arrow, http)
+# Fetch locked Blood packages (csv, snappy, arrow, bitmap, http, pg)
 blood pkg fetch
 
-# Verify types, 0 lint findings, and all tests
+# Verify types, 0 lint findings, and all 24 workspace tests
 blood check --all-errors
 blood lint pkg app
 blood test
 
-# Build the 3.3 MiB native binary
+# Build the 4.36 MiB all-in-one native binary
 mkdir -p .tmp && blood build duckblood.main -o .tmp/duckblood
 
-# Run built-in conformance (17/17 = 100%) and Speed-of-Light benchmarks
+# Run built-in conformance (24/24 = 100%) and 8 Speed-of-Light benchmarks
 .tmp/duckblood --conformance
 .tmp/duckblood --bench
 
@@ -87,55 +74,73 @@ mkdir -p .tmp && blood build duckblood.main -o .tmp/duckblood
 python3 scripts/bench_vs_duckdb.py
 ```
 
-### Query local Parquet, S3/`pgvs3`, and Archive Virtual Folders
+### Examples: AWS S3, Amazon S3 Tables, Iceberg v2, DuckLake (+ Postgres), GeoParquet & FTS
 
 ```sh
-# Write a ZSTD Parquet file and query it with zone-map + column pruning
+# 1. AWS SigV4 + S3 Tables ARN -> Iceberg v2 scan (works on real AWS or local floci)
 .tmp/duckblood --stats -c "
-  COPY (
-    SELECT range AS id, range % 100 AS group_id, (range * 1.5)::DOUBLE AS amount
-    FROM range(100000)
-  ) TO '/tmp/events.parquet' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 10000);
-
-  SELECT group_id, count(*) AS cnt, sum(amount) AS total
-  FROM read_parquet('/tmp/events.parquet')
-  WHERE id >= 90000
-  GROUP BY group_id
-  ORDER BY group_id
-  LIMIT 5;
+  CREATE SECRET aws_s3 (
+    TYPE s3, KEY_ID '...', SECRET '...', REGION 'us-east-1',
+    ENDPOINT '127.0.0.1:14566', URL_STYLE 'path', USE_SSL false
+  );
+  ATTACH 'arn:aws:s3tables:us-east-1:000000000000:bucket/analytics' AS s3t (TYPE iceberg);
+  SELECT count(*) AS cnt, sum(amount) AS total FROM s3t.sales.orders WHERE id >= 150;
 "
 
-# Query directly against a pgvs3 gateway (http://127.0.0.1:8014)
-.tmp/duckblood --s3-endpoint 127.0.0.1:8014 --cache-mb 256 --range-chunk-kb 256 --stats -c "
-  SELECT group_id, count(*) AS rows
-  FROM read_parquet('s3://lake/events.parquet')
-  GROUP BY group_id ORDER BY group_id LIMIT 5;
+# 2. DuckLake backed by live PostgreSQL (pure-Blood pkg/pg) + S3 Parquet data with time travel
+.tmp/duckblood -c "
+  ATTACH 'ducklake:postgres://user@127.0.0.1:5432/postgres?sslmode=disable' AS dl
+         (DATA_PATH 's3://my-bucket/dl_data/');
+  CREATE TABLE dl.trades (id BIGINT, sym VARCHAR, px DOUBLE);
+  INSERT INTO dl.trades VALUES (1, 'BTC', 95000.0), (2, 'ETH', 3500.0), (3, 'SOL', 210.0);
+  DELETE FROM dl.trades WHERE id = 2;
+  SELECT 'now' AS ver, count(*) FROM dl.trades
+  UNION ALL
+  SELECT 'v2' AS ver, count(*) FROM dl.trades AT (VERSION => 2);
 "
 
-# Query Parquet/CSV directly inside a .zip, .tar, or seekable .tar.zst with zero extraction
-.tmp/duckblood --s3-endpoint 127.0.0.1:8014 -c "
-  SELECT count(*) FROM read_parquet('s3://lake/batch.zip/events/part-0.parquet');
-  SELECT * FROM duckblood_cache_stats();
+# 3. GeoParquet 1.1 bbox row-group pruning + spatial predicates
+.tmp/duckblood --stats -c "
+  SELECT count(*)
+  FROM read_parquet('s3://lake/places.geoparquet')
+  WHERE ST_Intersects(geom, ST_MakeEnvelope(46000.0, 46000.0, 46100.0, 46100.0));
+"
+
+# 4. Embedded BM25 Full-Text Search persisted as a Zstd+Roaring .dfts segment in ObjectCache
+.tmp/duckblood -c "
+  CREATE TABLE docs (id BIGINT, body VARCHAR);
+  INSERT INTO docs VALUES (1, 'S3-FIFO object caching protects hot Parquet footers'),
+                          (2, 'Apache Iceberg Avro manifests enable time travel');
+  PRAGMA create_fts_index('docs', 'id', 'body');
+  PRAGMA save_fts_index('docs', '/tmp/docs.dfts');
+  SELECT d.id, f.score FROM docs d
+  INNER JOIN fts_match_bm25('docs', 'cached parquet footers', top_k => 5) f ON d.id = f.doc_id
+  ORDER BY f.score DESC;
 "
 ```
 
-## Workspace Layout
+## Workspace Layout (13 Packages)
 
 | Path | Namespace | Role | External deps |
 |---|---|---|---|
-| `pkg/vfs` | `duckblood.vfs` | `Uri` + archive-split parser, `ByteRange`, `shareable service ObjectStore`, `ObjectStore.Memory`, ZIP32/ZIP64/TAR/Seekable-Zstd parsers & builders | None (`std` only) |
-| `pkg/objcache` | `duckblood.objcache` | 16-shard `CachePadded` S3-FIFO block cache, LRU benchmark baseline, aligned range coalescer, singleflight dedup, TTL/tombstone metadata & archive-index cache | `duckblood_vfs` |
-| `pkg/vector` | `duckblood.vector` | `LogicalType`, `Value`, 2048-row `DataChunk`, packed `ValidityMask`, `SelectionVector`, `std.simd` `f64x4`/unrolled `i64` kernels, vectorized column hashing | None (`std` only) |
-| `pkg/format` | `duckblood.format` | Ranged Thrift TCompactProtocol Parquet reader & writer (ZSTD/Snappy/Gzip/Uncompressed, zone-map & dict cache), CSV, NDJSON/JSON (`std.json.Cursor`), Arrow IPC | `csv`, `snappy`, `arrow` |
-| `pkg/sql` | `duckblood.sql` | DuckDB-dialect SQL lexer, flat `AstArena` (`ExprId`/`QueryId`/`TableRefId`), Pratt parser (`FROM`-first, `::` casts, `* EXCLUDE`, CTEs, windows, `COPY TO`, `EXPLAIN`) | None (`std` only) |
-| `pkg/engine` | `duckblood.engine` | Catalog, projection & zone-map predicate pushdown optimizer, SIMD expression evaluator, HashJoin, HashAggregate, Window, SetOp, DDL/DML, `duckblood_cache_stats()` | workspace pkgs |
-| `pkg/bench` | `duckblood.bench` | 17-case built-in conformance scoreboard + 5-workload Speed-of-Light & S3-FIFO benchmark suite | workspace pkgs |
-| `app/` | `duckblood` | `LiveObjectStore` (`std.sys.Fs.read_exact_at` + `pkg/http` Range/HEAD/PUT), Unicode box/CSV/JSON/MD formatter, CLI & stdin script runner | `http` + workspace pkgs |
+| `pkg/vfs` | `duckblood.vfs` | `Uri` + archive-split parser, `ByteRange`, `shareable service ObjectStore`, `ObjectStore.Memory`, ZIP32/ZIP64/TAR/Seekable-Zstd | None (`std` only) |
+| `pkg/objcache` | `duckblood.objcache` | 16-shard `CachePadded` S3-FIFO block cache, LRU baseline, aligned range coalescer, singleflight dedup, TTL/tombstone & aux cache | `duckblood_vfs` |
+| `pkg/vector` | `duckblood.vector` | `LogicalType`, `Value`, 2048-row `DataChunk`, packed `ValidityMask`, `SelectionVector`, `std.simd` `f64x4`/`i64` kernels | None (`std` only) |
+| `pkg/format` | `duckblood.format` | Ranged Thrift TCompactProtocol Parquet reader/writer (ZSTD/Snappy/Gzip/Uncompressed, raw binary WKB/Blob, zone-map & dict cache), CSV, NDJSON, Arrow IPC | `csv`, `snappy`, `arrow` |
+| `pkg/sql` | `duckblood.sql` | DuckDB-dialect SQL lexer/flat-arena Pratt parser (`FROM`-first, `::`, `* EXCLUDE`, `ATTACH`/`DETACH`, `CREATE SECRET`, `DELETE`, `AT (VERSION => N)`, `COPY`, `PRAGMA`) | None (`std` only) |
+| `pkg/geo` | `duckblood.geo` | WKB/EWKB/WKT/GeoJSON, exact planar predicates, Haversine, `f64x4` SIMD bbox filter, flat-arena STR R-Tree | `duckblood_vector` |
+| `pkg/fts` | `duckblood.fts` | BM25 inverted index over `bitmap.Roaring` postings, Porter stemmer, stopwords, Zstd `.dfts` cache codec | `bitmap`, `duckblood_objcache`, `duckblood_vector` |
+| `pkg/aws` | `duckblood.aws` | Pure-Blood AWS SigV4 (`AWS4-HMAC-SHA256`), S3 `ListObjectsV2` XML, `S3Secret`, Amazon S3 Tables ARN & Control Plane / Iceberg REST builders | None (`std` only) |
+| `pkg/iceberg` | `duckblood.iceberg` | Pure-Blood Avro OCF reader/writer, Iceberg v1/v2 `metadata.json`, manifest bounds pruning, time travel, positional deletes | `snappy`, workspace pkgs |
+| `pkg/ducklake` | `duckblood.ducklake` | Official DuckLake snapshot/table/column/file/delete/stats catalog, file stats pruning, time travel, serverless JSON manifest | workspace pkgs |
+| `pkg/engine` | `duckblood.engine` | Optimizer (column + zone-map + GeoParquet bbox + Iceberg/DuckLake pruning), SIMD/Geo/FTS evaluator, HashJoin/Aggregate/Window, `service HostExt` (`caps: []`) | workspace pkgs |
+| `pkg/bench` | `duckblood.bench` | 24-case conformance scoreboard + 8-workload Speed-of-Light benchmark suite | workspace pkgs |
+| `app/` | `duckblood` | `LiveObjectStore` (`std.sys.Fs.read_exact_at` + SigV4 `pkg/http` Range/PUT/ListObjectsV2), `LiveHostExt` (S3 Tables + pure-Blood `pkg/pg` PostgreSQL DuckLake), CLI | `http`, `pg`, workspace pkgs |
 
 ## Documentation
 
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — system invariants, S3-FIFO & coalescing design, Parquet pushdown, archive virtual folders, and execution pipeline.
-- [`BENCHMARKS.md`](BENCHMARKS.md) — measured Speed-of-Light and paired DuckDB v2.0.1 benchmark methodology and results.
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — system invariants, S3-FIFO & coalescing design, embedded extensions architecture, and pure-Blood capability boundaries.
+- [`BENCHMARKS.md`](BENCHMARKS.md) — measured Speed-of-Light, paired DuckDB v2.0.1, live `floci` AWS S3/S3 Tables, and live PostgreSQL 19 DuckLake results.
 
 ## License
 

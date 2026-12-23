@@ -18,15 +18,19 @@ test "live local filesystem ranged parquet copy and zip virtual folder sql" {
             negative_ttl_ns: 15_000_000_000
             max_parallel_fetches: 4
         }
+        let vfs_handle = HostVfsHandle.new(HostVfsConfig.default())
+        defer HostVfsHandle.release(move vfs_handle)
+
         let eng = duckblood.engine.Engine.new(cache_cfg)
         defer duckblood.engine.Engine.release(move eng)
 
         provide {
             http.DnsLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
-            LiveObjectStore(HostVfsConfig.default()),
+            LiveObjectStore(move vfs_handle.inner.share()),
+            LiveHostExt(move vfs_handle.inner.share()),
         } {
-            let _ = eng.execute_sql("""
+            let _ = eng.execute_sql_host("""
                 COPY (
                     SELECT range AS id, range % 4 AS bucket, (range * 2.0)::DOUBLE AS val
                     FROM range(2000)
@@ -34,7 +38,7 @@ test "live local filesystem ranged parquet copy and zip virtual folder sql" {
             """)?
             eng.cache.clear()
 
-            let res = eng.execute_sql("""
+            let res = eng.execute_sql_host("""
                 SELECT bucket, count(*) AS cnt, sum(val) AS total
                 FROM read_parquet('$pq_path')
                 WHERE id >= 1500
@@ -54,8 +58,23 @@ test "live local filesystem ranged parquet copy and zip virtual folder sql" {
             )
             std.sys.Fs.write_atomic(zip_path, zip_raw.view_of())?
 
-            let zres = eng.execute_sql("SELECT count(*) FROM '$zip_path/daily/events.parquet' WHERE id < 500")?
+            let zres = eng.execute_sql_host("SELECT count(*) FROM '$zip_path/daily/events.parquet' WHERE id < 500")?
             assert zres.get_cell(0, 0).key_eq(.Int64(500))
+
+            // Also verify local filesystem DuckLake catalog + positional delete + time travel!
+            let dl_meta = std.path.join(tmp.path(), "lake_meta.json")
+            let dl_data = std.path.join(tmp.path(), "lake_data")
+            std.sys.Fs.make_dir_all(dl_data)?
+            let _ = eng.execute_script_host("""
+                ATTACH 'ducklake:$dl_meta' AS dl (DATA_PATH '$dl_data');
+                CREATE TABLE dl.items (id BIGINT, name VARCHAR);
+                INSERT INTO dl.items VALUES (1, 'a'), (2, 'b'), (3, 'c');
+                DELETE FROM dl.items WHERE id = 2;
+            """)?
+            let dl_now = eng.execute_sql_host("SELECT count(*) FROM dl.items")?
+            assert dl_now.get_cell(0, 0).key_eq(.Int64(2))
+            let dl_past = eng.execute_sql_host("SELECT count(*) FROM dl.items AT (VERSION => 2)")?
+            assert dl_past.get_cell(0, 0).key_eq(.Int64(3))
 
             let rendered = format_result(res, .Box)
             assert rendered.contains("bucket")
@@ -65,8 +84,6 @@ test "live local filesystem ranged parquet copy and zip virtual folder sql" {
 }
 
 test "live http range client stub serves s3 parquet via 206 partial content and s3fifo cache" {
-    // Generate a Zstd Parquet file in memory and serve it over Blood's offline `http.Client.Stub`
-    // to verify HTTP HEAD + 206 Range requests and S3 path-style URL mapping end-to-end!
     let schema = duckblood.vector.Schema.new([
         duckblood.vector.ColumnDef { name: "id", ty: .Int64 },
         duckblood.vector.ColumnDef { name: "v", ty: .Int64 },
@@ -113,6 +130,9 @@ test "live http range client stub serves s3 parquet via 206 partial content and 
         s3_use_ssl: false
         max_response_bytes: 8 * 1024 * 1024
     }
+    let vfs_handle = HostVfsHandle.new(move host_cfg)
+    defer HostVfsHandle.release(move vfs_handle)
+
     let eng = duckblood.engine.Engine.new(duckblood.objcache.CacheConfig.default())
     defer duckblood.engine.Engine.release(move eng)
 
@@ -121,16 +141,14 @@ test "live http range client stub serves s3 parquet via 206 partial content and 
         std.sys.Clock.Fixed,
         std.tasks.PoolTasks,
         http.Client.Stub(move stub_cfg),
-        LiveObjectStore(move host_cfg),
+        LiveObjectStore(move vfs_handle.inner.share()),
     } {
-        // First query hits HTTP HEAD + GET, populates S3-FIFO + footer cache.
         let r1 = eng.execute_sql("SELECT count(*), sum(v) FROM read_parquet('s3://lake/sample.parquet')")?
         assert r1.get_cell(0, 0).key_eq(.Int64(100))
         assert r1.get_cell(0, 1).key_eq(.Int64(49500))
         let st1 = eng.cache.stats()
         assert st1.bytes_from_origin > 0
 
-        // Second query hits BOTH cached footer AND S3-FIFO blocks -> ZERO additional origin bytes!
         let r2 = eng.execute_sql("SELECT min(v), max(v) FROM read_parquet('s3://lake/sample.parquet')")?
         assert r2.get_cell(0, 0).key_eq(.Int64(0))
         assert r2.get_cell(0, 1).key_eq(.Int64(990))
@@ -138,5 +156,156 @@ test "live http range client stub serves s3 parquet via 206 partial content and 
         let st2 = eng.cache.stats()
         assert st2.bytes_from_origin == st1.bytes_from_origin
         assert st2.bytes_from_cache > st1.bytes_from_cache
+    }
+}
+
+test "aws sigv4 s3 listobjectsv2 and s3 tables iceberg rest catalog end-to-end" {
+    // 1. Generate a complete Iceberg v2 table (metadata.json + Avro OCF manifest list + manifest + ZSTD Parquet)
+    //    in memory so we can serve every artifact over HTTP and resolve it via S3 Tables ARN!
+    let mem = duckblood.vfs.MemoryStoreHandle.new()
+    defer duckblood.vfs.MemoryStoreHandle.release(move mem)
+    let build_cache = duckblood.objcache.ObjectCache.new(duckblood.objcache.CacheConfig.default())
+    defer duckblood.objcache.ObjectCache.release(move build_cache)
+
+    let schema = duckblood.vector.Schema.new([
+        duckblood.vector.ColumnDef { name: "id", ty: .Int64 },
+        duckblood.vector.ColumnDef { name: "amount", ty: .Float64 },
+    ])
+    let c0 = duckblood.vector.ColumnVector.with_capacity(.Int64, 100)
+    let c1 = duckblood.vector.ColumnVector.with_capacity(.Float64, 100)
+    for i in 0i64..100 {
+        c0.push_i64(i)
+        c1.push_f64((i * 2).to_f64())
+    }
+    let chunk = duckblood.vector.DataChunk.from_columns([move c0, move c1])
+
+    let table_root = "s3://warehouse/orders"
+    let routes: Vec<http.StubRoute> = []
+    let meta_uri = ""
+    let xml_buf = std.bytes.Bytes.new()
+    xml_buf.push_str("<ListBucketResult><Name>warehouse</Name><IsTruncated>false</IsTruncated>")
+
+    provide {
+        duckblood.vfs.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+    } {
+        let _ = duckblood.iceberg.append_iceberg_snapshot(build_cache, table_root, schema, [chunk])?
+        let written = duckblood.vfs.ObjectStore.list_prefix(table_root)?
+        for ent in written {
+            let raw = duckblood.vfs.ObjectStore.read_all(ent.uri)?
+            let parsed_u = duckblood.vfs.Uri.parse(ent.uri)?
+            let http_url = "http://127.0.0.1:9000/${parsed_u.host}/${parsed_u.path}"
+            if ent.uri.ends_with(".metadata.json") {
+                meta_uri = ent.uri.clone()
+            }
+            xml_buf.push_str("<Contents><Key>${parsed_u.path}</Key><Size>${raw.len()}</Size><ETag>\"e1\"</ETag></Contents>")
+
+            let h_hdrs = http.ClientHeaders.new()
+            h_hdrs.set("Content-Length", "${raw.len()}")?
+            h_hdrs.set("ETag", "\"e1\"")?
+            let g_hdrs = http.ClientHeaders.new()
+            g_hdrs.set("ETag", "\"e1\"")?
+
+            routes.push(http.StubRoute {
+                method: .Some(.Head)
+                matcher: .Url { url: http_url.clone() }
+                reply: .Ok { status: 200u16, headers: move h_hdrs, body: [] }
+            })
+            routes.push(http.StubRoute {
+                method: .Some(.Get)
+                matcher: .Url { url: http_url }
+                reply: .Ok { status: 200u16, headers: move g_hdrs, body: move raw }
+            })
+        }
+    }
+    xml_buf.push_str("</ListBucketResult>")
+
+    // S3 ListObjectsV2 route
+    routes.push(http.StubRoute {
+        method: .Some(.Get)
+        matcher: .Url { url: "http://127.0.0.1:9000/warehouse/?list-type=2&prefix=orders%2F" }
+        reply: .Ok {
+            status: 200u16
+            headers: http.ClientHeaders.new()
+            body: std.bytes.Bytes.into_vec(move xml_buf)
+        }
+    })
+
+    // Amazon S3 Tables Control Plane `GetTable` route returning `metadataLocation`!
+    let s3t_arn_str = "arn:aws:s3tables:us-west-2:123456789012:bucket/analytics"
+    let s3t_arn = duckblood.aws.S3TableBucketArn.parse(s3t_arn_str)?
+    let (s3t_url, _) = duckblood.aws.build_s3tables_get_table_request_with_endpoint(
+        s3t_arn,
+        "sales",
+        "orders",
+        "20240101T000000Z",
+        duckblood.aws.Credentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE"
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        },
+        duckblood.aws.S3TablesEndpoint {
+            endpoint: "127.0.0.1:9000"
+            use_ssl: false
+        },
+    )
+    let s3t_json = """
+{"tableARN":"arn:aws:s3tables:us-west-2:123456789012:bucket/analytics/table/orders","name":"orders","namespace":["sales"],"metadataLocation":"$meta_uri","warehouseLocation":"$table_root","versionToken":"v1","format":"ICEBERG"}
+"""
+    routes.push(http.StubRoute {
+        method: .Some(.Get)
+        matcher: .Url { url: s3t_url }
+        reply: .Ok {
+            status: 200u16
+            headers: http.ClientHeaders.new()
+            body: std.bytes.of_str(s3t_json)
+        }
+    })
+
+    let vfs_handle = HostVfsHandle.new(HostVfsConfig.default())
+    defer HostVfsHandle.release(move vfs_handle)
+    let eng = duckblood.engine.Engine.new(duckblood.objcache.CacheConfig.default())
+    defer duckblood.engine.Engine.release(move eng)
+
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+    } {
+        provide {
+            http.Client.Stub(http.ClientStubConfig { routes: move routes }),
+            LiveObjectStore(move vfs_handle.inner.share()),
+            LiveHostExt(move vfs_handle.inner.share()),
+        } {
+            // Configure AWS credentials & endpoint dynamically via SQL `CREATE SECRET`!
+            let _ = eng.execute_script_host("""
+                CREATE SECRET aws_test (
+                    TYPE s3,
+                    KEY_ID 'AKIAIOSFODNN7EXAMPLE',
+                    SECRET 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+                    REGION 'us-west-2',
+                    ENDPOINT '127.0.0.1:9000',
+                    URL_STYLE 'path',
+                    USE_SSL false
+                );
+                ATTACH '$s3t_arn_str' AS s3t (TYPE iceberg);
+            """)?
+
+            // 1. Verify SigV4-signed S3 ListObjectsV2 via `glob('s3://...')`!
+            let gres = eng.execute_sql_host("SELECT count(*) FROM glob('s3://warehouse/orders/')")?
+            assert match gres.get_cell(0, 0) {
+                .Int64(n) => n >= 4
+                _ => false
+            }
+
+            // 2. Verify live Amazon S3 Tables ARN -> GetTable JSON -> Iceberg v2 Avro OCF -> ZSTD Parquet!
+            let qres = eng.execute_sql_host("""
+                SELECT count(*), sum(amount)
+                FROM s3t.sales.orders
+                WHERE id >= 50
+            """)?
+            assert qres.get_cell(0, 0).key_eq(.Int64(50))
+            // sum(2*i for i=50..99) = 2 * (50*149/2) = 7450.0
+            assert qres.get_cell(0, 1).key_eq(.Float64(7450.0))
+        }
     }
 }
