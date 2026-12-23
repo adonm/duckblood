@@ -2,7 +2,7 @@
 
 A vectorized columnar SQL OLAP engine written **100% in [Blood](https://github.com/anomalyco/blood)** — combining DuckDB-style vectorized query execution (`DataChunk`, SIMD/SWAR kernels, morsel parallelism, Parquet/CSV/JSON/Arrow IPC), **compile-time embedded pure-Blood extensions** (Geo/GeoParquet, BM25 FTS, Apache Iceberg v2, DuckLake + PostgreSQL, AWS SigV4/S3/S3 Tables — zero dynamic `dlopen` plugins!), and a **[`pgvs3`](https://github.com/adonm/pgvs3)-inspired object caching data plane** (sharded S3-FIFO scan-resistant block cache, aligned range-chunk coalescing, singleflight `HEAD`/fill deduplication, cached Parquet footers & dictionaries, and zero-extraction archive virtual folders).
 
-> **Status (`0.2.0`):** 13-package pure-Blood workspace (**24/24** workspace tests passing; **0** lint findings; **24/24 = 100%** built-in conformance; live end-to-end verified against **official DuckDB v2.0.1**, **`floci` 2.7.0** local AWS S3 + S3 Tables, and **PostgreSQL 19**). Compiles to a **4.36 MiB** native ELF on Linux `x86_64` linked **solely against `libc.so.6`** (**17.1× smaller** than official DuckDB v2.0.1's 74.5 MiB core binary, *with all 5 extensions embedded!*).
+> **Status (`0.2.0`):** 13-package pure-Blood workspace (**24/24** workspace tests passing; **0** lint findings; **24/24 = 100%** built-in conformance; **88/88 = 100%** side-by-side differential conformance vs **official DuckDB v2.0.1** including bidirectional ZSTD/Snappy/Gzip Parquet, Geo/`spatial` WKB interop, DuckDB `iceberg_scan` reading DuckBlood-written Iceberg v2 Avro OCF tables, and DuckLake parity; live verified against **`floci` 2.7.0** AWS S3/S3 Tables and **PostgreSQL 19**). Compiles to a **4.36 MiB** native ELF on Linux `x86_64` linked **solely against `libc.so.6`** (**17.1× smaller** than official DuckDB v2.0.1's 74.5 MiB core binary, *with all 5 extensions embedded!*).
 
 > **Pre-alpha note:** Blood itself is pre-1.0 (`v0.0.19`), and Blood's `std.crypto` / `pkg/tls` / `pkg/http` / `pkg/pg` stack is unaudited. Treat DuckBlood as an experimental analytical engine and object-caching benchmark platform, not a production database.
 
@@ -70,8 +70,9 @@ mkdir -p .tmp && blood build duckblood.main -o .tmp/duckblood
 .tmp/duckblood --conformance
 .tmp/duckblood --bench
 
-# Run live paired benchmarks against official DuckDB CLI (if installed)
+# Run live paired benchmarks and 88-query differential conformance against official DuckDB CLI
 python3 scripts/bench_vs_duckdb.py
+python3 scripts/conformance_vs_duckdb.py
 ```
 
 ### Examples: AWS S3, Amazon S3 Tables, Iceberg v2, DuckLake (+ Postgres), GeoParquet & FTS
