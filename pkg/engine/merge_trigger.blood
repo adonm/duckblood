@@ -536,6 +536,173 @@ priv fn exec_merge_error_action(
     fail .Exec { message: "Merge Error: MERGE INTO ERROR action triggered" }
 }
 
+priv fn eval_merge_expr_with_corr(
+    mut eng: Engine,
+    arena: duckblood.sql.AstArena,
+    eid: duckblood.sql.ExprId,
+    eval_scope: EvalScope,
+    eval_chunk: duckblood.vector.DataChunk,
+    cte_map: Map<str, TableData>,
+    corr_queries: Set<duckblood.sql.QueryId>,
+    sq: SubqueryCache,
+) -> duckblood.vector.ColumnVector needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { Error } {
+    if !corr_queries.is_empty() {
+        let refs = collect_expr_subquery_refs(arena, eid)
+        if has_any_corr(refs, corr_queries) {
+            let row_outer = build_row_outer_vals(eval_scope, eval_chunk, 0, Map.new())
+            let row_sq = eval_row_corr_sq(mut eng, arena, refs, corr_queries, cte_map, row_outer, sq)?
+            return eval_expr_chunk_seq(mut eng, arena, eid, eval_scope, eval_chunk, row_sq)?
+        }
+    }
+    eval_expr_chunk_seq(mut eng, arena, eid, eval_scope, eval_chunk, sq)?
+}
+
+priv fn validate_merge_expr_scope(
+    arena: duckblood.sql.AstArena,
+    eid: duckblood.sql.ExprId,
+    allowed_scope: EvalScope,
+    ctx_name: str,
+) fails { Error } {
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { table, name } => {
+            if resolve_col_exact(allowed_scope, table, name).is_none() {
+                let disp = if table.is_empty() { name.clone() } else { "$table.$name" }
+                fail .Bind { message: "Binder Error: Referenced column '$disp' not found in $ctx_name scope" }
+            }
+        }
+        .DynamicInterval { amount, .. } => validate_merge_expr_scope(arena, amount, allowed_scope, ctx_name)?
+        .ListLit(elems) | .TupleLit(elems) => {
+            for el in elems { validate_merge_expr_scope(arena, el, allowed_scope, ctx_name)? }
+        }
+        .StructLit(fields) => {
+            for f in fields { validate_merge_expr_scope(arena, f.1, allowed_scope, ctx_name)? }
+        }
+        .MapLit(pairs) => {
+            for p in pairs {
+                validate_merge_expr_scope(arena, p.0, allowed_scope, ctx_name)?
+                validate_merge_expr_scope(arena, p.1, allowed_scope, ctx_name)?
+            }
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. } | .Collate { expr, .. } => {
+            validate_merge_expr_scope(arena, expr, allowed_scope, ctx_name)?
+        }
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+            validate_merge_expr_scope(arena, left, allowed_scope, ctx_name)?
+            validate_merge_expr_scope(arena, right, allowed_scope, ctx_name)?
+        }
+        .Slice { expr, start, stop, step } => {
+            validate_merge_expr_scope(arena, expr, allowed_scope, ctx_name)?
+            if start is .Some(s) { validate_merge_expr_scope(arena, s, allowed_scope, ctx_name)? }
+            if stop is .Some(e) { validate_merge_expr_scope(arena, e, allowed_scope, ctx_name)? }
+            if step is .Some(st) { validate_merge_expr_scope(arena, st, allowed_scope, ctx_name)? }
+        }
+        .Between { expr, lo, hi, .. } => {
+            validate_merge_expr_scope(arena, expr, allowed_scope, ctx_name)?
+            validate_merge_expr_scope(arena, lo, allowed_scope, ctx_name)?
+            validate_merge_expr_scope(arena, hi, allowed_scope, ctx_name)?
+        }
+        .InList { expr, items, .. } => {
+            validate_merge_expr_scope(arena, expr, allowed_scope, ctx_name)?
+            for it in items { validate_merge_expr_scope(arena, it, allowed_scope, ctx_name)? }
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(o) { validate_merge_expr_scope(arena, o, allowed_scope, ctx_name)? }
+            for w in whens {
+                validate_merge_expr_scope(arena, w.0, allowed_scope, ctx_name)?
+                validate_merge_expr_scope(arena, w.1, allowed_scope, ctx_name)?
+            }
+            if else_expr is .Some(el) { validate_merge_expr_scope(arena, el, allowed_scope, ctx_name)? }
+        }
+        .FuncCall { args, named_args, .. } => {
+            for a in args { validate_merge_expr_scope(arena, a, allowed_scope, ctx_name)? }
+            for na in named_args { validate_merge_expr_scope(arena, na.1, allowed_scope, ctx_name)? }
+        }
+        _ => {}
+    }
+}
+
+priv fn rewrite_merge_row_cmp(
+    mut arena: duckblood.sql.AstArena,
+    eid: duckblood.sql.ExprId,
+    comb_scope: EvalScope,
+    target_schema: duckblood.vector.Schema,
+    t_qual: str,
+    tbl_name: str,
+    src_schema: duckblood.vector.Schema,
+    s_quals: [str],
+) -> duckblood.sql.ExprId {
+    let node = arena.exprs[eid.raw.to_u64()].clone()
+    match move node {
+        .Binary { op, left, right } => {
+            if (op is .IsDistinctFrom || op is .IsNotDistinctFrom || op is .Eq || op is .Ne)
+                && arena.exprs[left.raw.to_u64()] is .ColumnRef { table: lt, name: ln }
+                && arena.exprs[right.raw.to_u64()] is .ColumnRef { table: rt, name: rn }
+                && lt.is_empty() && rt.is_empty()
+                && resolve_col_exact(comb_scope, "", ln).is_none()
+                && resolve_col_exact(comb_scope, "", rn).is_none()
+            {
+                let up_ln = duckblood.sql.to_upper_ascii(ln)
+                let up_rn = duckblood.sql.to_upper_ascii(rn)
+                let up_tq = duckblood.sql.to_upper_ascii(t_qual)
+                let up_tn = duckblood.sql.to_upper_ascii(tbl_name)
+                let src_qual_opt: Option<str> = if !s_quals.is_empty() && !s_quals[0].is_empty() {
+                    .Some(s_quals[0].clone())
+                } else {
+                    .None
+                }
+                if src_qual_opt is .Some(sq_name) {
+                    let up_sq = duckblood.sql.to_upper_ascii(sq_name)
+                    let is_lr = (up_ln == up_tq || up_ln == up_tn) && up_rn == up_sq
+                    let is_rl = (up_rn == up_tq || up_rn == up_tn) && up_ln == up_sq
+                    if (is_lr || is_rl) && target_schema.len() == src_schema.len() && target_schema.len() > 0 {
+                        let combine_op: duckblood.sql.BinaryOp = if op is .IsDistinctFrom || op is .Ne {
+                            .Or
+                        } else {
+                            .And
+                        }
+                        let acc_opt: Option<duckblood.sql.ExprId> = .None
+                        for ci in 0..target_schema.len() {
+                            let tc = target_schema.columns[ci].name
+                            let sc = src_schema.columns[ci].name
+                            let l_ref = if is_lr {
+                                arena.add_expr(.ColumnRef { table: t_qual.clone(), name: tc.clone() })
+                            } else {
+                                arena.add_expr(.ColumnRef { table: sq_name.clone(), name: sc.clone() })
+                            }
+                            let r_ref = if is_lr {
+                                arena.add_expr(.ColumnRef { table: sq_name.clone(), name: sc.clone() })
+                            } else {
+                                arena.add_expr(.ColumnRef { table: t_qual.clone(), name: tc.clone() })
+                            }
+                            let term = arena.add_expr(.Binary { op, left: l_ref, right: r_ref })
+                            acc_opt = match acc_opt {
+                                .None => .Some(term)
+                                .Some(prev) => .Some(arena.add_expr(.Binary { op: combine_op, left: prev, right: term }))
+                            }
+                        }
+                        if acc_opt is .Some(out) { return out }
+                    }
+                }
+            }
+            let nl = rewrite_merge_row_cmp(mut arena, left, comb_scope, target_schema, t_qual, tbl_name, src_schema, s_quals)
+            let nr = rewrite_merge_row_cmp(mut arena, right, comb_scope, target_schema, t_qual, tbl_name, src_schema, s_quals)
+            if nl.raw == left.raw && nr.raw == right.raw { return eid }
+            arena.add_expr(.Binary { op, left: nl, right: nr })
+        }
+        .Unary { op, expr } => {
+            let ne = rewrite_merge_row_cmp(mut arena, expr, comb_scope, target_schema, t_qual, tbl_name, src_schema, s_quals)
+            if ne.raw == expr.raw { return eid }
+            arena.add_expr(.Unary { op, expr: ne })
+        }
+        _ => eid
+    }
+}
+
 priv fn apply_merge_update_row(
     mut eng: Engine,
     arena: duckblood.sql.AstArena,
@@ -544,6 +711,7 @@ priv fn apply_merge_update_row(
     tbl_name: str,
     schema: duckblood.vector.Schema,
     gen_col_set: Set<str>,
+    non_gen_col_idxs: [u64],
     src_schema: duckblood.vector.Schema,
     has_src: bool,
     src_row: [duckblood.vector.Value],
@@ -551,8 +719,15 @@ priv fn apply_merge_update_row(
     cl: duckblood.sql.MergeClause,
     eval_scope: EvalScope,
     eval_chunk: duckblood.vector.DataChunk,
+    cte_map: Map<str, TableData>,
+    corr_queries: Set<duckblood.sql.QueryId>,
     sq: SubqueryCache,
-) -> Vec<duckblood.vector.Value> needs { std.sys.Clock } fails { Error } {
+) -> Vec<duckblood.vector.Value> needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { Error } {
     let t_ncols = schema.len()
     let new_row: Vec<duckblood.vector.Value> = Vec.with_capacity(t_ncols)
     for ci in 0..t_ncols {
@@ -571,7 +746,16 @@ priv fn apply_merge_update_row(
             let nv = if arena.exprs[a.1.raw.to_u64()] is .DefaultVal {
                 eval_col_default(mut eng, key, schema.columns[ci].name, schema.columns[ci].ty)?
             } else {
-                let vc = eval_expr_chunk_seq(mut eng, arena, a.1, eval_scope, eval_chunk, sq)?
+                let vc = eval_merge_expr_with_corr(
+                    mut eng,
+                    arena,
+                    a.1,
+                    eval_scope,
+                    eval_chunk,
+                    cte_map,
+                    corr_queries,
+                    sq,
+                )?
                 let raw_v = vc.get_value(0)
                 if raw_v is .Null {
                     duckblood.vector.Value.Null
@@ -602,59 +786,31 @@ priv fn apply_merge_update_row(
                     eval_cast_value(sv, schema.columns[ci].ty, false)?
                 }
             }
-        } else {
-            // Bare `THEN UPDATE` / `THEN UPDATE SET *`: prefer matching by name if all source cols exist in target,
-            // otherwise positional when column counts match.
-            let all_match_by_name = for si in 0..s_ncols {
-                if schema.find_column(src_schema.columns[si].name).is_none() { break false }
-            } else {
-                s_ncols > 0
+        } else if s_ncols == non_gen_col_idxs.len() && non_gen_col_idxs.len() < t_ncols {
+            for i in 0..s_ncols {
+                let ci = non_gen_col_idxs[i]
+                let sv = if i < src_row.len() { src_row[i].clone() } else { duckblood.vector.Value.Null }
+                new_row[ci] = if sv is .Null {
+                    .Null
+                } else {
+                    eval_cast_value(sv, schema.columns[ci].ty, false)?
+                }
             }
-            if all_match_by_name {
-                for si in 0..s_ncols {
-                    if schema.find_column(src_schema.columns[si].name) is .Some(ci) {
-                        if gen_col_set.contains(duckblood.sql.to_upper_ascii(schema.columns[ci].name)) {
-                            continue
-                        }
-                        let sv = if si < src_row.len() { src_row[si].clone() } else { duckblood.vector.Value.Null }
-                        new_row[ci] = if sv is .Null {
-                            .Null
-                        } else {
-                            eval_cast_value(sv, schema.columns[ci].ty, false)?
-                        }
-                    }
+        } else if s_ncols == t_ncols {
+            for ci in 0..t_ncols {
+                if gen_col_set.contains(duckblood.sql.to_upper_ascii(schema.columns[ci].name)) {
+                    continue
                 }
-            } else if s_ncols == t_ncols {
-                for ci in 0..t_ncols {
-                    if gen_col_set.contains(duckblood.sql.to_upper_ascii(schema.columns[ci].name)) {
-                        continue
-                    }
-                    let sv = if ci < src_row.len() { src_row[ci].clone() } else { duckblood.vector.Value.Null }
-                    new_row[ci] = if sv is .Null {
-                        .Null
-                    } else {
-                        eval_cast_value(sv, schema.columns[ci].ty, false)?
-                    }
+                let sv = if ci < src_row.len() { src_row[ci].clone() } else { duckblood.vector.Value.Null }
+                new_row[ci] = if sv is .Null {
+                    .Null
+                } else {
+                    eval_cast_value(sv, schema.columns[ci].ty, false)?
                 }
-            } else {
-                let updated_any = false
-                for si in 0..s_ncols {
-                    if schema.find_column(src_schema.columns[si].name) is .Some(ci) {
-                        if gen_col_set.contains(duckblood.sql.to_upper_ascii(schema.columns[ci].name)) {
-                            continue
-                        }
-                        let sv = if si < src_row.len() { src_row[si].clone() } else { duckblood.vector.Value.Null }
-                        new_row[ci] = if sv is .Null {
-                            .Null
-                        } else {
-                            eval_cast_value(sv, schema.columns[ci].ty, false)?
-                        }
-                        updated_any = true
-                    }
-                }
-                if !updated_any {
-                    fail .Bind { message: "MERGE UPDATE could not match source columns to target table '$target'" }
-                }
+            }
+        } else {
+            fail .Bind {
+                message: "Binder Error: UPDATE * source column count ($s_ncols) does not match column count of target table '$target' ($t_ncols)"
             }
         }
     }
@@ -679,8 +835,15 @@ priv fn apply_merge_insert_row(
     act: str,
     src_scope: EvalScope,
     src_rchunk: duckblood.vector.DataChunk,
+    cte_map: Map<str, TableData>,
+    corr_queries: Set<duckblood.sql.QueryId>,
     sq: SubqueryCache,
-) -> Vec<duckblood.vector.Value> needs { std.sys.Clock } fails { Error } {
+) -> Vec<duckblood.vector.Value> needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { Error } {
     let t_ncols = schema.len()
     let new_row: Vec<duckblood.vector.Value> = Vec.with_capacity(t_ncols)
 
@@ -731,7 +894,16 @@ priv fn apply_merge_insert_row(
             let nv = if arena.exprs[eid.raw.to_u64()] is .DefaultVal {
                 eval_col_default(mut eng, key, schema.columns[dst_ci].name, schema.columns[dst_ci].ty)?
             } else {
-                let vc = eval_expr_chunk_seq(mut eng, arena, eid, src_scope, src_rchunk, sq)?
+                let vc = eval_merge_expr_with_corr(
+                    mut eng,
+                    arena,
+                    eid,
+                    src_scope,
+                    src_rchunk,
+                    cte_map,
+                    corr_queries,
+                    sq,
+                )?
                 let raw_v = vc.get_value(0)
                 if raw_v is .Null {
                     duckblood.vector.Value.Null
@@ -832,39 +1004,8 @@ priv fn apply_merge_insert_row(
                 })
             }
         } else {
-            let all_match = for si in 0..s_ncols {
-                if schema.find_column(src_schema.columns[si].name).is_none() { break false }
-            } else {
-                s_ncols > 0
-            }
-            if !all_match {
-                fail .Bind {
-                    message: "MERGE INSERT column count mismatch: source has $s_ncols columns, target '$target' has $t_ncols columns"
-                }
-            }
-            let provided: Set<u64> = Set.new()
-            for si in 0..s_ncols {
-                if schema.find_column(src_schema.columns[si].name) is .Some(ci) {
-                    let _ = provided.insert(ci)
-                }
-            }
-            for ci in 0..t_ncols {
-                if provided.contains(ci) {
-                    new_row.push(.Null)
-                } else {
-                    new_row.push(eval_col_default(mut eng, key, schema.columns[ci].name, schema.columns[ci].ty)?)
-                }
-            }
-            for si in 0..s_ncols {
-                if schema.find_column(src_schema.columns[si].name) is .Some(ci) {
-                    if gen_col_set.contains(duckblood.sql.to_upper_ascii(schema.columns[ci].name)) { continue }
-                    let sv = if si < src_row.len() { src_row[si].clone() } else { duckblood.vector.Value.Null }
-                    new_row[ci] = if sv is .Null {
-                        .Null
-                    } else {
-                        eval_cast_value(sv, schema.columns[ci].ty, false)?
-                    }
-                }
+            fail .Bind {
+                message: "Binder Error: target table '$target' has $t_ncols columns but $s_ncols values were supplied"
             }
         }
     }
@@ -940,6 +1081,9 @@ priv fn exec_merge_into(
         }
         fail .Bind { message: "table '$target' does not exist" }
     }
+    if eng.eval_depth == 0u32 && table_has_any_trigger(eng, key) {
+        fail .Bind { message: "Not implemented Error: MERGE INTO is not supported on tables with triggers" }
+    }
     let schema = tbl_snap.schema.clone()
     let tbl_name = tbl_snap.name.clone()
     let t_ncols = schema.len()
@@ -1004,28 +1148,118 @@ priv fn exec_merge_into(
         qualifiers: move comb_quals
     }
 
-    // Materialize uncorrelated subqueries in ON and WHEN clauses
-    let sq = init_sq_cache(mut eng)
-    let empty_quals: Set<str> = Set.new()
-    let dummy_corr: Set<duckblood.sql.QueryId> = Set.new()
-    materialize_expr_subqueries(mut eng, arena, on_expr, cte_map, empty_quals, mut sq, mut dummy_corr)?
+    // Bind-time validation of clause actions & column references before executing rows
     for cl in clauses {
-        if cl.cond is .Some(cid) {
-            materialize_expr_subqueries(mut eng, arena, cid, cte_map, empty_quals, mut sq, mut dummy_corr)?
+        let act = duckblood.sql.to_upper_ascii(cl.action.trim())
+        if !cl.when_matched && !cl.by_source {
+            // WHEN NOT MATCHED [BY TARGET]: only source columns are in scope
+            if cl.cond is .Some(cid) {
+                validate_merge_expr_scope(arena, cid, src_scope, "WHEN NOT MATCHED BY TARGET")?
+            }
+            for iv in cl.insert_vals {
+                validate_merge_expr_scope(arena, iv, src_scope, "WHEN NOT MATCHED BY TARGET")?
+            }
+            if act == "INSERT" && cl.insert_vals.is_empty() && cl.insert_cols.is_empty() {
+                if cl.by_name {
+                    let seen_n: Set<str> = Set.new()
+                    for si in 0..s_ncols {
+                        let sname = src_schema.columns[si].name
+                        let un = duckblood.sql.to_upper_ascii(sname)
+                        if !seen_n.insert(un) {
+                            fail .Bind { message: "Duplicate column '$sname' in MERGE INSERT BY NAME source" }
+                        }
+                        if schema.find_column(sname).is_none() {
+                            fail .Bind { message: "MERGE INSERT BY NAME column '$sname' not found in table '$target'" }
+                        }
+                    }
+                } else if s_ncols != t_ncols && !(s_ncols == non_gen_col_idxs.len() && non_gen_col_idxs.len() < t_ncols) {
+                    fail .Bind {
+                        message: "Binder Error: target table '$target' has $t_ncols columns but $s_ncols values were supplied"
+                    }
+                }
+            }
+        } else if !cl.when_matched && cl.by_source {
+            // WHEN NOT MATCHED BY SOURCE: only target columns are in scope
+            if cl.cond is .Some(cid) {
+                validate_merge_expr_scope(arena, cid, target_scope, "WHEN NOT MATCHED BY SOURCE")?
+            }
+            for a in cl.assignments {
+                validate_merge_expr_scope(arena, a.1, target_scope, "WHEN NOT MATCHED BY SOURCE")?
+            }
+        } else if cl.when_matched && !cl.by_source && act == "UPDATE" && cl.assignments.is_empty() {
+            if cl.by_name {
+                for si in 0..s_ncols {
+                    let sname = src_schema.columns[si].name
+                    if schema.find_column(sname).is_none() {
+                        fail .Bind { message: "UPDATE BY NAME column '$sname' not found in table '$target'" }
+                    }
+                }
+            } else if s_ncols != t_ncols && !(s_ncols == non_gen_col_idxs.len() && non_gen_col_idxs.len() < t_ncols) {
+                fail .Bind {
+                    message: "Binder Error: UPDATE * source column count ($s_ncols) does not match column count of target table '$target' ($t_ncols)"
+                }
+            }
+        }
+    }
+
+    // Rewrite whole-row relation-alias comparisons (e.g., `t IS DISTINCT FROM q`) on a working arena
+    let work_arena = arena.clone()
+    let eff_on_expr = rewrite_merge_row_cmp(
+        mut work_arena,
+        on_expr,
+        comb_scope,
+        schema,
+        t_qual,
+        tbl_name,
+        src_schema,
+        src_quals.view_of(),
+    )
+    let clause_conds: Vec<Option<duckblood.sql.ExprId>> = Vec.with_capacity(clauses.len())
+    for cl in clauses {
+        if cl.when_matched && !cl.by_source && cl.cond is .Some(cid) {
+            clause_conds.push(.Some(rewrite_merge_row_cmp(
+                mut work_arena,
+                cid,
+                comb_scope,
+                schema,
+                t_qual,
+                tbl_name,
+                src_schema,
+                src_quals.view_of(),
+            )))
+        } else {
+            clause_conds.push(cl.cond)
+        }
+    }
+
+    // Materialize uncorrelated subqueries & record correlated subqueries in ON and WHEN clauses
+    let sq = init_sq_cache(mut eng)
+    let outer_quals: Set<str> = Set.new()
+    let _ = outer_quals.insert(duckblood.sql.to_upper_ascii(t_qual))
+    let _ = outer_quals.insert(duckblood.sql.to_upper_ascii(tbl_name))
+    for sq_n in src_quals {
+        if !sq_n.is_empty() { let _ = outer_quals.insert(duckblood.sql.to_upper_ascii(sq_n)) }
+    }
+    let corr_queries: Set<duckblood.sql.QueryId> = Set.new()
+    materialize_expr_subqueries(mut eng, work_arena, eff_on_expr, cte_map, outer_quals, mut sq, mut corr_queries)?
+    for cli in 0..clauses.len() {
+        let cl = clauses[cli]
+        if clause_conds[cli] is .Some(cid) {
+            materialize_expr_subqueries(mut eng, work_arena, cid, cte_map, outer_quals, mut sq, mut corr_queries)?
         }
         for a in cl.assignments {
-            materialize_expr_subqueries(mut eng, arena, a.1, cte_map, empty_quals, mut sq, mut dummy_corr)?
+            materialize_expr_subqueries(mut eng, work_arena, a.1, cte_map, outer_quals, mut sq, mut corr_queries)?
         }
         for iv in cl.insert_vals {
-            materialize_expr_subqueries(mut eng, arena, iv, cte_map, empty_quals, mut sq, mut dummy_corr)?
+            materialize_expr_subqueries(mut eng, work_arena, iv, cte_map, outer_quals, mut sq, mut corr_queries)?
         }
     }
 
     // 5. Optional O(N + M) hash index for simple exact-type equi-join `ON t.col = s.col`
-    let on_always_false = arena.exprs[on_expr.raw.to_u64()] is .LiteralBool(false)
-    let equi_pair: Option<(u64, u64)> = if arena.exprs[on_expr.raw.to_u64()] is .Binary { op: .Eq, left, right } {
-        if arena.exprs[left.raw.to_u64()] is .ColumnRef { table: lt, name: ln }
-            && arena.exprs[right.raw.to_u64()] is .ColumnRef { table: rt, name: rn }
+    let on_always_false = work_arena.exprs[eff_on_expr.raw.to_u64()] is .LiteralBool(false)
+    let equi_pair: Option<(u64, u64)> = if work_arena.exprs[eff_on_expr.raw.to_u64()] is .Binary { op: .Eq, left, right } {
+        if work_arena.exprs[left.raw.to_u64()] is .ColumnRef { table: lt, name: ln }
+            && work_arena.exprs[right.raw.to_u64()] is .ColumnRef { table: rt, name: rn }
         {
             if resolve_col_exact(target_scope, lt, ln) is .Some(tci)
                 && resolve_col_exact(src_scope, rt, rn) is .Some(sci)
@@ -1108,7 +1342,16 @@ priv fn exec_merge_into(
                         src_schema,
                         src_rows[si].view_of(),
                     )
-                    let mv = eval_expr_chunk_seq(mut eng, arena, on_expr, comb_scope, pchunk, sq)?
+                    let mv = eval_merge_expr_with_corr(
+                        mut eng,
+                        work_arena,
+                        eff_on_expr,
+                        comb_scope,
+                        pchunk,
+                        cte_map,
+                        corr_queries,
+                        sq,
+                    )?
                     if val_is_truthy(mv.get_value(0))? {
                         matched_tis.push(ti)
                     }
@@ -1125,10 +1368,20 @@ priv fn exec_merge_into(
                     src_schema,
                     src_rows[si].view_of(),
                 )
-                for cl in clauses {
+                for cli in 0..clauses.len() {
+                    let cl = clauses[cli]
                     if !cl.when_matched || cl.by_source { continue }
-                    let cond_ok = if cl.cond is .Some(cid) {
-                        let cv = eval_expr_chunk_seq(mut eng, arena, cid, comb_scope, pchunk, sq)?
+                    let cond_ok = if clause_conds[cli] is .Some(cid) {
+                        let cv = eval_merge_expr_with_corr(
+                            mut eng,
+                            work_arena,
+                            cid,
+                            comb_scope,
+                            pchunk,
+                            cte_map,
+                            corr_queries,
+                            sq,
+                        )?
                         val_is_truthy(cv.get_value(0))?
                     } else {
                         true
@@ -1139,7 +1392,7 @@ priv fn exec_merge_into(
                         break
                     }
                     if act == "ERROR" {
-                        exec_merge_error_action(mut eng, arena, cl, comb_scope, pchunk, sq)?
+                        exec_merge_error_action(mut eng, work_arena, cl, comb_scope, pchunk, sq)?
                     }
                     if act == "DELETE" {
                         if target_modified[ti] {
@@ -1165,12 +1418,13 @@ priv fn exec_merge_into(
                         target_modified[ti] = true
                         let upd_row = apply_merge_update_row(
                             mut eng,
-                            arena,
+                            work_arena,
                             key,
                             target,
                             tbl_name,
                             schema,
                             gen_col_set,
+                            non_gen_col_idxs.view_of(),
                             src_schema,
                             true,
                             src_rows[si].view_of(),
@@ -1178,6 +1432,8 @@ priv fn exec_merge_into(
                             cl,
                             comb_scope,
                             pchunk,
+                            cte_map,
+                            corr_queries,
                             sq,
                         )?
                         rows[ti] = upd_row.clone()
@@ -1194,10 +1450,20 @@ priv fn exec_merge_into(
         } else {
             // WHEN NOT MATCHED [BY TARGET]
             let s_rchunk = make_one_row_chunk(src_schema, src_rows[si].view_of())
-            for cl in clauses {
+            for cli in 0..clauses.len() {
+                let cl = clauses[cli]
                 if cl.when_matched || cl.by_source { continue }
-                let cond_ok = if cl.cond is .Some(cid) {
-                    let cv = eval_expr_chunk_seq(mut eng, arena, cid, src_scope, s_rchunk, sq)?
+                let cond_ok = if clause_conds[cli] is .Some(cid) {
+                    let cv = eval_merge_expr_with_corr(
+                        mut eng,
+                        work_arena,
+                        cid,
+                        src_scope,
+                        s_rchunk,
+                        cte_map,
+                        corr_queries,
+                        sq,
+                    )?
                     val_is_truthy(cv.get_value(0))?
                 } else {
                     true
@@ -1208,12 +1474,12 @@ priv fn exec_merge_into(
                     break
                 }
                 if act == "ERROR" {
-                    exec_merge_error_action(mut eng, arena, cl, src_scope, s_rchunk, sq)?
+                    exec_merge_error_action(mut eng, work_arena, cl, src_scope, s_rchunk, sq)?
                 }
                 if act == "INSERT" || act == "INSERT_DEFAULT" || act == "INSERT DEFAULT VALUES" {
                     let ins_row = apply_merge_insert_row(
                         mut eng,
-                        arena,
+                        work_arena,
                         key,
                         target,
                         tbl_name,
@@ -1226,6 +1492,8 @@ priv fn exec_merge_into(
                         act,
                         src_scope,
                         s_rchunk,
+                        cte_map,
+                        corr_queries,
                         sq,
                     )?
                     inserted_rows.push(ins_row.clone())
@@ -1247,10 +1515,20 @@ priv fn exec_merge_into(
         for ti in 0..orig_t_len {
             if target_matched[ti] { continue }
             let t_rchunk = make_one_row_chunk(schema, rows[ti].view_of())
-            for cl in clauses {
+            for cli in 0..clauses.len() {
+                let cl = clauses[cli]
                 if cl.when_matched || !cl.by_source { continue }
-                let cond_ok = if cl.cond is .Some(cid) {
-                    let cv = eval_expr_chunk_seq(mut eng, arena, cid, target_scope, t_rchunk, sq)?
+                let cond_ok = if clause_conds[cli] is .Some(cid) {
+                    let cv = eval_merge_expr_with_corr(
+                        mut eng,
+                        work_arena,
+                        cid,
+                        target_scope,
+                        t_rchunk,
+                        cte_map,
+                        corr_queries,
+                        sq,
+                    )?
                     val_is_truthy(cv.get_value(0))?
                 } else {
                     true
@@ -1261,7 +1539,7 @@ priv fn exec_merge_into(
                     break
                 }
                 if act == "ERROR" {
-                    exec_merge_error_action(mut eng, arena, cl, target_scope, t_rchunk, sq)?
+                    exec_merge_error_action(mut eng, work_arena, cl, target_scope, t_rchunk, sq)?
                 }
                 if act == "DELETE" {
                     target_deleted[ti] = true
@@ -1275,12 +1553,13 @@ priv fn exec_merge_into(
                 if act == "UPDATE" {
                     let upd_row = apply_merge_update_row(
                         mut eng,
-                        arena,
+                        work_arena,
                         key,
                         target,
                         tbl_name,
                         schema,
                         gen_col_set,
+                        non_gen_col_idxs.view_of(),
                         src_schema,
                         false,
                         empty_src_row.view_of(),
@@ -1288,6 +1567,8 @@ priv fn exec_merge_into(
                         cl,
                         target_scope,
                         t_rchunk,
+                        cte_map,
+                        corr_queries,
                         sq,
                     )?
                     rows[ti] = upd_row.clone()
@@ -1367,6 +1648,315 @@ priv fn exec_merge_into(
 // 2. SQL Triggers (`CREATE TRIGGER`, `DROP TRIGGER`, `fire_table_triggers`)
 // ============================================================================
 
+priv fn is_ident_start_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn is_ident_cont_byte(c: u8) -> bool {
+    is_ident_start_byte(c) || (c >= '0' && c <= '9') || c == '$'
+}
+
+priv fn prev_sql_word_upper(sql: str, pos: u64) -> str {
+    let b: [u8] = sql
+    let j = pos
+    while j > 0 && (b[j - 1] == ' ' || b[j - 1] == '\t' || b[j - 1] == '\r' || b[j - 1] == '\n') {
+        j -= 1
+    }
+    let end = j
+    while j > 0 && is_ident_cont_byte(b[j - 1]) {
+        j -= 1
+    }
+    if j == end { return "" }
+    let wv: view str = sql[j..end]
+    duckblood.sql.to_upper_ascii(wv.to_owned())
+}
+
+/// Scan SQL (skipping single-quoted strings and `--` comments) to collect all `NEW.<col>` and `OLD.<col>` references.
+priv fn collect_trigger_row_refs(sql: str) -> Vec<(bool, str)> {
+    let b: [u8] = sql
+    let out: Vec<(bool, str)> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\'' {
+            i += 1
+            while i < b.len() {
+                if b[i] == '\'' {
+                    if i + 1 < b.len() && b[i + 1] == '\'' { i += 2; continue }
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if c == '-' && i + 1 < b.len() && b[i + 1] == '-' {
+            while i < b.len() && b[i] != '\n' { i += 1 }
+            continue
+        }
+        let prev_is_ident = i > 0 && (is_ident_cont_byte(b[i - 1]) || b[i - 1] == '.' || b[i - 1] == '"')
+        if !prev_is_ident && (is_ident_start_byte(c) || c == '"') {
+            let word = ""
+            let next_i = i
+            if c == '"' {
+                let buf = std.bytes.Bytes.new()
+                next_i += 1
+                while next_i < b.len() {
+                    if b[next_i] == '"' {
+                        if next_i + 1 < b.len() && b[next_i + 1] == '"' {
+                            buf.push_byte('"')
+                            next_i += 2
+                            continue
+                        }
+                        next_i += 1
+                        break
+                    }
+                    buf.push_byte(b[next_i])
+                    next_i += 1
+                }
+                word = buf.to_str() ?? ""
+            } else {
+                let s0 = i
+                while next_i < b.len() && is_ident_cont_byte(b[next_i]) { next_i += 1 }
+                let wv: view str = sql[s0..next_i]
+                word = wv.to_owned()
+            }
+            let up = duckblood.sql.to_upper_ascii(word)
+            let prev_kw = prev_sql_word_upper(sql, i)
+            let is_table_pos = prev_kw == "INTO" || prev_kw == "FROM" || prev_kw == "JOIN"
+                || prev_kw == "UPDATE" || prev_kw == "TABLE"
+            if !is_table_pos && (up == "NEW" || up == "OLD") && next_i < b.len() && b[next_i] == '.' {
+                let ci = next_i + 1
+                let col_name = ""
+                if ci < b.len() && b[ci] == '"' {
+                    let buf = std.bytes.Bytes.new()
+                    ci += 1
+                    while ci < b.len() {
+                        if b[ci] == '"' {
+                            if ci + 1 < b.len() && b[ci + 1] == '"' {
+                                buf.push_byte('"')
+                                ci += 2
+                                continue
+                            }
+                            ci += 1
+                            break
+                        }
+                        buf.push_byte(b[ci])
+                        ci += 1
+                    }
+                    col_name = buf.to_str() ?? ""
+                } else {
+                    let cs0 = ci
+                    while ci < b.len() && is_ident_cont_byte(b[ci]) { ci += 1 }
+                    let cv: view str = sql[cs0..ci]
+                    col_name = cv.to_owned()
+                }
+                if !col_name.is_empty() {
+                    out.push((up == "NEW", move col_name))
+                }
+                i = ci
+                continue
+            }
+            i = next_i
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn sql_has_trigger_row_refs(sql: str) -> bool {
+    !collect_trigger_row_refs(sql).is_empty()
+}
+
+priv fn substitute_trigger_row_refs(
+    sql: str,
+    schema: duckblood.vector.Schema,
+    old_row: Option<[duckblood.vector.Value]>,
+    new_row: Option<[duckblood.vector.Value]>,
+) -> str {
+    let b: [u8] = sql
+    let out = std.bytes.Bytes.with_capacity(b.len() + 32)
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\'' {
+            out.push_byte(c)
+            i += 1
+            while i < b.len() {
+                out.push_byte(b[i])
+                if b[i] == '\'' {
+                    if i + 1 < b.len() && b[i + 1] == '\'' {
+                        out.push_byte('\'')
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if c == '-' && i + 1 < b.len() && b[i + 1] == '-' {
+            while i < b.len() && b[i] != '\n' {
+                out.push_byte(b[i])
+                i += 1
+            }
+            continue
+        }
+        let prev_is_ident = i > 0 && (is_ident_cont_byte(b[i - 1]) || b[i - 1] == '.' || b[i - 1] == '"')
+        if !prev_is_ident && (is_ident_start_byte(c) || c == '"') {
+            let start_i = i
+            let word = ""
+            let next_i = i
+            if c == '"' {
+                let buf = std.bytes.Bytes.new()
+                next_i += 1
+                while next_i < b.len() {
+                    if b[next_i] == '"' {
+                        if next_i + 1 < b.len() && b[next_i + 1] == '"' {
+                            buf.push_byte('"')
+                            next_i += 2
+                            continue
+                        }
+                        next_i += 1
+                        break
+                    }
+                    buf.push_byte(b[next_i])
+                    next_i += 1
+                }
+                word = buf.to_str() ?? ""
+            } else {
+                while next_i < b.len() && is_ident_cont_byte(b[next_i]) { next_i += 1 }
+                let wv: view str = sql[start_i..next_i]
+                word = wv.to_owned()
+            }
+            let up = duckblood.sql.to_upper_ascii(word)
+            if (up == "NEW" || up == "OLD") && next_i < b.len() && b[next_i] == '.' {
+                let ci = next_i + 1
+                let col_name = ""
+                if ci < b.len() && b[ci] == '"' {
+                    let buf = std.bytes.Bytes.new()
+                    ci += 1
+                    while ci < b.len() {
+                        if b[ci] == '"' {
+                            if ci + 1 < b.len() && b[ci + 1] == '"' {
+                                buf.push_byte('"')
+                                ci += 2
+                                continue
+                            }
+                            ci += 1
+                            break
+                        }
+                        buf.push_byte(b[ci])
+                        ci += 1
+                    }
+                    col_name = buf.to_str() ?? ""
+                } else {
+                    let cs0 = ci
+                    while ci < b.len() && is_ident_cont_byte(b[ci]) { ci += 1 }
+                    let cv: view str = sql[cs0..ci]
+                    col_name = cv.to_owned()
+                }
+                if schema.find_column(col_name) is .Some(col_idx) {
+                    let row_opt = if up == "NEW" { new_row } else { old_row }
+                    if row_opt is .Some(rv) {
+                        let val = if col_idx < rv.len() { rv[col_idx] } else { duckblood.vector.Value.Null }
+                        out.push_str(value_to_sql_literal(val))
+                        i = ci
+                        continue
+                    }
+                }
+            }
+            let raw_v: view str = sql[start_i..next_i]
+            out.push_str(raw_v.to_owned())
+            i = next_i
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? sql.clone()
+}
+
+priv fn table_has_any_trigger(eng: Engine, tbl_key: str) -> bool {
+    if eng.triggers.len() == 0 { return false }
+    let pfx = "$tbl_key::"
+    let keys = eng.triggers.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k.starts_with(pfx) { return true }
+        if eng.triggers.get_view(k) is .Some(tr) {
+            if resolve_table_key(eng, tr.table) == tbl_key { return true }
+        }
+    }
+    false
+}
+
+priv fn extract_trigger_body_edges(
+    eng: Engine,
+    body_sql: str,
+) -> Vec<(str, str)> {
+    let edges: Vec<(str, str)> = []
+    if body_sql.trim().is_empty() { return edges }
+    let .Some(stmts) = (try duckblood.sql.parse_script(body_sql)).ok() else { return edges }
+    for ps in stmts {
+        match ps.stmt {
+            .Insert { table, .. } => edges.push((resolve_table_key(eng, table), "INSERT"))
+            .Update { table, .. } => edges.push((resolve_table_key(eng, table), "UPDATE"))
+            .Delete { table, .. } => edges.push((resolve_table_key(eng, table), "DELETE"))
+            _ => {}
+        }
+    }
+    edges
+}
+
+priv fn trigger_graph_has_cycle(
+    eng: Engine,
+    start_node: str,
+    new_edges: [(str, str)],
+) -> bool {
+    // Build adjacency list over `"TBL_KEY::EVENT"` nodes for existing triggers + candidate trigger
+    let adj: Map<str, Vec<str>> = Map.new()
+    let keys = eng.triggers.keys_view()
+    for i in 0..keys.len() {
+        if eng.triggers.get_view(keys[i]) is .Some(tr) {
+            let src_tbl = resolve_table_key(eng, tr.table)
+            let src_node = "$src_tbl::${duckblood.sql.to_upper_ascii(tr.event)}"
+            let dests = extract_trigger_body_edges(eng, tr.body_sql)
+            for d in dests {
+                let dst_node = "${d.0}::${d.1}"
+                let lst = adj.remove(src_node) ?? []
+                lst.push(move dst_node)
+                adj.insert(src_node.clone(), move lst)
+            }
+        }
+    }
+    for d in new_edges {
+        let dst_node = "${d.0}::${d.1}"
+        if dst_node == start_node { return true }
+        let lst = adj.remove(start_node) ?? []
+        lst.push(move dst_node)
+        adj.insert(start_node.clone(), move lst)
+    }
+    // Reachability DFS from `start_node`: if we can reach `start_node` in >= 1 step, there is a cycle!
+    let visited: Set<str> = Set.new()
+    let stack: Vec<str> = []
+    if adj.get_view(start_node) is .Some(first_outs) {
+        for i in 0..first_outs.len() { stack.push(first_outs[i].clone()) }
+    }
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        if cur == start_node { return true }
+        if !visited.insert(cur.clone()) { continue }
+        if adj.get_view(cur) is .Some(nexts) {
+            for i in 0..nexts.len() { stack.push(nexts[i].clone()) }
+        }
+    }
+    false
+}
+
 priv fn exec_create_trigger(
     mut eng: Engine,
     arena: duckblood.sql.AstArena,
@@ -1384,10 +1974,14 @@ priv fn exec_create_trigger(
     let .Some(tbl_view) = eng.tables.get_view(tbl_key) else {
         fail .Bind { message: "Catalog Error: Table with name '$table' does not exist" }
     }
-    let resolved_tbl_name = tbl_view.name.clone()
+    let tbl_schema = tbl_view.schema.clone()
+    let resolved_tbl_name = canonical_table_name(tbl_key, tbl_view.name)
 
     let norm_timing = duckblood.sql.to_upper_ascii(timing.trim())
-    if norm_timing != "BEFORE" && norm_timing != "AFTER" && norm_timing != "INSTEAD OF" {
+    if norm_timing == "INSTEAD OF" {
+        fail .Bind { message: "Not implemented Error: INSTEAD OF triggers are not supported on base tables" }
+    }
+    if norm_timing != "BEFORE" && norm_timing != "AFTER" {
         fail .Bind { message: "Invalid trigger timing '$timing' (expected BEFORE or AFTER)" }
     }
     let norm_event = duckblood.sql.to_upper_ascii(event.trim())
@@ -1397,7 +1991,7 @@ priv fn exec_create_trigger(
 
     let ucols: Vec<str> = Vec.with_capacity(update_cols.len())
     for uc in update_cols {
-        if tbl_view.schema.find_column(uc).is_none() {
+        if tbl_schema.find_column(uc).is_none() {
             fail .Bind { message: "Column '$uc' does not exist on table '$table'" }
         }
         ucols.push(uc.clone())
@@ -1408,14 +2002,90 @@ priv fn exec_create_trigger(
         fail .Bind { message: "Catalog Error: Trigger with name '$name' already exists on table '$table'" }
     }
 
-    if !body_sql.trim().is_empty() {
-        let _ = try { duckblood.sql.parse_script(body_sql)? } catch { e => fail .Sql(e) }
-    }
-
     let when_sql = if when_expr is .Some(weid) {
         expr_to_sql(arena, weid)
     } else {
         ""
+    }
+
+    // Validate NEW/OLD row references in WHEN and body (only for FOR EACH ROW triggers)
+    if for_each_row {
+        let all_refs = collect_trigger_row_refs(body_sql)
+        for r in collect_trigger_row_refs(when_sql) { all_refs.push((r.0, r.1.clone())) }
+        for rf in all_refs {
+            let qual_name = if rf.0 { "NEW" } else { "OLD" }
+            if eng.attached_dbs.contains(qual_name) || eng.schemas.contains(qual_name) {
+                continue
+            }
+            if rf.0 && norm_event == "DELETE" {
+                fail .Bind { message: "Binder Error: NEW cannot be referenced in DELETE trigger '$name'" }
+            }
+            if !rf.0 && norm_event == "INSERT" {
+                fail .Bind { message: "Binder Error: OLD cannot be referenced in INSERT trigger '$name'" }
+            }
+            if tbl_schema.find_column(rf.1).is_none() {
+                fail .Bind { message: "Binder Error: Table \"$table\" does not have a column with name \"${rf.1}\"" }
+            }
+        }
+    }
+
+    if !body_sql.trim().is_empty() {
+        let stmts = try { duckblood.sql.parse_script(body_sql)? } catch { e => fail .Sql(e) }
+        if !storage_allows_empty_names(eng, tbl_key) {
+            let up_b = duckblood.sql.to_upper_ascii(body_sql)
+            if (up_b.contains("UNION_EXTRACT") || up_b.contains("STRUCT_EXTRACT"))
+                && (body_sql.contains("''") || body_sql.contains("''"))
+            {
+                // Parse check on literal empty key inside union_extract / struct_extract
+                if body_sql.contains(", '')") || body_sql.contains(",'')") || body_sql.contains("('')") {
+                    fail .Bind {
+                        message: "Binder Error: Empty STRUCT member names in stored expressions are not supported in storage versions prior to v2.1.0"
+                    }
+                }
+            }
+        }
+        let new_edges: Vec<(str, str)> = []
+        for ps in stmts {
+            match ps.stmt {
+                .Insert { table: dst, .. } => {
+                    let dk = resolve_table_key(eng, dst)
+                    if !eng.tables.contains(dk) {
+                        fail .Bind { message: "Catalog Error: Table with name $dst does not exist!" }
+                    }
+                    new_edges.push((move dk, "INSERT"))
+                }
+                .Update { table: dst, .. } => {
+                    let dk = resolve_table_key(eng, dst)
+                    if !eng.tables.contains(dk) {
+                        fail .Bind { message: "Catalog Error: Table with name $dst does not exist!" }
+                    }
+                    new_edges.push((move dk, "UPDATE"))
+                }
+                .Delete { table: dst, .. } => {
+                    let dk = resolve_table_key(eng, dst)
+                    if !eng.tables.contains(dk) {
+                        fail .Bind { message: "Catalog Error: Table with name $dst does not exist!" }
+                    }
+                    new_edges.push((move dk, "DELETE"))
+                }
+                .MergeInto { target: dst, .. } => {
+                    let dk = resolve_table_key(eng, dst)
+                    if !eng.tables.contains(dk) {
+                        fail .Bind { message: "Catalog Error: Table with name $dst does not exist!" }
+                    }
+                    if dk != tbl_key && table_has_any_trigger(eng, dk) {
+                        fail .Bind { message: "Not implemented Error: MERGE INTO is not supported on tables with triggers" }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let start_node = "$tbl_key::$norm_event"
+        if !new_edges.is_empty() && trigger_graph_has_cycle(eng, start_node, new_edges.view_of()) {
+            fail .Bind {
+                message: "Not implemented Error: Recursive trigger chains are not yet supported (trigger cycle detected through trigger \"$name\" on table \"$table\")"
+            }
+        }
     }
 
     eng.triggers.insert(
@@ -1479,11 +2149,25 @@ priv fn exec_drop_trigger(
     fail .Bind { message: "Catalog Error: Trigger with name '$name' does not exist" }
 }
 
-priv fn fire_table_triggers(
+priv fn update_cols_match(trig_cols: [str], updated_cols: [str]) -> bool {
+    if trig_cols.is_empty() || updated_cols.is_empty() { return true }
+    for tc in trig_cols {
+        let utc = duckblood.sql.to_upper_ascii(tc)
+        for uc in updated_cols {
+            if duckblood.sql.to_upper_ascii(uc) == utc { return true }
+        }
+    }
+    false
+}
+
+priv fn fire_table_triggers_rows(
     mut eng: Engine,
-    table_name: str,
+    table_ref: str,
     timing: str,
     event: str,
+    updated_cols: [str],
+    old_rows: [Vec<duckblood.vector.Value>],
+    new_rows: [Vec<duckblood.vector.Value>],
 ) needs {
     duckblood.vfs.ObjectStore,
     std.sys.Clock,
@@ -1491,7 +2175,11 @@ priv fn fire_table_triggers(
     HostExt,
 } fails { Error } {
     if eng.triggers.len() == 0 { return () }
-    let tbl_key = resolve_table_key(eng, table_name)
+    let tbl_key = if eng.tables.contains(table_ref) {
+        table_ref.clone()
+    } else {
+        resolve_table_key(eng, table_ref)
+    }
     let pfx = "$tbl_key::"
     let norm_timing = duckblood.sql.to_upper_ascii(timing.trim())
     let norm_event = duckblood.sql.to_upper_ascii(event.trim())
@@ -1505,6 +2193,7 @@ priv fn fire_table_triggers(
             if tbl_match
                 && duckblood.sql.to_upper_ascii(tdef.timing) == norm_timing
                 && duckblood.sql.to_upper_ascii(tdef.event) == norm_event
+                && update_cols_match(tdef.update_cols.view_of(), updated_cols)
             {
                 matching.push(tdef.to_owned())
             }
@@ -1512,24 +2201,70 @@ priv fn fire_table_triggers(
     }
     if matching.is_empty() { return () }
 
-    if eng.eval_depth >= 16u32 {
-        fail .Exec { message: "Trigger recursion depth limit (16) exceeded on table '$table_name'" }
+    // Fire multiple triggers on the same event in deterministic alphabetical order
+    matching.sort_by { a, b =>
+        let la = to_lower_ascii(a.name)
+        let lb = to_lower_ascii(b.name)
+        if la < lb { .Less } else if la > lb { .Greater } else { .Equal }
     }
+
+    if eng.eval_depth >= 16u32 {
+        fail .Exec { message: "Trigger recursion depth limit (16) exceeded on table '$table_ref'" }
+    }
+    let tbl_schema_opt: Option<duckblood.vector.Schema> = if eng.tables.get_view(tbl_key) is .Some(t) {
+        .Some(t.schema.clone())
+    } else {
+        .None
+    }
+
     eng.eval_depth += 1u32
     let run_res: Result<(), Error> = try {
         for trig in matching {
-            if !trig.when_sql.is_empty() {
-                let (wa, we) = try { duckblood.sql.parse_expr_sql(trig.when_sql)? } catch { e => fail .Sql(e) }
-                let dummy_scope = EvalScope.from_schema(duckblood.vector.Schema.new([]), "")
-                let dummy_chunk = duckblood.vector.DataChunk { columns: [], row_count: 1 }
-                let sq = init_sq_cache(mut eng)
-                let wv = eval_expr_chunk_seq(mut eng, wa, we, dummy_scope, dummy_chunk, sq)?
-                if !val_is_truthy(wv.get_value(0))? {
-                    continue
+            let has_row_refs = trig.for_each_row
+                && (sql_has_trigger_row_refs(trig.body_sql) || sql_has_trigger_row_refs(trig.when_sql))
+            if has_row_refs {
+                if tbl_schema_opt is .Some(tbl_schema) {
+                    let row_cnt = std.num.max(old_rows.len(), new_rows.len())
+                    for ri in 0..row_cnt {
+                        let old_opt: Option<[duckblood.vector.Value]> = if ri < old_rows.len() {
+                            .Some(old_rows[ri].view_of())
+                        } else {
+                            .None
+                        }
+                        let new_opt: Option<[duckblood.vector.Value]> = if ri < new_rows.len() {
+                            .Some(new_rows[ri].view_of())
+                        } else {
+                            .None
+                        }
+                        if !trig.when_sql.is_empty() {
+                            let wsql = substitute_trigger_row_refs(trig.when_sql, tbl_schema, old_opt, new_opt)
+                            let (wa, we) = try { duckblood.sql.parse_expr_sql(wsql)? } catch { e => fail .Sql(e) }
+                            let dummy_scope = EvalScope.from_schema(duckblood.vector.Schema.new([]), "")
+                            let dummy_chunk = duckblood.vector.DataChunk { columns: [], row_count: 1 }
+                            let sq = init_sq_cache(mut eng)
+                            let wv = eval_expr_chunk_seq(mut eng, wa, we, dummy_scope, dummy_chunk, sq)?
+                            if !val_is_truthy(wv.get_value(0))? { continue }
+                        }
+                        if !trig.body_sql.trim().is_empty() {
+                            let bsql = substitute_trigger_row_refs(trig.body_sql, tbl_schema, old_opt, new_opt)
+                            let _ = eng.execute_script_host(bsql)?
+                        }
+                    }
                 }
-            }
-            if !trig.body_sql.trim().is_empty() {
-                let _ = eng.execute_script_host(trig.body_sql)?
+            } else {
+                if !trig.when_sql.is_empty() {
+                    let (wa, we) = try { duckblood.sql.parse_expr_sql(trig.when_sql)? } catch { e => fail .Sql(e) }
+                    let dummy_scope = EvalScope.from_schema(duckblood.vector.Schema.new([]), "")
+                    let dummy_chunk = duckblood.vector.DataChunk { columns: [], row_count: 1 }
+                    let sq = init_sq_cache(mut eng)
+                    let wv = eval_expr_chunk_seq(mut eng, wa, we, dummy_scope, dummy_chunk, sq)?
+                    if !val_is_truthy(wv.get_value(0))? {
+                        continue
+                    }
+                }
+                if !trig.body_sql.trim().is_empty() {
+                    let _ = eng.execute_script_host(trig.body_sql)?
+                }
             }
         }
         ()
@@ -1539,6 +2274,20 @@ priv fn fire_table_triggers(
         .Ok(_) => ()
         .Err(e) => fail e
     }
+}
+
+priv fn fire_table_triggers(
+    mut eng: Engine,
+    table_name: str,
+    timing: str,
+    event: str,
+) needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { Error } {
+    fire_table_triggers_rows(mut eng, table_name, timing, event, [], [], [])?
 }
 
 // ============================================================================
@@ -1553,7 +2302,9 @@ priv fn exec_savepoint(mut eng: Engine, name: str) -> QueryResult fails { Error 
         fail .Exec { message: "TransactionContext Error: current transaction is aborted, commands ignored until end of transaction block" }
     }
     let key = Engine.table_key(name)
+    let sp_idx = eng.savepoints.len()
     eng.savepoints.push((move key, eng.tables.clone()))
+    eng.settings.insert("__SP_CATALOG_SNAP__$sp_idx", snapshot_tx_catalog(eng))
     make_status_result("status", "Savepoint $name")
 }
 
@@ -1577,6 +2328,10 @@ priv fn exec_release_savepoint(mut eng: Engine, name: str) -> QueryResult fails 
     let .Some(idx) = found_idx else {
         fail .Exec { message: "TransactionContext Error: savepoint '$name' does not exist" }
     }
+    let old_len = eng.savepoints.len()
+    for j in idx..old_len {
+        let _ = eng.settings.remove("__SP_CATALOG_SNAP__$j")
+    }
     eng.savepoints = eng.savepoints.slice(0, idx)
     make_status_result("status", "Released savepoint $name")
 }
@@ -1599,6 +2354,18 @@ priv fn exec_rollback_to(mut eng: Engine, name: str) -> QueryResult fails { Erro
         fail .Exec { message: "TransactionContext Error: savepoint '$name' does not exist" }
     }
     eng.tables = eng.savepoints[idx].1.clone()
+    let sp_snap_opt: Option<str> = if eng.settings.get_view("__SP_CATALOG_SNAP__$idx") is .Some(sv) {
+        .Some(sv.to_owned())
+    } else {
+        .None
+    }
+    let old_len = eng.savepoints.len()
+    for j in (idx + 1)..old_len {
+        let _ = eng.settings.remove("__SP_CATALOG_SNAP__$j")
+    }
+    if sp_snap_opt is .Some(snap) {
+        restore_tx_catalog(mut eng, snap)
+    }
     eng.tx_aborted = false
     // SQL standard: ROLLBACK TO SAVEPOINT keeps the named savepoint itself, discarding any newer savepoints.
     eng.savepoints = eng.savepoints.slice(0, idx + 1)
