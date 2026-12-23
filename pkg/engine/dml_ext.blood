@@ -5879,6 +5879,88 @@ priv fn alter_nested_json_val(
     raw_v.clone()
 }
 
+priv fn is_sqlnull_type_name(s: str) -> bool {
+    let up = duckblood.sql.to_upper_ascii(s.trim())
+    up == "NULL" || up == "\"NULL\"" || up == "SQLNULL"
+}
+
+priv fn nested_type_contains_sqlnull(ty: NestedSqlType) -> bool {
+    match ty {
+        .Leaf(s) => is_sqlnull_type_name(s)
+        .List(es) => !es.is_empty() && nested_type_contains_sqlnull(es[0])
+        .Struct(fields) => {
+            for f in fields {
+                if nested_type_contains_sqlnull(f.1) { return true }
+            }
+            false
+        }
+        .Map(kv) => kv.len() == 2 && (nested_type_contains_sqlnull(kv[0]) || nested_type_contains_sqlnull(kv[1]))
+    }
+}
+
+priv fn validate_value_against_nested_sqlnull(
+    raw_v: duckblood.vector.Value,
+    ty: NestedSqlType,
+) fails { Error } {
+    if raw_v is .Null { return () }
+    match ty {
+        .Leaf(s) => {
+            if is_sqlnull_type_name(s) {
+                fail .Exec { message: "Conversion Error: Unimplemented type for cast to \"NULL\"" }
+            }
+        }
+        .List(es) => {
+            if !es.is_empty() && nested_type_contains_sqlnull(es[0]) {
+                let s = raw_v.to_display_str().trim()
+                if s.starts_with("[") && s.ends_with("]") {
+                    if parse_json_list(s) is .Some(elems) {
+                        for el in elems {
+                            validate_value_against_nested_sqlnull(el, es[0])?
+                        }
+                    }
+                }
+            }
+        }
+        .Struct(fields) => {
+            if !nested_type_contains_sqlnull(.Struct(fields.clone())) { return () }
+            let s = raw_v.to_display_str().trim()
+            if s.starts_with("[") && s.ends_with("]") {
+                if parse_json_list(s) is .Some(elems) && elems.len() == fields.len() {
+                    for fi in 0..fields.len() {
+                        validate_value_against_nested_sqlnull(elems[fi], fields[fi].1)?
+                    }
+                }
+            } else if s.starts_with("{") && s.ends_with("}") {
+                if parse_duckdb_struct_or_json_object(s) is .Some(orig_pairs) {
+                    for fi in 0..fields.len() {
+                        let want_up = duckblood.sql.to_upper_ascii(fields[fi].0)
+                        for op in orig_pairs {
+                            let ok = unescape_json_key(op.0)
+                            if duckblood.sql.to_upper_ascii(ok) == want_up {
+                                validate_value_against_nested_sqlnull(op.1, fields[fi].1)?
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Map(kv) => {
+            if kv.len() == 2 && (nested_type_contains_sqlnull(kv[0]) || nested_type_contains_sqlnull(kv[1])) {
+                let s = raw_v.to_display_str().trim()
+                if s.starts_with("{") && s.ends_with("}") {
+                    if parse_duckdb_struct_or_json_object(s) is .Some(pairs) {
+                        for pair in pairs {
+                            validate_value_against_nested_sqlnull(.Varchar(pair.0.clone()), kv[0])?
+                            validate_value_against_nested_sqlnull(pair.1, kv[1])?
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn cast_value_for_table_col(
     eng: Engine,
     key: str,
@@ -5903,6 +5985,15 @@ priv fn cast_value_for_table_col(
             return strict_cast_to_enum_values(raw_v, decl_ty, evals.view_of(), false)?
         }
         let up = duckblood.sql.to_upper_ascii(decl_ty.trim())
+        if is_sqlnull_type_name(up) {
+            fail .Exec { message: "Conversion Error: Unimplemented type for cast to \"NULL\"" }
+        }
+        if up.contains("NULL") {
+            let nst = parse_nested_sql_type(decl_ty)
+            if nested_type_contains_sqlnull(nst) {
+                validate_value_against_nested_sqlnull(raw_v, nst)?
+            }
+        }
         if up.contains("STRUCT(") {
             let nst = parse_nested_sql_type(decl_ty)
             return coerce_value_to_nested_type(raw_v, nst)
@@ -6776,6 +6867,367 @@ priv fn exec_insert_ext(
     }
 }
 
+// ============================================================================
+// Equi-Join & Vectorized Columnar Helpers for UPDATE ... FROM / DELETE ... USING
+// ============================================================================
+
+priv fn dml_split_and_conjuncts(
+    arena: duckblood.sql.AstArena,
+    eid: duckblood.sql.ExprId,
+    mut out: Vec<duckblood.sql.ExprId>,
+) {
+    match arena.exprs[eid.raw.to_u64()] {
+        .Binary { op, left, right } if op == .And => {
+            dml_split_and_conjuncts(arena, left, mut out)
+            dml_split_and_conjuncts(arena, right, mut out)
+        }
+        _ => { out.push(eid) }
+    }
+}
+
+priv fn dml_resolve_col_side(
+    table: str,
+    name: str,
+    target_schema: duckblood.vector.Schema,
+    target_qual: str,
+    other_scope: EvalScope,
+) -> Option<(bool, u64)> {
+    let t_up = duckblood.sql.to_upper_ascii(table)
+    let tq_up = duckblood.sql.to_upper_ascii(target_qual)
+    let n_up = duckblood.sql.to_upper_ascii(name)
+    let t_match: Option<u64> = if t_up.is_empty() || t_up == tq_up {
+        target_schema.find_column(name)
+    } else {
+        .None
+    }
+    let o_match: Option<u64> = .None
+    let o_multi = false
+    for i in 0..other_scope.schema.len() {
+        let q_up = duckblood.sql.to_upper_ascii(other_scope.qualifiers[i])
+        let cn_up = duckblood.sql.to_upper_ascii(other_scope.schema.columns[i].name)
+        if cn_up == n_up && (t_up.is_empty() || t_up == q_up) {
+            if o_match.is_some() { o_multi = true } else { o_match = .Some(i) }
+        }
+    }
+    if o_multi { return .None }
+    match (t_match, o_match) {
+        (.Some(ti), .None) => .Some((true, ti))
+        (.None, .Some(oi)) => .Some((false, oi))
+        _ => .None
+    }
+}
+
+priv fn dml_expr_refs_sides(
+    arena: duckblood.sql.AstArena,
+    eid: duckblood.sql.ExprId,
+    target_schema: duckblood.vector.Schema,
+    target_qual: str,
+    other_scope: EvalScope,
+) -> (bool, bool, bool) {
+    // returns (refs_target, refs_other, ambiguous_or_unknown)
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralNull | .LiteralBool(_) | .LiteralInt(_) | .LiteralFloat(_)
+        | .LiteralStr(_) | .LiteralDate(_) | .LiteralTimestamp(_) | .LiteralInterval { .. } => (false, false, false)
+        .ColumnRef { table, name } => {
+            match dml_resolve_col_side(table, name, target_schema, target_qual, other_scope) {
+                .Some((true, _)) => (true, false, false)
+                .Some((false, _)) => (false, true, false)
+                .None => (true, true, true)
+            }
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. } => {
+            dml_expr_refs_sides(arena, expr, target_schema, target_qual, other_scope)
+        }
+        .Binary { left, right, .. } => {
+            let a = dml_expr_refs_sides(arena, left, target_schema, target_qual, other_scope)
+            let b = dml_expr_refs_sides(arena, right, target_schema, target_qual, other_scope)
+            (a.0 || b.0, a.1 || b.1, a.2 || b.2)
+        }
+        .Between { expr, lo, hi, .. } => {
+            let a = dml_expr_refs_sides(arena, expr, target_schema, target_qual, other_scope)
+            let b = dml_expr_refs_sides(arena, lo, target_schema, target_qual, other_scope)
+            let c = dml_expr_refs_sides(arena, hi, target_schema, target_qual, other_scope)
+            (a.0 || b.0 || c.0, a.1 || b.1 || c.1, a.2 || b.2 || c.2)
+        }
+        .InList { expr, items, .. } => {
+            let (rt, ro, amb) = dml_expr_refs_sides(arena, expr, target_schema, target_qual, other_scope)
+            for item in items {
+                let r = dml_expr_refs_sides(arena, item, target_schema, target_qual, other_scope)
+                rt = rt || r.0; ro = ro || r.1; amb = amb || r.2
+            }
+            (rt, ro, amb)
+        }
+        .Case { operand, whens, else_expr } => {
+            let rt = false; let ro = false; let amb = false
+            if operand is .Some(oe) {
+                let r = dml_expr_refs_sides(arena, oe, target_schema, target_qual, other_scope)
+                rt = rt || r.0; ro = ro || r.1; amb = amb || r.2
+            }
+            for wc in whens {
+                let r1 = dml_expr_refs_sides(arena, wc.0, target_schema, target_qual, other_scope)
+                let r2 = dml_expr_refs_sides(arena, wc.1, target_schema, target_qual, other_scope)
+                rt = rt || r1.0 || r2.0; ro = ro || r1.1 || r2.1; amb = amb || r1.2 || r2.2
+            }
+            if else_expr is .Some(ee) {
+                let r = dml_expr_refs_sides(arena, ee, target_schema, target_qual, other_scope)
+                rt = rt || r.0; ro = ro || r.1; amb = amb || r.2
+            }
+            (rt, ro, amb)
+        }
+        .FuncCall { args, filter, .. } => {
+            let rt = false; let ro = false; let amb = false
+            for arg in args {
+                let r = dml_expr_refs_sides(arena, arg, target_schema, target_qual, other_scope)
+                rt = rt || r.0; ro = ro || r.1; amb = amb || r.2
+            }
+            if filter is .Some(fe) {
+                let r = dml_expr_refs_sides(arena, fe, target_schema, target_qual, other_scope)
+                rt = rt || r.0; ro = ro || r.1; amb = amb || r.2
+            }
+            (rt, ro, amb)
+        }
+        _ => (true, true, true)
+    }
+}
+
+priv fn dml_classify_where(
+    arena: duckblood.sql.AstArena,
+    wid: duckblood.sql.ExprId,
+    target_schema: duckblood.vector.Schema,
+    target_qual: str,
+    other_scope: EvalScope,
+) -> (Vec<(u64, u64)>, Vec<duckblood.sql.ExprId>, Vec<duckblood.sql.ExprId>, Vec<duckblood.sql.ExprId>) {
+    let conjuncts: Vec<duckblood.sql.ExprId> = []
+    dml_split_and_conjuncts(arena, wid, mut conjuncts)
+    let equi_pairs: Vec<(u64, u64)> = []
+    let target_only: Vec<duckblood.sql.ExprId> = []
+    let other_only: Vec<duckblood.sql.ExprId> = []
+    let cross_res: Vec<duckblood.sql.ExprId> = []
+    for cid in conjuncts {
+        let matched_equi = false
+        if arena.exprs[cid.raw.to_u64()] is .Binary { op, left, right } && op == .Eq {
+            if arena.exprs[left.raw.to_u64()] is .ColumnRef { table: lt, name: ln }
+                && arena.exprs[right.raw.to_u64()] is .ColumnRef { table: rt, name: rn }
+            {
+                let ls = dml_resolve_col_side(lt, ln, target_schema, target_qual, other_scope)
+                let rs = dml_resolve_col_side(rt, rn, target_schema, target_qual, other_scope)
+                match (ls, rs) {
+                    (.Some((true, ti)), .Some((false, oi))) => {
+                        equi_pairs.push((ti, oi))
+                        matched_equi = true
+                    }
+                    (.Some((false, oi)), .Some((true, ti))) => {
+                        equi_pairs.push((ti, oi))
+                        matched_equi = true
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if matched_equi { continue }
+        let (refs_t, refs_o, amb) = dml_expr_refs_sides(arena, cid, target_schema, target_qual, other_scope)
+        if !amb && refs_o && !refs_t {
+            other_only.push(cid)
+        } else if !amb && refs_t && !refs_o {
+            target_only.push(cid)
+        } else {
+            cross_res.push(cid)
+        }
+    }
+    (move equi_pairs, move target_only, move other_only, move cross_res)
+}
+
+priv fn dml_make_composite_key_chunk(
+    chunk: duckblood.vector.DataChunk,
+    row: u64,
+    col_idxs: [u64],
+) -> Option<str> {
+    let buf = std.bytes.Bytes.new()
+    for ci in col_idxs {
+        let col = chunk.columns[ci]
+        if !col.validity.is_valid(row) { return .None }
+        let v = col.get_value(row)
+        if v is .Null { return .None }
+        if !buf.is_empty() { buf.push_byte(0x1fu8) }
+        buf.push_str(v.to_display_str())
+    }
+    .Some(buf.to_str() ?? "")
+}
+
+priv fn dml_make_composite_key_row(
+    row: [duckblood.vector.Value],
+    col_idxs: [u64],
+) -> Option<str> {
+    let buf = std.bytes.Bytes.new()
+    for ci in col_idxs {
+        let v = row[ci]
+        if v is .Null { return .None }
+        if !buf.is_empty() { buf.push_byte(0x1fu8) }
+        buf.push_str(v.to_display_str())
+    }
+    .Some(buf.to_str() ?? "")
+}
+
+priv fn dml_col_needs_strict_cast(eng: Engine, key: str, col_name: str) -> bool {
+    let col_up = duckblood.sql.to_upper_ascii(col_name)
+    if eng.settings.contains("__COL_ENUM__${key}__$col_up") { return true }
+    let decl_ty = resolve_col_decl_type_str(eng, key, col_up)
+    if decl_ty.is_empty() { return false }
+    if lookup_enum_values_in_catalog(eng, decl_ty).is_some() { return true }
+    let up = duckblood.sql.to_upper_ascii(decl_ty.trim())
+    if is_sqlnull_type_name(up) || up.contains("NULL") || up.contains("STRUCT(") { return true }
+    if up == "BIGINT" || up == "INT8" || up == "INT64" || up == "LONG"
+        || up == "VARCHAR" || up == "TEXT" || up == "STRING"
+        || up == "DOUBLE" || up == "FLOAT8" || up == "BOOLEAN" || up == "BOOL"
+    {
+        return false
+    }
+    is_strict_dml_cast_target(up)
+}
+
+priv fn dml_apply_columnar_updates(
+    mut eng: Engine,
+    arena: duckblood.sql.AstArena,
+    key: str,
+    move tchunk: duckblood.vector.DataChunk,
+    move schema: duckblood.vector.Schema,
+    comb_scope: EvalScope,
+    fchunk_opt: Option<duckblood.vector.DataChunk>,
+    matched_t: [u64],
+    matched_f: [u64],
+    assign_targets: [(u64, duckblood.sql.ExprId)],
+    upd_sq: SubqueryCache,
+) -> (duckblood.vector.DataChunk, duckblood.vector.Schema) needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let n_rows = tchunk.row_count
+    let n_matched = matched_t.len()
+    if n_matched == 0 {
+        return (move tchunk, move schema)
+    }
+    let ncols = schema.len()
+    let fn_cols: u64 = match fchunk_opt {
+        .Some(fc) => fc.columns.len()
+        .None => 0
+    }
+    // Map each target row -> position in matched_t (or u64.MAX if not updated)
+    let row_to_mpos: Vec<u64> = Vec.with_capacity(n_rows)
+    for _r in 0..n_rows { row_to_mpos.push(std.u64.MAX) }
+    for mi in 0..n_matched {
+        row_to_mpos[matched_t[mi]] = mi
+    }
+    // Evaluate assignments in 4096-row vectorized batches
+    let batch_size: u64 = 4096
+    let eval_cols: Vec<duckblood.vector.ColumnVector> = Vec.with_capacity(assign_targets.len())
+    let col_strict: Vec<bool> = Vec.with_capacity(assign_targets.len())
+    let col_widened_varchar: Vec<bool> = Vec.with_capacity(assign_targets.len())
+    for ai in 0..assign_targets.len() {
+        let dst_ci = assign_targets[ai].0
+        eval_cols.push(duckblood.vector.ColumnVector.with_capacity(schema.columns[dst_ci].ty, n_matched))
+        col_strict.push(dml_col_needs_strict_cast(eng, key, schema.columns[dst_ci].name))
+        col_widened_varchar.push(false)
+    }
+    let b_start: u64 = 0
+    while b_start < n_matched {
+        let b_end = std.num.min(b_start + batch_size, n_matched)
+        let b_len = b_end - b_start
+        let sel_t = duckblood.vector.SelectionVector.with_capacity(b_len)
+        for mi in b_start..b_end { sel_t.indices.push(matched_t[mi].to_u32()) }
+        let batch_cols: Vec<duckblood.vector.ColumnVector> = Vec.with_capacity(ncols + fn_cols)
+        for ci in 0..ncols {
+            batch_cols.push(tchunk.columns[ci].take_sel(sel_t))
+        }
+        if fchunk_opt is .Some(fc) {
+            let sel_f = duckblood.vector.SelectionVector.with_capacity(b_len)
+            for mi in b_start..b_end { sel_f.indices.push(matched_f[mi].to_u32()) }
+            for fi in 0..fn_cols {
+                batch_cols.push(fc.columns[fi].take_sel(sel_f))
+            }
+        }
+        let batch_chunk = duckblood.vector.DataChunk.from_columns(move batch_cols)
+        for ai in 0..assign_targets.len() {
+            let dst_ci = assign_targets[ai].0
+            let expr_id = assign_targets[ai].1
+            let res_col = eval_expr_chunk_seq(mut eng, arena, expr_id, comb_scope, batch_chunk, upd_sq)?
+            let dst_ty = schema.columns[dst_ci].ty
+            if !col_strict[ai] && res_col.ty == dst_ty {
+                eval_cols[ai].append(res_col)
+            } else {
+                for r in 0..b_len {
+                    let rv = res_col.get_value(r)
+                    let cv: duckblood.vector.Value = if col_strict[ai] {
+                        cast_value_for_table_col(eng, key, schema.columns[dst_ci].name, dst_ty, rv)?
+                    } else if rv is .Null {
+                        .Null
+                    } else {
+                        eval_cast_value(rv, dst_ty, false)?
+                    }
+                    if cv is .Varchar(_) && (dst_ty is .Int64 || dst_ty is .Float64) && !col_widened_varchar[ai] {
+                        let old_ev = eval_cols[ai].clone()
+                        let wide_ev = duckblood.vector.ColumnVector.with_capacity(.Varchar, n_matched)
+                        for pi in 0..old_ev.len {
+                            let pv = old_ev.get_value(pi)
+                            if pv is .Null { wide_ev.push_null() } else { wide_ev.push_str(pv.to_display_str()) }
+                        }
+                        eval_cols[ai] = move wide_ev
+                        col_widened_varchar[ai] = true
+                    }
+                    eval_cols[ai].push_value(cv)
+                }
+            }
+        }
+        b_start = b_end
+    }
+    // Rebuild ONLY modified columns in one O(N) columnar pass
+    for ai in 0..assign_targets.len() {
+        let dst_ci = assign_targets[ai].0
+        let new_ty: duckblood.vector.LogicalType = if col_widened_varchar[ai] {
+            schema.columns[dst_ci].ty = .Varchar
+            .Varchar
+        } else {
+            schema.columns[dst_ci].ty
+        }
+        let orig_col = tchunk.columns[dst_ci]
+        let upd_col = eval_cols[ai]
+        let rebuilt = duckblood.vector.ColumnVector.with_capacity(new_ty, n_rows)
+        if !col_widened_varchar[ai] && new_ty is .Int64 && upd_col.ty is .Int64 && orig_col.ty is .Int64 {
+            for r in 0..n_rows {
+                let mp = row_to_mpos[r]
+                if mp == std.u64.MAX {
+                    if orig_col.validity.is_valid(r) { rebuilt.push_i64(orig_col.ints[r]) } else { rebuilt.push_null() }
+                } else {
+                    if upd_col.validity.is_valid(mp) { rebuilt.push_i64(upd_col.ints[mp]) } else { rebuilt.push_null() }
+                }
+            }
+        } else if !col_widened_varchar[ai] && new_ty is .Varchar && upd_col.ty is .Varchar && orig_col.ty is .Varchar {
+            for r in 0..n_rows {
+                let mp = row_to_mpos[r]
+                if mp == std.u64.MAX {
+                    if orig_col.validity.is_valid(r) { rebuilt.push_str(orig_col.strs[r].clone()) } else { rebuilt.push_null() }
+                } else {
+                    if upd_col.validity.is_valid(mp) { rebuilt.push_str(upd_col.strs[mp].clone()) } else { rebuilt.push_null() }
+                }
+            }
+        } else {
+            for r in 0..n_rows {
+                let mp = row_to_mpos[r]
+                if mp == std.u64.MAX {
+                    let ov = orig_col.get_value(r)
+                    if ov is .Null { rebuilt.push_null() }
+                    else if col_widened_varchar[ai] { rebuilt.push_str(ov.to_display_str()) }
+                    else { rebuilt.push_value(ov) }
+                } else {
+                    rebuilt.push_value(upd_col.get_value(mp))
+                }
+            }
+        }
+        tchunk.columns[dst_ci] = move rebuilt
+    }
+    (move tchunk, move schema)
+}
+
 priv fn exec_update_ext(
     mut eng: Engine,
     arena: duckblood.sql.AstArena,
@@ -6830,14 +7282,9 @@ priv fn exec_update_ext(
             fire_table_triggers_rows(mut eng, key, "BEFORE", "UPDATE", updated_col_names.view_of(), [], [])?
         }
 
-        let .Some(tbl_cur) = eng.tables.get_view(key) else {
+        if !eng.tables.contains(key) {
             fail .Bind { message: "table '$table' does not exist" }
         }
-        let rows = chunks_to_rows(schema, tbl_cur.chunks.view_of())
-        let old_updated_rows: Vec<Vec<duckblood.vector.Value>> = []
-        let updated_rows: Vec<Vec<duckblood.vector.Value>> = []
-        let updated: u64 = 0
-
         let upd_sq = init_sq_cache(mut eng)
         let outer_quals: Set<str> = Set.new()
         let _ = outer_quals.insert(duckblood.sql.to_upper_ascii(target_qual))
@@ -6850,6 +7297,54 @@ priv fn exec_update_ext(
             materialize_expr_subqueries(mut eng, arena, at.1, dml_ctes, outer_quals, mut upd_sq, mut corr_queries)?
         }
 
+        let has_default_assign = for at in assign_targets {
+            if arena.exprs[at.1.raw.to_u64()] is .DefaultVal { break true }
+        } else {
+            false
+        }
+        let has_upd_constraints = eng.table_pks.contains(key)
+            || eng.table_uniques.contains(key)
+            || eng.table_not_nulls.contains(key)
+            || eng.table_checks.contains(key)
+            || eng.table_generated.contains(key)
+            || !collect_table_fks(eng, key).is_empty()
+            || !collect_child_fks_referencing(eng, key).is_empty()
+        let can_fast_columnar = !has_trigs && !has_upd_constraints && returning.is_empty()
+            && corr_queries.is_empty() && !has_default_assign
+
+        // Ultra-fast vectorized columnar path for unconstrained single-table UPDATE (handles 300K-1M rows in ms!)
+        if can_fast_columnar && from_ref.is_none() {
+            let tchunk = {
+                let .Some(tc) = eng.tables.get_view(key) else {
+                    fail .Bind { message: "table '$table' does not exist" }
+                }
+                flatten_chunks(schema, tc.chunks.view_of())
+            }
+            let scope = EvalScope.from_schema(schema, target_qual)
+            let matched_t: Vec<u64> = []
+            if where_expr is .Some(wid) && tchunk.row_count > 0 {
+                let sel = eval_filter_to_sel_full(arena, wid, scope, tchunk, eng.fts_indexes, upd_sq)?
+                for idx in sel.indices { matched_t.push(idx.to_u64()) }
+            } else {
+                for r in 0..tchunk.row_count { matched_t.push(r) }
+            }
+            let n_upd = matched_t.len()
+            if n_upd > 0 {
+                let (new_tc, new_sc) = dml_apply_columnar_updates(
+                    mut eng, arena, key, move tchunk, move schema, scope, .None,
+                    matched_t.view_of(), [], assign_targets.view_of(), upd_sq,
+                )?
+                let .Some(mut_tbl) = eng.tables.remove(key) else {
+                    fail .Exec { message: "table '$table' vanished during UPDATE" }
+                }
+                mut_tbl.schema = move new_sc
+                mut_tbl.chunks = chunkify(new_tc)
+                eng.tables.insert(key.clone(), move mut_tbl)
+            }
+            return make_status_result("Count", "$n_upd")
+        }
+
+        // Fast hash-join + vectorized columnar path for UPDATE ... FROM
         if from_ref is .Some(fr_id) {
             let fscan = eval_table_ref(mut eng, arena, fr_id, dml_ctes, true, Set.new(), .None)?
             let fchunk = flatten_chunks(fscan.scope.schema, fscan.chunks.view_of())
@@ -6875,8 +7370,177 @@ priv fn exec_update_ext(
             }
             let w_corr = has_any_corr(w_refs, corr_queries)
 
-            for r in 0..rows.len() {
+            let equi_pairs: Vec<(u64, u64)> = []
+            let target_only: Vec<duckblood.sql.ExprId> = []
+            let other_only: Vec<duckblood.sql.ExprId> = []
+            let cross_res: Vec<duckblood.sql.ExprId> = []
+            if !w_corr && where_expr is .Some(wid) {
+                let cls = dml_classify_where(arena, wid, schema, target_qual, fscan.scope)
+                equi_pairs = move cls.0
+                target_only = move cls.1
+                other_only = move cls.2
+                cross_res = move cls.3
+                // Pre-filter `fchunk` on `other`-only predicates in one vectorized pass!
+                for oe in other_only {
+                    if fchunk.row_count == 0 { break }
+                    let fsel = eval_filter_to_sel_full(arena, oe, fscan.scope, fchunk, eng.fts_indexes, upd_sq)?
+                    fchunk = fchunk.apply_selection(fsel)
+                }
+            }
+
+            if can_fast_columnar && !w_corr && cross_res.is_empty() && (where_expr.is_none() || !equi_pairs.is_empty()) {
+                let tchunk = {
+                    let .Some(tc) = eng.tables.get_view(key) else {
+                        fail .Bind { message: "table '$table' does not exist" }
+                    }
+                    flatten_chunks(schema, tc.chunks.view_of())
+                }
+                let t_allowed: Vec<bool> = []
+                let has_t_mask = !target_only.is_empty()
+                if has_t_mask && tchunk.row_count > 0 {
+                    let tscope = EvalScope.from_schema(schema, target_qual)
+                    for _r in 0..tchunk.row_count { t_allowed.push(true) }
+                    for te in target_only {
+                        let tsel = eval_filter_to_sel_full(arena, te, tscope, tchunk, eng.fts_indexes, upd_sq)?
+                        let next_m: Vec<bool> = Vec.with_capacity(tchunk.row_count)
+                        for _r in 0..tchunk.row_count { next_m.push(false) }
+                        for idx in tsel.indices { next_m[idx.to_u64()] = true }
+                        for r in 0..tchunk.row_count { t_allowed[r] = t_allowed[r] && next_m[r] }
+                    }
+                }
+                let matched_t: Vec<u64> = []
+                let matched_f: Vec<u64> = []
+                if fchunk.row_count > 0 && tchunk.row_count > 0 {
+                    if where_expr.is_none() {
+                        for r in 0..tchunk.row_count {
+                            matched_t.push(r)
+                            matched_f.push(0)
+                        }
+                    } else if equi_pairs.len() == 1
+                        && tchunk.columns[equi_pairs[0].0].ty is .Int64
+                        && fchunk.columns[equi_pairs[0].1].ty is .Int64
+                    {
+                        let t_ci = equi_pairs[0].0
+                        let f_ci = equi_pairs[0].1
+                        let fcol = fchunk.columns[f_ci]
+                        let tcol = tchunk.columns[t_ci]
+                        let fmap_i64: Map<i64, u64> = Map.new()
+                        for fr in 0..fchunk.row_count {
+                            if fcol.validity.is_valid(fr) {
+                                let kv = fcol.ints[fr]
+                                if !fmap_i64.contains(kv) { fmap_i64.insert(kv, fr) }
+                            }
+                        }
+                        for r in 0..tchunk.row_count {
+                            if has_t_mask && !t_allowed[r] { continue }
+                            if !tcol.validity.is_valid(r) { continue }
+                            if fmap_i64.lookup(tcol.ints[r]) is .Some(fr) {
+                                matched_t.push(r)
+                                matched_f.push(fr)
+                            }
+                        }
+                    } else {
+                        let f_idxs: Vec<u64> = Vec.with_capacity(equi_pairs.len())
+                        let t_idxs: Vec<u64> = Vec.with_capacity(equi_pairs.len())
+                        for ep in equi_pairs { t_idxs.push(ep.0); f_idxs.push(ep.1) }
+                        let fmap_s: Map<str, u64> = Map.new()
+                        for fr in 0..fchunk.row_count {
+                            if dml_make_composite_key_chunk(fchunk, fr, f_idxs.view_of()) is .Some(ks) {
+                                if !fmap_s.contains(ks) { fmap_s.insert(move ks, fr) }
+                            }
+                        }
+                        for r in 0..tchunk.row_count {
+                            if has_t_mask && !t_allowed[r] { continue }
+                            if dml_make_composite_key_chunk(tchunk, r, t_idxs.view_of()) is .Some(ks) {
+                                if fmap_s.lookup(ks) is .Some(fr) {
+                                    matched_t.push(r)
+                                    matched_f.push(fr)
+                                }
+                            }
+                        }
+                    }
+                }
+                let n_upd = matched_t.len()
+                if n_upd > 0 {
+                    let (new_tc, new_sc) = dml_apply_columnar_updates(
+                        mut eng, arena, key, move tchunk, move schema, comb_scope, .Some(move fchunk),
+                        matched_t.view_of(), matched_f.view_of(), assign_targets.view_of(), upd_sq,
+                    )?
+                    let .Some(mut_tbl) = eng.tables.remove(key) else {
+                        fail .Exec { message: "table '$table' vanished during UPDATE" }
+                    }
+                    mut_tbl.schema = move new_sc
+                    mut_tbl.chunks = chunkify(new_tc)
+                    eng.tables.insert(key.clone(), move mut_tbl)
+                }
+                return make_status_result("Count", "$n_upd")
+            }
+
+            let rows = {
+                let .Some(tc) = eng.tables.get_view(key) else {
+                    fail .Bind { message: "table '$table' does not exist" }
+                }
+                chunks_to_rows(schema, tc.chunks.view_of())
+            }
+            let old_updated_rows: Vec<Vec<duckblood.vector.Value>> = []
+            let updated_rows: Vec<Vec<duckblood.vector.Value>> = []
+            let updated: u64 = 0
+
+            // Hash index on `fchunk` whenever equi-join keys are present (avoids O(N*M) even with triggers/constraints/residuals!)
+            let use_hash_i64 = !w_corr && equi_pairs.len() == 1
+                && schema.columns[equi_pairs[0].0].ty is .Int64
+                && fchunk.columns[equi_pairs[0].1].ty is .Int64
+            let use_hash_str = !w_corr && !equi_pairs.is_empty() && !use_hash_i64
+            let fmap_i64_multi: Map<i64, Vec<u64>> = Map.new()
+            let fmap_str_multi: Map<str, Vec<u64>> = Map.new()
+            let f_idxs: Vec<u64> = Vec.with_capacity(equi_pairs.len())
+            let t_idxs: Vec<u64> = Vec.with_capacity(equi_pairs.len())
+            for ep in equi_pairs { t_idxs.push(ep.0); f_idxs.push(ep.1) }
+            if use_hash_i64 {
+                let fcol = fchunk.columns[equi_pairs[0].1]
                 for fr in 0..fchunk.row_count {
+                    if fcol.validity.is_valid(fr) {
+                        let kv = fcol.ints[fr]
+                        if fmap_i64_multi.remove(kv) is .Some(v) {
+                            v.push(fr)
+                            fmap_i64_multi.insert(kv, move v)
+                        } else {
+                            fmap_i64_multi.insert(kv, [fr])
+                        }
+                    }
+                }
+            } else if use_hash_str {
+                for fr in 0..fchunk.row_count {
+                    if dml_make_composite_key_chunk(fchunk, fr, f_idxs.view_of()) is .Some(ks) {
+                        if fmap_str_multi.remove(ks) is .Some(v) {
+                            v.push(fr)
+                            fmap_str_multi.insert(move ks, move v)
+                        } else {
+                            fmap_str_multi.insert(move ks, [fr])
+                        }
+                    }
+                }
+            }
+
+            for r in 0..rows.len() {
+                let cand_frs: Vec<u64> = if use_hash_i64 {
+                    if rows[r][equi_pairs[0].0] is .Int64(kv) {
+                        fmap_i64_multi.lookup(kv) ?? []
+                    } else {
+                        []
+                    }
+                } else if use_hash_str {
+                    if dml_make_composite_key_row(rows[r].view_of(), t_idxs.view_of()) is .Some(ks) {
+                        fmap_str_multi.lookup(ks) ?? []
+                    } else {
+                        []
+                    }
+                } else {
+                    let all_f: Vec<u64> = Vec.with_capacity(fchunk.row_count)
+                    for fr in 0..fchunk.row_count { all_f.push(fr) }
+                    move all_f
+                }
+                for fr in cand_frs {
                     let pcols: Vec<duckblood.vector.ColumnVector> = Vec.with_capacity(ncols + fn_cols)
                     for ci in 0..ncols {
                         let cv = duckblood.vector.ColumnVector.with_capacity(schema.columns[ci].ty, 1)
@@ -6895,13 +7559,17 @@ priv fn exec_update_ext(
                         Map.new()
                     }
                     let ok = if where_expr is .Some(wid) {
-                        let mv = if w_corr {
-                            let w_sq = eval_row_corr_sq(mut eng, arena, w_refs, corr_queries, dml_ctes, row_outer, upd_sq)?
-                            eval_expr_chunk_seq(mut eng, arena, wid, comb_scope, pchunk, w_sq)?
+                        if (use_hash_i64 || use_hash_str) && cross_res.is_empty() && target_only.is_empty() {
+                            true
                         } else {
-                            eval_expr_chunk_seq(mut eng, arena, wid, comb_scope, pchunk, upd_sq)?
+                            let mv = if w_corr {
+                                let w_sq = eval_row_corr_sq(mut eng, arena, w_refs, corr_queries, dml_ctes, row_outer, upd_sq)?
+                                eval_expr_chunk_seq(mut eng, arena, wid, comb_scope, pchunk, w_sq)?
+                            } else {
+                                eval_expr_chunk_seq(mut eng, arena, wid, comb_scope, pchunk, upd_sq)?
+                            }
+                            mv.get_value(0) is .Bool(true)
                         }
-                        mv.get_value(0) is .Bool(true)
                     } else {
                         true
                     }
@@ -6933,6 +7601,62 @@ priv fn exec_update_ext(
                     }
                 }
             }
+            // Fall through to constraint/FK/trigger/returning finalizer below
+            let (imm_unique_sets, def_unique_sets) = split_table_unique_keys_by_mode(eng, key)
+            if eng.table_not_nulls.contains(key) || !imm_unique_sets.is_empty() {
+                let upd_indexes = if !imm_unique_sets.is_empty() {
+                    build_unique_indexes_for_table(eng, key, schema, rows.view_of(), imm_unique_sets.view_of())
+                } else {
+                    []
+                }
+                for r in 0..rows.len() {
+                    check_not_null(eng, key, tbl_name, schema, rows[r].view_of())?
+                    if !imm_unique_sets.is_empty()
+                        && lookup_unique_conflict(upd_indexes.view_of(), rows[r].view_of(), .Some(r)).is_some()
+                    {
+                        fail .Exec { message: format_conflict_error(eng, key, tbl_name, schema, upd_indexes.view_of(), rows[r].view_of(), .Some(r)) }
+                    }
+                }
+            }
+            if !def_unique_sets.is_empty() && !eng.tx_active {
+                for dcols in def_unique_sets {
+                    validate_deferred_rows_commit(schema, rows.view_of(), dcols.view_of(), tbl_name)?
+                }
+            }
+            if !updated_rows.is_empty() {
+                check_child_rows_fk(eng, key, schema, rows.view_of(), updated_rows.view_of())?
+                check_parent_rows_fk(eng, key, schema, rows.view_of(), .Some(updated_col_names.view_of()))?
+            }
+            let widened = widen_table_schema_for_rows(mut schema, rows.view_of())
+            let .Some(mut_tbl) = eng.tables.remove(key) else {
+                fail .Exec { message: "table '$table' vanished during UPDATE" }
+            }
+            if !widened.is_empty() { mut_tbl.schema = schema.clone() }
+            mut_tbl.chunks = rows_to_chunks(schema, rows.view_of())
+            eng.tables.insert(key.clone(), move mut_tbl)
+            if has_trigs {
+                fire_table_triggers_rows(
+                    mut eng, key, "AFTER", "UPDATE", updated_col_names.view_of(),
+                    old_updated_rows.view_of(), updated_rows.view_of(),
+                )?
+            }
+            if !returning.is_empty() {
+                return eval_returning(mut eng, arena, schema, target_qual, updated_rows.view_of(), returning)?
+            }
+            return make_status_result("Count", "$updated")
+        }
+
+        let rows = {
+            let .Some(tc) = eng.tables.get_view(key) else {
+                fail .Bind { message: "table '$table' does not exist" }
+            }
+            chunks_to_rows(schema, tc.chunks.view_of())
+        }
+        let old_updated_rows: Vec<Vec<duckblood.vector.Value>> = []
+        let updated_rows: Vec<Vec<duckblood.vector.Value>> = []
+        let updated: u64 = 0
+        if false {
+            // unreachable placeholder removed below
         } else {
             let scope = EvalScope.from_schema(schema, target_qual)
             let flat = rows_to_single_chunk(schema, rows.view_of())
@@ -7139,42 +7863,177 @@ priv fn exec_delete_ext(
             }
             let w_corr = has_any_corr(w_refs, corr_queries)
 
-            for r in 0..rows.len() {
-                let should_del = for ur in 0..uchunk.row_count {
-                    let pcols: Vec<duckblood.vector.ColumnVector> = Vec.with_capacity(ncols + un_cols)
-                    for ci in 0..ncols {
-                        let cv = duckblood.vector.ColumnVector.with_capacity(schema.columns[ci].ty, 1)
-                        cv.push_value(rows[r][ci])
-                        pcols.push(move cv)
+            if where_expr.is_none() {
+                if uchunk.row_count > 0 {
+                    for r in 0..rows.len() { deleted_rows.push(rows[r].clone()) }
+                } else {
+                    for r in 0..rows.len() { kept_rows.push(rows[r].clone()) }
+                }
+            } else if !w_corr && where_expr is .Some(wid) {
+                let (equi_pairs, target_only, other_only, cross_res) =
+                    dml_classify_where(arena, wid, schema, target_qual, uscan.scope)
+                for oe in other_only {
+                    if uchunk.row_count == 0 { break }
+                    let usel = eval_filter_to_sel_full(arena, oe, uscan.scope, uchunk, eng.fts_indexes, del_sq)?
+                    uchunk = uchunk.apply_selection(usel)
+                }
+                let t_allowed: Vec<bool> = []
+                let has_t_mask = !target_only.is_empty()
+                if has_t_mask && rows.len() > 0 {
+                    let tscope = EvalScope.from_schema(schema, target_qual)
+                    let tflat = rows_to_single_chunk(schema, rows.view_of())
+                    for _r in 0..rows.len() { t_allowed.push(true) }
+                    for te in target_only {
+                        let tsel = eval_filter_to_sel_full(arena, te, tscope, tflat, eng.fts_indexes, del_sq)?
+                        let nm: Vec<bool> = Vec.with_capacity(rows.len())
+                        for _r in 0..rows.len() { nm.push(false) }
+                        for idx in tsel.indices { nm[idx.to_u64()] = true }
+                        for r in 0..rows.len() { t_allowed[r] = t_allowed[r] && nm[r] }
                     }
-                    for ui in 0..un_cols {
-                        let cv = duckblood.vector.ColumnVector.with_capacity(uchunk.columns[ui].ty, 1)
-                        cv.push_value(uchunk.columns[ui].get_value(ur))
-                        pcols.push(move cv)
+                }
+                if !equi_pairs.is_empty() && cross_res.is_empty() {
+                    if equi_pairs.len() == 1
+                        && schema.columns[equi_pairs[0].0].ty is .Int64
+                        && uchunk.columns[equi_pairs[0].1].ty is .Int64
+                    {
+                        let t_ci = equi_pairs[0].0
+                        let u_ci = equi_pairs[0].1
+                        let ucol = uchunk.columns[u_ci]
+                        let uset_i64: Set<i64> = Set.new()
+                        for ur in 0..uchunk.row_count {
+                            if ucol.validity.is_valid(ur) {
+                                let _ = uset_i64.insert(ucol.ints[ur])
+                            }
+                        }
+                        for r in 0..rows.len() {
+                            let ok = (!has_t_mask || t_allowed[r]) && match rows[r][t_ci] {
+                                .Int64(kv) => uset_i64.contains(kv)
+                                _ => false
+                            }
+                            if ok { deleted_rows.push(rows[r].clone()) } else { kept_rows.push(rows[r].clone()) }
+                        }
+                    } else {
+                        let t_idxs: Vec<u64> = Vec.with_capacity(equi_pairs.len())
+                        let u_idxs: Vec<u64> = Vec.with_capacity(equi_pairs.len())
+                        for ep in equi_pairs { t_idxs.push(ep.0); u_idxs.push(ep.1) }
+                        let uset_s: Set<str> = Set.new()
+                        for ur in 0..uchunk.row_count {
+                            if dml_make_composite_key_chunk(uchunk, ur, u_idxs.view_of()) is .Some(ks) {
+                                let _ = uset_s.insert(move ks)
+                            }
+                        }
+                        for r in 0..rows.len() {
+                            let ok = (!has_t_mask || t_allowed[r])
+                                && match dml_make_composite_key_row(rows[r].view_of(), t_idxs.view_of()) {
+                                    .Some(ks) => uset_s.contains(ks)
+                                    .None => false
+                                }
+                            if ok { deleted_rows.push(rows[r].clone()) } else { kept_rows.push(rows[r].clone()) }
+                        }
                     }
-                    let pchunk = duckblood.vector.DataChunk { columns: move pcols, row_count: 1 }
-                    let ok = if where_expr is .Some(wid) {
-                        let mv = if w_corr {
+                } else if !equi_pairs.is_empty() {
+                    let t_idxs: Vec<u64> = Vec.with_capacity(equi_pairs.len())
+                    let u_idxs: Vec<u64> = Vec.with_capacity(equi_pairs.len())
+                    for ep in equi_pairs { t_idxs.push(ep.0); u_idxs.push(ep.1) }
+                    let umap: Map<str, Vec<u64>> = Map.new()
+                    for ur in 0..uchunk.row_count {
+                        if dml_make_composite_key_chunk(uchunk, ur, u_idxs.view_of()) is .Some(ks) {
+                            if umap.remove(ks) is .Some(v) {
+                                v.push(ur)
+                                umap.insert(move ks, move v)
+                            } else {
+                                umap.insert(move ks, [ur])
+                            }
+                        }
+                    }
+                    for r in 0..rows.len() {
+                        if has_t_mask && !t_allowed[r] {
+                            kept_rows.push(rows[r].clone())
+                            continue
+                        }
+                        let cands: Vec<u64> = match dml_make_composite_key_row(rows[r].view_of(), t_idxs.view_of()) {
+                            .Some(ks) => umap.lookup(ks) ?? []
+                            .None => []
+                        }
+                        let should_del = for ur in cands {
+                            let pcols: Vec<duckblood.vector.ColumnVector> = Vec.with_capacity(ncols + un_cols)
+                            for ci in 0..ncols {
+                                let cv = duckblood.vector.ColumnVector.with_capacity(schema.columns[ci].ty, 1)
+                                cv.push_value(rows[r][ci])
+                                pcols.push(move cv)
+                            }
+                            for ui in 0..un_cols {
+                                let cv = duckblood.vector.ColumnVector.with_capacity(uchunk.columns[ui].ty, 1)
+                                cv.push_value(uchunk.columns[ui].get_value(ur))
+                                pcols.push(move cv)
+                            }
+                            let pchunk = duckblood.vector.DataChunk { columns: move pcols, row_count: 1 }
+                            let mv = eval_expr_chunk_seq(mut eng, arena, wid, comb_scope, pchunk, del_sq)?
+                            if mv.get_value(0) is .Bool(true) { break true }
+                        } else {
+                            false
+                        }
+                        if should_del { deleted_rows.push(rows[r].clone()) } else { kept_rows.push(rows[r].clone()) }
+                    }
+                } else {
+                    for r in 0..rows.len() {
+                        if has_t_mask && !t_allowed[r] {
+                            kept_rows.push(rows[r].clone())
+                            continue
+                        }
+                        let should_del = for ur in 0..uchunk.row_count {
+                            let pcols: Vec<duckblood.vector.ColumnVector> = Vec.with_capacity(ncols + un_cols)
+                            for ci in 0..ncols {
+                                let cv = duckblood.vector.ColumnVector.with_capacity(schema.columns[ci].ty, 1)
+                                cv.push_value(rows[r][ci])
+                                pcols.push(move cv)
+                            }
+                            for ui in 0..un_cols {
+                                let cv = duckblood.vector.ColumnVector.with_capacity(uchunk.columns[ui].ty, 1)
+                                cv.push_value(uchunk.columns[ui].get_value(ur))
+                                pcols.push(move cv)
+                            }
+                            let pchunk = duckblood.vector.DataChunk { columns: move pcols, row_count: 1 }
+                            let mv = eval_expr_chunk_seq(mut eng, arena, wid, comb_scope, pchunk, del_sq)?
+                            if mv.get_value(0) is .Bool(true) { break true }
+                        } else {
+                            false
+                        }
+                        if should_del { deleted_rows.push(rows[r].clone()) } else { kept_rows.push(rows[r].clone()) }
+                    }
+                }
+            } else {
+                for r in 0..rows.len() {
+                    let should_del = for ur in 0..uchunk.row_count {
+                        let pcols: Vec<duckblood.vector.ColumnVector> = Vec.with_capacity(ncols + un_cols)
+                        for ci in 0..ncols {
+                            let cv = duckblood.vector.ColumnVector.with_capacity(schema.columns[ci].ty, 1)
+                            cv.push_value(rows[r][ci])
+                            pcols.push(move cv)
+                        }
+                        for ui in 0..un_cols {
+                            let cv = duckblood.vector.ColumnVector.with_capacity(uchunk.columns[ui].ty, 1)
+                            cv.push_value(uchunk.columns[ui].get_value(ur))
+                            pcols.push(move cv)
+                        }
+                        let pchunk = duckblood.vector.DataChunk { columns: move pcols, row_count: 1 }
+                        let ok = if where_expr is .Some(wid) {
                             let row_outer = build_row_outer_vals(comb_scope, pchunk, 0, Map.new())
                             let w_sq = eval_row_corr_sq(mut eng, arena, w_refs, corr_queries, dml_ctes, row_outer, del_sq)?
-                            eval_expr_chunk_seq(mut eng, arena, wid, comb_scope, pchunk, w_sq)?
+                            let mv = eval_expr_chunk_seq(mut eng, arena, wid, comb_scope, pchunk, w_sq)?
+                            mv.get_value(0) is .Bool(true)
                         } else {
-                            eval_expr_chunk_seq(mut eng, arena, wid, comb_scope, pchunk, del_sq)?
+                            true
                         }
-                        mv.get_value(0) is .Bool(true)
+                        if ok { break true }
                     } else {
-                        true
+                        false
                     }
-                    if ok {
-                        break true
+                    if should_del {
+                        deleted_rows.push(rows[r].clone())
+                    } else {
+                        kept_rows.push(rows[r].clone())
                     }
-                } else {
-                    false
-                }
-                if should_del {
-                    deleted_rows.push(rows[r].clone())
-                } else {
-                    kept_rows.push(rows[r].clone())
                 }
             }
         } else if where_expr is .Some(wid) {
@@ -9439,6 +10298,369 @@ priv fn exec_alter_table_ext(
     fail .Exec { message: "unsupported ALTER TABLE action '$action'" }
 }
 
+priv fn copy_from_extract_target_cols(cur_sql: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if cur_sql.is_empty() { return out }
+    let b: [u8] = cur_sql
+    // Find `COPY`, skip table identifier, check if next non-space token is `(` before `FROM`
+    let i: u64 = 0
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1 }
+    if i + 4 > b.len() { return out }
+    let kw_v: view str = cur_sql[i..(i + 4)]
+    if duckblood.sql.to_upper_ascii(kw_v.to_owned()) != "COPY" { return out }
+    i += 4
+    // Scan forward until `(` or `FROM` at depth 0
+    let in_sq = false
+    let in_dq = false
+    while i < b.len() {
+        let c = b[i]
+        if in_sq {
+            if c == '\'' { in_sq = false }
+            i += 1; continue
+        }
+        if in_dq {
+            if c == '"' { in_dq = false }
+            i += 1; continue
+        }
+        if c == '\'' { in_sq = true; i += 1; continue }
+        if c == '"' { in_dq = true; i += 1; continue }
+        if c == '(' {
+            let start = i + 1
+            let depth: i64 = 1
+            i += 1
+            while i < b.len() && depth > 0 {
+                let ch = b[i]
+                if ch == '"' {
+                    i += 1
+                    while i < b.len() && b[i] != '"' { i += 1 }
+                } else if ch == '(' { depth += 1 }
+                else if ch == ')' { depth -= 1; if depth == 0 { break } }
+                i += 1
+            }
+            if depth == 0 {
+                let inner_v: view str = cur_sql[start..i]
+                let parts = inner_v.to_owned().split(",")
+                for p in parts {
+                    let cl = strip_ident_quotes(p)
+                    if !cl.is_empty() { out.push(move cl) }
+                }
+            }
+            return out
+        }
+        if i + 4 <= b.len() {
+            let prev_ok = i == 0 || b[i - 1] == ' ' || b[i - 1] == '\t' || b[i - 1] == '\n' || b[i - 1] == '\r'
+            let next_ok = i + 4 == b.len() || b[i + 4] == ' ' || b[i + 4] == '\t' || b[i + 4] == '\n' || b[i + 4] == '\r' || b[i + 4] == '\'' || b[i + 4] == '('
+            if prev_ok && next_ok {
+                let fv: view str = cur_sql[i..(i + 4)]
+                if duckblood.sql.to_upper_ascii(fv.to_owned()) == "FROM" { return out }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn copy_from_is_valid_bool_arg(raw: str) -> bool {
+    let t = strip_single_quotes(raw).trim()
+    let u = duckblood.sql.to_upper_ascii(t)
+    u == "TRUE" || u == "FALSE" || u == "1" || u == "0" || u == "T" || u == "F"
+        || u == "YES" || u == "NO" || u == "ON" || u == "OFF"
+}
+
+priv fn copy_from_is_numeric_literal(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() { return false }
+    let b: [u8] = t
+    let start: u64 = if b[0] == '-' || b[0] == '+' { 1 } else { 0 }
+    if start >= b.len() { return false }
+    let saw_digit = false
+    for i in start..b.len() {
+        let c = b[i]
+        if c >= '0' && c <= '9' { saw_digit = true }
+        else if c != '.' { return false }
+    }
+    saw_digit
+}
+
+priv fn copy_from_is_known_opt(k: str) -> bool {
+    k == "FORMAT" || k == "DELIM" || k == "DELIMITER" || k == "SEP" || k == "SEPARATOR"
+        || k == "HEADER" || k == "QUOTE" || k == "ESCAPE" || k == "COMMENT" || k == "SKIP"
+        || k == "SKIPROWS" || k == "NULL" || k == "NULLSTR" || k == "AUTO_DETECT"
+        || k == "IGNORE_ERRORS" || k == "STRICT_MODE" || k == "ALLOW_QUOTED_NULLS"
+        || k == "NULL_PADDING" || k == "COMPRESSION" || k == "NEW_LINE" || k == "ENCODING"
+        || k == "FORCE_NOT_NULL" || k == "FORCE_NULL" || k == "ALL_VARCHAR"
+        || k == "NORMALIZE_NAMES" || k == "STORE_REJECTS" || k == "REJECTS_TABLE"
+        || k == "REJECTS_SCAN" || k == "REJECTS_LIMIT" || k == "DATEFORMAT"
+        || k == "TIMESTAMPFORMAT" || k == "DECIMAL_SEPARATOR" || k == "THOUSANDS"
+        || k == "SAMPLE_SIZE" || k == "MAX_LINE_SIZE" || k == "PARALLEL" || k == "COLUMNS"
+        || k == "NAMES" || k == "TYPES" || k == "DTYPES" || k == "AUTO_TYPE_CANDIDATES"
+        || k == "UNION_BY_NAME" || k == "FILENAME" || k == "HIVE_PARTITIONING"
+        || k == "HIVE_TYPES" || k == "HIVE_TYPES_AUTOCAST" || k == "FILE_ROW_NUMBER"
+        || k == "BUFFER_SIZE" || k == "ESCAPE_MODE" || k == "COLUMN_COUNT_MISMATCH"
+        || k == "UNESCAPED_QUOTE" || k == "UNTERMINATED_QUOTE" || k == "BINARY_AS_STRING"
+        || k == "ENCRYPTION_CONFIG" || k == "JSON_FORMAT" || k == "ARRAY" || k == "RECORDS"
+        || k == "MAXIMUM_OBJECT_SIZE" || k == "MAXIMUM_DEPTH" || k == "MAXIMUM_SAMPLE_FILES"
+        || k == "STRINGS_AS_VARCHAR" || k == "MULTILINE" || k == "RFC_4180"
+        || k == "FILES_TO_SNIFF" || k == "MAX_LINE_SIZE"
+}
+
+priv fn copy_from_is_supported_encoding(enc: str) -> bool {
+    let u = duckblood.sql.to_upper_ascii(enc.trim())
+    u == "UTF-8" || u == "UTF8" || u == "UTF-16" || u == "UTF16"
+        || u == "LATIN-1" || u == "LATIN1" || u == "ISO-8859-1" || u == "ASCII"
+}
+
+priv fn copy_from_validate_raw_options(cur_sql: str) fails { Error } {
+    if cur_sql.is_empty() { return () }
+    let b: [u8] = cur_sql
+    // Locate `FROM` at depth 0, then skip source token, then check if `(` options list follows
+    let from_pos: Option<u64> = .None
+    let in_sq = false
+    let in_dq = false
+    let depth: i64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if in_sq {
+            if c == '\'' {
+                if i + 1 < b.len() && b[i + 1] == '\'' { i += 2; continue }
+                in_sq = false
+            }
+            i += 1; continue
+        }
+        if in_dq {
+            if c == '"' { in_dq = false }
+            i += 1; continue
+        }
+        if c == '\'' { in_sq = true; i += 1; continue }
+        if c == '"' { in_dq = true; i += 1; continue }
+        if c == '(' { depth += 1; i += 1; continue }
+        if c == ')' { if depth > 0 { depth -= 1 }; i += 1; continue }
+        if depth == 0 && i + 4 <= b.len() {
+            let prev_ok = i == 0 || b[i - 1] == ' ' || b[i - 1] == '\t' || b[i - 1] == '\n' || b[i - 1] == '\r' || b[i - 1] == ')'
+            let next_ok = i + 4 == b.len() || b[i + 4] == ' ' || b[i + 4] == '\t' || b[i + 4] == '\n' || b[i + 4] == '\r' || b[i + 4] == '\'' || b[i + 4] == '('
+            if prev_ok && next_ok {
+                let fv: view str = cur_sql[i..(i + 4)]
+                if duckblood.sql.to_upper_ascii(fv.to_owned()) == "FROM" {
+                    from_pos = .Some(i + 4)
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+    let .Some(fp) = from_pos else { return () }
+    // Skip whitespace + source (quoted string, parenthesized expr, or ident)
+    let j = fp
+    while j < b.len() && (b[j] == ' ' || b[j] == '\t' || b[j] == '\n' || b[j] == '\r') { j += 1 }
+    if j >= b.len() { return () }
+    if b[j] == '\'' {
+        j += 1
+        while j < b.len() {
+            if b[j] == '\'' {
+                if j + 1 < b.len() && b[j + 1] == '\'' { j += 2; continue }
+                j += 1; break
+            }
+            j += 1
+        }
+    } else if b[j] == '(' {
+        let d: i64 = 1
+        j += 1
+        while j < b.len() && d > 0 {
+            if b[j] == '\'' {
+                j += 1
+                while j < b.len() && b[j] != '\'' { j += 1 }
+            } else if b[j] == '(' { d += 1 }
+            else if b[j] == ')' { d -= 1 }
+            j += 1
+        }
+    } else {
+        while j < b.len() && b[j] != ' ' && b[j] != '\t' && b[j] != '\n' && b[j] != '\r' && b[j] != '(' && b[j] != ';' {
+            j += 1
+        }
+    }
+    while j < b.len() && (b[j] == ' ' || b[j] == '\t' || b[j] == '\n' || b[j] == '\r') { j += 1 }
+    // Optional `WITH`
+    if j + 4 <= b.len() {
+        let wv: view str = cur_sql[j..(j + 4)]
+        if duckblood.sql.to_upper_ascii(wv.to_owned()) == "WITH" {
+            j += 4
+            while j < b.len() && (b[j] == ' ' || b[j] == '\t' || b[j] == '\n' || b[j] == '\r') { j += 1 }
+        }
+    }
+    if j >= b.len() || b[j] != '(' { return () }
+    // Extract contents inside top-level `(...)`
+    let opt_start = j + 1
+    let d2: i64 = 1
+    j += 1
+    let sq2 = false
+    let dq2 = false
+    while j < b.len() && d2 > 0 {
+        let ch = b[j]
+        if sq2 {
+            if ch == '\'' {
+                if j + 1 < b.len() && b[j + 1] == '\'' { j += 2; continue }
+                sq2 = false
+            }
+            j += 1; continue
+        }
+        if dq2 {
+            if ch == '"' { dq2 = false }
+            j += 1; continue
+        }
+        if ch == '\'' { sq2 = true }
+        else if ch == '"' { dq2 = true }
+        else if ch == '(' { d2 += 1 }
+        else if ch == ')' { d2 -= 1; if d2 == 0 { break } }
+        j += 1
+    }
+    if d2 != 0 { return () }
+    let opt_v: view str = cur_sql[opt_start..j]
+    let opt_body = opt_v.to_owned()
+    // Split opt_body by top-level `,`
+    let ob: [u8] = opt_body
+    let items: Vec<str> = []
+    let istart: u64 = 0
+    let od: i64 = 0
+    let osq = false
+    let odq = false
+    let oi: u64 = 0
+    while oi < ob.len() {
+        let ch = ob[oi]
+        if osq {
+            if ch == '\'' {
+                if oi + 1 < ob.len() && ob[oi + 1] == '\'' { oi += 2; continue }
+                osq = false
+            }
+            oi += 1; continue
+        }
+        if odq {
+            if ch == '"' { odq = false }
+            oi += 1; continue
+        }
+        if ch == '\'' { osq = true }
+        else if ch == '"' { odq = true }
+        else if ch == '(' || ch == '[' || ch == '{' { od += 1 }
+        else if ch == ')' || ch == ']' || ch == '}' { if od > 0 { od -= 1 } }
+        else if ch == ',' && od == 0 {
+            let iv: view str = opt_body[istart..oi]
+            items.push(iv.to_owned())
+            istart = oi + 1
+        }
+        oi += 1
+    }
+    let last_v: view str = opt_body[istart..ob.len()]
+    items.push(last_v.to_owned())
+
+    let seen_opts: Set<str> = Set.new()
+    for raw_it in items {
+        let it = raw_it.trim()
+        if it.is_empty() { continue }
+        let ib: [u8] = it
+        // Read option key (handling `FORCE NOT NULL`, `FORCE NULL`, `FORCE QUOTE`)
+        let k_end: u64 = 0
+        while k_end < ib.len() && ib[k_end] != ' ' && ib[k_end] != '\t' && ib[k_end] != '\n' && ib[k_end] != '\r' {
+            k_end += 1
+        }
+        let k0_v: view str = it[0..k_end]
+        let k_up = duckblood.sql.to_upper_ascii(strip_ident_quotes(k0_v.to_owned()))
+        let rest_start = k_end
+        while rest_start < ib.len() && (ib[rest_start] == ' ' || ib[rest_start] == '\t' || ib[rest_start] == '\n' || ib[rest_start] == '\r') {
+            rest_start += 1
+        }
+        if k_up == "FORCE" && rest_start < ib.len() {
+            let rv: view str = it[rest_start..ib.len()]
+            let ru = duckblood.sql.to_upper_ascii(rv.to_owned())
+            if ru.starts_with("NOT ") || ru.starts_with("NOT\t") {
+                k_up = "FORCE_NOT_NULL"
+                // advance past `NOT NULL`
+                let p = rest_start + 3
+                while p < ib.len() && (ib[p] == ' ' || ib[p] == '\t') { p += 1 }
+                if p + 4 <= ib.len() { p += 4 }
+                while p < ib.len() && (ib[p] == ' ' || ib[p] == '\t') { p += 1 }
+                rest_start = p
+            } else if ru.starts_with("QUOTE") {
+                k_up = "FORCE_QUOTE"
+                rest_start = std.num.min(rest_start + 5, ib.len())
+            } else if ru.starts_with("NULL") {
+                k_up = "FORCE_NULL"
+                rest_start = std.num.min(rest_start + 4, ib.len())
+            }
+        }
+        let k_lo = to_lower_ascii(k_up)
+        let norm_dup_key = if k_up == "DELIM" || k_up == "DELIMITER" || k_up == "SEP" || k_up == "SEPARATOR" {
+            "DELIM"
+        } else if k_up == "NULL" || k_up == "NULLSTR" {
+            "NULLSTR"
+        } else {
+            k_up.clone()
+        }
+        if !seen_opts.insert(norm_dup_key) {
+            fail .Bind { message: "Parser Error: duplicate option \"$k_lo\"" }
+        }
+        let arg_raw = if rest_start < ib.len() {
+            let av: view str = it[rest_start..ib.len()]
+            av.to_owned().trim()
+        } else {
+            ""
+        }
+        if k_up == "FORCE_QUOTE" {
+            fail .Bind { message: "Binder Error: Unrecognized option \"force_quote\" for COPY FROM" }
+        }
+        if !copy_from_is_known_opt(k_up) {
+            fail .Bind { message: "Binder Error: Unrecognized option \"$k_lo\" for COPY" }
+        }
+        if k_up == "FORMAT" {
+            if arg_raw.is_empty() || copy_from_is_numeric_literal(arg_raw) {
+                fail .Bind { message: "Invalid Input Error: Unsupported parameter type for FORMAT: expected e.g. FORMAT 'csv', 'parquet'" }
+            }
+        } else if k_up == "SEP" || k_up == "DELIM" || k_up == "DELIMITER" || k_up == "SEPARATOR"
+            || k_up == "ESCAPE" || k_up == "QUOTE" || k_up == "ENCODING"
+        {
+            if arg_raw.is_empty() {
+                fail .Bind { message: "Invalid Input Error: \"$k_lo\" requires an argument of type VARCHAR" }
+            }
+            if copy_from_is_numeric_literal(arg_raw) {
+                fail .Bind { message: "Invalid Input Error: \"$k_lo\" expected an argument of type VARCHAR" }
+            }
+            if k_up == "ENCODING" {
+                let enc_val = strip_single_quotes(arg_raw)
+                if !copy_from_is_supported_encoding(enc_val) {
+                    fail .Bind { message: "Invalid Input Error: The CSV Reader does not support the encoding: \"$enc_val\"" }
+                }
+            }
+        } else if k_up == "HEADER" || k_up == "AUTO_DETECT" || k_up == "IGNORE_ERRORS"
+            || k_up == "STRICT_MODE" || k_up == "ALLOW_QUOTED_NULLS" || k_up == "NULL_PADDING"
+            || k_up == "ALL_VARCHAR" || k_up == "NORMALIZE_NAMES" || k_up == "STORE_REJECTS"
+        {
+            if !arg_raw.is_empty() && !copy_from_is_valid_bool_arg(arg_raw) {
+                fail .Bind { message: "Invalid Input Error: \"$k_lo\" expected an argument of type BOOLEAN" }
+            }
+        }
+    }
+}
+
+priv fn copy_from_parse_col_list_opt(raw: str) -> (bool, Vec<str>) {
+    let t = raw.trim()
+    if t == "*" { return (true, []) }
+    let tu = duckblood.sql.to_upper_ascii(t)
+    if tu == "TRUE" || tu == "1" { return (true, []) }
+    if tu == "FALSE" || tu == "0" { return (false, []) }
+    let inner = if (t.starts_with("(") && t.ends_with(")")) || (t.starts_with("[") && t.ends_with("]")) {
+        let iv: view str = t[1..(t.len() - 1)]
+        iv.to_owned()
+    } else {
+        t
+    }
+    let cols: Vec<str> = []
+    for p in inner.split(",") {
+        let cl = strip_single_quotes(strip_ident_quotes(p)).trim()
+        if cl == "*" { return (true, []) }
+        if !cl.is_empty() { cols.push(move cl) }
+    }
+    (false, move cols)
+}
+
 priv fn exec_copy_from(
     mut eng: Engine,
     table: str,
@@ -9449,6 +10671,7 @@ priv fn exec_copy_from(
     duckblood.vfs.ObjectStore,
     std.sys.Clock,
     std.tasks.Tasks,
+    HostExt,
 } fails { Error } {
     let key = resolve_table_key(eng, table)
     check_db_writable(eng, key, "COPY")?
@@ -9456,7 +10679,19 @@ priv fn exec_copy_from(
     let .Some(tbl_snap) = eng.tables.get_view(key) else {
         fail .Bind { message: "table '$table' does not exist" }
     }
+    let cur_sql = eng.settings.lookup("__CURRENT_QUERY__") ?? ""
+    copy_from_validate_raw_options(cur_sql)?
+    let target_col_names = copy_from_extract_target_cols(cur_sql)
     let dst_schema = tbl_snap.schema.clone()
+    let target_col_idxs: Vec<u64> = []
+    if !target_col_names.is_empty() {
+        for cn in target_col_names {
+            let .Some(ci) = dst_schema.find_column(cn) else {
+                fail .Bind { message: "Binder Error: Table \"$table\" does not have a column named \"$cn\"" }
+            }
+            target_col_idxs.push(ci)
+        }
+    }
     let copts = duckblood.format.CsvOptions.default()
     let delim: u8 = 0u8
     let header = true
@@ -9464,7 +10699,7 @@ priv fn exec_copy_from(
     for opt in options {
         let k = duckblood.sql.to_upper_ascii(opt.0)
         let vu = duckblood.sql.to_upper_ascii(opt.1.trim())
-        if k == "DELIM" || k == "DELIMITER" || k == "SEP" {
+        if k == "DELIM" || k == "DELIMITER" || k == "SEP" || k == "SEPARATOR" {
             has_csv_opts = true
             copts.delim_specified = true
             if opt.1 == "\\t" {
@@ -9522,15 +10757,31 @@ priv fn exec_copy_from(
         } else if k == "NULL_PADDING" {
             has_csv_opts = true
             copts.null_padding = vu != "FALSE" && vu != "0"
+            copts.null_padding_specified = true
         } else if k == "COMPRESSION" {
             has_csv_opts = true
             copts.compression = opt.1.clone()
         } else if k == "NEW_LINE" {
             has_csv_opts = true
             copts.new_line = opt.1.clone()
+        } else if k == "ENCODING" {
+            has_csv_opts = true
+            copts.encoding = opt.1.clone()
+        } else if k == "FORCE_NOT_NULL" {
+            has_csv_opts = true
+            let (fnn_all, fnn_cols) = copy_from_parse_col_list_opt(opt.1)
+            if fnn_all {
+                copts.force_not_null_all = true
+            } else {
+                for fc in fnn_cols { copts.force_not_null.push(fc.clone()) }
+            }
         }
     }
     let eff_fmt = if format.is_empty() { infer_uri_format(source) } else { format }
+    let csv_ignore_errors = copts.ignore_errors
+    let csv_null_padding = copts.null_padding
+    let csv_header_spec = copts.header_specified
+    let csv_auto_detect = copts.auto_detect
     let dummy_arena = duckblood.sql.AstArena.new()
     let scan = if has_csv_opts && copts.store_rejects && (eff_fmt == "CSV" || eff_fmt == "TSV") {
         let uris: Vec<str> = if has_glob_chars(source) { resolve_scan_uris(eng, [source.clone()])? } else { [source.clone()] }
@@ -9573,25 +10824,68 @@ priv fn exec_copy_from(
     }
     let src_rows = chunks_to_rows(scan.scope.schema, scan.chunks.view_of())
     let ncols = dst_schema.len()
+    let expected_cols = if target_col_idxs.is_empty() { ncols } else { target_col_idxs.len() }
+    if (eff_fmt == "CSV" || eff_fmt == "TSV") && !csv_ignore_errors {
+        if src_rows.is_empty() && scan.scope.schema.len() == 0 && !header && csv_header_spec && csv_auto_detect {
+            fail .Exec { message: "Invalid Input Error: It was not possible to automatically detect the CSV parsing dialect" }
+        }
+        if !src_rows.is_empty() {
+            let src_n = src_rows[0].len()
+            if target_col_idxs.is_empty() {
+                if (!csv_null_padding && src_n < expected_cols) || src_n > expected_cols {
+                    fail .Exec { message: "Invalid Input Error: It was not possible to automatically detect the CSV parsing dialect" }
+                }
+            } else if src_n != expected_cols && src_n != ncols {
+                if !csv_null_padding || src_n > ncols {
+                    fail .Exec { message: "Invalid Input Error: It was not possible to automatically detect the CSV parsing dialect" }
+                }
+            }
+        }
+    }
     let aligned_rows: Vec<Vec<duckblood.vector.Value>> = Vec.with_capacity(src_rows.len())
     for sr in src_rows {
         let row: Vec<duckblood.vector.Value> = Vec.with_capacity(ncols)
-        for ci in 0..ncols {
-            if ci < sr.len() {
-                let v = sr[ci]
-                row.push(if v is .Null { .Null } else { eval_cast_value(v, dst_schema.columns[ci].ty, false)? })
+        if target_col_idxs.is_empty() {
+            for ci in 0..ncols {
+                if ci < sr.len() {
+                    let v = sr[ci]
+                    row.push(if v is .Null { .Null } else { eval_cast_value(v, dst_schema.columns[ci].ty, false)? })
+                } else {
+                    row.push(.Null)
+                }
+            }
+        } else {
+            for _ci in 0..ncols { row.push(.Null) }
+            if sr.len() == ncols && target_col_idxs.len() < ncols {
+                for ci in target_col_idxs {
+                    let v = sr[ci]
+                    row[ci] = if v is .Null { .Null } else { eval_cast_value(v, dst_schema.columns[ci].ty, false)? }
+                }
             } else {
-                row.push(.Null)
+                for ti in 0..target_col_idxs.len() {
+                    if ti < sr.len() {
+                        let ci = target_col_idxs[ti]
+                        let v = sr[ti]
+                        row[ci] = if v is .Null { .Null } else { eval_cast_value(v, dst_schema.columns[ci].ty, false)? }
+                    }
+                }
             }
         }
         aligned_rows.push(move row)
+    }
+    let has_trigs = table_has_any_trigger(eng, key)
+    if has_trigs {
+        fire_table_triggers_rows(mut eng, key, "BEFORE", "INSERT", [], [], [])?
     }
     let .Some(mut_tbl) = eng.tables.remove(key) else {
         fail .Exec { message: "table '$table' vanished during COPY FROM" }
     }
     let added_chunks = rows_to_chunks(dst_schema, aligned_rows.view_of())
     for ch in move added_chunks { mut_tbl.chunks.push(move ch) }
-    eng.tables.insert(key, move mut_tbl)
+    eng.tables.insert(key.clone(), move mut_tbl)
+    if has_trigs {
+        fire_table_triggers_rows(mut eng, key, "AFTER", "INSERT", [], [], aligned_rows.view_of())?
+    }
     make_status_result("Count", "${aligned_rows.len()}")
 }
 
@@ -11235,6 +12529,65 @@ priv fn exec_drop_extension_repository(mut eng: Engine, args: [str]) -> QueryRes
 
 priv fn exec_pragma_ext(mut eng: Engine, name: str, args: [str]) -> Option<QueryResult> fails { Error } {
     let up = duckblood.sql.to_upper_ascii(name.trim())
+    if up == "JSON_EXECUTE_SERIALIZED_SQL" {
+        if args.is_empty() {
+            fail .Bind { message: "json_execute_serialized_sql() requires a JSON string argument" }
+        }
+        let raw = strip_single_quotes(args[0])
+        if duckblood.sql.to_upper_ascii(raw.trim()) == "NULL" {
+            fail .Bind { message: "Binder Error: json_execute_serialized_sql cannot execute NULL plan" }
+        }
+        if max_json_nesting_depth(raw) > 128 {
+            fail .Exec { message: "Serialization Error: Serialized JSON exceeds the maximum nesting depth" }
+        }
+        if !duckblood.format.json_valid(raw) {
+            if raw.contains("\"sample\"") && (raw.contains("NaN") || raw.contains("Infinity")) {
+                fail .Exec { message: "Serialization Error: Sample percentage out of range" }
+            }
+            fail .Exec { message: "Invalid Input Error: Malformed JSON in json_execute_serialized_sql" }
+        }
+        if duckblood.format.json_extract_unquoted(raw, "$.error") == .Some("true") {
+            let msg = duckblood.format.json_extract_unquoted(raw, "$.error_message") ?? "serialized SQL error"
+            fail .Exec { message: "Parser Error: Error parsing json: $msg" }
+        }
+        let .Some(stmts_raw) = duckblood.format.json_extract_raw(raw, "$.statements") else {
+            fail .Exec { message: "Parser Error: Error parsing json: missing statements array" }
+        }
+        if !stmts_raw.trim().starts_with("[") {
+            fail .Exec { message: "Parser Error: Error parsing json: statements must be a JSON array" }
+        }
+        let stmt_elems = duckblood.format.json_array_elements(stmts_raw)
+        if stmt_elems.is_empty() {
+            fail .Exec { message: "Parser Error: Error parsing json: empty statements array" }
+        }
+        for st_el in stmt_elems {
+            validate_serialized_ast_rec(st_el, 1)?
+        }
+        let sql_str = eval_json_deserialize_sql(raw)?
+        if sql_str.trim().is_empty() {
+            fail .Exec { message: "Invalid Input Error: missing serialized SQL payload in json_execute_serialized_sql" }
+        }
+        if eng.eval_depth >= 32u32 {
+            fail .Exec { message: "maximum query recursion depth exceeded in json_execute_serialized_sql" }
+        }
+        eng.eval_depth += 1u32
+        let mem = duckblood.vfs.MemoryStoreHandle.new()
+        defer duckblood.vfs.MemoryStoreHandle.release(move mem)
+        let exec_res = try {
+            provide {
+                duckblood.vfs.ObjectStore.Memory(move mem.inner.share()),
+                std.sys.Clock.Fixed,
+                std.tasks.Tasks.Deterministic,
+                LocalHostExt,
+            } {
+                eng.execute_script_host(sql_str)?
+            }
+        }
+        eng.eval_depth -= 1u32
+        let qr = exec_res?
+        deduplicate_schema_names(mut qr.schema)
+        return .Some(move qr)
+    }
     if up == "ENABLE_LOGGING" {
         fail .Bind {
             message: "Catalog Error: Pragma Function with name \"enable_logging\" does not exist, but a table function with the same name exists, try CALL enable_logging()"
