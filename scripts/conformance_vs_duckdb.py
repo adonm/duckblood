@@ -488,48 +488,94 @@ def main():
                 else:
                     check_custom("Tier1-GDAL->DB", f"gdal_write_{ext}", False, err_gw.strip())
 
-            # 9c. Real `gpio` CLI validation (if `gpio` installed on PATH)
+            # 9c. Real `gpio` CLI validation (GeoParquet 2.0 + 1.1 + parquet-geo-only + GEOGRAPHY!)
             gpio_bin = shutil.which("gpio")
             if gpio_bin:
-                # 10K Hilbert-sorted GeoParquet 1.1 with 10 RGs so `gpio check all` validates spatial ordering too!
-                gp_10k = tmp_path / "t1_hilbert_10k.parquet"
-                rc_10k, _, err_10k = run_duckblood(f"""
+                # 10K Hilbert-sorted GeoParquet 2.0 (default) + 1.1 + parquet-geo-only + GEOGRAPHY
+                gp_10k_v2 = tmp_path / "t1_hilbert_10k_v2.parquet"
+                gp_10k_pgo = tmp_path / "t1_hilbert_10k_pgo.parquet"
+                gp_geog = tmp_path / "t1_geog_v2.parquet"
+                gp_3857 = tmp_path / "t1_3857_v2.parquet"
+                rc_v2, _, err_v2 = run_duckblood(f"""
                     COPY (
                         SELECT range AS id,
                                ST_Point(-125.0 + (range % 100)::DOUBLE * 0.5, 25.0 + (range / 100)::DOUBLE * 0.25) AS geometry
                         FROM range(10000)
-                    ) TO '{gp_10k}' (FORMAT GEOPARQUET, SORT 'hilbert', ADD_BBOX true, CRS 'EPSG:4326', ROW_GROUP_SIZE 1000);
+                    ) TO '{gp_10k_v2}' (FORMAT GEOPARQUET, VERSION '2.0', SORT 'hilbert', CRS 'EPSG:4326', ROW_GROUP_SIZE 1000);
+                    COPY (
+                        SELECT range AS id,
+                               ST_Point(-125.0 + (range % 100)::DOUBLE * 0.5, 25.0 + (range / 100)::DOUBLE * 0.25) AS geometry
+                        FROM range(10000)
+                    ) TO '{gp_10k_pgo}' (FORMAT GEOPARQUET, VERSION 'parquet-geo-only', SORT 'hilbert', CRS 'EPSG:4326', ROW_GROUP_SIZE 1000);
+                    COPY (
+                        SELECT 1 AS id, ST_Point(-122.3321, 47.6062) AS geometry UNION ALL
+                        SELECT 2, ST_Point(139.6917, 35.6895)
+                    ) TO '{gp_geog}' (FORMAT GEOPARQUET, VERSION '2.0', GEOGRAPHY true, SORT 'hilbert');
+                    COPY (
+                        SELECT 1 AS id, ST_Transform(ST_Point(-122.3321, 47.6062), 'EPSG:4326', 'EPSG:3857') AS geometry
+                    ) TO '{gp_3857}' (FORMAT GEOPARQUET, VERSION '2.0', CRS 'EPSG:3857', SORT 'none');
                 """)
-                r_chk = subprocess.run([gpio_bin, "check", "all", str(gp_10k)], capture_output=True, text=True)
-                ok_gpio_chk = (
-                    rc_10k == 0
-                    and r_chk.returncode == 0
-                    and "30 checks passed" in r_chk.stdout
-                    and "Data appears to be spatially ordered" in r_chk.stdout
-                )
+                r_chk2 = subprocess.run([gpio_bin, "check", "all", str(gp_10k_v2)], capture_output=True, text=True)
                 check_custom(
-                    "Tier1-gpio",
-                    "gpio_check_all_30_checks_and_hilbert_order",
-                    ok_gpio_chk,
-                    f"rc={r_chk.returncode} stdout={r_chk.stdout.strip()[:220]}",
+                    "Tier1-gpio-2.0",
+                    "gpio_check_all_geoparquet_2_0_35_checks_and_hilbert",
+                    rc_v2 == 0 and r_chk2.returncode == 0 and "35 checks passed" in r_chk2.stdout and "Data appears to be spatially ordered" in r_chk2.stdout,
+                    f"rc={r_chk2.returncode} out={r_chk2.stdout.strip()[:220]}",
+                )
+                r_chkp = subprocess.run([gpio_bin, "check", "all", str(gp_10k_pgo)], capture_output=True, text=True)
+                check_custom(
+                    "Tier1-gpio-2.0",
+                    "gpio_check_all_parquet_geo_only_and_hilbert",
+                    r_chkp.returncode == 0 and "6 checks passed" in r_chkp.stdout and "Data appears to be spatially ordered" in r_chkp.stdout,
+                    f"rc={r_chkp.returncode} out={r_chkp.stdout.strip()[:220]}",
+                )
+                r_chkg = subprocess.run([gpio_bin, "check", "all", str(gp_geog)], capture_output=True, text=True)
+                check_custom(
+                    "Tier1-gpio-2.0",
+                    "gpio_check_all_geoparquet_2_0_geography_40_checks",
+                    r_chkg.returncode == 0 and "40 checks passed" in r_chkg.stdout,
+                    f"rc={r_chkg.returncode} out={r_chkg.stdout.strip()[:220]}",
+                )
+                r_chk3857 = subprocess.run([gpio_bin, "check", "all", str(gp_3857)], capture_output=True, text=True)
+                check_custom(
+                    "Tier1-gpio-2.0",
+                    "gpio_check_all_geoparquet_2_0_epsg_3857_projjson",
+                    r_chk3857.returncode == 0 and "checks passed" in r_chk3857.stdout and "FAIL" not in r_chk3857.stdout,
+                    f"rc={r_chk3857.returncode} out={r_chk3857.stdout.strip()[:220]}",
+                )
+                # Official DuckDB 2.0.1 verifies native GeometryType, GeographyType, and geo_bbox!
+                check_diff(
+                    "Tier1-gpio-2.0",
+                    "duckdb_2_0_reads_duckblood_geoparquet_2_0_native_pruned",
+                    f"SELECT count(*), min(ST_X(geometry)), max(ST_Y(geometry)) FROM read_parquet('{gp_10k_v2}') WHERE ST_Intersects(geometry, ST_MakeEnvelope(-125.0, 25.0, -120.0, 27.5));",
+                    ddb_sql=f"LOAD spatial; SELECT count(*), min(ST_X(geometry)), max(ST_Y(geometry)) FROM read_parquet('{gp_10k_v2}') WHERE ST_Intersects(geometry, ST_MakeEnvelope(-125.0, 25.0, -120.0, 27.5));",
+                    float_tol=1e-4,
+                )
+                check_diff(
+                    "Tier1-gpio-2.0",
+                    "duckdb_2_0_reads_duckblood_parquet_geo_only",
+                    f"SELECT count(*), min(ST_X(geometry)) FROM read_parquet('{gp_10k_pgo}');",
+                    ddb_sql=f"LOAD spatial; SELECT count(*), min(ST_X(geometry)) FROM read_parquet('{gp_10k_pgo}');",
+                    float_tol=1e-4,
                 )
 
-                # `gpio convert` -> DuckBlood reads + inspects
-                from_gpio = tmp_path / "t1_from_gpio.parquet"
-                r_gc = subprocess.run(
-                    [gpio_bin, "convert", str(tmp_path / "t1_dbl.geojson"), str(from_gpio)],
-                    capture_output=True,
-                    text=True,
-                )
-                if r_gc.returncode == 0:
-                    check_diff(
-                        "Tier1-gpio",
-                        "duckblood_reads_gpio_geoparquet_1_1",
-                        f"SELECT count(*), sum(pop) FROM ST_Read('{from_gpio}');",
-                        ddb_sql=f"LOAD spatial; SELECT count(*), sum(pop) FROM read_parquet('{from_gpio}');",
+                # `gpio convert --geoparquet-version 2.0` & `parquet-geo-only` -> DuckBlood reads!
+                for gver, gfn in [("2.0", "t1_from_gpio_v2.parquet"), ("parquet-geo-only", "t1_from_gpio_pgo.parquet")]:
+                    from_gpio = tmp_path / gfn
+                    r_gc = subprocess.run(
+                        [gpio_bin, "convert", "--geoparquet-version", gver, str(tmp_path / "t1_dbl.geojson"), str(from_gpio)],
+                        capture_output=True,
+                        text=True,
                     )
-                else:
-                    check_custom("Tier1-gpio", "gpio_convert", False, r_gc.stderr.strip())
+                    if r_gc.returncode == 0:
+                        check_diff(
+                            "Tier1-gpio-2.0",
+                            f"duckblood_reads_gpio_{gver.replace('.', '_').replace('-', '_')}",
+                            f"SELECT count(*), sum(pop) FROM ST_Read('{from_gpio}');",
+                            ddb_sql=f"LOAD spatial; SELECT count(*), sum(pop) FROM read_parquet('{from_gpio}');",
+                        )
+                    else:
+                        check_custom("Tier1-gpio-2.0", f"gpio_convert_{gver}", False, r_gc.stderr.strip())
 
             # 9d. CRS ST_Transform sub-millimeter parity vs official DuckDB `spatial` (PROJ)!
             crs_cases = [

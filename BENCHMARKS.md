@@ -109,6 +109,6 @@ DuckBlood completes the 5-query HTTP session **3.32× faster** with **5× fewer 
 
 ## 4. Differential Conformance & Live Service Verification
 
-- **Differential Conformance (`python3 scripts/conformance_vs_duckdb.py`)**: **106/106 (100.0%)** against official **DuckDB v2.0.1** (`spatial`/GDAL/PROJ, `iceberg`, `ducklake`) and **`gpio` 1.8.0** (`gpio check all` 30/30 checks + spatial order verdict).
+- **Differential Conformance (`python3 scripts/conformance_vs_duckdb.py`)**: **112/112 (100.0%)** against official **DuckDB v2.0.1** (`spatial`/GDAL/PROJ, `iceberg`, `ducklake`) and **`gpio` 1.8.0** (`gpio check all` **35/35** GeoParquet 2.0, **40/40** GeoParquet 2.0 `GEOGRAPHY`, **6/6** `parquet-geo-only`, plus Hilbert spatial order verdict).
 - **AWS S3 & Amazon S3 Tables (`floci/floci:2.7.0`, SigV4 `AWS4-HMAC-SHA256`)**: End-to-end `CREATE SECRET` → S3 Parquet R/W → `glob('s3://...')` → Iceberg v2 2-snapshot write → `aws s3tables update-table-metadata-location` → `ATTACH 'arn:aws:s3tables:...' AS s3t (TYPE iceberg)` → `SELECT ... FROM s3t.sales.orders WHERE id >= 150` (**`10.27 ms`, `RGs 1/2`, `4 KiB` origin I/O**).
 - **PostgreSQL 19 DuckLake (`pkg/pg` + `floci` S3)**: Two-process persistence verified across fresh sessions (`CREATE TABLE`, `INSERT`, positional `DELETE`, `AT (VERSION => 2)` time travel).
