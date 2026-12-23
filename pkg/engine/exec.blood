@@ -5014,59 +5014,36 @@ priv fn exec_hash_join(
 // Vectorized Hash Aggregate + HLL + Quantiles + Welford + Neumaier FSUM
 // ============================================================================
 
-priv struct HllSketch {
-    exact: Set<u64> = Set.new()
-    regs: Vec<u8> = []
-    dense: bool = false
+priv const DUCKBLOOD_HLL_PRECISION: u8 = 12u8
+priv const DUCKBLOOD_KLL_K: u16 = 200u16
+priv const DUCKBLOOD_SKETCH_SEED: u64 = 42u64
+priv const DUCKBLOOD_KLL_EXACT_LIMIT: u64 = 200u64
+priv const DUCKBLOOD_TOPK_EXACT_LIMIT: u64 = 10_000u64
+
+priv fn hll_new_checked() -> sketch.HyperLogLog fails { Error } {
+    try { sketch.HyperLogLog.new(DUCKBLOOD_HLL_PRECISION, DUCKBLOOD_SKETCH_SEED)? } catch {
+        e => fail .Exec { message: "failed to initialize HyperLogLog sketch: $e" }
+    }
 }
 
-priv fn hll_new() -> HllSketch {
-    HllSketch {}
+priv fn pack_multi_col_row_json(ch: duckblood.vector.DataChunk, r: u64) -> duckblood.vector.Value {
+    let parts: Vec<str> = Vec.with_capacity(ch.columns.len())
+    for c in 0..ch.columns.len() {
+        parts.push(value_to_nested_json_str(ch.columns[c].get_value(r)))
+    }
+    .Varchar("[${std.text.join(parts, ",")}]")
 }
 
-priv fn hll_insert_hash(mut h: HllSketch, raw_hash: u64) {
-    let hv = duckblood.vector.hash_u64_mix(raw_hash)
-    if !h.dense {
-        let _ = h.exact.insert(hv)
-        if h.exact.len() <= 256 { return }
-        // Promote exact set into 1024-register (p=10) HyperLogLog!
-        h.regs = Vec.with_capacity(1024)
-        for _i in 0..1024 { h.regs.push(0u8) }
-        let items = h.exact.items_view()
-        for i in 0..items.len() {
-            let x = items[i]
-            let idx = x & 1023u64
-            let w = x >> 10
-            let rho: u8 = if w == 0 { 55u8 } else { (w.leading_zeros() - 10 + 1).to_u8() }
-            if rho > h.regs[idx] { h.regs[idx] = rho }
-        }
-        h.exact = Set.new()
-        h.dense = true
-        return
-    }
-    let idx = hv & 1023u64
-    let w = hv >> 10
-    let rho: u8 = if w == 0 { 55u8 } else { (w.leading_zeros() - 10 + 1).to_u8() }
-    if rho > h.regs[idx] { h.regs[idx] = rho }
+priv fn hll_sketch_new() -> Option<sketch.HyperLogLog> {
+    (try sketch.HyperLogLog.new(DUCKBLOOD_HLL_PRECISION, DUCKBLOOD_SKETCH_SEED)).ok()
 }
 
-priv fn hll_estimate(h: HllSketch) -> u64 {
-    if !h.dense { return h.exact.len() }
-    let m: f64 = 1024.0
-    let alpha_m: f64 = 0.7213 / (1.0 + 1.079 / m)
-    let inv_sum: f64 = 0.0
-    let zeros: u64 = 0
-    for j in 0..1024 {
-        let r = h.regs[j]
-        if r == 0u8 { zeros += 1 }
-        inv_sum += std.f64.pow(2.0, -(r.to_i64().to_f64()))
-    }
-    let est = alpha_m * m * m / inv_sum
-    if est <= 2.5 * m && zeros > 0 {
-        let lc = m * std.f64.ln(m / zeros.to_f64())
-        return std.f64.round(lc).to_u64()
-    }
-    std.f64.round(est).to_u64()
+priv fn kll_sketch_new() -> Option<sketch.Kll> {
+    (try sketch.Kll.new(DUCKBLOOD_KLL_K, DUCKBLOOD_SKETCH_SEED)).ok()
+}
+
+priv fn cm_sketch_new() -> Option<sketch.CountMin> {
+    (try sketch.CountMin.with_dimensions(2048u64, 5u64, DUCKBLOOD_SKETCH_SEED)).ok()
 }
 
 priv fn quantile_from_sorted_f64(sorted: [f64], q_in: f64) -> f64 {
@@ -5118,7 +5095,15 @@ priv struct AggState {
     welford_m2: f64 = 0.0
     neumaier_sum: f64 = 0.0
     neumaier_comp: f64 = 0.0
-    hll: HllSketch = hll_new()
+    hll: Vec<sketch.HyperLogLog> = []
+    kll: Vec<sketch.Kll> = []
+    kll_overflowed: bool = false
+    quantile_qs: Vec<f64> = []
+    cm: Vec<sketch.CountMin> = []
+    topk_counts: Map<str, u64> = Map.new()
+    topk_vals: Map<str, duckblood.vector.Value> = Map.new()
+    topk_min_count: u64 = 0
+    has_arg2: bool = false
     bool_and_acc: bool = true
     bool_or_acc: bool = false
     str_parts: Vec<str> = []
@@ -5166,14 +5151,44 @@ priv fn agg_state_update_pair(
     val2: duckblood.vector.Value,
     star_arg: bool,
 ) {
-    if st.kind == "ARG_MIN" || st.kind == "MIN_BY" || st.kind == "ARG_MAX" || st.kind == "MAX_BY" {
+    if st.kind == "COMBINE_AGGR" && st.has_arg2 {
+        st.has_val = true
+        st.count += 1
+        st.ordered_rows.push(OrderedAggRow { val1: val1.clone(), val2: val2.clone(), order_keys: [] })
+        return
+    }
+    if st.kind == "ARG_MIN" || st.kind == "MIN_BY" || st.kind == "ARGMIN"
+        || st.kind == "ARG_MAX" || st.kind == "MAX_BY" || st.kind == "ARGMAX"
+    {
         if val1 is .Null || val2 is .Null { return }
         if !st.has_val {
             st.has_val = true
             st.arg_best_val = val1.clone()
             st.arg_best_ord = val2.clone()
         } else {
-            let better = if st.kind == "ARG_MIN" || st.kind == "MIN_BY" {
+            let better = if st.kind == "ARG_MIN" || st.kind == "MIN_BY" || st.kind == "ARGMIN" {
+                val2.cmp_sql(st.arg_best_ord) is .Less
+            } else {
+                val2.cmp_sql(st.arg_best_ord) is .Greater
+            }
+            if better {
+                st.arg_best_val = val1.clone()
+                st.arg_best_ord = val2.clone()
+            }
+        }
+        st.count += 1
+        return
+    }
+    if st.kind == "ARG_MIN_NULLS_LAST" || st.kind == "ARG_MAX_NULLS_LAST" {
+        if val1 is .Null { return }
+        if !st.has_val {
+            st.has_val = true
+            st.arg_best_val = val1.clone()
+            st.arg_best_ord = val2.clone()
+        } else if !(val2 is .Null) {
+            let better = if st.arg_best_ord is .Null {
+                true
+            } else if st.kind == "ARG_MIN_NULLS_LAST" {
                 val2.cmp_sql(st.arg_best_ord) is .Less
             } else {
                 val2.cmp_sql(st.arg_best_ord) is .Greater
@@ -5206,7 +5221,7 @@ priv fn agg_state_update_pair(
         st.count += 1
         return
     }
-    if is_bivariate_agg(st.kind) {
+    if is_bivariate_agg(st.kind) || st.kind == "WEIGHTED_AVG" || st.kind == "WAVG" {
         let .Some(y) = value_to_f64(val1) else { return }
         let .Some(x) = value_to_f64(val2) else { return }
         st.has_val = true
@@ -5292,7 +5307,26 @@ priv fn agg_state_update(mut st: AggState, val: duckblood.vector.Value, star_arg
     st.count += 1
     if st.kind == "APPROX_COUNT_DISTINCT" {
         st.has_val = true
-        hll_insert_hash(mut st.hll, val.hash_u64())
+        if st.hll.is_empty() {
+            if hll_sketch_new() is .Some(h) { st.hll.push(move h) }
+        }
+        if !st.hll.is_empty() {
+            st.hll[0].add_u64(val.hash_u64())
+        }
+        return
+    }
+    if st.kind == "COMBINE_AGGR" {
+        st.has_val = true
+        st.all_vals.push(val.clone())
+        return
+    }
+    if st.kind == "APPROX_QUANTILE" || st.kind == "RESERVOIR_QUANTILE" {
+        agg_kll_insert(mut st, val)
+        return
+    }
+    if st.kind == "APPROX_TOP_K" {
+        st.has_val = true
+        agg_topk_insert(mut st, val)
         return
     }
     if st.kind == "ST_EXTENT_AGG" {
@@ -5332,7 +5366,7 @@ priv fn agg_state_update(mut st: AggState, val: duckblood.vector.Value, star_arg
         if val.cmp_sql(st.min_val) is .Less { st.min_val = val.clone() }
         if val.cmp_sql(st.max_val) is .Greater { st.max_val = val.clone() }
     }
-    if st.kind == "SUM" || st.kind == "AVG" {
+    if st.kind == "SUM" || st.kind == "AVG" || st.kind == "MEAN" {
         match val {
             .Int64(x) => {
                 if st.is_float {
@@ -5350,7 +5384,9 @@ priv fn agg_state_update(mut st: AggState, val: duckblood.vector.Value, star_arg
             }
             _ => {}
         }
-    } else if st.kind == "FSUM" || st.kind == "KAHAN_SUM" || st.kind == "SUMKAHAN" || st.kind == "SUM_KAHAN" {
+    } else if st.kind == "FSUM" || st.kind == "KAHAN_SUM" || st.kind == "SUMKAHAN" || st.kind == "SUM_KAHAN"
+        || st.kind == "FAVG" || st.kind == "KAHAN_AVG"
+    {
         if value_to_f64(val) is .Some(x) {
             let t = st.neumaier_sum + x
             if st.neumaier_sum.abs() >= x.abs() {
@@ -5381,16 +5417,18 @@ priv fn agg_state_update(mut st: AggState, val: duckblood.vector.Value, star_arg
                 st.bit_xor_acc = st.bit_xor_acc ^ x
             }
         }
-    } else if st.kind == "MODE" || st.kind == "QUANTILE_DISC" || st.kind == "PERCENTILE_DISC" || st.kind == "QUANTILE" {
+    } else if st.kind == "MODE" || st.kind == "QUANTILE_DISC" || st.kind == "PERCENTILE_DISC" || st.kind == "QUANTILE"
+        || st.kind == "ENTROPY" || st.kind == "HISTOGRAM" || st.kind == "BITSTRING_AGG" || st.kind == "SUM_NO_OVERFLOW"
+    {
         st.all_vals.push(val.clone())
     } else if st.kind == "MEDIAN" || st.kind == "QUANTILE_CONT" || st.kind == "PERCENTILE_CONT"
-        || st.kind == "SKEWNESS" || st.kind == "KURTOSIS" || st.kind == "KURTOSIS_POP"
+        || st.kind == "SKEWNESS" || st.kind == "KURTOSIS" || st.kind == "KURTOSIS_POP" || st.kind == "MAD"
     {
         if value_to_f64(val) is .Some(x) {
             st.nums.push(x)
         }
     } else if st.kind == "STDDEV" || st.kind == "STDDEV_SAMP" || st.kind == "STDDEV_POP"
-        || st.kind == "VARIANCE" || st.kind == "VAR_SAMP" || st.kind == "VAR_POP"
+        || st.kind == "VARIANCE" || st.kind == "VAR_SAMP" || st.kind == "VAR_POP" || st.kind == "SEM"
     {
         if value_to_f64(val) is .Some(x) {
             st.welford_n += 1
@@ -5404,7 +5442,7 @@ priv fn agg_state_update(mut st: AggState, val: duckblood.vector.Value, star_arg
             st.bool_and_acc = st.bool_and_acc && b
             st.bool_or_acc = st.bool_or_acc || b
         }
-    } else if st.kind == "STRING_AGG" || st.kind == "GROUP_CONCAT" {
+    } else if st.kind == "STRING_AGG" || st.kind == "GROUP_CONCAT" || st.kind == "LISTAGG" {
         st.str_parts.push(val.to_display_str())
     } else if st.kind == "LIST" || st.kind == "ARRAY_AGG" || st.kind == "JSON_GROUP_ARRAY" {
         st.json_items.push(value_to_json_str(val))
@@ -5417,6 +5455,8 @@ priv fn agg_state_finalize(st: AggState) -> duckblood.vector.Value {
         let ob = st.order_by.clone()
         rows.sort_by { a, b => cmp_value_rows(a.order_keys.view_of(), b.order_keys.view_of(), ob.view_of()) }
         let replayed = agg_state_new(st.kind, st.distinct, st.str_sep, st.mvt_extent, st.quantile_q, [])
+        replayed.has_arg2 = st.has_arg2
+        replayed.quantile_qs = st.quantile_qs.clone()
         for r in rows {
             agg_state_update_pair(mut replayed, r.val1, r.val2, false)
         }
@@ -5435,7 +5475,8 @@ priv fn agg_state_finalize(st: AggState) -> duckblood.vector.Value {
         return .Int64(st.biv_n.to_i64())
     }
     if st.kind == "APPROX_COUNT_DISTINCT" {
-        return .Int64(hll_estimate(st.hll).to_i64())
+        if st.hll.is_empty() { return .Int64(0) }
+        return .Int64(std.f64.round(st.hll[0].estimate_ertl()).to_i64())
     }
     if st.kind == "JSON_GROUP_ARRAY" {
         return .Varchar("[${std.text.join(st.json_items, ",")}]")
@@ -5658,6 +5699,7 @@ priv struct AggSpec {
     sep: str
     mvt_extent: u32
     quantile_q: f64
+    quantile_qs: Vec<f64> = []
     order_by: Vec<duckblood.sql.OrderItem>
     distinct: bool
     star_arg: bool
@@ -5665,8 +5707,12 @@ priv struct AggSpec {
 }
 
 priv fn agg_needs_arg2(name: str) -> bool {
-    name == "ARG_MIN" || name == "MIN_BY" || name == "ARG_MAX" || name == "MAX_BY"
+    name == "ARG_MIN" || name == "MIN_BY" || name == "ARGMIN"
+        || name == "ARG_MAX" || name == "MAX_BY" || name == "ARGMAX"
         || name == "ARG_MIN_NULL" || name == "ARG_MAX_NULL"
+        || name == "ARG_MIN_NULLS_LAST" || name == "ARG_MAX_NULLS_LAST"
+        || name == "WEIGHTED_AVG" || name == "WAVG"
+        || name == "COMBINE_AGGR"
         || name == "JSON_GROUP_OBJECT" || is_bivariate_agg(name)
 }
 
@@ -5706,13 +5752,20 @@ priv fn collect_agg_specs(
                     } else {
                         4096u32
                     }
-                    let quantile_q: f64 = if (name == "QUANTILE_CONT" || name == "PERCENTILE_CONT"
-                        || name == "QUANTILE_DISC" || name == "PERCENTILE_DISC" || name == "QUANTILE")
-                        && args.len() >= 2
-                    {
-                        expr_to_const_f64(arena, args[1]) ?? 0.5
+                    let is_q_agg = name == "QUANTILE_CONT" || name == "PERCENTILE_CONT"
+                        || name == "QUANTILE_DISC" || name == "PERCENTILE_DISC" || name == "QUANTILE"
+                        || name == "APPROX_QUANTILE" || name == "RESERVOIR_QUANTILE"
+                    let quantile_q: f64 = if is_q_agg && args.len() >= 2 {
+                        agg_expr_const_f64(arena, args[1]) ?? 0.5
+                    } else if name == "APPROX_TOP_K" && args.len() >= 2 {
+                        agg_expr_const_f64(arena, args[1]) ?? 5.0
                     } else {
                         0.5
+                    }
+                    let quantile_qs: Vec<f64> = if is_q_agg && args.len() >= 2 {
+                        agg_expr_const_f64_list(arena, args[1]) ?? []
+                    } else {
+                        []
                     }
                     specs.push(AggSpec {
                         expr_id: cur
@@ -5723,6 +5776,7 @@ priv fn collect_agg_specs(
                         sep
                         mvt_extent
                         quantile_q
+                        quantile_qs: move quantile_qs
                         order_by: order_by.clone()
                         distinct
                         star_arg
@@ -6061,10 +6115,25 @@ priv fn eval_post_agg_expr_depth(
         }
         .Cast { expr, target_type, try_cast } => {
             let v = eval_post_agg_expr_depth(arena, expr, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
-            let .Some(lt) = duckblood.vector.LogicalType.parse(target_type) else {
-                fail .Bind { message: "unknown SQL type '$target_type'" }
+            if agg_cast_state_struct_preserve_inf(v, target_type) is .Some(preserved) {
+                preserved
+            } else if strict_cast_to_sql_type(v, target_type, try_cast)? is .Some(sv) {
+                sv
+            } else {
+                let .Some(lt) = duckblood.vector.LogicalType.parse(target_type) else {
+                    fail .Bind { message: "unknown SQL type '$target_type'" }
+                }
+                eval_cast_value(v, lt, try_cast)?
             }
-            eval_cast_value(v, lt, try_cast)?
+        }
+        .FieldAccess { expr, field } => {
+            let v = eval_post_agg_expr_depth(arena, expr, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+            eval_field_access_scalar(v, field)
+        }
+        .Subscript { expr, index } => {
+            let bv = eval_post_agg_expr_depth(arena, expr, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+            let iv = eval_post_agg_expr_depth(arena, index, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
+            eval_subscript_scalar(bv, iv)
         }
         .Between { expr, lo, hi, negated } => {
             let x = eval_post_agg_expr_depth(arena, expr, select_items, group_exprs, all_group_exprs, group_vals, agg_specs, agg_vals, sq_cache, depth + 1u32)?
@@ -6541,6 +6610,7 @@ priv fn exec_hash_aggregate_ext(
     if stmt.having is .Some(h) { collect_agg_specs(arena, h, mut agg_specs) }
     for o in stmt.order_by { collect_agg_specs(arena, o.expr, mut agg_specs) }
     for ai in 0..agg_specs.len() {
+        agg_validate_sketch_spec(arena, agg_specs[ai])?
         if !agg_specs[ai].order_by.is_empty() {
             agg_specs[ai].order_by = resolve_order_items(sq_cache.settings, agg_specs[ai].order_by.view_of())
         }
@@ -6572,7 +6642,10 @@ priv fn exec_hash_aggregate_ext(
         // Global ungrouped SIMD fast-path (with FILTER, 2-arg aggs, and agg ORDER BY support)!
         let states: Vec<AggState> = Vec.with_capacity(naggs)
         for s in agg_specs {
-            states.push(agg_state_new(s.name, s.distinct, s.sep, s.mvt_extent, s.quantile_q, s.order_by.view_of()))
+            let st = agg_state_new(s.name, s.distinct, s.sep, s.mvt_extent, s.quantile_q, s.order_by.view_of())
+            st.has_arg2 = s.arg2_expr.is_some()
+            st.quantile_qs = s.quantile_qs.clone()
+            states.push(move st)
         }
         for ci in 0..chunks.len() {
             let ch = chunks[ci]
@@ -6689,14 +6762,17 @@ priv fn exec_hash_aggregate_ext(
                     found_gid = groups.len()
                     let init_aggs: Vec<AggState> = Vec.with_capacity(naggs)
                     for ai in 0..naggs {
-                        init_aggs.push(agg_state_new(
+                        let st = agg_state_new(
                             agg_specs[ai].name,
                             agg_specs[ai].distinct,
                             agg_specs[ai].sep,
                             agg_specs[ai].mvt_extent,
                             agg_specs[ai].quantile_q,
                             agg_specs[ai].order_by.view_of(),
-                        ))
+                        )
+                        st.has_arg2 = agg_specs[ai].arg2_expr.is_some()
+                        st.quantile_qs = agg_specs[ai].quantile_qs.clone()
+                        init_aggs.push(move st)
                     }
                     groups.push(GroupEntry { keys: move row_keys, aggs: move init_aggs })
                     if ht.get_view(h) is .Some(_) {
@@ -7658,13 +7734,21 @@ priv fn eval_window_column(
     } else {
         ","
     }
-    let win_q: f64 = if (fname == "QUANTILE_CONT" || fname == "PERCENTILE_CONT"
-        || fname == "QUANTILE_DISC" || fname == "PERCENTILE_DISC" || fname == "QUANTILE")
-        && fargs.len() >= 2
-    {
-        expr_to_const_f64(arena, fargs[1]) ?? 0.5
+    let win_is_q = fname == "QUANTILE_CONT" || fname == "PERCENTILE_CONT"
+        || fname == "QUANTILE_DISC" || fname == "PERCENTILE_DISC" || fname == "QUANTILE"
+        || fname == "APPROX_QUANTILE" || fname == "RESERVOIR_QUANTILE"
+    agg_validate_sketch_window(arena, fname, fargs, fstar)?
+    let win_q: f64 = if win_is_q && fargs.len() >= 2 {
+        agg_expr_const_f64(arena, fargs[1]) ?? 0.5
+    } else if fname == "APPROX_TOP_K" && fargs.len() >= 2 {
+        agg_expr_const_f64(arena, fargs[1]) ?? 5.0
     } else {
         0.5
+    }
+    let win_qs: Vec<f64> = if win_is_q && fargs.len() >= 2 {
+        agg_expr_const_f64_list(arena, fargs[1]) ?? []
+    } else {
+        []
     }
 
     // Validate frame specification & pre-evaluate dynamic start_expr / end_expr bounds!
@@ -8258,6 +8342,8 @@ priv fn eval_window_column(
                 // COVAR_POP/SAMP, CORR, BIT_AND/OR/XOR, PRODUCT, LIST, STRING_AGG, FSUM, MODE, etc.)
                 // over `[lo..=hi]` with full `FILTER (WHERE ...)` and aggregate `ORDER BY` support!
                 let st = agg_state_new(fname, fdistinct, win_sep, 4096u32, win_q, f_resolved_ob.view_of())
+                st.has_arg2 = arg2_col.is_some()
+                st.quantile_qs = win_qs.clone()
                 let has_fob = !f_resolved_ob.is_empty()
                 for k in lo..=hi {
                     let rk = rows[k]
@@ -9783,14 +9869,15 @@ priv fn eval_row_corr_sq(
     for qid in refs.lists {
         if corr_queries.contains(qid) {
             let res = eval_query_with_outer(mut eng, arena, qid, ctes, row_outer)?
-            if res.schema.len() > 1 {
-                fail .Exec { message: "Not implemented Error: Correlated multi-column IN subquery is not yet supported" }
-            }
             let vals: Vec<duckblood.vector.Value> = []
             for ch in res.chunks {
                 if ch.columns.is_empty() { continue }
                 for r in 0..ch.row_count {
-                    vals.push(ch.columns[0].get_value(r))
+                    if ch.columns.len() == 1 {
+                        vals.push(ch.columns[0].get_value(r))
+                    } else {
+                        vals.push(pack_multi_col_row_json(ch, r))
+                    }
                 }
             }
             row_sq.lists.insert(qid, move vals)
@@ -10435,9 +10522,12 @@ priv fn materialize_expr_subqueries_full(
                                 let total_r: u64 = 0
                                 for ch in res.chunks {
                                     total_r += ch.row_count
-                                    if res.schema.len() <= 1 && ch.columns.len() >= 1 {
-                                        for r in 0..ch.row_count {
+                                    if ch.columns.is_empty() { continue }
+                                    for r in 0..ch.row_count {
+                                        if res.schema.len() <= 1 {
                                             vals.push(ch.columns[0].get_value(r))
+                                        } else {
+                                            vals.push(pack_multi_col_row_json(ch, r))
                                         }
                                     }
                                 }
@@ -10472,7 +10562,11 @@ priv fn materialize_expr_subqueries_full(
                                     for ch in res.chunks {
                                         if ch.columns.is_empty() { continue }
                                         for r in 0..ch.row_count {
-                                            vals.push(ch.columns[0].get_value(r))
+                                            if ch.columns.len() == 1 {
+                                                vals.push(ch.columns[0].get_value(r))
+                                            } else {
+                                                vals.push(pack_multi_col_row_json(ch, r))
+                                            }
                                         }
                                     }
                                     sq_cache.lists.insert(rq, move vals)
@@ -12884,7 +12978,10 @@ priv fn eval_pivot_query(
         for _pi in 0..npiv {
             for ui in 0..nu {
                 let sp = using_specs[ui]
-                init_aggs.push(agg_state_new(sp.name, sp.distinct, sp.sep, sp.mvt_extent, sp.quantile_q, []))
+                let st = agg_state_new(sp.name, sp.distinct, sp.sep, sp.mvt_extent, sp.quantile_q, [])
+                st.has_arg2 = sp.arg2_expr.is_some()
+                st.quantile_qs = sp.quantile_qs.clone()
+                init_aggs.push(move st)
             }
         }
         groups.push(GroupEntry { keys: [], aggs: move init_aggs })
@@ -12935,7 +13032,10 @@ priv fn eval_pivot_query(
                 for _pi in 0..npiv {
                     for ui in 0..nu {
                         let sp = using_specs[ui]
-                        init_aggs.push(agg_state_new(sp.name, sp.distinct, sp.sep, sp.mvt_extent, sp.quantile_q, []))
+                        let st = agg_state_new(sp.name, sp.distinct, sp.sep, sp.mvt_extent, sp.quantile_q, [])
+                        st.has_arg2 = sp.arg2_expr.is_some()
+                        st.quantile_qs = sp.quantile_qs.clone()
+                        init_aggs.push(move st)
                     }
                 }
                 groups.push(GroupEntry { keys: move rkeys, aggs: move init_aggs })
@@ -15900,7 +16000,7 @@ priv fn exec_parsed_stmt(
                 let null_cnt: u64 = 0
                 let min_v: duckblood.vector.Value = .Null
                 let max_v: duckblood.vector.Value = .Null
-                let hll = hll_new()
+                let hll = hll_new_checked()?
                 let is_num = cdef.ty is .Int64 || cdef.ty is .Float64
                 let nums: Vec<f64> = []
                 let sum_f: f64 = 0.0
@@ -15913,7 +16013,7 @@ priv fn exec_parsed_stmt(
                         null_cnt += 1
                         continue
                     }
-                    hll_insert_hash(mut hll, v.hash_u64())
+                    hll.add_u64(v.hash_u64())
                     if min_v is .Null {
                         min_v = v.clone()
                         max_v = v.clone()
@@ -15934,7 +16034,7 @@ priv fn exec_parsed_stmt(
                 }
                 if min_v is .Null { c_min.push_null() } else { c_min.push_str(min_v.to_display_str()) }
                 if max_v is .Null { c_max.push_null() } else { c_max.push_str(max_v.to_display_str()) }
-                c_uniq.push_i64(hll_estimate(hll).to_i64())
+                c_uniq.push_i64(std.f64.round(hll.estimate()).to_i64())
                 if is_num && !nums.is_empty() {
                     nums.sort_by { a, b => duckblood.vector.cmp_f64_total(a, b) }
                     c_avg.push_str(duckblood.vector.format_f64_clean(sum_f / nums.len().to_f64()))
