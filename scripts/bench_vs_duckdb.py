@@ -349,6 +349,82 @@ def main():
             print(f"    GeoParquet HTTP bbox pruning : {ms_geo:.2f} ms | origin={st_geo['bytes']/1024:.1f} KiB / {geo_size/1024:.1f} KiB ({100.0*(1.0 - st_geo['bytes']/geo_size):.1f}% skipped, 101 hits)")
             print(f"    Iceberg v2 Avro OCF write+scan: write(2 snaps)={ms_ice_w:.2f} ms | pruned scan={ms_ice_r:.2f} ms ({out_ice.strip().splitlines()[-1]})")
             print(f"    DuckLake attach+del+timetravel: {ms_dl:.2f} ms\n")
+
+            # 6. Tier 1 Geospatial I/O Benchmarks vs `gpio` 1.8.0 and DuckDB 2.0.1 `spatial` (GDAL C++)
+            pts50 = tmp_path / "points_50k.parquet"
+            run_cmd([str(DUCKBLOOD), "-c", f"""
+                COPY (
+                    SELECT range AS id, 'cat_' || (range % 50)::VARCHAR AS category,
+                           (range % 1000)::DOUBLE * 0.5 AS score,
+                           ST_Point(-125.0 + ((range * 7919) % 10000)::DOUBLE * 0.005,
+                                    25.0 + ((range * 104729) % 10000)::DOUBLE * 0.0025) AS geometry
+                    FROM range(50000)
+                ) TO '{pts50}' (FORMAT GEOPARQUET, SORT 'none', ADD_BBOX true, ROW_GROUP_SIZE 10000);
+            """])
+            print("[6] Tier 1 Geospatial I/O vs gpio & DuckDB 2.0.1 spatial (GDAL C++):")
+            gpio_bin = shutil.which("gpio")
+            dbl_sort_ms, gpio_sort_ms = [], []
+            for _ in range(3):
+                o1, o2 = tmp_path / "dbl_s.parquet", tmp_path / "gpio_s.parquet"
+                if o1.exists(): o1.unlink()
+                if o2.exists(): o2.unlink()
+                m1, _ = run_cmd([str(DUCKBLOOD), "geo", "sort", "hilbert", "--row-group-size", "10000", str(pts50), str(o1)])
+                dbl_sort_ms.append(m1)
+                if gpio_bin:
+                    m2, _ = run_cmd([gpio_bin, "sort", "hilbert", str(pts50), str(o2)])
+                    gpio_sort_ms.append(m2)
+            if gpio_bin:
+                print(f"    GeoParquet 1.1 Hilbert Sort (50K pts): DuckBlood {statistics.median(dbl_sort_ms):.1f} ms vs gpio {statistics.median(gpio_sort_ms):.1f} ms ({statistics.median(gpio_sort_ms)/statistics.median(dbl_sort_ms):.2f}x faster)")
+                dbl_chk_ms, gpio_chk_ms = [], []
+                for _ in range(3):
+                    m1, _ = run_cmd([str(DUCKBLOOD), "geo", "check", str(tmp_path / "dbl_s.parquet")])
+                    m2, _ = run_cmd([gpio_bin, "check", "all", str(tmp_path / "dbl_s.parquet")])
+                    dbl_chk_ms.append(m1)
+                    gpio_chk_ms.append(m2)
+                print(f"    GeoParquet 1.1 Check (50K pts)       : DuckBlood {statistics.median(dbl_chk_ms):.1f} ms vs gpio {statistics.median(gpio_chk_ms):.1f} ms ({statistics.median(gpio_chk_ms)/statistics.median(dbl_chk_ms):.1f}x faster)")
+
+            fgb50 = tmp_path / "pts_50k.fgb"
+            run_cmd([str(DUCKBLOOD), "geo", "convert", str(tmp_path / "dbl_s.parquet"), str(fgb50)])
+            fgb_size = fgb50.stat().st_size
+            dbl_fgb_ms, ddb_fgb_ms = [], []
+            for _ in range(3):
+                m1, o1 = run_cmd([str(DUCKBLOOD), "--format", "csv", "-c", f"SELECT count(*) FROM ST_Read('{fgb50}', bbox => ST_MakeEnvelope(-125.0, 25.0, -120.0, 27.5))"])
+                m2, o2 = run_cmd([DUCKDB, "-csv", "-c", f"LOAD spatial; SELECT count(*) FROM ST_Read('{fgb50}') WHERE ST_Intersects(geom, ST_MakeEnvelope(-125.0, 25.0, -120.0, 27.5))"])
+                assert o1.strip().splitlines()[-1] == o2.strip().splitlines()[-1]
+                dbl_fgb_ms.append(m1)
+                ddb_fgb_ms.append(m2)
+            print(f"    FlatGeobuf v3 R-Tree BBox (50K pts)  : DuckBlood {statistics.median(dbl_fgb_ms):.1f} ms vs DuckDB spatial {statistics.median(ddb_fgb_ms):.1f} ms ({statistics.median(ddb_fgb_ms)/statistics.median(dbl_fgb_ms):.2f}x faster)")
+
+            # HTTP Range FlatGeobuf R-Tree query byte savings!
+            InstrumentedRangeHandler.reset_stats()
+            ms_fgb_http, o_fh = run_cmd([
+                str(DUCKBLOOD),
+                "--s3-endpoint", f"127.0.0.1:{port}",
+                "--range-chunk-kb", "64",
+                "--format", "csv",
+                "-c", "SELECT count(*) FROM ST_Read('s3://lake/pts_50k.fgb', bbox => ST_MakeEnvelope(-125.0, 25.0, -120.0, 27.5))",
+            ])
+            st_fh = InstrumentedRangeHandler.get_stats()
+            print(f"    FlatGeobuf HTTP R-Tree ranged fetch  : {ms_fgb_http:.1f} ms | origin={st_fh['bytes']/1024:.1f} KiB / {fgb_size/1024:.1f} KiB ({100.0*(1.0 - st_fh['bytes']/fgb_size):.1f}% skipped, {o_fh.strip().splitlines()[-1]} hits)")
+
+            # GeoPackage (5K) & Shapefile (20K) Write vs DuckDB spatial (GDAL C++)
+            pts5 = tmp_path / "pts_5k.parquet"
+            pts20 = tmp_path / "pts_20k.parquet"
+            run_cmd([str(DUCKBLOOD), "-c", f"COPY (SELECT id, category, score, geometry FROM ST_Read('{pts50}') LIMIT 5000) TO '{pts5}' (FORMAT GEOPARQUET, SORT 'none')"])
+            run_cmd([str(DUCKBLOOD), "-c", f"COPY (SELECT id, category, score, geometry FROM ST_Read('{pts50}') LIMIT 20000) TO '{pts20}' (FORMAT GEOPARQUET, SORT 'none')"])
+            dbl_gp, ddb_gp, dbl_sh, ddb_sh = [], [], [], []
+            for _ in range(3):
+                for fn in ["g1.gpkg", "g2.gpkg", "s1.shp", "s1.shx", "s1.dbf", "s1.prj", "s2.shp", "s2.shx", "s2.dbf", "s2.prj"]:
+                    fp = tmp_path / fn
+                    if fp.exists(): fp.unlink()
+                m1, _ = run_cmd([str(DUCKBLOOD), "geo", "convert", str(pts5), str(tmp_path / "g1.gpkg")])
+                m2, _ = run_cmd([DUCKDB, "-c", f"LOAD spatial; COPY (SELECT id, category, score, geometry::GEOMETRY AS geom FROM read_parquet('{pts5}')) TO '{tmp_path}/g2.gpkg' WITH (FORMAT GDAL, DRIVER 'GPKG');"])
+                dbl_gp.append(m1); ddb_gp.append(m2)
+                m3, _ = run_cmd([str(DUCKBLOOD), "geo", "convert", str(pts20), str(tmp_path / "s1.shp")])
+                m4, _ = run_cmd([DUCKDB, "-c", f"LOAD spatial; COPY (SELECT id, category, score, geometry::GEOMETRY AS geom FROM read_parquet('{pts20}')) TO '{tmp_path}/s2.shp' WITH (FORMAT GDAL, DRIVER 'ESRI Shapefile');"])
+                dbl_sh.append(m3); ddb_sh.append(m4)
+            print(f"    GeoPackage Write (5K pts, bsqlite)   : DuckBlood {statistics.median(dbl_gp):.1f} ms vs DuckDB/GDAL {statistics.median(ddb_gp):.1f} ms ({statistics.median(ddb_gp)/statistics.median(dbl_gp):.2f}x faster)")
+            print(f"    Shapefile Write (20K pts, native)    : DuckBlood {statistics.median(dbl_sh):.1f} ms vs DuckDB/GDAL {statistics.median(ddb_sh):.1f} ms ({statistics.median(ddb_sh)/statistics.median(dbl_sh):.2f}x faster)\n")
         finally:
             server.shutdown()
 

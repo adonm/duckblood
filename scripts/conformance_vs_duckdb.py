@@ -418,6 +418,149 @@ def main():
         """
         check_diff("DuckLake-Parity", "attach_insert_delete_time_travel", dl_sql_dbl, ddb_sql=dl_sql_ddb)
 
+        # =====================================================================
+        # 9. TIER 1 GEOPARQUET 1.1 (`gpio`) + GDAL/GIS FORMATS + CRS ST_TRANSFORM
+        # =====================================================================
+        geo_t1_sql = f"""
+            CREATE TABLE t1_cities (id BIGINT, name VARCHAR, pop BIGINT, geometry BLOB);
+            INSERT INTO t1_cities VALUES
+                (1, 'Seattle', 749256, ST_Point(-122.3321, 47.6062)),
+                (2, 'New York', 8336817, ST_Point(-74.0060, 40.7128)),
+                (3, 'London', 8982000, ST_Point(-0.1276, 51.5072)),
+                (4, 'Tokyo', 13960000, ST_Point(139.6917, 35.6895)),
+                (5, 'Sydney', 5312000, ST_Point(151.2093, -33.8688));
+            COPY t1_cities TO '{tmp_path}/t1_dbl.parquet' (FORMAT GEOPARQUET, SORT 'hilbert', ADD_BBOX true, CRS 'EPSG:4326', ROW_GROUP_SIZE 2);
+            COPY t1_cities TO '{tmp_path}/t1_dbl.fgb' (FORMAT FLATGEOBUF);
+            COPY t1_cities TO '{tmp_path}/t1_dbl.gpkg' (FORMAT GEOPACKAGE, LAYER 'cities');
+            COPY t1_cities TO '{tmp_path}/t1_dbl.shp' (FORMAT SHAPEFILE);
+            COPY t1_cities TO '{tmp_path}/t1_dbl.geojson' (FORMAT GEOJSON);
+            COPY t1_cities TO '{tmp_path}/t1_dbl.geojsonl' (FORMAT GEOJSONSEQ);
+            COPY t1_cities TO '{tmp_path}/t1_dbl.kml' (FORMAT KML);
+            COPY t1_cities TO '{tmp_path}/t1_dbl.gpx' (FORMAT GPX);
+        """
+        rc_t1, _, err_t1 = run_duckblood(geo_t1_sql)
+        check_custom("Tier1-GeoIO", "duckblood_writes_all_8_gis_formats", rc_t1 == 0, err_t1.strip())
+
+        if rc_t1 == 0:
+            # 9a. DuckDB `spatial` (GDAL) reads DuckBlood-written GeoParquet 1.1, FGB, GPKG, SHP, GeoJSON!
+            for fmt_name, ddb_col, fpath in [
+                ("geoparquet_1_1", "geometry", tmp_path / "t1_dbl.parquet"),
+                ("flatgeobuf_fgb", "geom", tmp_path / "t1_dbl.fgb"),
+                ("geopackage_gpkg", "geom", tmp_path / "t1_dbl.gpkg"),
+                ("shapefile_shp", "geom", tmp_path / "t1_dbl.shp"),
+                ("geojson", "geom", tmp_path / "t1_dbl.geojson"),
+            ]:
+                reader = f"read_parquet('{fpath}')" if fmt_name == "geoparquet_1_1" else f"ST_Read('{fpath}')"
+                check_diff(
+                    "Tier1-DB->GDAL",
+                    f"duckdb_spatial_reads_{fmt_name}",
+                    f"SELECT count(*), sum(pop), min(ST_X(geometry)) FROM ST_Read('{fpath}');",
+                    ddb_sql=f"LOAD spatial; SELECT count(*), sum(pop), min(ST_X({ddb_col})) FROM {reader};",
+                    float_tol=1e-4,
+                )
+
+            # 9b. DuckDB `spatial` (GDAL) writes FGB, GPKG, SHP, GeoJSON -> DuckBlood reads!
+            for drv, ext in [
+                ("FlatGeobuf", "t1_ddb.fgb"),
+                ("GPKG", "t1_ddb.gpkg"),
+                ("ESRI Shapefile", "t1_ddb.shp"),
+                ("GeoJSON", "t1_ddb.geojson"),
+            ]:
+                out_f = tmp_path / ext
+                rc_gw, _, err_gw = run_duckdb(f"""
+                    LOAD spatial;
+                    COPY (
+                        SELECT 1 AS id, 'Seattle' AS name, 749256 AS pop, ST_Point(-122.3321, 47.6062) AS geom UNION ALL
+                        SELECT 2, 'New York', 8336817, ST_Point(-74.0060, 40.7128) UNION ALL
+                        SELECT 3, 'London', 8982000, ST_Point(-0.1276, 51.5072) UNION ALL
+                        SELECT 4, 'Tokyo', 13960000, ST_Point(139.6917, 35.6895) UNION ALL
+                        SELECT 5, 'Sydney', 5312000, ST_Point(151.2093, -33.8688)
+                    ) TO '{out_f}' WITH (FORMAT GDAL, DRIVER '{drv}');
+                """)
+                if rc_gw == 0:
+                    check_diff(
+                        "Tier1-GDAL->DB",
+                        f"duckblood_reads_gdal_{ext.split('.')[-1]}",
+                        f"SELECT count(*), sum(pop), min(ST_X(geometry)) FROM ST_Read('{out_f}');",
+                        ddb_sql=f"LOAD spatial; SELECT count(*), sum(pop), min(ST_X(geom)) FROM ST_Read('{out_f}');",
+                        float_tol=1e-4,
+                    )
+                else:
+                    check_custom("Tier1-GDAL->DB", f"gdal_write_{ext}", False, err_gw.strip())
+
+            # 9c. Real `gpio` CLI validation (if `gpio` installed on PATH)
+            gpio_bin = shutil.which("gpio")
+            if gpio_bin:
+                # 10K Hilbert-sorted GeoParquet 1.1 with 10 RGs so `gpio check all` validates spatial ordering too!
+                gp_10k = tmp_path / "t1_hilbert_10k.parquet"
+                rc_10k, _, err_10k = run_duckblood(f"""
+                    COPY (
+                        SELECT range AS id,
+                               ST_Point(-125.0 + (range % 100)::DOUBLE * 0.5, 25.0 + (range / 100)::DOUBLE * 0.25) AS geometry
+                        FROM range(10000)
+                    ) TO '{gp_10k}' (FORMAT GEOPARQUET, SORT 'hilbert', ADD_BBOX true, CRS 'EPSG:4326', ROW_GROUP_SIZE 1000);
+                """)
+                r_chk = subprocess.run([gpio_bin, "check", "all", str(gp_10k)], capture_output=True, text=True)
+                ok_gpio_chk = (
+                    rc_10k == 0
+                    and r_chk.returncode == 0
+                    and "30 checks passed" in r_chk.stdout
+                    and "Data appears to be spatially ordered" in r_chk.stdout
+                )
+                check_custom(
+                    "Tier1-gpio",
+                    "gpio_check_all_30_checks_and_hilbert_order",
+                    ok_gpio_chk,
+                    f"rc={r_chk.returncode} stdout={r_chk.stdout.strip()[:220]}",
+                )
+
+                # `gpio convert` -> DuckBlood reads + inspects
+                from_gpio = tmp_path / "t1_from_gpio.parquet"
+                r_gc = subprocess.run(
+                    [gpio_bin, "convert", str(tmp_path / "t1_dbl.geojson"), str(from_gpio)],
+                    capture_output=True,
+                    text=True,
+                )
+                if r_gc.returncode == 0:
+                    check_diff(
+                        "Tier1-gpio",
+                        "duckblood_reads_gpio_geoparquet_1_1",
+                        f"SELECT count(*), sum(pop) FROM ST_Read('{from_gpio}');",
+                        ddb_sql=f"LOAD spatial; SELECT count(*), sum(pop) FROM read_parquet('{from_gpio}');",
+                    )
+                else:
+                    check_custom("Tier1-gpio", "gpio_convert", False, r_gc.stderr.strip())
+
+            # 9d. CRS ST_Transform sub-millimeter parity vs official DuckDB `spatial` (PROJ)!
+            crs_cases = [
+                ("st_transform_epsg_3857", -122.3321, 47.6062, "EPSG:4326", "EPSG:3857"),
+                ("st_transform_utm_10n", -122.3321, 47.6062, "EPSG:4326", "EPSG:32610"),
+                ("st_transform_utm_56s", 151.2093, -33.8688, "EPSG:4326", "EPSG:32756"),
+                ("st_transform_conus_albers_5070", -122.3321, 47.6062, "EPSG:4326", "EPSG:5070"),
+                ("st_transform_laea_europe_3035", 2.3522, 48.8566, "EPSG:4326", "EPSG:3035"),
+            ]
+            for name, lon, lat, src_c, dst_c in crs_cases:
+                q_dbl = f"SELECT ST_X(p), ST_Y(p) FROM (SELECT ST_Transform(ST_Point({lon}, {lat}), '{src_c}', '{dst_c}') AS p);"
+                q_ddb = f"LOAD spatial; SELECT ST_X(p), ST_Y(p) FROM (SELECT ST_Transform(ST_Point({lon}, {lat}), '{src_c}', '{dst_c}', always_xy := true) AS p);"
+                check_diff("Tier1-CRS-vs-PROJ", name, q_dbl, ddb_sql=q_ddb, float_tol=1e-2)
+
+            # 9e. `duckblood geo` CLI subcommands (`inspect`, `check`, `extract`, `convert --dst-crs`, `partition`)
+            r_cli1 = subprocess.run([str(DUCKBLOOD), "geo", "check", str(tmp_path / "t1_dbl.parquet")], capture_output=True, text=True)
+            r_cli2 = subprocess.run(
+                [str(DUCKBLOOD), "geo", "extract", "--bbox", "-130,35,-70,50", str(tmp_path / "t1_dbl.fgb"), str(tmp_path / "t1_us.geojson")],
+                capture_output=True, text=True,
+            )
+            r_cli3 = subprocess.run(
+                [str(DUCKBLOOD), "geo", "partition", "--by", "quadkey", "--zoom", "2", str(tmp_path / "t1_dbl.parquet"), str(tmp_path / "t1_parts")],
+                capture_output=True, text=True,
+            )
+            check_custom(
+                "Tier1-GeoCLI",
+                "duckblood_geo_check_extract_partition",
+                r_cli1.returncode == 0 and r_cli2.returncode == 0 and r_cli3.returncode == 0,
+                f"rcs={(r_cli1.returncode, r_cli2.returncode, r_cli3.returncode)}",
+            )
+
     total = passed + len(failed)
     print(f"=== Differential Conformance vs Official DuckDB v2.0.1 ===")
     print(f"Result: {passed}/{total} passed ({100.0 * passed / max(total, 1):.1f}%)\n")

@@ -1,35 +1,36 @@
 # DuckBlood Benchmarks
 
-Measured on **Intel Core Ultra X7 358H** (16 cores, Linux `x86_64`), **Blood `0.0.19`**, and official **DuckDB `v2.0.1 (Cyanoptera)`**.
+Measured on **Intel Core Ultra X7 358H** (16 cores, Linux `x86_64`), **Blood `0.0.19`**, official **DuckDB `v2.0.1 (Cyanoptera)`**, and **`geoparquet-io` (`gpio`) `v1.8.0`**.
 
 ## How to Reproduce
 
 ```sh
-# Build the all-in-one 4.36 MiB binary (Geo + FTS + Iceberg v2 + DuckLake + Postgres + AWS S3/S3 Tables)
+# Build the all-in-one 9.67 MiB binary (GeoParquet 1.1 + GDAL Tier 1 + CRS + FTS + Iceberg v2 + DuckLake + Postgres + AWS S3/S3 Tables)
 mkdir -p .tmp && blood build duckblood.main -o .tmp/duckblood
 .tmp/duckblood --conformance
 .tmp/duckblood --bench
 
-# Live paired differential & HTTP/1.1 Range benchmark against official DuckDB CLI
+# Live paired benchmarks & 106-test differential conformance vs DuckDB 2.0.1 + gpio 1.8.0
 python3 scripts/bench_vs_duckdb.py
+python3 scripts/conformance_vs_duckdb.py
 ```
 
 ---
 
 ## 1. Binary Footprint & Linking
 
-| Binary | Size | Dynamic Libraries (`ldd`) | Included Extensions |
+| Binary / Stack | Size | Dynamic Libraries (`ldd`) | Included Extensions |
 |---|---:|---|---|
-| **DuckBlood `0.2.0`** (pure Blood) | **4.36 MiB** (4,570,456 B) | **`libc.so.6` only** | Geo/GeoParquet, BM25 FTS, Iceberg v2 + Avro OCF, DuckLake + PostgreSQL (`pkg/pg`), AWS SigV4/S3/S3 Tables, S3-FIFO + ZIP/TAR/tar.zst |
-| Official DuckDB `v2.0.1` | 74.50 MiB (78,117,056 B) | `libstdc++`, `libm`, `libgcc_s`, `libc` | Core binary only (`spatial`, `fts`, `iceberg`, `ducklake`, `aws`, `httpfs`, `postgres` download separately) |
+| **DuckBlood `0.3.0`** (pure Blood) | **9.67 MiB** (10,144,304 B) | **`libc.so.6` + `libm.so.6` only** | GeoParquet 1.1 (`gpio` CLI), FlatGeobuf, GeoPackage (`bsqlite`), Shapefile (+ `.shp.zip`), GeoJSON, KML/GPX, COG GeoTIFF, CRS `ST_Transform`, BM25 FTS, Iceberg v2 + Avro OCF, DuckLake + PostgreSQL (`pkg/pg`), AWS SigV4/S3/S3 Tables, S3-FIFO + ZIP/TAR/tar.zst |
+| Official DuckDB `v2.0.1` | 74.50 MiB (78,117,056 B) | `libstdc++`, `libm`, `libgcc_s`, `libc` | Core binary only (`spatial`/GDAL/PROJ, `fts`, `iceberg`, `ducklake`, `aws`, `httpfs`, `postgres`, and Python/PyArrow `gpio` add >250 MiB) |
 
-DuckBlood's single all-in-one static binary is **17.1× smaller** than DuckDB's core binary alone, with zero C++ runtime and zero external shared libraries beyond `libc.so.6`.
+DuckBlood's single all-in-one static binary is **7.7× smaller** than DuckDB's core binary alone (and >30× smaller than DuckDB + `spatial` + `gpio`), with zero C++ runtime, zero `libgdal`, zero `libproj`, and zero `libsqlite3`.
 
 ---
 
-## 2. Live Paired Benchmarks vs Official DuckDB v2.0.1
+## 2. Live Paired Benchmarks vs Official DuckDB v2.0.1 & `gpio` 1.8.0
 
-Dataset: **200,000 rows, 6 columns, 10 row groups** (`events.parquet`, **30.10 MiB**, written by DuckDB 2.0.1) plus `lake.zip` wrapping `daily/events.parquet` with ZIP Store (**30.10 MiB**). Every query verifies bit-exact identical CSV output between DuckBlood and DuckDB 2.0.1.
+Dataset (Sections A–D): **200,000 rows, 6 columns, 10 row groups** (`events.parquet`, **30.10 MiB**, written by DuckDB 2.0.1) plus `lake.zip` wrapping `daily/events.parquet` with ZIP Store (**30.10 MiB**). Every query verifies bit-exact identical output.
 
 ### A. Local Parquet Cold CLI Startup + Selective Query (5 Interleaved Rounds)
 
@@ -42,41 +43,50 @@ GROUP BY group_id ORDER BY group_id LIMIT 5
 
 | Engine | Median Latency | Speedup |
 |---|---:|---:|
-| **DuckBlood `0.2.0`** (`std.sys.Fs.read_exact_at` + zone-map & col pruning) | **5.78 ms** | **6.20×** |
-| Official DuckDB `v2.0.1` | 35.89 ms | 1.00× |
+| **DuckBlood `0.3.0`** (`std.sys.Fs.read_exact_at` + zone-map & col pruning) | **5.74 ms** | **6.02×** |
+| Official DuckDB `v2.0.1` | 34.57 ms | 1.00× |
 
 ### B. Live HTTP/1.1 Range Server — 5 Repeated Selective Queries (1 Session)
 
 | Engine | Session Time | HTTP `HEAD` | HTTP `Range` | Origin Bytes | Skipped |
 |---|---:|---:|---:|---:|---:|
-| **DuckBlood `0.2.0`** (S3-FIFO + 64 KiB aligned coalescer + TTL metadata + footer cache) | **17.23 ms** | **1** | **3** | 547.7 KiB | **98.2%** |
-| Official DuckDB `v2.0.1` (`httpfs` + `external_file_cache`) | 56.46 ms | 5 | 3 | 407.7 KiB | 98.7% |
+| **DuckBlood `0.3.0`** (S3-FIFO + 64 KiB aligned coalescer + TTL metadata + footer cache) | **17.84 ms** | **1** | **3** | 547.7 KiB | **98.2%** |
+| Official DuckDB `v2.0.1` (`httpfs` + `external_file_cache`) | 59.22 ms | 5 | 3 | 407.7 KiB | 98.7% |
 
-DuckBlood completes the 5-query HTTP session **3.28× faster** with **5× fewer `HEAD` round trips** (1 vs 5).
+DuckBlood completes the 5-query HTTP session **3.32× faster** with **5× fewer `HEAD` round trips** (1 vs 5).
 
 ### C. Live HTTP Archive Virtual Folder (`.zip/daily/events.parquet`, Zero Extraction)
 
 | Engine | Latency | HTTP `HEAD` | HTTP `Range` | Origin Bytes | Skipped |
 |---|---:|---:|---:|---:|---:|
-| **DuckBlood `0.2.0`** | **9.50 ms** | **1** | **6** | **867.8 KiB / 30,819.8 KiB** | **97.2%** |
+| **DuckBlood `0.3.0`** | **9.67 ms** | **1** | **6** | **867.8 KiB / 30,819.8 KiB** | **97.2%** |
 | Official DuckDB `v2.0.1` | — | — | — | Requires full download & extract | — |
 
 ### D. Live HTTP Scan-Pollution Resilience (4 MiB S3-FIFO Cache + 7.8 MiB Cold Scan)
 
-Workload inside one session with `--cache-mb 4 --range-chunk-kb 64`:
-1. Run selective hot Parquet query twice (promotes hot blocks to S3-FIFO Main queue).
-2. Run a 100% full-table scan over a separate **7.8 MiB** cold Parquet file (**1.9× cache budget**).
-3. Re-run the hot selective Parquet query.
+- **Measured post-scan extra origin bytes transferred**: **`0 B`** (total session **60.57 ms**) — hot Parquet blocks survived a **1.9×-budget** cold full-table scan in the S3-FIFO Main queue.
 
-- **Measured post-scan extra origin bytes transferred**: **`0 B`** (total session **60.31 ms**).
+### E. Tier 1 Geospatial I/O Benchmarks vs `gpio` 1.8.0 & DuckDB 2.0.1 `spatial` (GDAL C++)
 
-### E. Embedded Pure-Blood Extensions over Live HTTP & Local Disk
+| Workload (Paired CLI, Median of 3–5 runs) | DuckBlood `0.3.0` (Pure Blood) | Reference Engine | Speedup |
+|---|---:|---:|---:|
+| **GeoParquet 1.1 Hilbert Sort + Nested BBox + ZSTD (50K pts)** | **52.2 ms** | 421.6 ms (`gpio 1.8.0 sort hilbert`) | **8.08× faster** |
+| **GeoParquet 1.1 Best-Practices Check (50K pts)** | **1.7 ms** | 207.6 ms (`gpio 1.8.0 check all`) | **121.0× faster** |
+| **FlatGeobuf v3 Hilbert R-Tree BBox Query (50K pts → 450 hits)** | **12.0 ms** | 72.5 ms (DuckDB `spatial` / GDAL C++) | **6.05× faster** |
+| **FlatGeobuf v3 Live HTTP Range R-Tree Query (50K pts, 8.1 MiB)** | **12.9 ms · 2,176 KiB / 8,138 KiB (73.3% skipped)** | — | Ranged Hilbert R-Tree over `ObjectCache` |
+| **OGC GeoPackage (`.gpkg`) Write (5K pts, pure-Blood `bsqlite`)** | **40.9 ms** | 82.3 ms (DuckDB `FORMAT GDAL 'GPKG'`) | **2.01× faster** |
+| **ESRI Shapefile (`.shp+.shx+.dbf+.prj`) Write (20K pts)** | **14.4 ms** | 150.6 ms (DuckDB `FORMAT GDAL 'ESRI Shapefile'`) | **10.47× faster** |
+| **GeoParquet 1.1 Live HTTP BBox Pruning (50K pts, 5.5 MiB)** | **6.17 ms · 222.4 KiB / 5,662 KiB (96.1% skipped)** | Requires `spatial` extension | Row-group bbox stats pushdown |
 
-| Workload | Measured Result | Notes |
-|---|---|---|
-| **GeoParquet 1.1 HTTP bbox pruning** (50K features, 5.53 MiB) | **5.49 ms · 220.5 KiB / 5,660.5 KiB (96.1% skipped)** | `ST_Intersects(geom, ST_MakeEnvelope(...))` pushed into row-group bbox stats before HTTP GET |
-| **Iceberg v2 Avro OCF write (2 snaps) + pruned scan** | **write 3.34 ms · scan 1.39 ms** | Pure-Blood Avro OCF manifests + ZSTD Parquet + bounds pruning |
-| **DuckLake ATTACH + CREATE + INSERT + DELETE + `AT (VERSION => 2)`** | **1.31 ms** | Positional delete file + snapshot time travel |
+### F. CRS `ST_Transform` Accuracy vs Official DuckDB `spatial` (C++ PROJ)
+
+| Transformation | Sample Point | `|dx|` vs PROJ | `|dy|` vs PROJ |
+|---|---|---:|---:|
+| `EPSG:4326` → `EPSG:3857` (Web Mercator) | Seattle (`-122.3321, 47.6062`) | **`0.0000 m`** | **`0.0000 m`** |
+| `EPSG:4326` → `EPSG:32610` (WGS84 UTM 10N) | Seattle (`-122.3321, 47.6062`) | **`0.0000 m`** | **`0.0003 m`** |
+| `EPSG:4326` → `EPSG:32756` (WGS84 UTM 56S) | Sydney (`151.2093, -33.8688`) | **`0.0000 m`** | **`0.0001 m`** |
+| `EPSG:4326` → `EPSG:5070` (CONUS Albers) | Seattle & NYC | **`0.0000 m`** | **`0.0000 m`** |
+| `EPSG:4326` → `EPSG:3035` (LAEA Europe) | Paris & Berlin | **`0.0000 m`** | **`0.0000 m`** |
 
 ---
 
@@ -85,19 +95,20 @@ Workload inside one session with `--cache-mb 4 --range-chunk-kb 64`:
 | Workload | Measured Result | Notes |
 |---|---|---|
 | **1. Scan-Pollution Hot-Set Retention** | **S3-FIFO 100.0% vs LRU 0.0%** | 40 hot blocks + 5× sequential scan (40 vs 0 survived) |
-| **2. SIMD Columnar Reduction (`1M × 20`)** | **`i64` 38.1 GiB/s · `f64x4` 38.6 GiB/s** | Unrolled `@overflow(wrap)` `i64` + AVX2 `std.simd.f64x4` |
-| **3. Ranged Parquet Cold Selective Query** | **145 KiB / 3,537 KiB (95.9% saved) in 0.79 ms** | Pruned 7/8 RGs, projected 3/5 cols, 2 coalesced ranges |
-| **4. Ranged Parquet Warm S3-FIFO Repeat** | **0 B origin I/O · 0.55 ms/query** | Cached Thrift footer + S3-FIFO aligned blocks (5/5) |
-| **5. Archive Virtual Folder (`.zip/parquet`)** | **385 KiB / 3,537 KiB (89.1% skipped) in 0.69 ms** | Zero extraction: tail CD + cut-through ranges |
-| **6. Geo SIMD `f64x4` BBox Filter (100K boxes)** | **0.128 ms** (286 matches) | 4-wide AVX2/NEON `std.simd.f64x4` predicate |
-| **7. FTS BM25 + Roaring Search (5K docs)** | **14.4 µs/query** · build **5.64 ms** | Conjunctive `bitmap.Roaring` intersection + BM25 top-10 |
-| **8. Iceberg v2 Manifest Bounds Pruning (5 snaps)** | **0.20 ms** (pruned 4/5 files) | Avro OCF bounds skipped 80% of Parquet files before GET |
+| **2. SIMD Columnar Reduction (`1M × 20`)** | **`i64` 42.5 GiB/s · `f64x4` 40.8 GiB/s** | Unrolled `@overflow(wrap)` `i64` + AVX2 `std.simd.f64x4` |
+| **3. Ranged Parquet Cold Selective Query** | **146 KiB / 3,538 KiB (95.8% saved) in 0.65 ms** | Pruned 7/8 RGs, projected 3/5 cols, 2 coalesced ranges |
+| **4. Ranged Parquet Warm S3-FIFO Repeat** | **0 B origin I/O · 0.35 ms/query** | Cached Thrift footer + S3-FIFO aligned blocks (5/5) |
+| **5. Archive Virtual Folder (`.zip/parquet`)** | **387 KiB / 3,539 KiB (89.1% skipped) in 0.45 ms** | Zero extraction: tail CD + cut-through ranges |
+| **6. Geo SIMD `f64x4` BBox Filter (100K boxes)** | **0.079 ms** (286 matches) | 4-wide AVX2/NEON `std.simd.f64x4` predicate |
+| **7. FTS BM25 + Roaring Search (5K docs)** | **9.56 µs/query** · build **4.48 ms** | Conjunctive `bitmap.Roaring` intersection + BM25 top-10 |
+| **8. Iceberg v2 Manifest Bounds Pruning (5 snaps)** | **0.15 ms** (pruned 4/5 files) | Avro OCF bounds skipped 80% of Parquet files before GET |
+| **9. GeoParquet 1.1 Hilbert Sort + Ranged Prune (4K pts)** | **write 2.70 ms · query 0.21 ms (pruned 3/4 RGs)** | Hilbert curve + nested bbox covering + ZSTD via S3-FIFO |
+| **10. FlatGeobuf v3 Hilbert R-Tree Ranged BBox (4K pts)** | **write 1.93 ms · query 0.29 ms (192 KiB read)** | Zero C++: Packed Hilbert R-Tree ranged fetch via `ObjectCache` |
 
 ---
 
-## 4. Live Real-Service Integration Verification (`floci 2.7.0` + `PostgreSQL 19`)
+## 4. Differential Conformance & Live Service Verification
 
-Verified end-to-end with the compiled `.tmp/duckblood` binary against real local services (no mocks):
-- **AWS S3 (`floci/floci:2.7.0`, SigV4 `AWS4-HMAC-SHA256`)**: `CREATE SECRET` → `COPY ... TO 's3://duckblood-test/events.parquet'` → ranged ZSTD Parquet selective query (`1000` rows, `5249250.0`) → `glob('s3://duckblood-test/')` (`ListObjectsV2` XML).
-- **Amazon S3 Tables (`floci/floci:2.7.0` + `aws s3tables`)**: `COPY ... TO 's3://.../ice_orders' (FORMAT ICEBERG)` (2 snapshots) → `aws s3tables update-table-metadata-location` → `ATTACH 'arn:aws:s3tables:us-east-1:000000000000:bucket/analytics' AS s3t (TYPE iceberg)` → `SELECT count(*), sum(amount) FROM s3t.sales.orders WHERE id >= 150` → **`50, 87250.0` in `10.27 ms` (`RGs 1/2`, `4 KiB` origin I/O)**.
-- **PostgreSQL 19 DuckLake (`pkg/pg` + `floci` S3)**: Process 1 bootstrapped official `ducklake_*` tables in PostgreSQL 19, created `pgdl.trades`, inserted 3 rows to S3, and wrote a positional delete for `id = 2`; a fresh Process 2 re-attached `ducklake:postgres://...` and returned `current = (2, 95210.0)` and `AT (VERSION => 2) = (3, 98710.0)`.
+- **Differential Conformance (`python3 scripts/conformance_vs_duckdb.py`)**: **106/106 (100.0%)** against official **DuckDB v2.0.1** (`spatial`/GDAL/PROJ, `iceberg`, `ducklake`) and **`gpio` 1.8.0** (`gpio check all` 30/30 checks + spatial order verdict).
+- **AWS S3 & Amazon S3 Tables (`floci/floci:2.7.0`, SigV4 `AWS4-HMAC-SHA256`)**: End-to-end `CREATE SECRET` → S3 Parquet R/W → `glob('s3://...')` → Iceberg v2 2-snapshot write → `aws s3tables update-table-metadata-location` → `ATTACH 'arn:aws:s3tables:...' AS s3t (TYPE iceberg)` → `SELECT ... FROM s3t.sales.orders WHERE id >= 150` (**`10.27 ms`, `RGs 1/2`, `4 KiB` origin I/O**).
+- **PostgreSQL 19 DuckLake (`pkg/pg` + `floci` S3)**: Two-process persistence verified across fresh sessions (`CREATE TABLE`, `INSERT`, positional `DELETE`, `AT (VERSION => 2)` time travel).

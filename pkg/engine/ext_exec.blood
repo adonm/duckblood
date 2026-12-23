@@ -887,3 +887,535 @@ priv fn scan_secrets_tvf(eng: Engine, alias: str) -> ScanOutput {
         stats: QueryStats {}
     }
 }
+
+// ============================================================================
+// Pure-Blood Geospatial I/O TVFs (`ST_Read`, `geoparquet_meta`, `geoparquet_check`,
+// `gpkg_layers`, `read_geotiff`, `geotiff_meta`) & Multi-Format `COPY TO`
+// ============================================================================
+
+priv fn uri_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn infer_geo_format(uri: str) -> str {
+    let low = uri_lower(uri)
+    if low.ends_with(".fgb") { return "FLATGEOBUF" }
+    if low.ends_with(".gpkg") { return "GEOPACKAGE" }
+    if low.ends_with(".shp") || low.ends_with(".shp.zip") { return "SHAPEFILE" }
+    if low.ends_with(".geojson") { return "GEOJSON" }
+    if low.ends_with(".geojsonl") || low.ends_with(".ndgeojson") || low.ends_with(".geojsonseq") {
+        return "GEOJSONSEQ"
+    }
+    if low.ends_with(".kml") { return "KML" }
+    if low.ends_with(".gpx") { return "GPX" }
+    if low.ends_with(".tif") || low.ends_with(".tiff") || low.ends_with(".cog") { return "GEOTIFF" }
+    if low.ends_with(".geoparquet") { return "GEOPARQUET" }
+    if low.ends_with(".parquet") || low.ends_with(".pq") { return "PARQUET" }
+    ""
+}
+
+priv fn is_geo_copy_format(fmt: str) -> bool {
+    fmt == "GEOPARQUET"
+        || fmt == "FLATGEOBUF" || fmt == "FGB"
+        || fmt == "GEOPACKAGE" || fmt == "GPKG"
+        || fmt == "SHAPEFILE" || fmt == "SHP"
+        || fmt == "GEOJSON" || fmt == "GEOJSONSEQ" || fmt == "GEOJSONL" || fmt == "NDGEOJSON"
+        || fmt == "KML" || fmt == "GPX"
+}
+
+priv fn parse_bbox_str(s: str) -> Option<duckblood.geo.BBox> {
+    let trimmed = s.trim()
+    let parts = trimmed.split(",")
+    if parts.len() == 4 {
+        if (try std.num.parse_f64(parts[0].trim())).ok() is .Some(x0)
+            && (try std.num.parse_f64(parts[1].trim())).ok() is .Some(y0)
+            && (try std.num.parse_f64(parts[2].trim())).ok() is .Some(x1)
+            && (try std.num.parse_f64(parts[3].trim())).ok() is .Some(y1)
+        {
+            return .Some(duckblood.geo.BBox.new(x0, y0, x1, y1))
+        }
+    }
+    if (try duckblood.geo.parse_wkt(trimmed)).ok() is .Some(g) {
+        return g.bbox()
+    }
+    .None
+}
+
+priv fn eval_bbox_arg(
+    arena: duckblood.sql.AstArena,
+    eid: duckblood.sql.ExprId,
+) -> Option<duckblood.geo.BBox> fails { Error } {
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralStr(s) => parse_bbox_str(s)
+        .FuncCall { name, args, .. } => {
+            if name == "ST_MAKEENVELOPE" && args.len() >= 4 {
+                let x0 = eval_const_arg_f64(arena, args[0])?
+                let y0 = eval_const_arg_f64(arena, args[1])?
+                let x1 = eval_const_arg_f64(arena, args[2])?
+                let y1 = eval_const_arg_f64(arena, args[3])?
+                return .Some(duckblood.geo.BBox.new(x0, y0, x1, y1))
+            }
+            if (name == "ST_GEOMFROMTEXT" || name == "ST_GEOMFROMWKT") && !args.is_empty() {
+                let wkt = eval_const_arg_str(arena, args[0])?
+                return parse_bbox_str(wkt)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn filter_chunks_by_bbox(
+    schema: duckblood.vector.Schema,
+    chunks: [duckblood.vector.DataChunk],
+    qbox: duckblood.geo.BBox,
+) -> Vec<duckblood.vector.DataChunk> {
+    let .Some(gidx) = duckblood.geoio.detect_geom_col(schema, "") else {
+        let out: Vec<duckblood.vector.DataChunk> = []
+        for ch in chunks { out.push(ch.clone()) }
+        return out
+    }
+    let out: Vec<duckblood.vector.DataChunk> = []
+    for ch in chunks {
+        let sel = duckblood.vector.SelectionVector.with_capacity(ch.row_count)
+        let gcol = ch.columns[gidx]
+        for r in 0..ch.row_count {
+            if !gcol.validity.is_valid(r) { continue }
+            let bb: Option<duckblood.geo.BBox> = if gcol.ty is .Blob {
+                duckblood.geo.wkb_bbox(gcol.blobs[r].view_of())
+            } else {
+                match (try duckblood.geo.parse_wkt(gcol.get_value(r).to_display_str())).ok() {
+                    .Some(g) => g.bbox()
+                    .None => .None
+                }
+            }
+            if bb is .Some(b) && b.intersects(qbox) {
+                sel.indices.push(r.to_u32())
+            }
+        }
+        if !sel.is_empty() {
+            out.push(ch.apply_selection(sel))
+        }
+    }
+    out
+}
+
+priv fn scan_geospatial_uri(
+    eng: Engine,
+    uri: str,
+    explicit_fmt: str,
+    layer_opt: Option<str>,
+    bbox_opt: Option<duckblood.geo.BBox>,
+    alias: str,
+    needs_all_cols: bool,
+    needed_cols: Set<str>,
+    arena: duckblood.sql.AstArena,
+    where_opt: Option<duckblood.sql.ExprId>,
+) -> ScanOutput needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let fmt = if !explicit_fmt.is_empty() {
+        duckblood.sql.to_upper_ascii(explicit_fmt)
+    } else {
+        infer_geo_format(uri)
+    }
+    let qual = if alias.is_empty() { uri.clone() } else { alias.clone() }
+
+    if fmt == "PARQUET" || fmt == "GEOPARQUET" {
+        let (footer, _, _) = try {
+            duckblood.format.read_parquet_footer(eng.cache, uri)?
+        } catch {
+            e => fail .Format(e)
+        }
+        let cols_total = footer.leaves.len()
+        let proj_indices: Vec<u64> = []
+        if !needs_all_cols && !needed_cols.is_empty() && bbox_opt.is_none() {
+            for i in 0..cols_total {
+                if needed_cols.contains(duckblood.sql.to_upper_ascii(footer.leaves[i].name)) {
+                    proj_indices.push(i)
+                }
+            }
+        }
+        let filters = extract_parquet_filters(arena, where_opt, footer)
+        // GeoParquet 1.1 covering bbox row-group pruning!
+        if bbox_opt is .Some(qbox) {
+            for i in 0..footer.leaves.len() {
+                let ln = uri_lower(footer.leaves[i].name)
+                if ln == "bbox.xmin" || ln == "bbox_xmin" {
+                    filters.push(duckblood.format.RowGroupFilter { col_idx: i, op: .Le, value: .Float64(qbox.max_x) })
+                } else if ln == "bbox.xmax" || ln == "bbox_xmax" {
+                    filters.push(duckblood.format.RowGroupFilter { col_idx: i, op: .Ge, value: .Float64(qbox.min_x) })
+                } else if ln == "bbox.ymin" || ln == "bbox_ymin" {
+                    filters.push(duckblood.format.RowGroupFilter { col_idx: i, op: .Le, value: .Float64(qbox.max_y) })
+                } else if ln == "bbox.ymax" || ln == "bbox_ymax" {
+                    filters.push(duckblood.format.RowGroupFilter { col_idx: i, op: .Ge, value: .Float64(qbox.min_y) })
+                }
+            }
+        }
+        let res = try {
+            duckblood.format.read_parquet_ranged(eng.cache, uri, proj_indices.view_of(), filters.view_of())?
+        } catch {
+            e => fail .Format(e)
+        }
+        let final_chunks = match bbox_opt {
+            .Some(qbox) => filter_chunks_by_bbox(res.schema, res.chunks.view_of(), qbox)
+            .None => move res.chunks
+        }
+        let projected = if proj_indices.is_empty() { cols_total } else { proj_indices.len() }
+        return ScanOutput {
+            scope: EvalScope.from_schema(res.schema, qual)
+            chunks: move final_chunks
+            stats: QueryStats {
+                row_groups_total: res.row_groups_total
+                row_groups_pruned: res.row_groups_pruned
+                cols_total
+                cols_projected: projected
+                footer_cache_hit: res.footer_cache_hit
+                dict_cache_hits: res.dict_cache_hits
+            }
+        }
+    }
+
+    let (schema, chunks) = if fmt == "FLATGEOBUF" || fmt == "FGB" {
+        try { duckblood.geoio.read_flatgeobuf_ranged(eng.cache, uri, bbox_opt)? } catch { e => fail .GeoIo(e) }
+    } else if fmt == "SHAPEFILE" || fmt == "SHP" {
+        try { duckblood.geoio.read_shapefile_uri(eng.cache, uri, bbox_opt)? } catch { e => fail .GeoIo(e) }
+    } else if fmt == "GEOTIFF" || fmt == "TIFF" || fmt == "COG" {
+        try { duckblood.geoio.read_geotiff_ranged(eng.cache, uri, bbox_opt)? } catch { e => fail .GeoIo(e) }
+    } else if fmt == "GEOPACKAGE" || fmt == "GPKG" {
+        let raw = try { eng.cache.read_all(uri)? } catch { e => fail .Vfs(e) }
+        try { duckblood.geoio.read_geopackage_bytes(raw.view_of(), layer_opt, bbox_opt)? } catch { e => fail .GeoIo(e) }
+    } else if fmt == "GEOJSON" || fmt == "GEOJSONSEQ" || fmt == "GEOJSONL" || fmt == "NDGEOJSON" {
+        let raw = try { eng.cache.read_all(uri)? } catch { e => fail .Vfs(e) }
+        try { duckblood.geoio.read_geojson_bytes(raw.view_of(), bbox_opt)? } catch { e => fail .GeoIo(e) }
+    } else if fmt == "KML" {
+        let raw = try { eng.cache.read_all(uri)? } catch { e => fail .Vfs(e) }
+        try { duckblood.geoio.read_kml_bytes(raw.view_of(), bbox_opt)? } catch { e => fail .GeoIo(e) }
+    } else if fmt == "GPX" {
+        let raw = try { eng.cache.read_all(uri)? } catch { e => fail .Vfs(e) }
+        try { duckblood.geoio.read_gpx_bytes(raw.view_of(), bbox_opt)? } catch { e => fail .GeoIo(e) }
+    } else {
+        fail .Exec { message: "ST_Read: unsupported geospatial format for '$uri'" }
+    }
+    ScanOutput {
+        scope: EvalScope.from_schema(schema, qual)
+        chunks
+        stats: QueryStats {}
+    }
+}
+
+priv fn scan_geoparquet_meta_tvf(
+    eng: Engine,
+    uri: str,
+    alias: str,
+) -> ScanOutput needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let m = try { duckblood.geoio.inspect_geoparquet(eng.cache, uri)? } catch { e => fail .GeoIo(e) }
+    let schema = duckblood.vector.Schema.new([
+        duckblood.vector.ColumnDef { name: "uri", ty: .Varchar },
+        duckblood.vector.ColumnDef { name: "version", ty: .Varchar },
+        duckblood.vector.ColumnDef { name: "primary_column", ty: .Varchar },
+        duckblood.vector.ColumnDef { name: "encoding", ty: .Varchar },
+        duckblood.vector.ColumnDef { name: "geometry_types", ty: .Varchar },
+        duckblood.vector.ColumnDef { name: "has_bbox_covering", ty: .Bool },
+        duckblood.vector.ColumnDef { name: "bbox", ty: .Varchar },
+        duckblood.vector.ColumnDef { name: "num_rows", ty: .Int64 },
+        duckblood.vector.ColumnDef { name: "num_row_groups", ty: .Int64 },
+        duckblood.vector.ColumnDef { name: "geom_codec", ty: .Varchar },
+        duckblood.vector.ColumnDef { name: "spatial_score", ty: .Float64 },
+    ])
+    let bbox_txt = match m.bbox {
+        .Some(b) => "[${duckblood.vector.format_f64_clean(b.min_x)}, ${duckblood.vector.format_f64_clean(b.min_y)}, ${duckblood.vector.format_f64_clean(b.max_x)}, ${duckblood.vector.format_f64_clean(b.max_y)}]"
+        .None => ""
+    }
+    let cols: Vec<duckblood.vector.ColumnVector> = [
+        duckblood.vector.ColumnVector.from_str([m.uri]),
+        duckblood.vector.ColumnVector.from_str([m.version]),
+        duckblood.vector.ColumnVector.from_str([m.primary_column]),
+        duckblood.vector.ColumnVector.from_str([m.encoding]),
+        duckblood.vector.ColumnVector.from_str([std.text.join(m.geometry_types, ",")]),
+        duckblood.vector.ColumnVector.from_bool([if m.has_bbox_covering { 1u8 } else { 0u8 }]),
+        duckblood.vector.ColumnVector.from_str([move bbox_txt]),
+        duckblood.vector.ColumnVector.from_i64([m.num_rows.to_i64()]),
+        duckblood.vector.ColumnVector.from_i64([m.num_row_groups.to_i64()]),
+        duckblood.vector.ColumnVector.from_str([m.geom_codec]),
+        duckblood.vector.ColumnVector.from_f64([m.spatial_score]),
+    ]
+    let qual = if alias.is_empty() { "geoparquet_meta" } else { alias.clone() }
+    ScanOutput {
+        scope: EvalScope.from_schema(schema, qual)
+        chunks: [duckblood.vector.DataChunk.from_columns(move cols)]
+        stats: QueryStats {}
+    }
+}
+
+priv fn scan_geoparquet_check_tvf(
+    eng: Engine,
+    uri: str,
+    alias: str,
+) -> ScanOutput needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let items = try { duckblood.geoio.check_geoparquet(eng.cache, uri)? } catch { e => fail .GeoIo(e) }
+    let schema = duckblood.vector.Schema.new([
+        duckblood.vector.ColumnDef { name: "check", ty: .Varchar },
+        duckblood.vector.ColumnDef { name: "status", ty: .Varchar },
+        duckblood.vector.ColumnDef { name: "detail", ty: .Varchar },
+    ])
+    let c0 = duckblood.vector.ColumnVector.with_capacity(.Varchar, items.len())
+    let c1 = duckblood.vector.ColumnVector.with_capacity(.Varchar, items.len())
+    let c2 = duckblood.vector.ColumnVector.with_capacity(.Varchar, items.len())
+    for it in items {
+        c0.push_str(it.check.clone())
+        c1.push_str(it.status.clone())
+        c2.push_str(it.detail.clone())
+    }
+    let qual = if alias.is_empty() { "geoparquet_check" } else { alias.clone() }
+    ScanOutput {
+        scope: EvalScope.from_schema(schema, qual)
+        chunks: [duckblood.vector.DataChunk.from_columns([move c0, move c1, move c2])]
+        stats: QueryStats {}
+    }
+}
+
+priv fn scan_gpkg_layers_tvf(
+    eng: Engine,
+    uri: str,
+    alias: str,
+) -> ScanOutput needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let raw = try { eng.cache.read_all(uri)? } catch { e => fail .Vfs(e) }
+    let layers = try { duckblood.geoio.list_gpkg_layers_bytes(raw.view_of())? } catch { e => fail .GeoIo(e) }
+    let schema = duckblood.vector.Schema.new([
+        duckblood.vector.ColumnDef { name: "table_name", ty: .Varchar },
+        duckblood.vector.ColumnDef { name: "data_type", ty: .Varchar },
+        duckblood.vector.ColumnDef { name: "geom_column", ty: .Varchar },
+        duckblood.vector.ColumnDef { name: "geom_type", ty: .Varchar },
+        duckblood.vector.ColumnDef { name: "srs_id", ty: .Int64 },
+        duckblood.vector.ColumnDef { name: "min_x", ty: .Float64 },
+        duckblood.vector.ColumnDef { name: "min_y", ty: .Float64 },
+        duckblood.vector.ColumnDef { name: "max_x", ty: .Float64 },
+        duckblood.vector.ColumnDef { name: "max_y", ty: .Float64 },
+    ])
+    let n = layers.len()
+    let c0 = duckblood.vector.ColumnVector.with_capacity(.Varchar, n)
+    let c1 = duckblood.vector.ColumnVector.with_capacity(.Varchar, n)
+    let c2 = duckblood.vector.ColumnVector.with_capacity(.Varchar, n)
+    let c3 = duckblood.vector.ColumnVector.with_capacity(.Varchar, n)
+    let c4 = duckblood.vector.ColumnVector.with_capacity(.Int64, n)
+    let c5 = duckblood.vector.ColumnVector.with_capacity(.Float64, n)
+    let c6 = duckblood.vector.ColumnVector.with_capacity(.Float64, n)
+    let c7 = duckblood.vector.ColumnVector.with_capacity(.Float64, n)
+    let c8 = duckblood.vector.ColumnVector.with_capacity(.Float64, n)
+    for l in layers {
+        c0.push_str(l.table_name.clone())
+        c1.push_str(l.data_type.clone())
+        c2.push_str(l.geom_column.clone())
+        c3.push_str(l.geom_type.clone())
+        c4.push_i64(l.srs_id)
+        if l.min_x is .Some(v) { c5.push_f64(v) } else { c5.push_null() }
+        if l.min_y is .Some(v) { c6.push_f64(v) } else { c6.push_null() }
+        if l.max_x is .Some(v) { c7.push_f64(v) } else { c7.push_null() }
+        if l.max_y is .Some(v) { c8.push_f64(v) } else { c8.push_null() }
+    }
+    let qual = if alias.is_empty() { "gpkg_layers" } else { alias.clone() }
+    ScanOutput {
+        scope: EvalScope.from_schema(schema, qual)
+        chunks: [duckblood.vector.DataChunk.from_columns([move c0, move c1, move c2, move c3, move c4, move c5, move c6, move c7, move c8])]
+        stats: QueryStats {}
+    }
+}
+
+priv fn scan_geotiff_meta_tvf(
+    eng: Engine,
+    uri: str,
+    alias: str,
+) -> ScanOutput needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let m = try { duckblood.geoio.inspect_geotiff_ranged(eng.cache, uri)? } catch { e => fail .GeoIo(e) }
+    let schema = duckblood.vector.Schema.new([
+        duckblood.vector.ColumnDef { name: "uri", ty: .Varchar },
+        duckblood.vector.ColumnDef { name: "width", ty: .Int64 },
+        duckblood.vector.ColumnDef { name: "height", ty: .Int64 },
+        duckblood.vector.ColumnDef { name: "tile_width", ty: .Int64 },
+        duckblood.vector.ColumnDef { name: "tile_height", ty: .Int64 },
+        duckblood.vector.ColumnDef { name: "bands", ty: .Int64 },
+        duckblood.vector.ColumnDef { name: "bits_per_sample", ty: .Int64 },
+        duckblood.vector.ColumnDef { name: "compression", ty: .Int64 },
+        duckblood.vector.ColumnDef { name: "is_tiled", ty: .Bool },
+        duckblood.vector.ColumnDef { name: "epsg", ty: .Int64 },
+        duckblood.vector.ColumnDef { name: "min_x", ty: .Float64 },
+        duckblood.vector.ColumnDef { name: "min_y", ty: .Float64 },
+        duckblood.vector.ColumnDef { name: "max_x", ty: .Float64 },
+        duckblood.vector.ColumnDef { name: "max_y", ty: .Float64 },
+    ])
+    let cols: Vec<duckblood.vector.ColumnVector> = [
+        duckblood.vector.ColumnVector.from_str([uri.clone()]),
+        duckblood.vector.ColumnVector.from_i64([m.width.to_i64()]),
+        duckblood.vector.ColumnVector.from_i64([m.height.to_i64()]),
+        duckblood.vector.ColumnVector.from_i64([m.tile_width.to_i64()]),
+        duckblood.vector.ColumnVector.from_i64([m.tile_height.to_i64()]),
+        duckblood.vector.ColumnVector.from_i64([m.bands.to_i64()]),
+        duckblood.vector.ColumnVector.from_i64([m.bits_per_sample.to_i64()]),
+        duckblood.vector.ColumnVector.from_i64([m.compression.to_i64()]),
+        duckblood.vector.ColumnVector.from_bool([if m.is_tiled { 1u8 } else { 0u8 }]),
+        duckblood.vector.ColumnVector.from_i64([m.epsg.to_i64()]),
+        duckblood.vector.ColumnVector.from_f64([m.bbox.min_x]),
+        duckblood.vector.ColumnVector.from_f64([m.bbox.min_y]),
+        duckblood.vector.ColumnVector.from_f64([m.bbox.max_x]),
+        duckblood.vector.ColumnVector.from_f64([m.bbox.max_y]),
+    ]
+    let qual = if alias.is_empty() { "geotiff_meta" } else { alias.clone() }
+    ScanOutput {
+        scope: EvalScope.from_schema(schema, qual)
+        chunks: [duckblood.vector.DataChunk.from_columns(move cols)]
+        stats: QueryStats {}
+    }
+}
+
+priv fn exec_copy_to_geo(
+    eng: Engine,
+    qres: QueryResult,
+    target: str,
+    fmt: str,
+    compression: str,
+    row_group_size: u64,
+    options: [(str, str)],
+) -> QueryResult needs {
+    duckblood.vfs.ObjectStore,
+    std.sys.Clock,
+} fails { Error } {
+    let rows = qres.row_count()
+    let geom_col = ""
+    let sort_mode = duckblood.geoio.SpatialSort.Hilbert
+    let add_bbox = true
+    let crs = "EPSG:4326"
+    let layer = "features"
+    let build_index = true
+    let srs_id: i32 = 4326
+
+    for opt in options {
+        let k = opt.0
+        let v = opt.1
+        let vu = duckblood.sql.to_upper_ascii(v)
+        if k == "GEOM_COL" || k == "GEOMETRY_COLUMN" {
+            geom_col = v.clone()
+        } else if k == "SORT" || k == "SPATIAL_SORT" {
+            if vu == "NONE" || vu == "FALSE" { sort_mode = .None }
+            else if vu == "QUADKEY" { sort_mode = .Quadkey }
+            else if vu == "STR" { sort_mode = .Str }
+            else { sort_mode = .Hilbert }
+        } else if k == "ADD_BBOX" || k == "BBOX" {
+            add_bbox = vu != "FALSE" && vu != "0"
+        } else if k == "CRS" || k == "SRID" {
+            crs = v.clone()
+            if (try duckblood.geo.CrsKind.parse(v)).ok() is .Some(ck) {
+                srs_id = ck.epsg_code().to_i32()
+            }
+        } else if k == "LAYER" || k == "LAYER_NAME" {
+            layer = v.clone()
+        } else if k == "BUILD_INDEX" || k == "SPATIAL_INDEX" {
+            build_index = vu != "FALSE" && vu != "0"
+        }
+    }
+
+    if fmt == "SHAPEFILE" || fmt == "SHP" {
+        let bundle = try {
+            duckblood.geoio.write_shapefile_bundle(qres.schema, qres.chunks.view_of(), geom_col)?
+        } catch {
+            e => fail .GeoIo(e)
+        }
+        let low = uri_lower(target)
+        let base = if low.ends_with(".shp") { target[0..(target.len() - 4)].clone() } else { target.clone() }
+        let _ = try { eng.cache.put("${base}.shp", bundle.shp.view_of())? } catch { e => fail .Vfs(e) }
+        let _ = try { eng.cache.put("${base}.shx", bundle.shx.view_of())? } catch { e => fail .Vfs(e) }
+        let _ = try { eng.cache.put("${base}.dbf", bundle.dbf.view_of())? } catch { e => fail .Vfs(e) }
+        let _ = try { eng.cache.put("${base}.prj", bundle.prj.view_of())? } catch { e => fail .Vfs(e) }
+        return make_status_result("Count", "$rows")
+    }
+
+    let encoded: Vec<u8> = if fmt == "GEOPARQUET" {
+        let codec: duckblood.format.ParquetCodec = if compression == "UNCOMPRESSED" || compression == "NONE" {
+            .Uncompressed
+        } else if compression == "SNAPPY" {
+            .Snappy
+        } else if compression == "GZIP" {
+            .Gzip
+        } else {
+            .Zstd
+        }
+        let opts = duckblood.geoio.GeoParquetOptions {
+            geom_col
+            codec
+            row_group_rows: row_group_size
+            sort: sort_mode
+            add_bbox
+            crs
+            quadkey_zoom: 12u32
+        }
+        try {
+            duckblood.geoio.write_geoparquet_bytes(qres.schema, qres.chunks.view_of(), opts)?
+        } catch {
+            e => fail .GeoIo(e)
+        }
+    } else if fmt == "FLATGEOBUF" || fmt == "FGB" {
+        try {
+            duckblood.geoio.write_flatgeobuf_bytes(qres.schema, qres.chunks.view_of(), geom_col, build_index)?
+        } catch {
+            e => fail .GeoIo(e)
+        }
+    } else if fmt == "GEOPACKAGE" || fmt == "GPKG" {
+        try {
+            duckblood.geoio.write_geopackage_bytes(qres.schema, qres.chunks.view_of(), layer, geom_col, srs_id)?
+        } catch {
+            e => fail .GeoIo(e)
+        }
+    } else if fmt == "GEOJSON" {
+        try {
+            duckblood.geoio.write_geojson_bytes(qres.schema, qres.chunks.view_of(), geom_col, false)?
+        } catch {
+            e => fail .GeoIo(e)
+        }
+    } else if fmt == "GEOJSONSEQ" || fmt == "GEOJSONL" || fmt == "NDGEOJSON" {
+        try {
+            duckblood.geoio.write_geojson_bytes(qres.schema, qres.chunks.view_of(), geom_col, true)?
+        } catch {
+            e => fail .GeoIo(e)
+        }
+    } else if fmt == "KML" {
+        try {
+            duckblood.geoio.write_kml_bytes(qres.schema, qres.chunks.view_of(), geom_col)?
+        } catch {
+            e => fail .GeoIo(e)
+        }
+    } else if fmt == "GPX" {
+        try {
+            duckblood.geoio.write_gpx_bytes(qres.schema, qres.chunks.view_of(), geom_col)?
+        } catch {
+            e => fail .GeoIo(e)
+        }
+    } else {
+        fail .Exec { message: "unsupported geospatial COPY format '$fmt'" }
+    }
+    let _ = try { eng.cache.put(target, encoded.view_of())? } catch { e => fail .Vfs(e) }
+    make_status_result("Count", "$rows")
+}
