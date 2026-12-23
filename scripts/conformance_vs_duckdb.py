@@ -590,22 +590,92 @@ def main():
                 q_ddb = f"LOAD spatial; SELECT ST_X(p), ST_Y(p) FROM (SELECT ST_Transform(ST_Point({lon}, {lat}), '{src_c}', '{dst_c}', always_xy := true) AS p);"
                 check_diff("Tier1-CRS-vs-PROJ", name, q_dbl, ddb_sql=q_ddb, float_tol=1e-2)
 
-            # 9e. `duckblood geo` CLI subcommands (`inspect`, `check`, `extract`, `convert --dst-crs`, `partition`)
+            # 9e. `duckblood geo` CLI subcommands (`inspect`, `check`, `extract`, `convert --dst-crs`, `partition`, `add kdtree/s2/hex`, `process simplify`)
             r_cli1 = subprocess.run([str(DUCKBLOOD), "geo", "check", str(tmp_path / "t1_dbl.parquet")], capture_output=True, text=True)
             r_cli2 = subprocess.run(
                 [str(DUCKBLOOD), "geo", "extract", "--bbox", "-130,35,-70,50", str(tmp_path / "t1_dbl.fgb"), str(tmp_path / "t1_us.geojson")],
                 capture_output=True, text=True,
             )
             r_cli3 = subprocess.run(
-                [str(DUCKBLOOD), "geo", "partition", "--by", "quadkey", "--zoom", "2", str(tmp_path / "t1_dbl.parquet"), str(tmp_path / "t1_parts")],
+                [str(DUCKBLOOD), "geo", "partition", "--by", "kdtree", "--partitions", "2", str(tmp_path / "t1_dbl.parquet"), str(tmp_path / "t1_parts_kd")],
+                capture_output=True, text=True,
+            )
+            r_cli4 = subprocess.run(
+                [str(DUCKBLOOD), "geo", "add", "kdtree", "--partitions", "2", str(tmp_path / "t1_dbl.parquet"), str(tmp_path / "t1_kd.parquet")],
+                capture_output=True, text=True,
+            )
+            r_cli5 = subprocess.run(
+                [str(DUCKBLOOD), "geo", "process", "simplify", "--tolerance", "0.01", str(tmp_path / "t1_dbl.parquet"), str(tmp_path / "t1_simp.parquet")],
                 capture_output=True, text=True,
             )
             check_custom(
                 "Tier1-GeoCLI",
-                "duckblood_geo_check_extract_partition",
-                r_cli1.returncode == 0 and r_cli2.returncode == 0 and r_cli3.returncode == 0,
-                f"rcs={(r_cli1.returncode, r_cli2.returncode, r_cli3.returncode)}",
+                "duckblood_geo_check_extract_kdtree_process",
+                r_cli1.returncode == 0 and r_cli2.returncode == 0 and r_cli3.returncode == 0 and r_cli4.returncode == 0 and r_cli5.returncode == 0,
+                f"rcs={(r_cli1.returncode, r_cli2.returncode, r_cli3.returncode, r_cli4.returncode, r_cli5.returncode)}",
             )
+
+        # =====================================================================
+        # 10. v0.4 SQL DIALECT, PARQUET LZ4_RAW/DICT, SPATIAL OPS & R-TREE JOINS
+        # =====================================================================
+        v04_sql_cases = [
+            ("filter_where_agg", base_ddl + "SELECT dept, count(*) FILTER (WHERE salary >= 110) AS hi_cnt, sum(salary) FILTER (WHERE salary >= 110) AS hi_sum FROM emp GROUP BY dept ORDER BY dept ASC NULLS LAST;"),
+            ("window_lag_lead_ntile", "CREATE TABLE w (g VARCHAR, s BIGINT, v BIGINT); INSERT INTO w VALUES ('a',1,10),('a',2,20),('a',3,30),('b',1,5),('b',2,15); SELECT g, s, LAG(v, 1, -1) OVER (PARTITION BY g ORDER BY s), LEAD(v, 1, 99) OVER (PARTITION BY g ORDER BY s), FIRST_VALUE(v) OVER (PARTITION BY g ORDER BY s), NTILE(2) OVER (PARTITION BY g ORDER BY s) FROM w ORDER BY g, s;"),
+            ("qualify_top1_per_group", base_ddl + "SELECT id, dept, salary FROM emp WHERE dept IS NOT NULL QUALIFY ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC, id ASC) = 1 ORDER BY dept;"),
+            ("with_recursive_fib_sum", "WITH RECURSIVE cnt(n) AS (SELECT 1 AS n UNION ALL SELECT n + 1 AS n FROM cnt WHERE n < 10) SELECT count(*), sum(n) FROM cnt;"),
+            ("is_distinct_from", "SELECT NULL IS NOT DISTINCT FROM NULL, NULL IS DISTINCT FROM 1, 5 IS NOT DISTINCT FROM 5, 5 IS DISTINCT FROM 6, 1 IS NOT DISTINCT FROM NULL;"),
+            ("update_and_alter_table", "CREATE TABLE u (id BIGINT, v BIGINT); INSERT INTO u VALUES (1, 10), (2, 20), (3, 30); UPDATE u SET v = v * 2 WHERE id >= 2; ALTER TABLE u ADD COLUMN tag VARCHAR; UPDATE u SET tag = 'big' WHERE v >= 40; ALTER TABLE u RENAME COLUMN tag TO tier; SELECT id, v, tier FROM u ORDER BY id;"),
+            ("sha256_exact", "SELECT sha256('abc'), sha256('duckblood');"),
+            ("regexp_matches_extract_replace", "SELECT regexp_matches('duckblood-2026', 'blood-[0-9]{4}'), regexp_matches('hello', '^world'), regexp_extract('v2.4.1', 'v([0-9]+)\\.([0-9]+)', 2), regexp_replace('a1b2c3', '[0-9]', 'X', 'g'), regexp_replace('a1b2c3', '[0-9]', 'X');"),
+            ("json_extract_arrows", """SELECT '{"a":{"b":[10,20]},"s":"hi"}' ->> '$.s', '{"a":{"b":[10,20]},"s":"hi"}' -> '$.a.b[1]', json_extract_string('{"k":"v"}', '$.k');"""),
+            ("date_trunc_part_diff", "SELECT date_trunc('month', DATE '2026-04-19'), date_part('year', DATE '2026-04-19'), date_part('month', DATE '2026-04-19'), date_part('day', DATE '2026-04-19'), date_diff('day', DATE '2026-04-01', DATE '2026-04-19');"),
+        ]
+        for name, q in v04_sql_cases:
+            check_diff("v0.4-SQL", name, q)
+
+        # v0.4 Parquet LZ4_RAW bidirectional interop (DuckDB <-> DuckBlood) + RLE_DICTIONARY!
+        for direction in ["ddb_to_dbl", "dbl_to_ddb"]:
+            lz_p = tmp_path / f"v04_{direction}_lz4.parquet"
+            gen = f"""
+                COPY (
+                    SELECT range::BIGINT AS id,
+                           CASE WHEN range % 4 = 0 THEN 'north' WHEN range % 4 = 1 THEN 'south' WHEN range % 4 = 2 THEN 'east' ELSE 'west' END AS region,
+                           (range * 0.5)::DOUBLE AS val
+                    FROM range(2000)
+                ) TO '{lz_p}' (FORMAT PARQUET, COMPRESSION LZ4_RAW, ROW_GROUP_SIZE 500);
+            """
+            rc_g, _, err_g = (run_duckdb(gen) if direction == "ddb_to_dbl" else run_duckblood(gen))
+            if rc_g == 0:
+                check_diff(
+                    "v0.4-Parquet-LZ4",
+                    f"lz4_raw_{direction}",
+                    f"SELECT region, count(*), sum(val) FROM read_parquet('{lz_p}') WHERE id >= 500 GROUP BY region ORDER BY region;",
+                )
+            else:
+                check_custom("v0.4-Parquet-LZ4", f"lz4_raw_{direction}", False, err_g.strip())
+
+        # v0.4 Spatial ops & R-Tree Spatial Join parity vs DuckDB `spatial`!
+        v04_geo_cases = [
+            ("rtree_spatial_join", """
+                CREATE TABLE polys AS SELECT range AS pid, ST_MakeEnvelope(range * 10.0, 0.0, range * 10.0 + 5.0, 5.0) AS g FROM range(20);
+                CREATE TABLE pts AS SELECT range AS id, ST_Point(range * 2.5 + 1.0, 2.5) AS g FROM range(80);
+                SELECT count(*), sum(pts.id), sum(polys.pid) FROM pts INNER JOIN polys ON ST_Intersects(pts.g, polys.g);
+            """),
+            ("st_convexhull_simplify_env", """
+                SELECT
+                    ST_Area(ST_ConvexHull(ST_GeomFromText('MULTIPOINT((0 0), (10 0), (5 5), (10 10), (0 10))'))),
+                    ST_NPoints(ST_Simplify(ST_GeomFromText('LINESTRING(0 0, 1 0.01, 2 0, 3 0.01, 4 0)'), 0.1)),
+                    ST_Area(ST_Envelope(ST_GeomFromText('LINESTRING(0 0, 4 3)'))),
+                    ST_IsValid(ST_MakeEnvelope(0.0, 0.0, 5.0, 5.0)),
+                    ST_X(ST_FlipCoordinates(ST_Point(10.0, 20.0)));
+            """),
+            ("st_extent_agg", """
+                CREATE TABLE p AS SELECT ST_Point(range::DOUBLE, (range * 2)::DOUBLE) AS g FROM range(10);
+                SELECT ST_XMin(ST_Extent_Agg(g)), ST_YMax(ST_Extent_Agg(g)) FROM p;
+            """),
+        ]
+        for name, q in v04_geo_cases:
+            check_diff("v0.4-Spatial", name, q, ddb_sql="LOAD spatial; " + q, float_tol=1e-4)
 
     total = passed + len(failed)
     print(f"=== Differential Conformance vs Official DuckDB v2.0.1 ===")

@@ -425,6 +425,49 @@ def main():
                 dbl_sh.append(m3); ddb_sh.append(m4)
             print(f"    GeoPackage Write (5K pts, bsqlite)   : DuckBlood {statistics.median(dbl_gp):.1f} ms vs DuckDB/GDAL {statistics.median(ddb_gp):.1f} ms ({statistics.median(ddb_gp)/statistics.median(dbl_gp):.2f}x faster)")
             print(f"    Shapefile Write (20K pts, native)    : DuckBlood {statistics.median(dbl_sh):.1f} ms vs DuckDB/GDAL {statistics.median(ddb_sh):.1f} ms ({statistics.median(ddb_sh)/statistics.median(dbl_sh):.2f}x faster)\n")
+
+            # 7. v0.4 Benchmarks: Persistent NVMe Disk Cache Tier (0 origin bytes across cold CLI runs!)
+            #    + STR R-Tree Spatial Join (2,000 pts x 500 polygons) vs DuckDB 2.0.1 spatial!
+            dcache_dir = tmp_path / "nvme_cache"
+            q_http_sel = "SELECT group_id, count(*) AS cnt, sum(amount) AS total FROM read_parquet('s3://lake/events.parquet') WHERE id >= 180000 GROUP BY group_id ORDER BY group_id LIMIT 5"
+            InstrumentedRangeHandler.reset_stats()
+            ms_dc_cold, out_dc1 = run_cmd([
+                str(DUCKBLOOD),
+                "--s3-endpoint", f"127.0.0.1:{port}",
+                "--range-chunk-kb", "64",
+                "--disk-cache-dir", str(dcache_dir),
+                "--format", "csv",
+                "-c", q_http_sel,
+            ])
+            st_dc_cold = InstrumentedRangeHandler.get_stats()
+            InstrumentedRangeHandler.reset_stats()
+            ms_dc_warm, out_dc2 = run_cmd([
+                str(DUCKBLOOD),
+                "--s3-endpoint", f"127.0.0.1:{port}",
+                "--range-chunk-kb", "64",
+                "--disk-cache-dir", str(dcache_dir),
+                "--format", "csv",
+                "-c", q_http_sel,
+            ])
+            st_dc_warm = InstrumentedRangeHandler.get_stats()
+            assert out_dc1.strip() == out_dc2.strip() == ddb_csv_out
+            assert st_dc_warm["bytes"] == 0 and st_dc_warm["head"] == 0, f"Expected 0 origin I/O on disk-cache hit, got {st_dc_warm}"
+
+            sj_sql = """
+                CREATE TABLE polys AS SELECT range AS pid, ST_MakeEnvelope((range % 25) * 4.0, (range / 25) * 4.0, (range % 25) * 4.0 + 3.0, (range / 25) * 4.0 + 3.0) AS g FROM range(500);
+                CREATE TABLE pts AS SELECT range AS id, ST_Point(((range * 37) % 100)::DOUBLE + 0.5, ((range * 53) % 80)::DOUBLE + 0.5) AS g FROM range(2000);
+                SELECT count(*) AS matches FROM pts INNER JOIN polys ON ST_Intersects(pts.g, polys.g);
+            """
+            dbl_sj_ms, ddb_sj_ms = [], []
+            for _ in range(3):
+                m1, o1 = run_cmd([str(DUCKBLOOD), "--format", "csv", "-c", sj_sql])
+                m2, o2 = run_cmd([DUCKDB, "-csv", "-c", "LOAD spatial; " + sj_sql])
+                assert o1.strip().splitlines()[-1] == o2.strip().splitlines()[-1], f"Spatial join mismatch: {o1} vs {o2}"
+                dbl_sj_ms.append(m1); ddb_sj_ms.append(m2)
+            print("[7] v0.4 Persistent NVMe Disk Cache & STR R-Tree Spatial Join:")
+            print(f"    NVMe Disk Cache Cold CLI Run         : {ms_dc_cold:.1f} ms | origin={st_dc_cold['bytes']/1024:.1f} KiB (HEAD={st_dc_cold['head']}, RANGE={st_dc_cold['range']})")
+            print(f"    NVMe Disk Cache Warm 2nd CLI Process : {ms_dc_warm:.1f} ms | origin={st_dc_warm['bytes']} B (HEAD={st_dc_warm['head']}, RANGE={st_dc_warm['range']}) — 100% offline hit!")
+            print(f"    STR R-Tree Spatial Join (2K x 500)   : DuckBlood {statistics.median(dbl_sj_ms):.1f} ms vs DuckDB spatial {statistics.median(ddb_sj_ms):.1f} ms ({statistics.median(ddb_sj_ms)/statistics.median(dbl_sj_ms):.2f}x)\n")
         finally:
             server.shutdown()
 

@@ -7,7 +7,7 @@ DuckBlood translates DuckDB's vectorized columnar analytical engine — plus 6 e
 ## 1. Core Architectural Invariants
 
 1. **Zero `unsafe`, zero FFI, zero dynamic extension ABI (`pkg/*`)**:
-   - No raw pointers, no C/C++ bindings, no `dlopen`, no `libgdal`, `libproj`, `libgeos`, `libsqlite3`, `libcurl`, `OpenSSL`, `libpq`, or `libavro`. The final native binary links solely against `libc.so.6` + `libm.so.6` (**9.67 MiB** total).
+   - No raw pointers, no C/C++ bindings, no `dlopen`, no `libgdal`, `libproj`, `libgeos`, `libsqlite3`, `libcurl`, `OpenSSL`, `libpq`, or `libavro`. The final native binary links solely against `libc.so.6` + `libm.so.6` (**10.85 MiB** total).
    - Side effects flow strictly through capability-typed Blood services (`duckblood.vfs.ObjectStore`, `duckblood.engine.HostExt`, `std.sys.Clock`, `std.tasks.Tasks`). Even OGC GeoPackage (`.gpkg`) SQLite3 reading and writing via pure-Blood `bsqlite` runs strictly inside `provide { std.sys.MemFs }`, requiring zero host filesystem side effects from callers.
 2. **Compile-time embedded extensions fused with the optimizer and cache**:
    - Embedding `pkg/geo`, `pkg/geoio`, `pkg/fts`, `pkg/iceberg`, `pkg/ducklake`, and `pkg/aws` directly into the workspace eliminates dynamic-plugin marshaling overhead and lets the SQL optimizer push spatial bboxes, FlatGeobuf R-Tree traversals, COG tile selections, Iceberg manifest bounds, and DuckLake column stats down into `ObjectCache` range planning *before* issuing HTTP GETs.
@@ -27,14 +27,15 @@ DuckBlood translates DuckDB's vectorized columnar analytical engine — plus 6 e
 - **16 independent shards** wrapped in `std.sync.CachePadded<std.sync.Mutex<S3FifoShard>>` (128-byte cache-line isolation).
 - Intrusive `Vec<Slot>` FIFO queues with **Small FIFO (10%)**, **Main FIFO (90%)**, and a **Ghost ring buffer** prevent one-hit sequential scans from evicting hot Parquet footers, dictionaries, FlatGeobuf R-Trees, COG IFDs, Iceberg manifests, or FTS segments (**100% vs 0%** hot-set retention under 5× scan pollution).
 
-### Aligned Range-Chunk Coalescing, Singleflight & Aux Cache (`coalescer.blood`, `cached_store.blood`)
-- Ranged reads snap to aligned `chunk_size` blocks (default 256 KiB; `--range-chunk-kb`), skip all S3-FIFO hits, merge missing spans within `coalesce_gap_bytes = 64 KiB` (up to `4 MiB`), and execute concurrently via `std.tasks.par_map`.
+### Aligned Range-Chunk Coalescing, Adaptive Readahead, Persistent Disk Tier & Singleflight (`coalescer.blood`, `cached_store.blood`, `app/disk_cache.blood`)
+- Ranged reads snap to aligned `chunk_size` blocks (default 256 KiB; `--range-chunk-kb`), skip all S3-FIFO hits, track per-URI sequential access with `pgvfs`-style exponential **adaptive readahead** (coalesced directly into the active origin Range GET), merge missing spans within `coalesce_gap_bytes = 64 KiB` (up to `4 MiB`), and execute concurrently via `std.tasks.par_map`.
+- **Persistent NVMe Disk Cache Tier (`--disk-cache-dir PATH --disk-cache-mb N`)**: atomically persists immutable `(uri_hash, etag_hash, offset, length)` blocks and TTL `HEAD` metadata to local NVMe with bounded mtime eviction so fresh CLI invocations get **0 origin bytes** on warm repeats.
 - Concurrent `HEAD` and identical span fills coalesce via `Singleflight` (`std.sync.WaitFlag`).
-- Auxiliary cache stores parsed Parquet Thrift footers, decoded dictionary pages, and archive Central Directories keyed by `(uri, etag, tag)`.
+- Bounded 25% FIFO eviction prevents map-clear cliffs across `metas`, `aux_blobs` (Parquet footers & decoded dictionaries), `archive_indexes`, and `readaheads`.
 
 ### Archive Virtual Folders (`pkg/vfs/archive.blood`)
-- **ZIP32 / ZIP64**: tail Central Directory read + direct cut-through ranges for Store (method 0) and native `std.compress` decompression for Deflate (8) and Zstd (93). Powers both zero-extraction `.zip/events.parquet` AND zero-extraction `.shp.zip` ESRI Shapefiles!
-- **TAR** and **Seekable Zstd (`.tar.zst` / `.tzst`)**: `0x8F92EAB1` skippable jump-table tail parsing to decompress only frames overlapping a requested member byte range.
+- **ZIP32 / ZIP64**: tail Central Directory read, IEEE **CRC32 verification** (`std.hash.crc32`), direct cut-through ranges for Store (method 0), and native `std.compress` decompression for Deflate (8) and Zstd (93). Powers both zero-extraction `.zip/events.parquet` AND zero-extraction `.shp.zip` ESRI Shapefiles!
+- **TAR** (USTAR + **POSIX PAX `'x'`** + **GNU LongName `'L'`**) and **Seekable Zstd (`.tar.zst` / `.tzst`)** (`0x8F92EAB1` jump table + **non-seekable streaming fallback** cached in S3-FIFO).
 
 ---
 
@@ -80,4 +81,6 @@ DuckBlood translates DuckDB's vectorized columnar analytical engine — plus 6 e
 ## 4. Vectorized Execution Pipeline (`pkg/vector`, `pkg/sql`, `pkg/engine`)
 
 - `STANDARD_VECTOR_SIZE = 2048` rows per `DataChunk`, hardware `std.simd.f64x4` and unrolled `i64` kernels, zero-materialization `SelectionVector` filtering, and `std.tasks.par_map` morsel parallelism.
-- Operators: vectorized `HashJoin` (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `SEMI`, `ANTI`), `HashAggregate` (SIMD global fast path + hash group-by + `COUNT(DISTINCT)` + `STRING_AGG` + `HAVING`), partitioned `Window` functions, `WITH` CTEs, scalar & `IN`/`NOT IN` subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `DISTINCT`, `ORDER BY NULLS FIRST/LAST`, `LIMIT`/`OFFSET`, DDL/DML, `ATTACH`/`DETACH`, `CREATE/DROP SECRET`, multi-format `COPY TO` (Parquet/GeoParquet/FlatGeobuf/GeoPackage/Shapefile/GeoJSON/GeoJSONSeq/KML/GPX/CSV/JSON/Arrow/Iceberg), `EXPLAIN [ANALYZE]`, `DESCRIBE`, `SHOW TABLES`, and `PRAGMA`.
+- **Vectorized Execution Pipeline (`pkg/vector`, `pkg/sql`, `pkg/engine`)**:
+  - `STANDARD_VECTOR_SIZE = 2048` rows per `DataChunk`, hardware `std.simd.f64x4` and unrolled `i64` kernels, zero-materialization `SelectionVector` filtering, and `std.tasks.par_map` morsel parallelism.
+  - Operators: vectorized `HashJoin` + **STR R-Tree Spatial Join** (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `SEMI`, `ANTI` on `ST_Intersects`/`Contains`/`Within`/`DWithin`/`&&`), `HashAggregate` (SIMD global fast path + hash group-by + per-aggregate **`FILTER (WHERE ...)`** + `ST_Extent_Agg`/`ST_Collect`/`ST_AsMVT` + `COUNT(DISTINCT)` + `STRING_AGG` + `HAVING`), partitioned `Window` functions (`ROW_NUMBER`/`RANK`/`DENSE_RANK`/`LAG`/`LEAD`/`FIRST_VALUE`/`LAST_VALUE`/`NTILE`/`SUM`/`COUNT`/`AVG`) + **`QUALIFY`**, **`WITH [RECURSIVE]`** CTEs, scalar & `IN`/`NOT IN` subqueries, `IS [NOT] DISTINCT FROM`, `UNION`/`INTERSECT`/`EXCEPT`, `UPDATE`, `ALTER TABLE (ADD/DROP/RENAME)`, `SHA256`, `REGEXP_MATCHES`/`EXTRACT`/`REPLACE` (`pkg/regex`), JSON `->`/`->>`/`JSON_EXTRACT`/`TO_JSON`, `DATE_TRUNC`/`DATE_PART`/`DATE_DIFF`/`EPOCH`, Parquet `LZ4_RAW`/`RLE_DICTIONARY`/`BYTE_STREAM_SPLIT`/`DELTA_LENGTH_BYTE_ARRAY`/`DELTA_BYTE_ARRAY` + nested `LIST`/`MAP` repetition levels, multi-schema PG DuckLake + `ducklake_table_changes`, Iceberg `field_id` schema evolution, and COG LZW + pyramid overview IFDs.
