@@ -174,10 +174,14 @@ pub struct ParquetWriteOptions {
     pub bbox_struct: Option<BboxStructSpec> = .None
     pub geo_column: Option<ParquetGeoColumnSpec> = .None
     pub write_bloom_filter: bool = false
+    pub write_bloom_filter_opt: Option<bool> = .None
+    pub bloom_filter_fpp: f64 = 0.01
     pub compression_level: i32 = 0
     pub dictionary_size_limit: i64 = -1
     pub field_ids: Map<str, i32> = Map.new()
+    pub auto_field_ids: bool = false
     pub parquet_version: str = "V1"
+    pub row_group_size_bytes: u64 = 0
 }
 
 priv struct WrittenChunk {
@@ -190,6 +194,7 @@ priv struct WrittenChunk {
     data_page_offset: u64
     dict_page_offset: u64 = 0
     has_dict_page: bool = false
+    dict_encoding: i32 = 8
     stats: ColumnStats
     bloom_filter_offset: u64 = 0
     bloom_filter_length: u64 = 0
@@ -305,69 +310,214 @@ priv fn encode_data_page_v2_header(
     std.bytes.Bytes.into_vec(move ph)
 }
 
-/// Try dictionary-encoding low-cardinality `Varchar` columns as a `DICTIONARY_PAGE` (PLAIN)
-/// + `DATA_PAGE` / `DATA_PAGE_V2` (`RLE_DICTIONARY`, encoding 8).
-/// Respects `dictionary_size_limit`: 0 disables dictionary encoding; > 0 caps dictionary bytes.
-priv fn try_encode_dict_varchar_chunk(
+/// Try dictionary-encoding low-cardinality columns (`Int64`, `Date`, `Timestamp`, `Float64`,
+/// `Varchar`, `Blob`) as a `DICTIONARY_PAGE` (`PLAIN`) + `DATA_PAGE`/`DATA_PAGE_V2`
+/// (`PLAIN_DICTIONARY` = 2 in V1, `RLE_DICTIONARY` = 8 in V2).
+/// Preserves signed NaNs (`+NaN` vs `-NaN`) and signed zeros (`+0.0` vs `-0.0`) by keying
+/// `Float64` entries on raw IEEE-754 bit patterns.
+priv fn try_encode_dict_column_chunk(
     col: duckblood.vector.ColumnVector,
     codec: ParquetCodec,
     dictionary_size_limit: i64,
     use_v2: bool,
-) -> Option<(Vec<u8>, Vec<u8>, u64, ColumnStats)> fails { Error } {
+) -> Option<(Vec<u8>, Vec<u8>, u64, ColumnStats, u64)> fails { Error } {
     if dictionary_size_limit == 0 { return .None }
-    if !(col.ty is .Varchar) || col.len < 16 { return .None }
-    let max_dict_bytes: u64 = if dictionary_size_limit > 0 { dictionary_size_limit.to_u64() } else { 1_048_576 }
-    let max_distinct: u64 = if dictionary_size_limit > 0 { 65535 } else { 256 }
-    let dict_map: Map<str, u32> = Map.new()
-    let dict_vals: Vec<str> = []
-    let dict_raw_bytes: u64 = 0
-    let indices: Vec<u32> = Vec.with_capacity(col.len)
-    let stats = ColumnStats { has_null_count: true }
-    let have_mm = false
-    let min_s = ""
-    let max_s = ""
-    for r in 0..col.len {
-        if !col.validity.is_valid(r) {
-            stats.null_count += 1
-            continue
-        }
-        let s = col.strs[r]
-        if !have_mm {
-            min_s = s.clone()
-            max_s = s.clone()
-            have_mm = true
-        } else {
-            if s < min_s { min_s = s.clone() }
-            if s > max_s { max_s = s.clone() }
-        }
-        if dict_map.lookup(s) is .Some(id) {
-            indices.push(id)
-        } else {
-            let entry_bytes = 4 + s.len()
-            if dict_vals.len() >= max_distinct || dict_raw_bytes + entry_bytes > max_dict_bytes {
-                return .None
-            }
-            let nid = dict_vals.len().to_u32()
-            dict_map.insert(s.clone(), nid)
-            dict_vals.push(s.clone())
-            dict_raw_bytes += entry_bytes
-            indices.push(nid)
-        }
+    if col.len < 2 { return .None }
+    match col.ty {
+        .Int64 | .Date | .Timestamp | .Float64 | .Varchar | .Blob => {}
+        _ => return .None
     }
-    if dict_vals.is_empty() || dict_vals.len() * 2 > indices.len() { return .None }
-    if have_mm {
-        stats.has_min_max = true
-        stats.min_bytes = std.bytes.of_str(min_s)
-        stats.max_bytes = std.bytes.of_str(max_s)
+    let max_distinct: u64 = if dictionary_size_limit > 0 { dictionary_size_limit.to_u64() } else { 4096 }
+    let dict_raw = std.bytes.Bytes.new()
+    let indices: Vec<u32> = Vec.with_capacity(col.len)
+    let stats = ColumnStats { has_null_count: true, has_nan_count: col.ty is .Float64 }
+    let dict_count: u64 = 0
+
+    match col.ty {
+        .Varchar => {
+            let dmap: Map<str, u32> = Map.new()
+            let have_mm = false
+            let min_s = ""
+            let max_s = ""
+            for r in 0..col.len {
+                if !col.validity.is_valid(r) {
+                    stats.null_count += 1
+                    continue
+                }
+                let s = col.strs[r]
+                if !have_mm { min_s = s.clone(); max_s = s.clone(); have_mm = true }
+                else {
+                    if s < min_s { min_s = s.clone() }
+                    if s > max_s { max_s = s.clone() }
+                }
+                if dmap.lookup(s) is .Some(id) {
+                    indices.push(id)
+                } else {
+                    if dict_count >= max_distinct { return .None }
+                    if dictionary_size_limit < 0 && col.len > 4096 && indices.len() == 512 && dict_count > 440 {
+                        return .None
+                    }
+                    let nid = dict_count.to_u32()
+                    dmap.insert(s.clone(), nid)
+                    let b: [u8] = s
+                    dict_raw.push_u32_le(b.len().to_u32())
+                    dict_raw.push_bytes(b)
+                    dict_count += 1
+                    indices.push(nid)
+                }
+            }
+            if have_mm {
+                stats.has_min_max = true
+                stats.min_is_exact = true
+                stats.max_is_exact = true
+                stats.has_min_is_exact = true
+                stats.has_max_is_exact = true
+                stats.min_bytes = std.bytes.of_str(min_s)
+                stats.max_bytes = std.bytes.of_str(max_s)
+            }
+        }
+        .Blob => {
+            let dmap: Map<Vec<u8>, u32> = Map.new()
+            for r in 0..col.len {
+                if !col.validity.is_valid(r) {
+                    stats.null_count += 1
+                    continue
+                }
+                let bv = col.blobs[r]
+                if dmap.lookup(bv) is .Some(id) {
+                    indices.push(id)
+                } else {
+                    if dict_count >= max_distinct { return .None }
+                    let nid = dict_count.to_u32()
+                    dmap.insert(bv.clone(), nid)
+                    dict_raw.push_u32_le(bv.len().to_u32())
+                    dict_raw.push_bytes(bv.view_of())
+                    dict_count += 1
+                    indices.push(nid)
+                }
+            }
+        }
+        .Int64 | .Date | .Timestamp => {
+            let dmap: Map<i64, u32> = Map.new()
+            let have_mm = false
+            let min_i: i64 = 0
+            let max_i: i64 = 0
+            for r in 0..col.len {
+                if !col.validity.is_valid(r) {
+                    stats.null_count += 1
+                    continue
+                }
+                let v = col.ints[r]
+                if !have_mm { min_i = v; max_i = v; have_mm = true }
+                else {
+                    if v < min_i { min_i = v }
+                    if v > max_i { max_i = v }
+                }
+                if dmap.lookup(v) is .Some(id) {
+                    indices.push(id)
+                } else {
+                    if dict_count >= max_distinct { return .None }
+                    if dictionary_size_limit < 0 && col.len > 4096 && indices.len() == 512 && dict_count > 440 {
+                        return .None
+                    }
+                    let nid = dict_count.to_u32()
+                    dmap.insert(v, nid)
+                    if col.ty is .Date {
+                        dict_raw.push_u32_le(v.to_i32().to_u32())
+                    } else {
+                        dict_raw.push_u64_le(v.to_u64())
+                    }
+                    dict_count += 1
+                    indices.push(nid)
+                }
+            }
+            if have_mm {
+                stats.has_min_max = true
+                stats.min_is_exact = true
+                stats.max_is_exact = true
+                stats.has_min_is_exact = true
+                stats.has_max_is_exact = true
+                if col.ty is .Date {
+                    let b1 = std.bytes.Bytes.with_capacity(4)
+                    b1.push_u32_le(min_i.to_i32().to_u32())
+                    let b2 = std.bytes.Bytes.with_capacity(4)
+                    b2.push_u32_le(max_i.to_i32().to_u32())
+                    stats.min_bytes = std.bytes.Bytes.into_vec(move b1)
+                    stats.max_bytes = std.bytes.Bytes.into_vec(move b2)
+                } else {
+                    let b1 = std.bytes.Bytes.with_capacity(8)
+                    b1.push_u64_le(min_i.to_u64())
+                    let b2 = std.bytes.Bytes.with_capacity(8)
+                    b2.push_u64_le(max_i.to_u64())
+                    stats.min_bytes = std.bytes.Bytes.into_vec(move b1)
+                    stats.max_bytes = std.bytes.Bytes.into_vec(move b2)
+                }
+            }
+        }
+        .Float64 => {
+            stats.has_nan_count = true
+            let dmap: Map<u64, u32> = Map.new()
+            let have_mm = false
+            let min_f: f64 = 0.0
+            let max_f: f64 = 0.0
+            for r in 0..col.len {
+                if !col.validity.is_valid(r) {
+                    stats.null_count += 1
+                    continue
+                }
+                let v = col.floats[r]
+                let bits = std.f64.to_bits(v)
+                if std.f64.is_nan(v) {
+                    stats.nan_count += 1
+                } else if !have_mm {
+                    min_f = v
+                    max_f = v
+                    have_mm = true
+                } else {
+                    if v < min_f { min_f = v }
+                    if v > max_f { max_f = v }
+                }
+                if dmap.lookup(bits) is .Some(id) {
+                    indices.push(id)
+                } else {
+                    if dict_count >= max_distinct { return .None }
+                    if dictionary_size_limit < 0 && col.len > 4096 && indices.len() == 512 && dict_count > 440 {
+                        return .None
+                    }
+                    let nid = dict_count.to_u32()
+                    dmap.insert(bits, nid)
+                    dict_raw.push_u64_le(bits)
+                    dict_count += 1
+                    indices.push(nid)
+                }
+            }
+            if have_mm {
+                stats.has_min_max = true
+                stats.min_is_exact = true
+                stats.max_is_exact = true
+                stats.has_min_is_exact = true
+                stats.has_max_is_exact = true
+                let b1 = std.bytes.Bytes.with_capacity(8)
+                b1.push_u64_le(std.f64.to_bits(min_f))
+                let b2 = std.bytes.Bytes.with_capacity(8)
+                b2.push_u64_le(std.f64.to_bits(max_f))
+                stats.min_bytes = std.bytes.Bytes.into_vec(move b1)
+                stats.max_bytes = std.bytes.Bytes.into_vec(move b2)
+            }
+        }
+        _ => return .None
     }
 
-    // 1. Encode DICTIONARY_PAGE (PLAIN ByteArray values)
-    let dict_raw = std.bytes.Bytes.new()
-    for dv in dict_vals {
-        let b: [u8] = dv
-        dict_raw.push_u32_le(b.len().to_u32())
-        dict_raw.push_bytes(b)
+    if dict_count == 0 || (dictionary_size_limit < 0 && dict_count * 2 > indices.len()) {
+        return .None
     }
+    stats.has_distinct_count = true
+    stats.distinct_count = dict_count
+
+    let data_enc: i32 = if use_v2 { 8 } else { 2 }
+    let dict_enc: i32 = if use_v2 { 0 } else { 2 }
+
+    // 1. Encode DICTIONARY_PAGE
     let dict_comp = compress_page_bytes(codec, dict_raw.view_of())?
     let dph = std.bytes.Bytes.new()
     let lf: i16 = 0i16
@@ -380,17 +530,17 @@ priv fn try_encode_dict_varchar_chunk(
     t_write_field_hdr(mut dph, mut lf, 7i16, 12u8)
     let dlf: i16 = 0i16
     t_write_field_hdr(mut dph, mut dlf, 1i16, 5u8)
-    t_write_i32(mut dph, dict_vals.len().to_i32())
+    t_write_i32(mut dph, dict_count.to_i32())
     t_write_field_hdr(mut dph, mut dlf, 2i16, 5u8)
-    t_write_i32(mut dph, 0) // PLAIN
+    t_write_i32(mut dph, dict_enc)
     dph.push_byte(0u8)
     dph.push_byte(0u8)
     let dict_hdr_len = dph.len()
     dph.push_bytes(dict_comp.view_of())
 
-    // 2. Encode RLE_DICTIONARY indices stream (bit_width byte + RLE runs)
+    // 2. Encode dictionary indices stream (bit_width byte + RLE runs)
     let idx_buf = std.bytes.Bytes.new()
-    let max_id = (dict_vals.len() - 1).to_u32()
+    let max_id = (dict_count - 1).to_u32()
     let bw: u8 = if max_id == 0u32 {
         0u8
     } else {
@@ -427,7 +577,7 @@ priv fn try_encode_dict_varchar_chunk(
             col.len,
             stats.null_count,
             col.len,
-            8, // RLE_DICTIONARY
+            data_enc,
             def_raw.len(),
             is_comp,
         )
@@ -442,6 +592,7 @@ priv fn try_encode_dict_varchar_chunk(
             std.bytes.Bytes.into_vec(move ph),
             total_uncomp,
             move stats,
+            dict_count,
         ))
     }
 
@@ -449,7 +600,7 @@ priv fn try_encode_dict_varchar_chunk(
     encode_rle_def_levels(col.validity, col.len, mut page)
     page.push_bytes(idx_buf.view_of())
     let data_comp = compress_page_bytes(codec, page.view_of())?
-    let hdr = encode_data_page_v1_header(page.len(), data_comp.len(), col.len, 8)
+    let hdr = encode_data_page_v1_header(page.len(), data_comp.len(), col.len, data_enc)
     let data_hdr_len = hdr.len()
     let ph = std.bytes.Bytes.with_capacity(data_hdr_len + data_comp.len())
     ph.push_bytes(hdr.view_of())
@@ -461,6 +612,7 @@ priv fn try_encode_dict_varchar_chunk(
         std.bytes.Bytes.into_vec(move ph),
         total_uncomp,
         move stats,
+        dict_count,
     ))
 }
 
@@ -470,7 +622,7 @@ priv fn encode_column_page_and_stats(
     use_v2: bool,
 ) -> (Vec<u8>, u64, ColumnStats) fails { Error } {
     let val_buf = std.bytes.Bytes.new()
-    let stats = ColumnStats { has_null_count: true }
+    let stats = ColumnStats { has_null_count: true, has_nan_count: col.ty is .Float64 }
     let n = col.len
 
     let have_mm = false
@@ -536,17 +688,18 @@ priv fn encode_column_page_and_stats(
                 }
             }
             .Float64 => {
+                stats.has_nan_count = true
                 let v = col.floats[r]
                 val_buf.push_u64_le(std.f64.to_bits(v))
-                if !std.f64.is_nan(v) {
-                    if !have_mm {
-                        min_f = v
-                        max_f = v
-                        have_mm = true
-                    } else {
-                        if v < min_f { min_f = v }
-                        if v > max_f { max_f = v }
-                    }
+                if std.f64.is_nan(v) {
+                    stats.nan_count += 1
+                } else if !have_mm {
+                    min_f = v
+                    max_f = v
+                    have_mm = true
+                } else {
+                    if v < min_f { min_f = v }
+                    if v > max_f { max_f = v }
                 }
             }
             .Varchar => {
@@ -923,6 +1076,10 @@ priv fn write_stats_thrift(mut out: std.bytes.Bytes, st: ColumnStats) {
         t_write_field_hdr(mut out, mut lf, 3i16, 6u8)
         t_write_i64(mut out, st.null_count.to_i64())
     }
+    if st.has_distinct_count {
+        t_write_field_hdr(mut out, mut lf, 4i16, 6u8)
+        t_write_i64(mut out, st.distinct_count.to_i64())
+    }
     if st.has_min_max {
         t_write_field_hdr(mut out, mut lf, 5i16, 8u8)
         t_write_binary(mut out, st.max_bytes.view_of())
@@ -930,6 +1087,10 @@ priv fn write_stats_thrift(mut out: std.bytes.Bytes, st: ColumnStats) {
         t_write_binary(mut out, st.min_bytes.view_of())
         t_write_field_hdr(mut out, mut lf, 7i16, 1u8) // is_max_value_exact = true
         t_write_field_hdr(mut out, mut lf, 8i16, 1u8) // is_min_value_exact = true
+    }
+    if st.has_nan_count {
+        t_write_field_hdr(mut out, mut lf, 9i16, 6u8)
+        t_write_i64(mut out, st.nan_count.to_i64())
     }
     out.push_byte(0u8)
 }
@@ -970,9 +1131,8 @@ priv fn write_column_chunk_thrift(mut out: std.bytes.Bytes, ch: WrittenChunk) {
     t_write_i32(mut out, parquet_physical_code(ch.ty))
     t_write_field_hdr(mut out, mut mlf, 2i16, 9u8)
     if ch.has_dict_page {
-        t_write_list_hdr(mut out, 5u8, 3)
-        t_write_i32(mut out, 0) // PLAIN (dict)
-        t_write_i32(mut out, 8) // RLE_DICTIONARY
+        t_write_list_hdr(mut out, 5u8, 2)
+        t_write_i32(mut out, ch.dict_encoding) // PLAIN_DICTIONARY (2) in V1 or RLE_DICTIONARY (8) in V2
         t_write_i32(mut out, 3) // RLE
     } else {
         t_write_list_hdr(mut out, 5u8, 2)
@@ -1016,23 +1176,190 @@ priv fn write_column_chunk_thrift(mut out: std.bytes.Bytes, ch: WrittenChunk) {
     out.push_byte(0u8)
 }
 
+priv fn is_hugeint_varchar_column(col: duckblood.vector.ColumnVector) -> bool {
+    if !(col.ty is .Varchar) || col.len == 0 { return false }
+    let saw_huge = false
+    let non_null: u64 = 0
+    let limit = std.num.min(col.len, 64)
+    for r in 0..limit {
+        if !col.validity.is_valid(r) { continue }
+        let s = col.strs[r]
+        let b: [u8] = s
+        if b.is_empty() { return false }
+        let start: u64 = if b[0] == '-' || b[0] == '+' { 1 } else { 0 }
+        if start >= b.len() { return false }
+        for i in start..b.len() {
+            if b[i] < '0' || b[i] > '9' { return false }
+        }
+        non_null += 1
+        if b.len() - start >= 19 { saw_huge = true }
+    }
+    non_null > 0 && saw_huge
+}
+
+priv fn column_is_sorted_and_ndv(col: duckblood.vector.ColumnVector, need_ndv_if_sorted: bool) -> (bool, u64) {
+    let max_probe: u64 = 8192
+    match col.ty {
+        .Int64 | .Date | .Timestamp => {
+            let sorted = true
+            let has_prev = false
+            let prev: i64 = 0
+            let non_null: u64 = 0
+            for r in 0..col.len {
+                if !col.validity.is_valid(r) { continue }
+                let v = col.ints[r]
+                if has_prev && v < prev { sorted = false }
+                prev = v
+                has_prev = true
+                non_null += 1
+            }
+            if sorted && !need_ndv_if_sorted { return (true, 0) }
+            if non_null == 0 { return (true, 0) }
+            let seen: Set<i64> = Set.new()
+            let scanned: u64 = 0
+            for r in 0..col.len {
+                if !col.validity.is_valid(r) { continue }
+                scanned += 1
+                let _ = seen.insert(col.ints[r])
+                if seen.len() >= max_probe {
+                    return (sorted, std.num.min(non_null, (seen.len() * non_null) / std.num.max(scanned, 1)))
+                }
+            }
+            (sorted, seen.len())
+        }
+        .Float64 => {
+            let sorted = true
+            let has_prev = false
+            let prev: f64 = 0.0
+            let non_null: u64 = 0
+            for r in 0..col.len {
+                if !col.validity.is_valid(r) { continue }
+                let v = col.floats[r]
+                if has_prev && !std.f64.is_nan(v) && !std.f64.is_nan(prev) && v < prev { sorted = false }
+                prev = v
+                has_prev = true
+                non_null += 1
+            }
+            if sorted && !need_ndv_if_sorted { return (true, 0) }
+            if non_null == 0 { return (true, 0) }
+            let seen: Set<u64> = Set.new()
+            let scanned: u64 = 0
+            for r in 0..col.len {
+                if !col.validity.is_valid(r) { continue }
+                scanned += 1
+                let _ = seen.insert(std.f64.to_bits(col.floats[r]))
+                if seen.len() >= max_probe {
+                    return (sorted, std.num.min(non_null, (seen.len() * non_null) / std.num.max(scanned, 1)))
+                }
+            }
+            (sorted, seen.len())
+        }
+        .Varchar => {
+            let sorted = true
+            let has_prev = false
+            let prev_idx: u64 = 0
+            let non_null: u64 = 0
+            for r in 0..col.len {
+                if !col.validity.is_valid(r) { continue }
+                if has_prev && col.strs[r] < col.strs[prev_idx] { sorted = false }
+                prev_idx = r
+                has_prev = true
+                non_null += 1
+            }
+            if sorted && !need_ndv_if_sorted { return (true, 0) }
+            if non_null == 0 { return (true, 0) }
+            let seen: Set<str> = Set.new()
+            let scanned: u64 = 0
+            for r in 0..col.len {
+                if !col.validity.is_valid(r) { continue }
+                scanned += 1
+                let _ = seen.insert(col.strs[r].clone())
+                if seen.len() >= max_probe {
+                    return (sorted, std.num.min(non_null, (seen.len() * non_null) / std.num.max(scanned, 1)))
+                }
+            }
+            (sorted, seen.len())
+        }
+        .Blob => {
+            let seen: Set<Vec<u8>> = Set.new()
+            let non_null: u64 = 0
+            for r in 0..col.len {
+                if !col.validity.is_valid(r) { continue }
+                non_null += 1
+                if seen.len() < max_probe {
+                    let _ = seen.insert(col.blobs[r].clone())
+                }
+            }
+            (false, std.num.min(non_null, seen.len()))
+        }
+        _ => (true, 0)
+    }
+}
+
 priv fn maybe_write_column_bloom(
     mut file: std.bytes.Bytes,
     col: duckblood.vector.ColumnVector,
-    enabled: bool,
+    options: ParquetWriteOptions,
+    was_dict: bool,
+    dict_ndv: u64,
 ) -> (u64, u64) {
-    if !enabled || col.len == 0 { return (0, 0) }
+    if col.len == 0 { return (0, 0) }
     match col.ty {
-        .Int64 | .Date | .Timestamp | .Float64 | .Varchar => {}
+        .Int64 | .Date | .Timestamp | .Float64 | .Varchar | .Blob => {}
         _ => return (0, 0)
     }
-    let bf = SplitBlockBloomFilter.new(col.len, 0.01)
+    let explicit_opt: Option<bool> = if options.write_bloom_filter {
+        .Some(true)
+    } else {
+        options.write_bloom_filter_opt
+    }
+    if explicit_opt == .Some(false) { return (0, 0) }
+    if explicit_opt.is_none() && is_hugeint_varchar_column(col) { return (0, 0) }
+    let ndv = dict_ndv
+    let should_write = if explicit_opt == .Some(true) {
+        if ndv == 0 {
+            let (_, cnt) = column_is_sorted_and_ndv(col, true)
+            ndv = cnt
+        }
+        true
+    } else if was_dict {
+        if col.ty is .Timestamp {
+            let (is_sorted, _) = column_is_sorted_and_ndv(col, false)
+            !is_sorted
+        } else {
+            true
+        }
+    } else {
+        // DuckDB fallback Bloom filter policy: skip sorted non-dictionary columns when dictionary limit was exceeded,
+        // write fallback filter for unsorted non-dictionary columns!
+        let (is_sorted, cnt) = column_is_sorted_and_ndv(col, false)
+        ndv = cnt
+        !is_sorted && cnt > 0
+    }
+    if !should_write || ndv == 0 { return (0, 0) }
+    let fpp = if options.bloom_filter_fpp > 0.0 && options.bloom_filter_fpp < 1.0 {
+        options.bloom_filter_fpp
+    } else {
+        0.01
+    }
+    let bf = SplitBlockBloomFilter.new(ndv, fpp)
     for r in 0..col.len {
         if !col.validity.is_valid(r) { continue }
         match col.ty {
-            .Int64 | .Date | .Timestamp => bf.insert_i64(col.ints[r])
+            .Date => {
+                let u = col.ints[r].to_i32().to_u32()
+                let bs: [u8; 4] = [
+                    (u & 0xFFu32).to_u8(),
+                    ((u >> 8u32) & 0xFFu32).to_u8(),
+                    ((u >> 16u32) & 0xFFu32).to_u8(),
+                    ((u >> 24u32) & 0xFFu32).to_u8(),
+                ]
+                bf.insert_bytes(bs)
+            }
+            .Int64 | .Timestamp => bf.insert_i64(col.ints[r])
             .Float64 => bf.insert_f64(col.floats[r])
             .Varchar => bf.insert_str(col.strs[r])
+            .Blob => bf.insert_bytes(col.blobs[r].view_of())
             _ => {}
         }
     }
@@ -1040,6 +1367,26 @@ priv fn maybe_write_column_bloom(
     let off = file.len()
     file.push_bytes(payload.view_of())
     (off, payload.len())
+}
+
+priv fn estimate_chunk_row_bytes(chunk: duckblood.vector.DataChunk, r: u64) -> u64 {
+    let total: u64 = 0
+    for c in 0..chunk.columns.len() {
+        let col = chunk.columns[c]
+        if !col.validity.is_valid(r) {
+            total += 1
+            continue
+        }
+        match col.ty {
+            .Bool => total += 1
+            .Date => total += 4
+            .Int64 | .Timestamp | .Float64 => total += 8
+            .Varchar => total += 16 + col.strs[r].len()
+            .Blob => total += 16 + col.blobs[r].len()
+            .Null => total += 1
+        }
+    }
+    std.num.max(total, 1)
 }
 
 priv fn lookup_custom_field_id(field_ids: Map<str, i32>, col_name: str) -> Option<i32> {
@@ -1130,10 +1477,31 @@ pub fn write_parquet_bytes_with_options(
     let total_rows = combined.row_count
     let off: u64 = 0
     while off < total_rows {
-        let take = std.num.min(rg_cap, total_rows - off)
+        let take: u64 = if options.row_group_size_bytes > 0 {
+            // DuckDB flushes row groups on STANDARD_VECTOR_SIZE (2048-row) chunk boundaries
+            // once accumulated bytes reach ROW_GROUP_SIZE_BYTES or rows reach ROW_GROUP_SIZE.
+            let vec_sz: u64 = 2048
+            let acc_bytes: u64 = 0
+            let cnt: u64 = 0
+            let rem = total_rows - off
+            while cnt < rem {
+                let step = std.num.min(vec_sz, rem - cnt)
+                for j in 0..step {
+                    acc_bytes += estimate_chunk_row_bytes(combined, off + cnt + j)
+                }
+                cnt += step
+                if acc_bytes >= options.row_group_size_bytes || cnt >= rg_cap {
+                    break
+                }
+            }
+            std.num.max(cnt, 1)
+        } else {
+            std.num.min(rg_cap, total_rows - off)
+        }
         let rg_slice = combined.slice_rows(off, take)
         let rg_chunks: Vec<WrittenChunk> = Vec.with_capacity(leaf_col_indices.len())
         let rg_uncomp: u64 = 0
+        let dict_enc_code: i32 = if use_v2 { 8 } else { 2 }
         for li in 0..leaf_col_indices.len() {
             let ci = leaf_col_indices[li]
             let col = rg_slice.columns[ci]
@@ -1142,14 +1510,14 @@ pub fn write_parquet_bytes_with_options(
             } else {
                 GeospatialStats {}
             }
-            if try_encode_dict_varchar_chunk(col, codec, options.dictionary_size_limit, use_v2)?
-                is .Some((dict_bytes, data_bytes, total_uncomp, stats))
+            if try_encode_dict_column_chunk(col, codec, options.dictionary_size_limit, use_v2)?
+                is .Some((dict_bytes, data_bytes, total_uncomp, stats, dict_ndv))
             {
                 let dict_off = file.len()
                 file.push_bytes(dict_bytes.view_of())
                 let data_off = file.len()
                 file.push_bytes(data_bytes.view_of())
-                let (bf_off, bf_len) = maybe_write_column_bloom(mut file, col, options.write_bloom_filter)
+                let (bf_off, bf_len) = maybe_write_column_bloom(mut file, col, options, true, dict_ndv)
                 let comp_len = dict_bytes.len() + data_bytes.len()
                 rg_uncomp += total_uncomp
                 rg_chunks.push(WrittenChunk {
@@ -1162,6 +1530,7 @@ pub fn write_parquet_bytes_with_options(
                     data_page_offset: data_off
                     dict_page_offset: dict_off
                     has_dict_page: true
+                    dict_encoding: dict_enc_code
                     stats
                     bloom_filter_offset: bf_off
                     bloom_filter_length: bf_len
@@ -1172,7 +1541,7 @@ pub fn write_parquet_bytes_with_options(
                 let (page_bytes, total_uncomp, stats) = encode_column_page_and_stats(col, codec, use_v2)?
                 let comp_len = page_bytes.len()
                 file.push_bytes(page_bytes.view_of())
-                let (bf_off, bf_len) = maybe_write_column_bloom(mut file, col, options.write_bloom_filter)
+                let (bf_off, bf_len) = maybe_write_column_bloom(mut file, col, options, false, 0)
                 rg_uncomp += total_uncomp
                 rg_chunks.push(WrittenChunk {
                     path_in_schema: leaf_paths[li].clone()
@@ -1216,7 +1585,7 @@ pub fn write_parquet_bytes_with_options(
     t_write_list_hdr(mut footer, 12u8, schema_elem_count)
     write_schema_element_thrift(mut footer, "duckblood_schema", true, root_children, -1, 0, .Null, .None)
     let has_custom_fids = !options.field_ids.is_empty()
-    let next_fid: i32 = 1
+    let next_fid: i32 = if options.auto_field_ids { 0 } else { 1 }
     for li in 0..non_bbox_count {
         let ci = leaf_col_indices[li]
         let cname = schema.columns[ci].name
