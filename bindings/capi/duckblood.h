@@ -18,11 +18,58 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* DuckBlood C-ABI v2 status codes (matching bsqlite.cabi conventions). */
+#define DUCKBLOOD_ABI_VERSION  2
+#define DUCKBLOOD_TRAP         0
+#define DUCKBLOOD_OK           1
+#define DUCKBLOOD_ROW          100
+#define DUCKBLOOD_DONE         101
+#define DUCKBLOOD_ERR          (-1)
+#define DUCKBLOOD_ERR_MISUSE   (-2)
+#define DUCKBLOOD_ERR_NOMEM    (-3)
+#define DUCKBLOOD_ERR_SQL      (-4)
+#define DUCKBLOOD_ERR_RANGE    (-5)
+
+/* DuckBlood C-ABI v2 column value types returned by duckblood_column_type(). */
+#define DUCKBLOOD_TYPE_NULL    0
+#define DUCKBLOOD_TYPE_INT64   1
+#define DUCKBLOOD_TYPE_DOUBLE  2
+#define DUCKBLOOD_TYPE_TEXT    3
+#define DUCKBLOOD_TYPE_BLOB    4
+#define DUCKBLOOD_TYPE_BOOL    5
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+extern int32_t duckblood_abi_version(void);
+extern int32_t duckblood_bind_blob(uint64_t stmt, uint32_t idx, const uint8_t *val_ptr, size_t val_len);
+extern int32_t duckblood_bind_bool(uint64_t stmt, uint32_t idx, int32_t val);
+extern int32_t duckblood_bind_double(uint64_t stmt, uint32_t idx, double val);
+extern int32_t duckblood_bind_int64(uint64_t stmt, uint32_t idx, int64_t val);
+extern int32_t duckblood_bind_null(uint64_t stmt, uint32_t idx);
+extern int32_t duckblood_bind_parameter_count(uint64_t stmt);
+extern int32_t duckblood_bind_text(uint64_t stmt, uint32_t idx, const uint8_t *val_ptr, size_t val_len);
+extern int32_t duckblood_clear_bindings(uint64_t stmt);
+extern int32_t duckblood_close(uint64_t db_handle);
+extern int32_t duckblood_column_blob(uint64_t stmt, uint32_t col, uint8_t *out_buf_ptr, size_t out_buf_len, uint64_t *out_needed);
+extern int32_t duckblood_column_bool(uint64_t stmt, uint32_t col);
+extern int32_t duckblood_column_count(uint64_t stmt);
+extern double duckblood_column_double(uint64_t stmt, uint32_t col);
+extern int64_t duckblood_column_int64(uint64_t stmt, uint32_t col);
+extern int32_t duckblood_column_is_null(uint64_t stmt, uint32_t col);
+extern int32_t duckblood_column_name(uint64_t stmt, uint32_t col, uint8_t *out_buf_ptr, size_t out_buf_len, uint64_t *out_needed);
+extern int32_t duckblood_column_text(uint64_t stmt, uint32_t col, uint8_t *out_buf_ptr, size_t out_buf_len, uint64_t *out_needed);
+extern int32_t duckblood_column_type(uint64_t stmt, uint32_t col);
 extern int32_t duckblood_eval_sql_json(const uint8_t *sql_ptr, size_t sql_len, uint8_t *out_buf_ptr, size_t out_buf_len, uint64_t *out_len_ptr, size_t out_len_len);
+extern int32_t duckblood_exec(uint64_t db_handle, const uint8_t *sql_ptr, size_t sql_len);
+extern int32_t duckblood_finalize(uint64_t stmt);
+extern int32_t duckblood_last_error(uint64_t db_handle, uint8_t *out_buf_ptr, size_t out_buf_len, uint64_t *out_needed);
+extern int32_t duckblood_open(const uint8_t *path_ptr, size_t path_len, uint64_t *out_db);
+extern int32_t duckblood_prepare(uint64_t db_handle, const uint8_t *sql_ptr, size_t sql_len, uint64_t *out_stmt);
+extern int32_t duckblood_reset(uint64_t stmt);
+extern int32_t duckblood_step(uint64_t stmt);
+extern int32_t duckblood_version(uint8_t *out_buf_ptr, size_t out_buf_len, uint64_t *out_needed);
 extern uint64_t duckblood_version_len(void);
 
 /* Embedding runtime: a foreign thread registers its exit hook (its arena is adopted
