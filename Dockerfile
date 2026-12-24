@@ -2,7 +2,7 @@
 # Multi-stage pure-Blood build for DuckBlood (CLI + BusyBox GDAL/OGR symlinks + C-ABI lib).
 # Resulting image is ~32 MiB on gcr.io/distroless/base-debian12:nonroot (glibc + libm + CA certs only).
 
-ARG BLOOD_VERSION=0.0.21
+ARG BLOOD_VERSION=0.0.22
 ARG BLOOD_CPU=generic
 
 FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS source
