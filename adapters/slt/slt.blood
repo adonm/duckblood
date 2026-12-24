@@ -691,7 +691,11 @@ priv fn mvcc_can_checkpoint(
     let ckeys = conn_tx.keys_view()
     for ci in 0..ckeys.len() {
         if conn_tx.get_view(ckeys[ci]) is .Some(other) && other.tx_active {
-            if !other.modified_tables.is_empty() || !other.ddl_tables.is_empty() {
+            let other_blocks = !other.ddl_tables.is_empty()
+                || !other.touched_rows.is_empty()
+                || !other.deleted_rows.is_empty()
+                || !other.updated_rows.is_empty()
+            if other_blocks {
                 return false
             }
             has_other_active = true
@@ -708,10 +712,29 @@ priv fn mvcc_can_checkpoint(
     true
 }
 
+priv fn mvcc_cleanup_engine_tx_markers(mut eng: duckblood.engine.Engine) needs { s3fifo.ObjectStore } {
+    let tx_open_uri = eng.settings.remove("__TX_OPEN_URI__") ?? ""
+    if !tx_open_uri.is_empty() {
+        if (try s3fifo.ObjectStore.delete("${tx_open_uri}.__tx_open__")).is_err() {}
+        if (try s3fifo.ObjectStore.delete("${tx_open_uri}.__tx_dml_open__")).is_err() {}
+        if (try s3fifo.ObjectStore.delete("${tx_open_uri}.__detaching__")).is_err() {}
+    }
+    let _ = eng.settings.remove("__TX_DIRTY__")
+    let _ = eng.settings.remove("__TX_CATALOG_SNAP__")
+    let _ = eng.settings.remove("__TX_WRITE_DB__")
+    let _ = eng.settings.remove("__TX_READ_DBS__")
+    let _ = eng.settings.remove("__TX_WAL_BYTES__")
+    let _ = eng.settings.remove("__TX_WAL_ENTRIES__")
+    let _ = eng.settings.remove("__TX_DETACHED_DBS__")
+    let _ = eng.settings.remove("__TX_REATTACHED_DBS__")
+    let _ = eng.settings.remove("__TX_REPLACED_ATTACH__")
+    let _ = eng.settings.remove("__TX_READ_ONLY__")
+}
+
 priv fn mvcc_restore_committed_state(
     mut eng: duckblood.engine.Engine,
     mut mounted: MountedTx,
-) {
+) needs { s3fifo.ObjectStore } {
     eng.tables = std.mem.replace(mut mounted.saved_committed, Map.new())
     eng.indexes = std.mem.replace(mut mounted.saved_committed_indexes, Map.new())
     eng.table_pks = std.mem.replace(mut mounted.saved_committed_pks, Map.new())
@@ -721,6 +744,7 @@ priv fn mvcc_restore_committed_state(
     eng.tx_aborted = false
     eng.tx_tables_snap = Map.new()
     eng.savepoints = []
+    mvcc_cleanup_engine_tx_markers(mut eng)
     mounted.mvcc_handled_end = true
 }
 
@@ -729,7 +753,13 @@ priv fn mvcc_try_commit(
     mut mounted: MountedTx,
     mut mvcc: SltMvccState,
     mut commit_epoch: u64,
-) -> Option<str> {
+    commit_stmt: str,
+) -> Option<str> needs {
+    s3fifo.ObjectStore,
+    duckblood.engine.HostExt,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
     if !eng.tx_active || eng.tx_aborted { return .None }
     // 1. Check DDL / dropped / altered table conflicts
     let check_tables: Set<str> = Set.new()
@@ -738,7 +768,8 @@ priv fn mvcc_try_commit(
     for t in check_tables.items_view() {
         if mounted.snap_table_gen.lookup(t) is .Some(snap_g) {
             let cur_g = mvcc.table_gen.lookup(t) ?? 0
-            if !mounted.saved_committed.contains(t) || cur_g != snap_g {
+            let existed_at_snap = eng.tx_tables_snap.contains(t)
+            if cur_g != snap_g || (existed_at_snap && !mounted.saved_committed.contains(t)) {
                 mvcc_restore_committed_state(mut eng, mut mounted)
                 return .Some("TransactionContext Error: Failed to commit: another transaction has dropped this table")
             }
@@ -873,14 +904,12 @@ priv fn mvcc_try_commit(
         new_uid_updates.insert(t.clone(), move out_uids)
     }
 
-    // 4. All checks passed -> apply commit atomically!
-    commit_epoch += 1
+    // 4. All MVCC checks passed -> delegate actual COMMIT to engine (preserves debug_force_commit_failure,
+    //    WAL flush, deferred constraints, and __tx_dml_open__ cleanup!)
+    let saved_committed_backup = mounted.saved_committed.clone()
     let final_tables = std.mem.replace(mut mounted.saved_committed, Map.new())
     for dt in dropped_tables {
         let _ = final_tables.remove(dt)
-        let _ = mvcc.committed_row_uids.remove(dt)
-        let old_g = mvcc.table_gen.lookup(dt) ?? 1
-        mvcc.table_gen.insert(dt.clone(), old_g + 1)
     }
     let up_keys = new_tbl_updates.keys_view()
     for ui in 0..up_keys.len() {
@@ -888,12 +917,45 @@ priv fn mvcc_try_commit(
         if new_tbl_updates.get_view(tk) is .Some(td) {
             final_tables.insert(tk.clone(), td.to_owned())
         }
+    }
+    eng.tables = move final_tables
+    eng.indexes = move merged_indexes
+    eng.table_pks = move merged_pks
+    eng.table_uniques = move merged_uniques
+    eng.table_not_nulls = move merged_not_nulls
+    eng.tx_tables_snap = move saved_committed_backup
+    let cm_res = try eng.execute_sql_host(commit_stmt)
+    match move cm_res {
+        .Err(e) => {
+            eng.indexes = std.mem.replace(mut mounted.saved_committed_indexes, Map.new())
+            eng.table_pks = std.mem.replace(mut mounted.saved_committed_pks, Map.new())
+            eng.table_uniques = std.mem.replace(mut mounted.saved_committed_uniques, Map.new())
+            eng.table_not_nulls = std.mem.replace(mut mounted.saved_committed_not_nulls, Map.new())
+            eng.tx_active = false
+            eng.tx_aborted = false
+            eng.tx_tables_snap = Map.new()
+            eng.savepoints = []
+            mvcc_cleanup_engine_tx_markers(mut eng)
+            mounted.mvcc_handled_end = true
+            return .Some(e.message())
+        }
+        .Ok(_) => {}
+    }
+
+    commit_epoch += 1
+    for dt in dropped_tables {
+        let _ = mvcc.committed_row_uids.remove(dt)
+        let old_g = mvcc.table_gen.lookup(dt) ?? 1
+        mvcc.table_gen.insert(dt.clone(), old_g + 1)
+    }
+    for ui in 0..up_keys.len() {
+        let tk = up_keys[ui]
         if new_uid_updates.get_view(tk) is .Some(uids) {
             mvcc.committed_row_uids.insert(tk.clone(), uids.to_owned())
         }
     }
     for dt in mounted.ddl_tables.items_view() {
-        if final_tables.contains(dt) {
+        if eng.tables.contains(dt) {
             let old_g = mvcc.table_gen.lookup(dt) ?? 0
             mvcc.table_gen.insert(dt.clone(), old_g + 1)
         }
@@ -906,15 +968,6 @@ priv fn mvcc_try_commit(
             mvcc_record_commit_row_epochs(mut mvcc, t, umap.keys_view(), commit_epoch, true)
         }
     }
-    eng.tables = move final_tables
-    eng.indexes = move merged_indexes
-    eng.table_pks = move merged_pks
-    eng.table_uniques = move merged_uniques
-    eng.table_not_nulls = move merged_not_nulls
-    eng.tx_active = false
-    eng.tx_aborted = false
-    eng.tx_tables_snap = Map.new()
-    eng.savepoints = []
     mounted.mvcc_handled_end = true
     .None
 }
@@ -947,7 +1000,8 @@ priv fn mvcc_check_and_record_stmt(
     if in_tx {
         if mounted.snap_table_gen.lookup(tkey) is .Some(snap_g) {
             let cur_g = mvcc.table_gen.lookup(tkey) ?? 0
-            if !mounted.saved_committed.contains(tkey) || cur_g != snap_g {
+            let existed_at_snap = eng.tx_tables_snap.contains(tkey)
+            if cur_g != snap_g || (existed_at_snap && !mounted.saved_committed.contains(tkey)) {
                 // Revert pre_tbl
                 if pre_tbl_opt is .Some(pt) {
                     eng.tables.insert(tkey.clone(), move pt)
@@ -2235,12 +2289,19 @@ pub fn run_slt_script_with_options(
                 for si in 0..stmts.len() {
                     let cur_stmt = stmts[si]
                     let kw = sql_first_keyword(cur_stmt)
-                    if kw == "checkpoint" && !mvcc_can_checkpoint(conn_tx, mounted, mvcc) {
-                        stmt_err = .Some("TransactionContext Error: Cannot CHECKPOINT: there are other write transactions active")
-                        break
+                    if kw == "checkpoint" {
+                        if !mvcc_can_checkpoint(conn_tx, mounted, mvcc) {
+                            stmt_err = .Some("TransactionContext Error: Cannot CHECKPOINT: there are other write transactions active")
+                            break
+                        }
+                        if !eng.tx_active {
+                            if eng.settings.get_view("__TX_OPEN_URI__") is .Some(u) && !u.is_empty() {
+                                if (try s3fifo.ObjectStore.delete("${u}.__tx_dml_open__")).is_err() {}
+                            }
+                        }
                     }
                     if sql_is_commit_stmt(cur_stmt) && eng.tx_active && !eng.tx_aborted {
-                        if mvcc_try_commit(mut eng, mut mounted, mut mvcc, mut commit_epoch) is .Some(cerr) {
+                        if mvcc_try_commit(mut eng, mut mounted, mut mvcc, mut commit_epoch, cur_stmt) is .Some(cerr) {
                             stmt_err = .Some(cerr)
                             break
                         }
