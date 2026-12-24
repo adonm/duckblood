@@ -4458,7 +4458,39 @@ priv fn scan_unnest_tvf_outer(
     let dummy_chunk = columnar.DataChunk { columns: [], row_count: 1 }
     let sq_cache = init_sq_cache(mut eng)
     sq_cache.outer_vals = outer_vals.clone()
-    let col_v = engine_expr.eval_expr_chunk_full(arena, arg_eid, dummy_scope, dummy_chunk, eng.fts_indexes, sq_cache)?
+    // Direct element-by-element evaluation for `[e1, e2, ...]` / `list_value(...)` / `array_value(...)`
+    // preserves exact IEEE 754 Float64 bits (`nan`, `-nan`, `-0.0`) and advances sequences (`nextval`)!
+    let direct_elem_eids: Option<Vec<sqlparser.ExprId>> = match arena.exprs[arg_eid.raw.to_u64()] {
+        .ListLit(es) => .Some(es.clone())
+        .FuncCall { name, args, named_args, .. } if named_args.is_empty()
+            && (name == "LIST_VALUE" || name == "ARRAY_VALUE") => .Some(args.clone())
+        _ => .None
+    }
+    if direct_elem_eids is .Some(el_eids) {
+        let elems: Vec<columnar.Value> = Vec.with_capacity(el_eids.len())
+        let col_ty: columnar.LogicalType = .Null
+        for eid in el_eids {
+            let cv = eval_expr_chunk_seq(mut eng, arena, eid, dummy_scope, dummy_chunk, sq_cache)?
+            let ev = cv.get_value(0)
+            if !(ev is .Null) {
+                col_ty = promote_logical_type(col_ty, ev.ty())
+            }
+            elems.push(move ev)
+        }
+        if col_ty is .Null { col_ty = .Varchar }
+        let c_out = columnar.ColumnVector.with_capacity(col_ty, elems.len())
+        for el in elems { c_out.push_value(el) }
+        let schema = columnar.Schema.new([
+            columnar.ColumnDef { name: "unnest", ty: col_ty },
+        ])
+        let qual = if alias.is_empty() { "unnest" } else { alias.clone() }
+        return ScanOutput {
+            scope: engine_expr.EvalScope.from_schema(schema, qual)
+            chunks: chunkify(columnar.DataChunk.from_columns([move c_out]))
+            stats: QueryStats {}
+        }
+    }
+    let col_v = eval_expr_chunk_seq(mut eng, arena, arg_eid, dummy_scope, dummy_chunk, sq_cache)?
     let raw_val = col_v.get_value(0)
     // Support struct unnesting (`FROM UNNEST({'a': 1, 'b': 2})`) -> 1 column per struct field!
     if raw_val is .Varchar(rs) && rs.trim().starts_with("{") {
@@ -4484,7 +4516,7 @@ priv fn scan_unnest_tvf_outer(
     let elems: Vec<columnar.Value> = if raw_val is .Null {
         []
     } else {
-        engine_expr.parse_json_list(raw_val.to_display_str()) ?? [raw_val]
+        parse_unnest_list_preserve_floats(raw_val.to_display_str()) ?? [raw_val]
     }
     let col_ty: columnar.LogicalType = .Null
     for el in elems {
@@ -7006,8 +7038,9 @@ priv fn exec_lateral_join(
     HostExt,
 } fails { engine_core.Error } {
     let lchunk = flatten_chunks(lscan.scope.schema, lscan.chunks.view_of())
-    // Pre-filter `lchunk` with outer `WHERE` conjuncts that depend ONLY on `lscan` + `base_outer`
-    // (safe for INNER/CROSS/LEFT/SEMI/ANTI lateral joins and avoids O(N*M) lateral loops!).
+    let eff_on = on
+    // Pre-filter `lchunk` with outer `WHERE` conjuncts AND left-only non-volatile `ON` conjuncts
+    // (safe for INNER/CROSS/SEMI for `ON`, and INNER/CROSS/LEFT/SEMI/ANTI for `WHERE`)!
     if where_opt is .Some(wid)
         && lchunk.row_count > 0
         && (kind is .Inner || kind is .Cross || kind is .Left || kind is .Semi || kind is .Anti)
@@ -7016,7 +7049,10 @@ priv fn exec_lateral_join(
         split_and_conjuncts_exec(arena, wid, mut conjs)
         let l_only: Vec<sqlparser.ExprId> = []
         for c in conjs {
-            if expr_all_refs_in_scope_or_outer(arena, c, lscan.scope, base_outer) {
+            if !expr_has_volatile_fn(arena, c)
+                && !expr_has_any_subquery(arena, c)
+                && expr_all_refs_in_scope_or_outer(arena, c, lscan.scope, base_outer)
+            {
                 l_only.push(c)
             }
         }
@@ -7033,6 +7069,45 @@ priv fn exec_lateral_join(
                     if mask.get_value(r) is .Bool(true) { sel.indices.push(r.to_u32()) }
                 }
                 lchunk = lchunk.apply_selection(sel)
+            }
+        }
+    }
+    if eff_on is .Some(on_id0)
+        && lchunk.row_count > 0
+        && (kind is .Inner || kind is .Cross || kind is .Semi)
+    {
+        let on_conjs: Vec<sqlparser.ExprId> = []
+        split_and_conjuncts_exec(arena, on_id0, mut on_conjs)
+        let on_l_only: Vec<sqlparser.ExprId> = []
+        let on_rem: Vec<sqlparser.ExprId> = []
+        for c in on_conjs {
+            if !expr_has_volatile_fn(arena, c)
+                && !expr_has_any_subquery(arena, c)
+                && expr_all_refs_in_scope_or_outer(arena, c, lscan.scope, base_outer)
+            {
+                on_l_only.push(c)
+            } else {
+                on_rem.push(c)
+            }
+        }
+        if !on_l_only.is_empty() {
+            let pre_arena = arena.clone()
+            let pre_sq = init_sq_cache(mut eng)
+            pre_sq.outer_vals = base_outer.clone()
+            for c in on_l_only {
+                rewrite_struct_field_refs(mut pre_arena, c, lscan.scope)
+                if lchunk.row_count == 0 { break }
+                let mask = engine_expr.eval_expr_chunk_full(pre_arena, c, lscan.scope, lchunk, eng.fts_indexes, pre_sq)?
+                let sel = columnar.SelectionVector.with_capacity(lchunk.row_count)
+                for r in 0..lchunk.row_count {
+                    if mask.get_value(r) is .Bool(true) { sel.indices.push(r.to_u32()) }
+                }
+                lchunk = lchunk.apply_selection(sel)
+            }
+            if on_rem.is_empty() {
+                eff_on = .None
+            } else if on_rem.len() == 1 {
+                eff_on = .Some(on_rem[0])
             }
         }
     }
@@ -7371,7 +7446,7 @@ priv fn exec_lateral_join(
         let row_join_sq = join_sq.clone()
         row_join_sq.outer_vals = row_outer.clone()
         let row_corr = empty_corr.clone()
-        if on is .Some(on_id) {
+        if eff_on is .Some(on_id) {
             let jq: Set<str> = Set.new()
             for q in comb_scope.qualifiers { if !q.is_empty() { let _ = jq.insert(sqlparser.to_upper_ascii(q)) } }
             let jc: Set<str> = Set.new()
@@ -7381,7 +7456,7 @@ priv fn exec_lateral_join(
 
         let matched = false
         for rr in 0..rchunk.row_count {
-            let cond_ok = if on is .Some(on_id) {
+            let cond_ok = if eff_on is .Some(on_id) {
                 eval_join_residuals_pair_ext(
                     mut eng,
                     arena,
@@ -10468,6 +10543,61 @@ priv fn prune_table_chunks_zonemap(
     prune_table_chunks_zonemap_with_sq(arena, where_opt, schema, chunks, sq, Map.new())
 }
 
+priv fn join_pushdown_expr_is_safe(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    side_scope: engine_expr.EvalScope,
+    other_cols: Set<str>,
+    other_cols_known: bool,
+) -> bool {
+    let saw_ref = false
+    let stack: Vec<sqlparser.ExprId> = [eid]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        match arena.exprs[cur.raw.to_u64()] {
+            .ColumnRef { table, name } => {
+                let nu = sqlparser.to_upper_ascii(name)
+                if nu == "ROWID" || nu == "__VIRT_ROWID" { return false }
+                if !table.is_empty() {
+                    if !scope_has_qualifier(side_scope, table) { return false }
+                    if side_scope.resolve_column(table, name).is_none() { return false }
+                    saw_ref = true
+                } else {
+                    if !other_cols_known || other_cols.contains(nu) { return false }
+                    if side_scope.resolve_column("", name).is_none() { return false }
+                    saw_ref = true
+                }
+            }
+            .LiteralInt(_) | .LiteralFloat(_) | .LiteralStr(_) | .LiteralBool(_) | .LiteralNull => {}
+            .Unary { op, expr } => {
+                if !(op is .Not || op is .Neg || op is .IsNull || op is .IsNotNull) { return false }
+                stack.push(expr)
+            }
+            .Binary { op, left, right } => {
+                if !(op is .Eq || op is .Ne || op is .Lt || op is .Le || op is .Gt || op is .Ge
+                    || op is .And || op is .Or || op is .IsDistinctFrom || op is .IsNotDistinctFrom
+                    || op is .Add || op is .Sub || op is .Mul)
+                {
+                    return false
+                }
+                stack.push(right)
+                stack.push(left)
+            }
+            .Between { expr, lo, hi, .. } => {
+                stack.push(hi)
+                stack.push(lo)
+                stack.push(expr)
+            }
+            .InList { expr, items, .. } => {
+                stack.push(expr)
+                for it in items { stack.push(it) }
+            }
+            _ => return false
+        }
+    }
+    saw_ref
+}
+
 priv fn eval_table_ref_mark(
     mut eng: Engine,
     arena: sqlparser.AstArena,
@@ -10499,6 +10629,15 @@ priv fn eval_table_ref_mark(
                     stats: QueryStats {}
                 }
                 apply_col_aliases(mut sout, col_aliases.view_of())
+                if !alias.is_empty() {
+                    let ak = Engine.table_key(alias)
+                    if !eng.tables.contains(ak) {
+                        for ci in 0..sout.scope.schema.len() {
+                            let col_up = sqlparser.to_upper_ascii(sout.scope.schema.columns[ci].name)
+                            let _ = eng.settings.remove("__COLTYPE__${ak}__$col_up")
+                        }
+                    }
+                }
                 return sout
             }
             let tbl_key = resolve_table_key(eng, name)
@@ -10557,6 +10696,8 @@ priv fn eval_table_ref_mark(
                         for ch in tbl.chunks { out_c.push(ch.clone()) }
                         (move out_c, tbl.chunks.len(), 0)
                     }
+                    let orig_names: Vec<str> = Vec.with_capacity(tbl_schema.len())
+                    for ci in 0..tbl_schema.len() { orig_names.push(tbl_schema.columns[ci].name.clone()) }
                     let sout = ScanOutput {
                         scope: engine_expr.EvalScope.from_schema(tbl_schema, qual)
                         chunks: move kept_chunks
@@ -10566,6 +10707,29 @@ priv fn eval_table_ref_mark(
                         }
                     }
                     apply_col_aliases(mut sout, col_aliases.view_of())
+                    if !alias.is_empty() {
+                        let ak = Engine.table_key(alias)
+                        if !eng.tables.contains(ak) {
+                            let cur_cat = sqlparser.to_upper_ascii((eng.settings.lookup("__CURRENT_CATALOG__") ?? "").trim())
+                            for ci in 0..sout.scope.schema.len() {
+                                let out_up = sqlparser.to_upper_ascii(sout.scope.schema.columns[ci].name)
+                                let src_up = if ci < orig_names.len() { sqlparser.to_upper_ascii(orig_names[ci]) } else { out_up.clone() }
+                                let ct_opt = eng.settings.lookup("__COLTYPE__${tbl_key}__$src_up")
+                                let ct_eff: Option<str> = if ct_opt.is_some() {
+                                    ct_opt
+                                } else if !cur_cat.is_empty() && !tbl_key.contains(".") {
+                                    eng.settings.lookup("__COLTYPE__${cur_cat}.${tbl_key}__$src_up")
+                                } else {
+                                    Option<str>.None
+                                }
+                                if ct_eff is .Some(ct) {
+                                    eng.settings.insert("__COLTYPE__${ak}__$out_up", move ct)
+                                } else {
+                                    let _ = eng.settings.remove("__COLTYPE__${ak}__$out_up")
+                                }
+                            }
+                        }
+                    }
                     return sout
                 }
             }
@@ -10828,6 +10992,50 @@ priv fn eval_table_ref_mark(
             if check_and_detect_lateral_right(eng, arena, right, lscan.scope, ctes)? {
                 return exec_lateral_join(mut eng, arena, lscan, right, kind, on, ctes, outer_vals, where_opt)?
             }
+            // Push pure, error-free left-only `WHERE` conjuncts BEFORE scanning `right`!
+            // Eliminates 250B-row cross joins and 100M-row recursive self-joins when `WHERE` filters `left` to 0 or 1 rows!
+            if !limit0_mode
+                && where_opt is .Some(wid_j)
+                && !lscan.chunks.is_empty()
+                && (kind is .Inner || kind is .Cross || kind is .Left || kind is .Semi || kind is .Anti)
+            {
+                let r_known_cols: Set<str> = Set.new()
+                let r_cols_known = collect_known_local_cols_for_tr(eng, arena, right, ctes, Map.new(), mut r_known_cols, 0u32)
+                let l_conjs: Vec<sqlparser.ExprId> = []
+                split_and_conjuncts_exec(arena, wid_j, mut l_conjs)
+                let push_l: Vec<sqlparser.ExprId> = []
+                for c in l_conjs {
+                    if join_pushdown_expr_is_safe(arena, c, lscan.scope, r_known_cols, r_cols_known) {
+                        push_l.push(c)
+                    }
+                }
+                if !push_l.is_empty() {
+                    let p_arena = arena.clone()
+                    let p_sq = init_sq_cache(mut eng)
+                    p_sq.outer_vals = outer_vals.clone()
+                    for c in push_l {
+                        rewrite_struct_field_refs(mut p_arena, c, lscan.scope)
+                        let kept_l: Vec<columnar.DataChunk> = []
+                        for ch in lscan.chunks {
+                            if ch.row_count == 0 { continue }
+                            if (try engine_expr.eval_expr_chunk_full(p_arena, c, lscan.scope, ch, eng.fts_indexes, p_sq)).ok() is .Some(mask) {
+                                let sel = columnar.SelectionVector.with_capacity(ch.row_count)
+                                for r in 0..ch.row_count {
+                                    if mask.get_value(r) is .Bool(true) { sel.indices.push(r.to_u32()) }
+                                }
+                                if !sel.indices.is_empty() {
+                                    kept_l.push(ch.apply_selection(sel))
+                                }
+                            } else {
+                                kept_l.push(ch.clone())
+                            }
+                        }
+                        lscan.chunks = move kept_l
+                        if lscan.chunks.is_empty() { break }
+                    }
+                }
+            }
+            let r_lim0 = limit0_mode || (lscan.chunks.is_empty() && (kind is .Inner || kind is .Cross || kind is .Semi))
             let rscan = eval_table_ref_mark(
                 mut eng,
                 arena,
@@ -10837,9 +11045,51 @@ priv fn eval_table_ref_mark(
                 true,
                 Set.new(),
                 .None,
-                limit0_mode,
+                r_lim0,
                 false,
             )?
+            // Push pure, error-free right-only `WHERE` conjuncts into `rscan` for INNER/CROSS/RIGHT joins!
+            if !r_lim0
+                && where_opt is .Some(wid_r)
+                && !rscan.chunks.is_empty()
+                && (kind is .Inner || kind is .Cross || kind is .Right)
+            {
+                let l_known_cols: Set<str> = Set.new()
+                for cd in lscan.scope.schema.columns { let _ = l_known_cols.insert(sqlparser.to_upper_ascii(cd.name)) }
+                let r_conjs: Vec<sqlparser.ExprId> = []
+                split_and_conjuncts_exec(arena, wid_r, mut r_conjs)
+                let push_r: Vec<sqlparser.ExprId> = []
+                for c in r_conjs {
+                    if join_pushdown_expr_is_safe(arena, c, rscan.scope, l_known_cols, true) {
+                        push_r.push(c)
+                    }
+                }
+                if !push_r.is_empty() {
+                    let p_arena = arena.clone()
+                    let p_sq = init_sq_cache(mut eng)
+                    p_sq.outer_vals = outer_vals.clone()
+                    for c in push_r {
+                        rewrite_struct_field_refs(mut p_arena, c, rscan.scope)
+                        let kept_r: Vec<columnar.DataChunk> = []
+                        for ch in rscan.chunks {
+                            if ch.row_count == 0 { continue }
+                            if (try engine_expr.eval_expr_chunk_full(p_arena, c, rscan.scope, ch, eng.fts_indexes, p_sq)).ok() is .Some(mask) {
+                                let sel = columnar.SelectionVector.with_capacity(ch.row_count)
+                                for r in 0..ch.row_count {
+                                    if mask.get_value(r) is .Bool(true) { sel.indices.push(r.to_u32()) }
+                                }
+                                if !sel.indices.is_empty() {
+                                    kept_r.push(ch.apply_selection(sel))
+                                }
+                            } else {
+                                kept_r.push(ch.clone())
+                            }
+                        }
+                        rscan.chunks = move kept_r
+                        if rscan.chunks.is_empty() { break }
+                    }
+                }
+            }
             let eff_join_arena = arena.clone()
             let eff_on = on
             if on is .Some(oe) {
