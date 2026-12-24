@@ -1,0 +1,617 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Bridge between external `geoio` (`FeatureTable`, GeoParquet metadata/sort/audit)
+// and DuckBlood's `columnar` (`Schema`, `DataChunk`) + `formats` Parquet engine.
+// ============================================================================
+
+priv fn field_type_to_logical(ty: geoio.FieldType) -> columnar.LogicalType {
+    match ty {
+        .Null => .Null
+        .Bool => .Bool
+        .Int64 => .Int64
+        .Float64 => .Float64
+        .Text => .Varchar
+        .Bytes => .Blob
+    }
+}
+
+priv fn logical_to_field_type(ty: columnar.LogicalType) -> geoio.FieldType {
+    match ty {
+        .Null => .Null
+        .Bool => .Bool
+        .Int64 => .Int64
+        .Float64 => .Float64
+        .Varchar | .Date | .Timestamp => .Text
+        .Blob => .Bytes
+    }
+}
+
+priv fn field_value_to_col_value(v: geoio.FieldValue) -> columnar.Value {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int64(x) => .Int64(x)
+        .Float64(f) => .Float64(f)
+        .Text(s) => .Varchar(s.clone())
+        .Bytes(b) => .Blob(b.clone())
+    }
+}
+
+priv fn col_value_to_field_value(v: columnar.Value) -> geoio.FieldValue {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int64(x) => .Int64(x)
+        .Float64(f) => .Float64(f)
+        .Varchar(s) => .Text(s.clone())
+        .Date(d) => .Text(columnar.format_date_days(d))
+        .Timestamp(t) => .Text(columnar.format_timestamp_us(t))
+        .Blob(b) => .Bytes(b.clone())
+    }
+}
+
+/// Convert a `geoio.FeatureTable` into a DuckBlood `columnar.Schema` and 2048-row `DataChunk`s.
+pub fn feature_table_to_chunks(t: geoio.FeatureTable) -> (columnar.Schema, Vec<columnar.DataChunk>) {
+    let ncols = t.fields.len()
+    let defs: Vec<columnar.ColumnDef> = Vec.with_capacity(ncols)
+    for f in t.fields {
+        defs.push(columnar.ColumnDef { name: f.name.clone(), ty: field_type_to_logical(f.ty) })
+    }
+    let schema = columnar.Schema.new(move defs)
+    let nrows = t.rows.len()
+    if nrows == 0 || ncols == 0 {
+        return (schema, [])
+    }
+
+    let chunks: Vec<columnar.DataChunk> = []
+    let off: u64 = 0
+    while off < nrows {
+        let take = std.num.min(columnar.STANDARD_VECTOR_SIZE, nrows - off)
+        let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(ncols)
+        for ci in 0..ncols {
+            cols.push(columnar.ColumnVector.with_capacity(schema.columns[ci].ty, take))
+        }
+        for k in 0..take {
+            let row = t.rows[off + k]
+            for ci in 0..ncols {
+                let cv: columnar.Value = if ci < row.values.len() {
+                    field_value_to_col_value(row.values[ci])
+                } else {
+                    .Null
+                }
+                cols[ci].push_value(cv)
+            }
+        }
+        chunks.push(columnar.DataChunk.from_columns(move cols))
+        off += take
+    }
+    (schema, chunks)
+}
+
+/// Convert a DuckBlood `columnar.Schema` and slice of `DataChunk`s into a `geoio.FeatureTable`.
+pub fn chunks_to_feature_table(
+    schema: columnar.Schema,
+    chunks: [columnar.DataChunk],
+) -> geoio.FeatureTable {
+    let ncols = schema.len()
+    let fields: Vec<geoio.Field> = Vec.with_capacity(ncols)
+    for c in schema.columns {
+        fields.push(geoio.Field { name: c.name.clone(), ty: logical_to_field_type(c.ty) })
+    }
+    let total_rows: u64 = 0
+    for ch in chunks { total_rows += ch.row_count }
+    let rows: Vec<geoio.FeatureRow> = Vec.with_capacity(total_rows)
+    for ch in chunks {
+        for r in 0..ch.row_count {
+            let vals: Vec<geoio.FieldValue> = Vec.with_capacity(ncols)
+            for ci in 0..ncols {
+                vals.push(col_value_to_field_value(ch.columns[ci].get_value(r)))
+            }
+            rows.push(geoio.FeatureRow.new(move vals))
+        }
+    }
+    geoio.FeatureTable.with_rows(move fields, move rows)
+}
+
+/// Auto-detect the geometry column index in `schema`.
+pub fn detect_geom_col(schema: columnar.Schema, explicit: str) -> Option<u64> {
+    if !explicit.is_empty() {
+        if schema.find_column(explicit) is .Some(i) { return .Some(i) }
+    }
+    let names: [str; 4] = ["geometry", "geom", "wkb_geometry", "shape"]
+    for i in 0..4 {
+        if schema.find_column(names[i]) is .Some(ci) {
+            if schema.columns[ci].ty is .Blob || schema.columns[ci].ty is .Varchar {
+                return .Some(ci)
+            }
+        }
+    }
+    for ci in 0..schema.len() {
+        if schema.columns[ci].ty is .Blob { return .Some(ci) }
+    }
+    .None
+}
+
+// ============================================================================
+// GeoParquet 2.0 / 1.1 / `parquet-geo-only` Writer, Ranged Inspector & Auditor
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct GeoParquetOptions {
+    pub version: geoio.GeoParquetVersion = .V2_0
+    pub geom_col: str = ""
+    pub codec: formats.ParquetCodec = .Zstd
+    pub row_group_rows: u64 = 65536
+    pub sort: geoio.SpatialSort = .Hilbert
+    pub add_bbox: bool = false
+    pub crs: str = "EPSG:4326"
+    pub geography: bool = false
+    pub quadkey_zoom: u32 = 12u32
+    pub write_bloom_filter: bool = false
+}
+
+/// Summary metadata extracted from a GeoParquet 1.1 / 2.0 / `parquet-geo-only` footer.
+@derive(Show)
+pub struct GeoParquetInspectMeta {
+    pub uri: str
+    pub version: str
+    pub primary_column: str
+    pub encoding: str
+    pub geometry_types: Vec<str>
+    pub has_native_geo_type: bool
+    pub is_geography: bool
+    pub has_geo_statistics: bool
+    pub has_bbox_covering: bool
+    pub bbox_col_name: str
+    pub bbox: Option<geo.BBox>
+    pub num_rows: u64
+    pub num_row_groups: u64
+    pub geom_codec: str
+    pub spatial_score: f64
+    pub raw_geo_json: str
+}
+
+priv fn geo_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn decode_gpq_stat_f64(b: [u8]) -> Option<f64> {
+    if b.len() == 8 {
+        let bits = b[0].to_u64()
+            | (b[1].to_u64() << 8)
+            | (b[2].to_u64() << 16)
+            | (b[3].to_u64() << 24)
+            | (b[4].to_u64() << 32)
+            | (b[5].to_u64() << 40)
+            | (b[6].to_u64() << 48)
+            | (b[7].to_u64() << 56)
+        return .Some(std.f64.from_bits(bits))
+    }
+    if b.len() == 4 {
+        let bits = b[0].to_u32()
+            | (b[1].to_u32() << 8)
+            | (b[2].to_u32() << 16)
+            | (b[3].to_u32() << 24)
+        return .Some(std.f32.from_bits(bits).to_f64())
+    }
+    .None
+}
+
+/// Write a spec-compliant GeoParquet 2.0 / 1.1 / 1.0 / `parquet-geo-only` byte buffer
+/// combining `geoio` spatial sorting & metadata serialization with `formats` native Parquet writer.
+pub fn write_geoparquet_bytes(
+    schema: columnar.Schema,
+    chunks: [columnar.DataChunk],
+    options: GeoParquetOptions,
+) -> Vec<u8> fails { Error } {
+    let .Some(gidx) = detect_geom_col(schema, options.geom_col) else {
+        fail .GeoIo(.Invalid { format: "GeoParquet", message: "no geometry (BLOB/WKB) column found in schema" })
+    }
+    let flat = columnar.DataChunk.empty_for_schema(schema)
+    for ch in chunks { flat.append(ch) }
+    let n = flat.row_count
+
+    let row_bboxes: Vec<Option<geo.BBox>> = Vec.with_capacity(n)
+    let global_bbox: Option<geo.BBox> = .None
+    let seen_types: Set<str> = Set.new()
+    let geom_types: Vec<str> = []
+
+    let gcol = flat.columns[gidx]
+    for r in 0..n {
+        let bb: Option<geo.BBox> = if !gcol.validity.is_valid(r) {
+            .None
+        } else if gcol.ty is .Blob {
+            let bs = gcol.blobs[r].view_of()
+            if geoio.wkb_geom_type_label(bs) is .Some(lbl) {
+                if seen_types.insert(lbl.clone()) { geom_types.push(move lbl) }
+            }
+            geo.wkb_bbox(bs)
+        } else {
+            if (try geo.parse_wkt(gcol.get_value(r).to_display_str())).ok() is .Some(g) {
+                let lbl = g.type_name()
+                if seen_types.insert(lbl.clone()) { geom_types.push(move lbl) }
+                g.bbox()
+            } else {
+                .None
+            }
+        }
+        if bb is .Some(b) {
+            global_bbox = match global_bbox {
+                .Some(gb) => .Some(gb.union(b))
+                .None => .Some(b)
+            }
+        }
+        row_bboxes.push(bb)
+    }
+
+    let ordered_flat = flat
+    let ordered_bboxes = row_bboxes
+    if !(options.sort is .None) && n > 1 {
+        let extent = global_bbox ?? geo.BBox.new(-180.0, -90.0, 180.0, 90.0)
+        let perm = geoio.spatial_sort_indices(
+            ordered_bboxes.view_of(),
+            extent,
+            options.sort,
+            options.quadkey_zoom,
+            options.row_group_rows,
+        )
+        let sel = columnar.SelectionVector.with_capacity(n)
+        let new_bboxes: Vec<Option<geo.BBox>> = Vec.with_capacity(n)
+        for p in perm {
+            sel.indices.push(p.to_u32())
+            new_bboxes.push(ordered_bboxes[p])
+        }
+        ordered_flat = ordered_flat.apply_selection(sel)
+        ordered_bboxes = move new_bboxes
+    }
+
+    let emit_native_geo = !(options.version is .V1_1) && !(options.version is .V1_0)
+    let emit_bbox_struct = options.add_bbox
+    let strip_old_bbox = emit_bbox_struct || emit_native_geo
+
+    let out_defs: Vec<columnar.ColumnDef> = []
+    let out_cols: Vec<columnar.ColumnVector> = []
+    let geom_col_name = schema.columns[gidx].name.clone()
+    let out_gidx: u64 = 0
+
+    for ci in 0..schema.len() {
+        let cname = schema.columns[ci].name
+        let low = geo_ascii_lower(cname)
+        if strip_old_bbox
+            && (low == "bbox.xmin" || low == "bbox.ymin" || low == "bbox.xmax" || low == "bbox.ymax"
+                || low == "bbox_xmin" || low == "bbox_ymin" || low == "bbox_xmax" || low == "bbox_ymax")
+        {
+            continue
+        }
+        if ci == gidx {
+            out_gidx = out_defs.len()
+            if ordered_flat.columns[ci].ty is .Varchar {
+                let wkb_col = columnar.ColumnVector.with_capacity(.Blob, n)
+                for r in 0..n {
+                    if !ordered_flat.columns[ci].validity.is_valid(r) {
+                        wkb_col.push_null()
+                    } else if (try geo.parse_wkt(ordered_flat.columns[ci].get_value(r).to_display_str())).ok() is .Some(g) {
+                        wkb_col.push_value(.Blob(geo.encode_wkb(g)))
+                    } else {
+                        wkb_col.push_null()
+                    }
+                }
+                out_defs.push(columnar.ColumnDef { name: cname.clone(), ty: .Blob })
+                out_cols.push(move wkb_col)
+                continue
+            }
+        }
+        out_defs.push(schema.columns[ci].clone())
+        out_cols.push(ordered_flat.columns[ci].clone())
+    }
+
+    let bbox_spec: Option<formats.BboxStructSpec> = if emit_bbox_struct {
+        let base_ci = out_defs.len()
+        let c_xmin = columnar.ColumnVector.with_capacity(.Float64, n)
+        let c_ymin = columnar.ColumnVector.with_capacity(.Float64, n)
+        let c_xmax = columnar.ColumnVector.with_capacity(.Float64, n)
+        let c_ymax = columnar.ColumnVector.with_capacity(.Float64, n)
+        for r in 0..n {
+            match ordered_bboxes[r] {
+                .Some(b) => {
+                    c_xmin.push_f64(b.min_x)
+                    c_ymin.push_f64(b.min_y)
+                    c_xmax.push_f64(b.max_x)
+                    c_ymax.push_f64(b.max_y)
+                }
+                .None => {
+                    c_xmin.push_null()
+                    c_ymin.push_null()
+                    c_xmax.push_null()
+                    c_ymax.push_null()
+                }
+            }
+        }
+        out_defs.push(columnar.ColumnDef { name: "bbox.xmin", ty: .Float64 })
+        out_defs.push(columnar.ColumnDef { name: "bbox.ymin", ty: .Float64 })
+        out_defs.push(columnar.ColumnDef { name: "bbox.xmax", ty: .Float64 })
+        out_defs.push(columnar.ColumnDef { name: "bbox.ymax", ty: .Float64 })
+        out_cols.push(move c_xmin)
+        out_cols.push(move c_ymin)
+        out_cols.push(move c_xmax)
+        out_cols.push(move c_ymax)
+        .Some(formats.BboxStructSpec {
+            struct_name: "bbox"
+            xmin_col: base_ci
+            ymin_col: base_ci + 1
+            xmax_col: base_ci + 2
+            ymax_col: base_ci + 3
+        })
+    } else {
+        .None
+    }
+
+    let geo_col_spec: Option<formats.ParquetGeoColumnSpec> = if emit_native_geo {
+        let crs_projjson = geo.crs_to_projjson(options.crs) ?? ""
+        .Some(formats.ParquetGeoColumnSpec {
+            col_idx: out_gidx
+            crs: move crs_projjson
+            is_geography: options.geography
+        })
+    } else {
+        .None
+    }
+
+    let kv_meta: Vec<(str, str)> = match options.version {
+        .ParquetGeoOnly => []
+        _ => {
+            let col_meta = geoio.GeoColumnMeta {
+                name: geom_col_name.clone()
+                encoding: "WKB"
+                geometry_types: move geom_types
+                crs_json: geo.crs_to_projjson(options.crs)
+                orientation: .None
+                edges: if options.geography { .Some("spherical") } else { .None }
+                bbox: global_bbox
+                covering: if bbox_spec.is_some() { .Some(geoio.GeoColumnCovering {}) } else { .None }
+            }
+            let gp_meta = geoio.GeoParquetMeta {
+                version: options.version.as_str()
+                primary_column: move geom_col_name
+                columns: [move col_meta]
+            }
+            [("geo", geoio.serialize_geoparquet_meta(gp_meta))]
+        }
+    }
+
+    let out_schema = columnar.Schema.new(move out_defs)
+    let out_chunk = columnar.DataChunk.from_columns(move out_cols)
+    let pq_opts = formats.ParquetWriteOptions {
+        codec: options.codec
+        row_group_rows: options.row_group_rows
+        kv_metadata: move kv_meta
+        bbox_struct: move bbox_spec
+        geo_column: move geo_col_spec
+        write_bloom_filter: options.write_bloom_filter
+    }
+    try {
+        formats.write_parquet_bytes_with_options(out_schema, [out_chunk], pq_opts)?
+    } catch {
+        e => fail .Format(e)
+    }
+}
+
+priv fn inspect_geoparquet_with_rgs(
+    cache: s3fifo.ObjectCache,
+    uri: str,
+) -> (GeoParquetInspectMeta, Option<geoio.GeoParquetMeta>, Vec<geo.BBox>) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let (footer, _, _) = try {
+        formats.read_parquet_footer(cache, uri)?
+    } catch {
+        e => fail .Format(e)
+    }
+    let raw_geo = footer.key_value_metadata.lookup("geo") ?? ""
+    let version = ""
+    let primary_col = ""
+    let encoding = ""
+    let geom_types: Vec<str> = []
+    let bbox: Option<geo.BBox> = .None
+    let has_cov = false
+    let bbox_col = ""
+    let has_native_geo = false
+    let is_geography = false
+    let native_geo_col_idx: u64 = std.u64.MAX
+
+    for i in 0..footer.leaves.len() {
+        if footer.leaves[i].is_geo_logical {
+            has_native_geo = true
+            is_geography = footer.leaves[i].is_geography
+            if native_geo_col_idx == std.u64.MAX { native_geo_col_idx = i }
+        }
+    }
+
+    let parsed_meta_opt: Option<geoio.GeoParquetMeta> = if !raw_geo.is_empty() {
+        (try geoio.parse_geoparquet_meta(raw_geo)).ok()
+    } else {
+        .None
+    }
+
+    if parsed_meta_opt is .Some(pm) {
+        version = pm.version.clone()
+        primary_col = pm.primary_column.clone()
+        if pm.primary() is .Some(pc) {
+            encoding = pc.encoding.clone()
+            for gt in pc.geometry_types { geom_types.push(gt.clone()) }
+            bbox = pc.bbox
+            if pc.covering.is_some() {
+                has_cov = true
+                bbox_col = "bbox"
+            }
+            if pc.edges is .Some(ed) && geo_ascii_lower(ed) == "spherical" {
+                is_geography = true
+            }
+        }
+    } else if has_native_geo && native_geo_col_idx < footer.leaves.len() {
+        version = "parquet-geo-only"
+        primary_col = footer.leaves[native_geo_col_idx].name.clone()
+        encoding = "WKB"
+    }
+
+    let geom_codec = "UNKNOWN"
+    let primary_idx: u64 = native_geo_col_idx
+    let ci_xmin: u64 = std.u64.MAX
+    let ci_ymin: u64 = std.u64.MAX
+    let ci_xmax: u64 = std.u64.MAX
+    let ci_ymax: u64 = std.u64.MAX
+    for i in 0..footer.leaves.len() {
+        let ln = geo_ascii_lower(footer.leaves[i].name)
+        if !primary_col.is_empty() && ln == geo_ascii_lower(primary_col) {
+            primary_idx = i
+            if !footer.row_groups.is_empty() && i < footer.row_groups[0].columns.len() {
+                geom_codec = match footer.row_groups[0].columns[i].codec {
+                    .Uncompressed => "UNCOMPRESSED"
+                    .Snappy => "SNAPPY"
+                    .Gzip => "GZIP"
+                    .Zstd => "ZSTD"
+                    .Lz4Raw => "LZ4_RAW"
+                }
+            }
+        }
+        if ln == "bbox.xmin" || ln == "bbox_xmin" || ln == "xmin" { ci_xmin = i }
+        if ln == "bbox.ymin" || ln == "bbox_ymin" || ln == "ymin" { ci_ymin = i }
+        if ln == "bbox.xmax" || ln == "bbox_xmax" || ln == "xmax" { ci_xmax = i }
+        if ln == "bbox.ymax" || ln == "bbox_ymax" || ln == "ymax" { ci_ymax = i }
+    }
+
+    let native_rg_bboxes: Vec<geo.BBox> = []
+    let seen_gt: Set<str> = Set.new()
+    for s in geom_types { let _ = seen_gt.insert(s.clone()) }
+    if primary_idx != std.u64.MAX {
+        for rg in footer.row_groups {
+            if primary_idx < rg.columns.len() {
+                let gs = rg.columns[primary_idx].geo_stats
+                if gs.has_bbox {
+                    let gb = geo.BBox.new(gs.xmin(), gs.ymin(), gs.xmax(), gs.ymax())
+                    native_rg_bboxes.push(gb)
+                    if bbox.is_none() {
+                        bbox = .Some(gb)
+                    } else if bbox is .Some(prev) && raw_geo.is_empty() {
+                        bbox = .Some(prev.union(gb))
+                    }
+                }
+                for tc in gs.geo_types {
+                    if geoio.iso_geom_type_label(tc) is .Some(lbl) {
+                        if seen_gt.insert(lbl.clone()) { geom_types.push(move lbl) }
+                    }
+                }
+            }
+        }
+    }
+    let has_geo_stats = !native_rg_bboxes.is_empty()
+
+    let rg_bboxes: Vec<geo.BBox> = if has_geo_stats {
+        move native_rg_bboxes
+    } else {
+        let fallback: Vec<geo.BBox> = []
+        if ci_xmin != std.u64.MAX && ci_ymin != std.u64.MAX && ci_xmax != std.u64.MAX && ci_ymax != std.u64.MAX {
+            for rg in footer.row_groups {
+                if ci_ymax < rg.columns.len() {
+                    let s0 = rg.columns[ci_xmin].stats
+                    let s1 = rg.columns[ci_ymin].stats
+                    let s2 = rg.columns[ci_xmax].stats
+                    let s3 = rg.columns[ci_ymax].stats
+                    if s0.has_min_max && s1.has_min_max && s2.has_min_max && s3.has_min_max {
+                        if decode_gpq_stat_f64(s0.min_bytes.view_of()) is .Some(x0)
+                            && decode_gpq_stat_f64(s1.min_bytes.view_of()) is .Some(y0)
+                            && decode_gpq_stat_f64(s2.max_bytes.view_of()) is .Some(x1)
+                            && decode_gpq_stat_f64(s3.max_bytes.view_of()) is .Some(y1)
+                        {
+                            fallback.push(geo.BBox.new(x0, y0, x1, y1))
+                        }
+                    }
+                }
+            }
+        }
+        fallback
+    }
+    let score = geo.spatial_clustering_score(rg_bboxes.view_of())
+
+    let inspect_meta = GeoParquetInspectMeta {
+        uri: uri.clone()
+        version
+        primary_column: primary_col
+        encoding
+        geometry_types: move geom_types
+        has_native_geo_type: has_native_geo
+        is_geography
+        has_geo_statistics: has_geo_stats
+        has_bbox_covering: has_cov
+        bbox_col_name: bbox_col
+        bbox
+        num_rows: footer.num_rows
+        num_row_groups: footer.row_groups.len()
+        geom_codec
+        spatial_score: score
+        raw_geo_json: raw_geo
+    }
+    (move inspect_meta, move parsed_meta_opt, move rg_bboxes)
+}
+
+/// Inspect a GeoParquet 1.1 / 2.0 / `parquet-geo-only` file via ranged footer read (`ObjectCache`).
+pub fn inspect_geoparquet(
+    cache: s3fifo.ObjectCache,
+    uri: str,
+) -> GeoParquetInspectMeta needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let (meta, _, _) = inspect_geoparquet_with_rgs(cache, uri)?
+    meta
+}
+
+/// Run best-practices GeoParquet 2.0 / 1.1 / `parquet-geo-only` validation matching `gpio check`.
+pub fn check_geoparquet(
+    cache: s3fifo.ObjectCache,
+    uri: str,
+) -> Vec<geoio.GeoCheckItem> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { Error } {
+    let (m, parsed_opt, rg_bboxes) = inspect_geoparquet_with_rgs(cache, uri)?
+    let gp_meta = match move parsed_opt {
+        .Some(pm) => pm
+        .None => geoio.GeoParquetMeta {
+            version: m.version.clone()
+            primary_column: m.primary_column.clone()
+            columns: if m.has_native_geo_type {
+                [geoio.GeoColumnMeta {
+                    name: m.primary_column.clone()
+                    encoding: m.encoding.clone()
+                    geometry_types: m.geometry_types.clone()
+                    edges: if m.is_geography { .Some("spherical") } else { .None }
+                    bbox: m.bbox
+                }]
+            } else {
+                []
+            }
+        }
+    }
+    geoio.audit_geoparquet_meta(
+        gp_meta,
+        rg_bboxes.view_of(),
+        geoio.GeoParquetAuditContext {
+            has_native_geo_type: m.has_native_geo_type
+            has_geo_statistics: m.has_geo_statistics
+            geom_codec: m.geom_codec
+            num_rows: m.num_rows
+        },
+    )
+}
