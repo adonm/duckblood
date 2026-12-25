@@ -15,25 +15,30 @@ fetch:
 check:
     blood check --all-errors
 
-# Run Blood lint across engine/, adapters/, app/, and bindings/capi
+# Run Blood lint across engine/, adapters/, app/, bindings/capi, and tools/xtask
 lint:
-    blood lint engine adapters app bindings/capi
+    blood lint engine adapters app bindings/capi tools/xtask
 
 # Auto-fix Blood lint findings across workspace packages
 lint-fix:
-    blood lint --fix engine adapters app bindings/capi
+    blood lint --fix engine adapters app bindings/capi tools/xtask
 
-# Run all Blood unit, object-cache, Parquet, SQL, and HTTP Range tests (file-targeted via unit-tests.sh)
+# Build pure-Blood developer tooling CLI into .tmp/xtask
+xtask-build:
+    mkdir -p .tmp
+    blood build duckblood_xtask.main -o .tmp/xtask
+
+# Run all Blood unit, object-cache, Parquet, SQL, and HTTP Range tests (file-targeted via xtask)
 alias t := test
-test *args:
-    @if [ -z "{{args}}" ]; then scripts/unit-tests.sh; else scripts/blood-slot.sh blood test {{args}}; fi
+test *args: xtask-build
+    @if [ -z "{{args}}" ]; then .tmp/xtask unit-tests; else scripts/blood-slot.sh blood test {{args}}; fi
 
 # Run unit tests filtered by package or filename substring (e.g. just test-pkg engine/core)
-test-pkg pkg:
-    scripts/unit-tests.sh --pkg "{{pkg}}"
+test-pkg pkg: xtask-build
+    .tmp/xtask unit-tests --pkg "{{pkg}}"
 
-test-filter substr:
-    scripts/unit-tests.sh --filter "{{substr}}"
+test-filter substr: xtask-build
+    .tmp/xtask unit-tests --filter "{{substr}}"
 
 # Build native Blood CLI binary into .tmp/duckblood and print its size
 alias b := build
@@ -82,44 +87,47 @@ bench: build
 
 # Run live paired differential & HTTP Range benchmark against official DuckDB
 bench-duckdb: build
-    PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/bench_vs_duckdb.py
+    .tmp/duckblood --bench-vs-duckdb
 
 # Run built-in SQL + object-cache conformance suite
 conformance: build
     .tmp/duckblood --conformance
 
+# Manage isolated git worktrees (add / rm / list)
+worktree *args: xtask-build
+    .tmp/xtask worktree {{args}}
+
 # Run upstream DuckDB SLT sweep for specific categories (e.g. just slt-cat storage/compression,index/art)
-slt-cat cats baseline=".tmp/w23-baseline.json":
-    PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/slt-sweep.py --cat "{{cats}}" --baseline "{{baseline}}"
+slt-cat cats baseline=".tmp/w23-baseline.json": xtask-build
+    .tmp/xtask slt-sweep --cat "{{cats}}" --baseline "{{baseline}}"
 
 # Run full 6,156-file upstream DuckDB SLT sweep
-slt-sweep out=".tmp/slt-sweep.json" baseline=".tmp/w23-baseline.json":
-    PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/slt-sweep.py --out "{{out}}" --baseline "{{baseline}}"
+slt-sweep out=".tmp/slt-sweep.json" baseline=".tmp/w23-baseline.json": xtask-build
+    .tmp/xtask slt-sweep --out "{{out}}" --baseline "{{baseline}}"
 
 # Run paired OLAP microbenchmarks against baseline binary (optionally pinned via cores="0-3")
-perf-bench base=".tmp/duckblood-w23-base" cand=".tmp/duckblood-slt" filter="" cores="":
-    PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/perf-bench.py --base "{{base}}" --cand "{{cand}}" --filter "{{filter}}" --cores "{{cores}}"
+perf-bench base=".tmp/duckblood-w23-base" cand=".tmp/duckblood-slt" filter="" cores="": xtask-build
+    .tmp/xtask perf-bench --base "{{base}}" --cand "{{cand}}" --filter "{{filter}}" --cores "{{cores}}"
 
 # Run paired OLAP microbenchmarks with Linux glibc 2 MiB THP + large heap tunables
-perf-bench-thp base=".tmp/duckblood-w23-base" cand=".tmp/duckblood-slt" filter="" cores="":
-    GLIBC_TUNABLES="glibc.malloc.hugetlb=1:glibc.malloc.top_pad=67108864:glibc.malloc.mmap_threshold=33554432" \
-      PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/perf-bench.py --base "{{base}}" --cand "{{cand}}" --filter "{{filter}}" --cores "{{cores}}"
+perf-bench-thp base=".tmp/duckblood-w23-base" cand=".tmp/duckblood-slt" filter="" cores="": xtask-build
+    .tmp/xtask perf-bench --base "{{base}}" --cand "{{cand}}" --filter "{{filter}}" --cores "{{cores}}" --thp
 
 # Run pinned-core A/B + DuckDB benchmark with exact result verification
-bench-versus bin=".tmp/duckblood" base="" cores="0-3" threads="4" rounds="3":
-    PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/bench-versus.py --bin "{{bin}}" --base "{{base}}" --cores "{{cores}}" --threads "{{threads}}" --rounds "{{rounds}}" --thp
+bench-versus bin=".tmp/duckblood" base="" cores="0-3" threads="4" rounds="3": xtask-build
+    .tmp/xtask bench-versus --bin "{{bin}}" --base "{{base}}" --cores "{{cores}}" --threads "{{threads}}" --rounds "{{rounds}}" --thp
 
 # Run large-scale differential correctness suite against DuckDB (default 300k rows)
-diff-large rows="300000" bin=".tmp/duckblood" extra="":
-    PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/diff-large.py --bin "{{bin}}" --rows "{{rows}}" {{extra}}
+diff-large rows="300000" bin=".tmp/duckblood" extra="": xtask-build
+    .tmp/xtask diff-large --bin "{{bin}}" --rows "{{rows}}" {{extra}}
 
 # Run hostile damaged-file fuzzer (Parquet, CSV, JSON)
-fuzz-damage cases="120" seed="42" bin=".tmp/duckblood":
-    PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/fuzz-damage.py --bin "{{bin}}" --cases "{{cases}}" --seed "{{seed}}"
+fuzz-damage cases="120" seed="42" bin=".tmp/duckblood": xtask-build
+    .tmp/xtask fuzz-damage --bin "{{bin}}" --cases "{{cases}}" --seed "{{seed}}"
 
 # Run live file replacement / rename / symlink cache-invalidation test
-test-replaced bin=".tmp/duckblood":
-    PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/test-replaced.py --bin "{{bin}}"
+test-replaced bin=".tmp/duckblood": xtask-build
+    .tmp/xtask test-replaced --bin "{{bin}}"
 
 # Profile a SQL script or SLT file under valgrind callgrind (instruction count regression hunting)
 profile-callgrind file bin=".tmp/duckblood-slt" out=".tmp/callgrind.out":
