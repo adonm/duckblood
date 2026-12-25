@@ -1,0 +1,587 @@
+namespace duckblood
+
+// ============================================================================
+// Deterministic Local Simulated S3 Server (`s3sim`)
+// Pure-Blood HTTP/1.1 object server supporting HEAD, GET, Range (206),
+// S3 path-style `/bucket/key`, control endpoints `/__s3sim/stats` and
+// `/__s3sim/reset`, plus deterministic TTFB & bandwidth pacing.
+// ============================================================================
+
+pub const S3SIM_DEFAULT_HOST: str = "127.0.0.1"
+pub const S3SIM_DEFAULT_PORT: u16 = 8014u16
+
+pub struct S3SimConfig {
+    pub root_dir: str = "."
+    pub host: str = S3SIM_DEFAULT_HOST
+    pub port: u16 = 0u16
+    pub ttfb_ms: u64 = 0
+    pub bandwidth_mbps: u64 = 0
+    pub workers: u64 = 4
+}
+
+pub fn S3SimConfig.default() -> S3SimConfig { S3SimConfig {} }
+
+@derive(Copy, Eq, Show)
+pub struct S3SimStats {
+    pub head_reqs: u64 = 0
+    pub get_reqs: u64 = 0
+    pub range_reqs: u64 = 0
+    pub bytes_sent: u64 = 0
+    pub total_wait_ms: u64 = 0
+}
+
+pub fn S3SimStats.to_json(st: S3SimStats) -> str {
+    "{\"head_reqs\":${st.head_reqs},\"get_reqs\":${st.get_reqs},\"range_reqs\":${st.range_reqs},\"bytes_sent\":${st.bytes_sent},\"total_wait_ms\":${st.total_wait_ms}}"
+}
+
+pub struct S3SimState {
+    pub root_dir: str
+    pub ttfb_ms: u64
+    pub bandwidth_mbps: u64
+    pub head_reqs: std.sync.Atomic<u64>
+    pub get_reqs: std.sync.Atomic<u64>
+    pub range_reqs: std.sync.Atomic<u64>
+    pub bytes_sent: std.sync.Atomic<u64>
+    pub total_wait_ms: std.sync.Atomic<u64>
+    pub stop: std.sync.Atomic<bool>
+}
+
+pub fn S3SimState.new(cfg: S3SimConfig) -> S3SimState {
+    S3SimState {
+        root_dir: cfg.root_dir.clone()
+        ttfb_ms: cfg.ttfb_ms
+        bandwidth_mbps: cfg.bandwidth_mbps
+        head_reqs: std.sync.Atomic.new(0u64)
+        get_reqs: std.sync.Atomic.new(0u64)
+        range_reqs: std.sync.Atomic.new(0u64)
+        bytes_sent: std.sync.Atomic.new(0u64)
+        total_wait_ms: std.sync.Atomic.new(0u64)
+        stop: std.sync.Atomic.new(false)
+    }
+}
+
+pub fn S3SimState.reset(st: S3SimState) {
+    st.head_reqs.store(0u64, .Relaxed)
+    st.get_reqs.store(0u64, .Relaxed)
+    st.range_reqs.store(0u64, .Relaxed)
+    st.bytes_sent.store(0u64, .Relaxed)
+    st.total_wait_ms.store(0u64, .Relaxed)
+}
+
+pub fn S3SimState.snapshot(st: S3SimState) -> S3SimStats {
+    S3SimStats {
+        head_reqs: st.head_reqs.load(.Relaxed)
+        get_reqs: st.get_reqs.load(.Relaxed)
+        range_reqs: st.range_reqs.load(.Relaxed)
+        bytes_sent: st.bytes_sent.load(.Relaxed)
+        total_wait_ms: st.total_wait_ms.load(.Relaxed)
+    }
+}
+
+pub fn S3SimState.request_stop(st: S3SimState) { st.stop.store(true, .Release) }
+
+/// Deterministic simulated wait in ms for TTFB + bandwidth (1 Mbps = 125 B/ms).
+pub fn s3sim_compute_wait_ms(ttfb_ms: u64, bandwidth_mbps: u64, payload_bytes: u64) -> u64 {
+    let bw_wait: u64 = if bandwidth_mbps > 0 && payload_bytes > 0 {
+        let denom = bandwidth_mbps.saturating_mul(1000u64)
+        let bits = payload_bytes.saturating_mul(8u64)
+        (bits.saturating_add(denom - 1u64)) / denom
+    } else { 0u64 }
+    ttfb_ms.saturating_add(bw_wait)
+}
+
+priv fn s3sim_apply_pacing(state: std.sync.Shared<S3SimState>, payload_bytes: u64) needs { std.sys.Clock } {
+    let (ttfb_ms, bw_mbps) = state.with { s => (s.ttfb_ms, s.bandwidth_mbps) }
+    let wait_ms = s3sim_compute_wait_ms(ttfb_ms, bw_mbps, payload_bytes)
+    if wait_ms == 0 { return }
+    let capped = if wait_ms > 3_600_000u64 { 3_600_000u64 } else { wait_ms }
+    std.sys.Clock.sleep(std.time.millis(capped.to_i64()))
+    state.with { s => let _ = s.total_wait_ms.fetch_add(wait_ms, .Relaxed) }
+}
+
+priv fn s3sim_find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 { return .None }
+    for i in 0..(buf.len() - 3) {
+        if buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8 {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+priv fn s3sim_target_path(req_target: str) -> str {
+    let qpos = (try req_target.find("?")).ok() ?? req_target.len()
+    req_target[0..qpos].clone()
+}
+
+priv fn s3sim_is_safe_rel(rel: str) -> bool {
+    if rel.is_empty() || rel.starts_with("/") || rel.contains("\\") {
+        return false
+    }
+    let segs = rel.split("/")
+    for seg in segs {
+        if seg == ".." || seg == "." { return false }
+    }
+    true
+}
+
+/// Resolve an S3 path-style URL (`/bucket/key`) against `root_dir`.
+/// Checks `<root_dir>/<bucket>/<key>` first; if not present, falls back to
+/// `<root_dir>/<key>` (stripping the leading bucket segment).
+pub fn resolve_s3sim_file(root_dir: str, req_target: str) -> Option<str> needs { std.sys.Fs } {
+    let path_part = s3sim_target_path(req_target)
+    let trimmed = if path_part.starts_with("/") { path_part[1..].clone() } else { path_part }
+    if !s3sim_is_safe_rel(trimmed) {
+        return .None
+    }
+    let direct = std.path.join(root_dir, trimmed)
+    if (try std.sys.Fs.stat(direct)).ok() is .Some(st) {
+        if st.kind is .File {
+            return .Some(move direct)
+        }
+    }
+    if (try trimmed.find("/")).ok() is .Some(slash) {
+        let key_rel = trimmed[(slash + 1)..].clone()
+        if s3sim_is_safe_rel(key_rel) {
+            let stripped = std.path.join(root_dir, key_rel)
+            if (try std.sys.Fs.stat(stripped)).ok() is .Some(st2) {
+                if st2.kind is .File {
+                    return .Some(move stripped)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn s3sim_parse_range(hdr_val: str, size: u64) -> Option<(u64, u64)> {
+    let low = geo_lower(hdr_val.trim())
+    if !low.starts_with("bytes=") { return .None }
+    let spec = low[6..]
+    let comma = (try spec.find(",")).ok() ?? spec.len()
+    let first = spec[0..comma].trim()
+    let dash = (try first.find("-")).ok() ?? std.u64.MAX
+    if dash == std.u64.MAX || size == 0 { return .None }
+    let a_s = first[0..dash].trim()
+    let b_s = first[(dash + 1)..].trim()
+    if a_s.is_empty() && b_s.is_empty() { return .None }
+    let start: u64 = if a_s.is_empty() {
+        let suffix_opt: Option<u64> = try std.num.parse_u64(b_s)
+        let .Some(suffix) = suffix_opt else { return .None }
+        if suffix == 0 { return .None }
+        if suffix >= size { 0 } else { size - suffix }
+    } else {
+        let sv_opt: Option<u64> = try std.num.parse_u64(a_s)
+        let .Some(sv) = sv_opt else { return .None }
+        sv
+    }
+    let end: u64 = if b_s.is_empty() || a_s.is_empty() {
+        size - 1
+    } else {
+        let ev_opt: Option<u64> = try std.num.parse_u64(b_s)
+        let .Some(ev) = ev_opt else { return .None }
+        std.num.min(ev, size - 1)
+    }
+    if start > end || start >= size { return .None }
+    .Some((start, end))
+}
+
+priv fn s3sim_send_status(fd: std.os.Fd, status_line: str) needs { std.sys.Net } {
+    let resp = "HTTP/1.1 $status_line\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    let b: [u8] = resp
+    let _ = try { std.sys.Net.send(fd, b)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn s3sim_send_json(fd: std.os.Fd, status_line: str, body: str) needs { std.sys.Net } {
+    let bb: [u8] = body
+    let hdr = "HTTP/1.1 $status_line\r\nContent-Type: application/json\r\nContent-Length: ${bb.len()}\r\nConnection: close\r\n\r\n"
+    let hb: [u8] = hdr
+    let _ = try {
+        std.sys.Net.send(fd, hb)?
+        if !bb.is_empty() {
+            std.sys.Net.send(fd, bb)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn handle_s3sim_conn(
+    move fd: std.os.Fd,
+    move state: std.sync.Shared<S3SimState>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    defer std.sync.Shared.release(move state)
+
+    let req_buf = std.bytes.Bytes.with_capacity(1024)
+    let hdr_end: Option<u64> = .None
+    while req_buf.len() < 32768 {
+        let n = try { std.sys.Net.recv_upto(fd, mut req_buf, 4096)? } catch {
+            std.sys.IoError { .. } => 0
+        }
+        if n == 0 { break }
+        hdr_end = s3sim_find_header_end(req_buf.view_of())
+        if hdr_end.is_some() { break }
+    }
+    let .Some(hend) = hdr_end else { return }
+    let hdr_text = std.text.from_utf8_lossy(req_buf.view_of()[0..hend])
+    let lines = hdr_text.split("\r\n")
+    if lines.is_empty() { return }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2 {
+        s3sim_send_status(fd, "400 Bad Request")
+        return
+    }
+    let method = sqlparser.to_upper_ascii(parts[0].trim())
+    let target = parts[1].trim()
+    let path = s3sim_target_path(target)
+
+    // Control endpoints: never affect object counters and never incur simulated latency
+    if path == "/__s3sim/stats" {
+        if method != "GET" && method != "POST" {
+            s3sim_send_status(fd, "405 Method Not Allowed")
+            return
+        }
+        let snap = state.with { s => s.snapshot() }
+        s3sim_send_json(fd, "200 OK", snap.to_json())
+        return
+    }
+    if path == "/__s3sim/reset" {
+        if method != "GET" && method != "POST" {
+            s3sim_send_status(fd, "405 Method Not Allowed")
+            return
+        }
+        state.with { s => s.reset() }
+        let snap = state.with { s => s.snapshot() }
+        s3sim_send_json(fd, "200 OK", snap.to_json())
+        return
+    }
+
+    let range_hdr = ""
+    for li in 1..lines.len() {
+        let ln = lines[li]
+        let colon = (try ln.find(":")).ok() ?? std.u64.MAX
+        if colon != std.u64.MAX {
+            let k = geo_lower(ln[0..colon].trim())
+            if k == "range" {
+                range_hdr = ln[(colon + 1)..].trim()
+            }
+        }
+    }
+
+    let root_dir = state.with { s => s.root_dir.clone() }
+    let .Some(fpath) = resolve_s3sim_file(root_dir, target) else {
+        s3sim_send_status(fd, "404 Not Found")
+        return
+    }
+    let st = match try std.sys.Fs.stat(fpath) {
+        .Ok(s) => s
+        .Err(_) => {
+            s3sim_send_status(fd, "404 Not Found")
+            return
+        }
+    }
+    let size = st.len
+    let etag = "\"s3sim-${st.inode}-$size\""
+
+    if method == "HEAD" {
+        s3sim_apply_pacing(state, 0u64)
+        state.with { s => let _ = s.head_reqs.fetch_add(1u64, .Relaxed) }
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Length: $size\r\nETag: $etag\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+        let hb: [u8] = hdr
+        let _ = try { std.sys.Net.send(fd, hb)?; true } catch { std.sys.IoError { .. } => false }
+        return
+    }
+
+    if method != "GET" {
+        s3sim_send_status(fd, "405 Method Not Allowed")
+        return
+    }
+
+    if !range_hdr.is_empty() {
+        let .Some((start, end)) = s3sim_parse_range(range_hdr, size) else {
+            s3sim_send_status(fd, "416 Range Not Satisfiable")
+            return
+        }
+        let len = end - start + 1
+        let data_res = try {
+            let f = std.sys.Fs.open(fpath, .Read)?
+            defer std.sys.Fs.close_quiet(move f)
+            std.sys.Fs.read_exact_at(f, start, len)?
+        }
+        let data = match move data_res {
+            .Ok(d) => d
+            .Err(_) => {
+                s3sim_send_status(fd, "500 Internal Server Error")
+                return
+            }
+        }
+        s3sim_apply_pacing(state, data.len())
+        state.with { s =>
+            let _ = s.range_reqs.fetch_add(1u64, .Relaxed)
+            let _ = s.bytes_sent.fetch_add(data.len(), .Relaxed)
+        }
+        let hdr = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes $start-$end/$size\r\nContent-Length: ${data.len()}\r\nETag: $etag\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+        let hb: [u8] = hdr
+        let _ = try {
+            std.sys.Net.send(fd, hb)?
+            std.sys.Net.send(fd, data.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        return
+    }
+
+    let data = match try std.sys.Fs.read(fpath) {
+        .Ok(d) => d
+        .Err(_) => {
+            s3sim_send_status(fd, "500 Internal Server Error")
+            return
+        }
+    }
+    s3sim_apply_pacing(state, data.len())
+    state.with { s =>
+        let _ = s.get_reqs.fetch_add(1u64, .Relaxed)
+        let _ = s.bytes_sent.fetch_add(data.len(), .Relaxed)
+    }
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Length: ${data.len()}\r\nETag: $etag\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+    let hb: [u8] = hdr
+    let _ = try {
+        std.sys.Net.send(fd, hb)?
+        std.sys.Net.send(fd, data.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn s3sim_bind_addr(host: str, port: u16) -> std.sys.SocketAddr {
+    let h = host.trim()
+    if h.is_empty() || h == "localhost" || h == "127.0.0.1" {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    if h == "0.0.0.0" {
+        return std.sys.SocketAddr.unspecified(port)
+    }
+    if h == "::1" {
+        return std.sys.SocketAddr.localhost_v6(port)
+    }
+    (try std.sys.SocketAddr.parse_ip(h, port)).ok() ?? std.sys.SocketAddr.localhost(port)
+}
+
+priv fn run_s3sim_worker(
+    conn_ch: std.sync.Channel<std.os.Fd>,
+    move state: std.sync.Shared<S3SimState>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    defer std.sync.Shared.release(move state)
+    loop {
+        match try conn_ch.recv() {
+            .Ok(conn) => {
+                let cs = state.share()
+                handle_s3sim_conn(move conn, move cs)
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn run_s3sim_accept_task(
+    host: str,
+    bind_port: u16,
+    port_ch: std.sync.Channel<u16>,
+    conn_ch: std.sync.Channel<std.os.Fd>,
+    move state: std.sync.Shared<S3SimState>,
+) needs { std.sys.Net } {
+    defer std.sync.Shared.release(move state)
+    let addr = s3sim_bind_addr(host, bind_port)
+    let listener = match try std.sys.Net.listen(addr, std.sys.ListenOptions {}) {
+        .Ok(fd) => fd
+        .Err(_) => {
+            let _ = port_ch.send(0u16)
+            return
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let actual_port = (try std.sys.Net.local_port(listener)).ok() ?? 0u16
+    let _ = port_ch.send(actual_port)
+    if actual_port == 0u16 { return }
+
+    while !(state.with { s => s.stop.load(.Acquire) }) {
+        match try std.sys.Net.accept(listener) {
+            .Ok(conn) => {
+                if (state.with { s => s.stop.load(.Acquire) }) {
+                    std.sys.Net.close_quiet(move conn)
+                    break
+                }
+                match conn_ch.send(move conn) {
+                    .Ok(()) => {}
+                    .Err(.Closed { item }) => {
+                        std.sys.Net.close_quiet(move item)
+                        break
+                    }
+                    .Err(.Full { item }) => {
+                        std.sys.Net.close_quiet(move item)
+                    }
+                }
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+/// Start the deterministic local S3 simulator server, posting the bound TCP port
+/// onto `ready_port` (0 on bind failure) and running until `state.stop` is set
+/// and a wakeup connection is received.
+pub fn start_s3sim_server(
+    cfg: S3SimConfig,
+    ready_port: std.sync.Channel<u16>,
+    state: std.sync.Shared<S3SimState>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
+    let host = cfg.host.clone()
+    let bind_port = cfg.port
+
+    scope {
+        let acc = fork { run_s3sim_accept_task(host.clone(), bind_port, ready_port, conn_ch, state.share()) }
+        let w0 = fork { run_s3sim_worker(conn_ch, state.share()) }
+        let w1 = fork { run_s3sim_worker(conn_ch, state.share()) }
+        let w2 = fork { run_s3sim_worker(conn_ch, state.share()) }
+        let w3 = fork { run_s3sim_worker(conn_ch, state.share()) }
+
+        std.tasks.Task.join_ok(move acc)
+        std.sync.Channel.close(conn_ch)
+        std.tasks.Task.join_ok(move w0)
+        std.tasks.Task.join_ok(move w1)
+        std.tasks.Task.join_ok(move w2)
+        std.tasks.Task.join_ok(move w3)
+    }
+    std.sync.Channel.close_drain(move conn_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+/// Scoped helper that starts `s3sim` on `cfg.host:cfg.port` (use `port: 0u16` for ephemeral),
+/// invokes `body(bound_port, state)`, and shuts down cleanly before returning.
+pub fn with_s3sim_server<R>(
+    cfg: S3SimConfig,
+    body: |u16, std.sync.Shared<S3SimState>| -> R from { body },
+) -> R needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1)
+    let state = std.sync.Shared.new(S3SimState.new(cfg))
+    defer std.sync.Shared.release(move state)
+
+    let out = scope {
+        let srv = fork {
+            let srv_state = state.share()
+            defer std.sync.Shared.release(move srv_state)
+            start_s3sim_server(cfg.clone(), port_ch, srv_state)
+        }
+
+        let port = (try port_ch.recv()).ok() ?? 0u16
+        if port == 0u16 {
+            state.with { s => s.request_stop() }
+            std.tasks.Task.join_ok(move srv)
+            std.sync.Channel.release(move port_ch)
+            fail std.sys.io_of(std.os.EADDRINUSE, "${cfg.host}:${cfg.port}")
+        }
+
+        let res = body(port, state)
+
+        state.with { s => s.request_stop() }
+        let wake_addr = s3sim_bind_addr(cfg.host, port)
+        match try std.sys.Net.connect(wake_addr, .None) {
+            .Ok(wfd) => std.sys.Net.close_quiet(move wfd)
+            .Err(_) => {}
+        }
+        std.tasks.Task.join_ok(move srv)
+        res
+    }
+    std.sync.Channel.release(move port_ch)
+    out
+}
+
+/// Parse CLI flags for `duckblood --s3sim [--root DIR] [--host H] [--port P] [--ttfb-ms N] [--bandwidth-mbps N]`.
+pub fn parse_s3sim_cli_args(args: [str]) -> S3SimConfig {
+    let cfg = S3SimConfig { root_dir: ".", host: S3SIM_DEFAULT_HOST, port: S3SIM_DEFAULT_PORT }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--root" || a == "--root-dir") && i + 1 < args.len() {
+            cfg.root_dir = args[i + 1].clone(); i += 2
+        } else if a.starts_with("--root=") {
+            cfg.root_dir = a[7..].clone(); i += 1
+        } else if a == "--host" && i + 1 < args.len() {
+            cfg.host = args[i + 1].clone(); i += 2
+        } else if a.starts_with("--host=") {
+            cfg.host = a[7..].clone(); i += 1
+        } else if a == "--port" && i + 1 < args.len() {
+            cfg.port = ((try std.num.parse_u64(args[i + 1])).ok() ?? S3SIM_DEFAULT_PORT.to_u64()).to_u16(); i += 2
+        } else if a.starts_with("--port=") {
+            cfg.port = ((try std.num.parse_u64(a[7..])).ok() ?? S3SIM_DEFAULT_PORT.to_u64()).to_u16(); i += 1
+        } else if a == "--ttfb-ms" && i + 1 < args.len() {
+            cfg.ttfb_ms = (try std.num.parse_u64(args[i + 1])).ok() ?? 0; i += 2
+        } else if a.starts_with("--ttfb-ms=") {
+            cfg.ttfb_ms = (try std.num.parse_u64(a[10..])).ok() ?? 0; i += 1
+        } else if a == "--bandwidth-mbps" && i + 1 < args.len() {
+            cfg.bandwidth_mbps = (try std.num.parse_u64(args[i + 1])).ok() ?? 0; i += 2
+        } else if a.starts_with("--bandwidth-mbps=") {
+            cfg.bandwidth_mbps = (try std.num.parse_u64(a[17..])).ok() ?? 0; i += 1
+        } else if a == "--workers" && i + 1 < args.len() {
+            cfg.workers = std.num.max(1u64, (try std.num.parse_u64(args[i + 1])).ok() ?? 4); i += 2
+        } else if !a.starts_with("-") && cfg.root_dir == "." {
+            cfg.root_dir = a.clone(); i += 1
+        } else {
+            i += 1
+        }
+    }
+    cfg
+}
+
+/// CLI entrypoint for `duckblood --s3sim [OPTIONS]`.
+/// Hook into `app/main.blood` when ready without modifying server internals.
+pub fn run_s3sim_cli(args: [str]) -> u8 needs {
+    std.sys.Net,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    for a in args {
+        if a == "-h" || a == "--help" {
+            let msg = "USAGE: duckblood --s3sim [--root DIR] [--host 127.0.0.1] [--port 8014] [--ttfb-ms N] [--bandwidth-mbps N]\n"
+            let _ = try { std.sys.Stdio.write_out(msg)?; true } catch { std.sys.IoError { .. } => false }
+            return 0u8
+        }
+    }
+    let cfg = parse_s3sim_cli_args(args)
+    let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1)
+    let state = std.sync.Shared.new(S3SimState.new(cfg))
+    defer std.sync.Shared.release(move state)
+
+    let ok = scope {
+        let srv = fork {
+            let srv_state = state.share()
+            defer std.sync.Shared.release(move srv_state)
+            start_s3sim_server(cfg.clone(), port_ch, srv_state)
+        }
+        let bound = (try port_ch.recv()).ok() ?? 0u16
+        if bound == 0u16 {
+            let _ = try { std.sys.Stdio.write_err("s3sim: failed to bind ${cfg.host}:${cfg.port}\n")?; true } catch { std.sys.IoError { .. } => false }
+            state.with { s => s.request_stop() }
+            std.tasks.Task.join_ok(move srv)
+            false
+        } else {
+            let banner = "s3sim listening on http://${cfg.host}:$bound (root=${cfg.root_dir}, ttfb_ms=${cfg.ttfb_ms}, bandwidth_mbps=${cfg.bandwidth_mbps})\n"
+            let _ = try { std.sys.Stdio.write_out(banner)?; true } catch { std.sys.IoError { .. } => false }
+            std.tasks.Task.join_ok(move srv)
+            true
+        }
+    }
+    std.sync.Channel.release(move port_ch)
+    if ok { 0u8 } else { 1u8 }
+}
