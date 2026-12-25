@@ -6,6 +6,7 @@
 #   concurrent native codegen never OOMs the host.
 set -euo pipefail
 
+export PATH="${PATH}:/usr/bin:/bin"
 LOCK_FILE="${BLOOD_LOCK_FILE:-/tmp/blood-build.lock}"
 HEAVY_MEM_MAX="${BLOOD_MEM_MAX:-16G}"
 LIGHT_MEM_MAX="${BLOOD_LIGHT_MEM_MAX:-6G}"

@@ -2,6 +2,7 @@
 """Paired microbenchmark suite for DuckBlood OLAP kernels."""
 import argparse
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -124,12 +125,13 @@ SELECT count(*) FROM (SELECT row_number() OVER (PARTITION BY p ORDER BY o) AS rn
 ]
 
 
-def run_bench(binary, path, rounds):
+def run_bench(binary, path, rounds, cores=""):
     times = []
     ok = True
+    cmd = ["taskset", "-c", cores, binary, path] if (cores and shutil.which("taskset")) else [binary, path]
     for _ in range(rounds):
         s = time.perf_counter()
-        p = subprocess.run([binary, path], capture_output=True, text=True, timeout=60)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         times.append((time.perf_counter() - s) * 1000.0)
         if "[PASS]" not in p.stdout:
             ok = False
@@ -143,6 +145,7 @@ def main():
     ap.add_argument("--cand", default=str(repo_root / ".tmp/duckblood-slt"), help="Candidate duckblood-slt binary")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--filter", default="", help="Substring filter on benchmark name")
+    ap.add_argument("--cores", default="", help="Optional CPU core list for taskset (e.g. 0-3)")
     args = ap.parse_args()
 
     if not os.access(args.cand, os.X_OK):
@@ -167,13 +170,13 @@ def main():
             path = f.name
         try:
             if paired:
-                mb, okb = run_bench(args.base, path, args.rounds)
-                mc, okc = run_bench(args.cand, path, args.rounds)
+                mb, okb = run_bench(args.base, path, args.rounds, args.cores)
+                mc, okc = run_bench(args.cand, path, args.rounds, args.cores)
                 sp = mb / max(0.01, mc)
                 tag = "" if (okb and okc) else f" (ok={okb}/{okc})"
                 print(f"{name:50s} | {mb:8.1f} | {mc:8.1f} | {sp:7.2f}x{tag}")
             else:
-                mc, okc = run_bench(args.cand, path, args.rounds)
+                mc, okc = run_bench(args.cand, path, args.rounds, args.cores)
                 print(f"{name:50s} | {mc:8.1f} | {'PASS' if okc else 'FAIL':>8s}")
         finally:
             os.unlink(path)

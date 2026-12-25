@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Create or remove isolated git worktrees pre-seeded with .blood/pkgs (copied,
-# not symlinked, so Blood's checkout-escape check passes) for parallel swarming.
+# Create or remove isolated git worktrees for parallel swarming.
+# Blood v0.0.23+ stores packages in the shared user cache (<cache>/v1/pkgs/),
+# so worktrees require no per-worktree .blood/pkgs copy.
 set -euo pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
@@ -18,10 +19,6 @@ case "$CMD" in
             git -C "$ROOT" branch -D "$BRANCH" >/dev/null
         fi
         git -C "$ROOT" worktree add -b "$BRANCH" "$DEST" "$BASE"
-        if [[ -d "${ROOT}/.blood/pkgs" ]]; then
-            mkdir -p "${DEST}/.blood"
-            cp -a "${ROOT}/.blood/pkgs" "${DEST}/.blood/pkgs"
-        fi
         echo "ok: worktree ${DEST} on branch ${BRANCH} (from ${BASE})"
         ;;
     rm)

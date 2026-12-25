@@ -23,10 +23,17 @@ lint:
 lint-fix:
     blood lint --fix engine adapters app bindings/capi
 
-# Run all Blood unit, object-cache, Parquet, SQL, and HTTP Range tests
+# Run all Blood unit, object-cache, Parquet, SQL, and HTTP Range tests (file-targeted via unit-tests.sh)
 alias t := test
 test *args:
-    blood test {{args}}
+    @if [ -z "{{args}}" ]; then scripts/unit-tests.sh; else scripts/blood-slot.sh blood test {{args}}; fi
+
+# Run unit tests filtered by package or filename substring (e.g. just test-pkg engine/core)
+test-pkg pkg:
+    scripts/unit-tests.sh --pkg "{{pkg}}"
+
+test-filter substr:
+    scripts/unit-tests.sh --filter "{{substr}}"
 
 # Build native Blood CLI binary into .tmp/duckblood and print its size
 alias b := build
@@ -89,14 +96,30 @@ slt-cat cats baseline=".tmp/w23-baseline.json":
 slt-sweep out=".tmp/slt-sweep.json" baseline=".tmp/w23-baseline.json":
     PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/slt-sweep.py --out "{{out}}" --baseline "{{baseline}}"
 
-# Run paired OLAP microbenchmarks against baseline binary
-perf-bench base=".tmp/duckblood-w23-base" cand=".tmp/duckblood-slt" filter="":
-    PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/perf-bench.py --base "{{base}}" --cand "{{cand}}" --filter "{{filter}}"
+# Run paired OLAP microbenchmarks against baseline binary (optionally pinned via cores="0-3")
+perf-bench base=".tmp/duckblood-w23-base" cand=".tmp/duckblood-slt" filter="" cores="":
+    PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/perf-bench.py --base "{{base}}" --cand "{{cand}}" --filter "{{filter}}" --cores "{{cores}}"
 
 # Run paired OLAP microbenchmarks with Linux glibc 2 MiB THP + large heap tunables
-perf-bench-thp base=".tmp/duckblood-w23-base" cand=".tmp/duckblood-slt" filter="":
+perf-bench-thp base=".tmp/duckblood-w23-base" cand=".tmp/duckblood-slt" filter="" cores="":
     GLIBC_TUNABLES="glibc.malloc.hugetlb=1:glibc.malloc.top_pad=67108864:glibc.malloc.mmap_threshold=33554432" \
-      PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/perf-bench.py --base "{{base}}" --cand "{{cand}}" --filter "{{filter}}"
+      PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/perf-bench.py --base "{{base}}" --cand "{{cand}}" --filter "{{filter}}" --cores "{{cores}}"
+
+# Run pinned-core A/B + DuckDB benchmark with exact result verification
+bench-versus bin=".tmp/duckblood" base="" cores="0-3" threads="4" rounds="3":
+    PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/bench-versus.py --bin "{{bin}}" --base "{{base}}" --cores "{{cores}}" --threads "{{threads}}" --rounds "{{rounds}}" --thp
+
+# Run large-scale differential correctness suite against DuckDB (default 300k rows)
+diff-large rows="300000" bin=".tmp/duckblood" extra="":
+    PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/diff-large.py --bin "{{bin}}" --rows "{{rows}}" {{extra}}
+
+# Run hostile damaged-file fuzzer (Parquet, CSV, JSON)
+fuzz-damage cases="120" seed="42" bin=".tmp/duckblood":
+    PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/fuzz-damage.py --bin "{{bin}}" --cases "{{cases}}" --seed "{{seed}}"
+
+# Run live file replacement / rename / symlink cache-invalidation test
+test-replaced bin=".tmp/duckblood":
+    PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/test-replaced.py --bin "{{bin}}"
 
 # Profile a SQL script or SLT file under valgrind callgrind (instruction count regression hunting)
 profile-callgrind file bin=".tmp/duckblood-slt" out=".tmp/callgrind.out":

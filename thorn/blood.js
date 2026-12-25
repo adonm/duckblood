@@ -2,7 +2,7 @@
 // Uses requires: [libc] on Linux (omitting cxxruntime) because blood only links
 // libc/libm/libdl/libpthread and adding cxxruntime triggers Thorn 0.3.14's ELF
 // RPATH patcher to expand PT_LOAD over .bss, breaking sysroot.k2 loading.
-const version = "0.0.22"
+const version = "0.0.23"
 const mac = thorn.platform === "darwin-arm64"
 if (!mac && thorn.platform !== "linux-amd64") {
   throw new Error(`blood ${version} via Thorn supports linux-amd64 and darwin-arm64, not ${thorn.platform}`)
