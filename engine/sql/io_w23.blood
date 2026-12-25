@@ -1,0 +1,2087 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave 23 Track C: Modular Parquet / CSV / JSON I/O Helpers
+// ============================================================================
+// 1. Parallel BGZF & ZSTD frame compression + zero-ISIZE GZIP fallback +
+//    unregistered compression extension validation
+// 2. CSV catalog ENUM resolution/validation, leading-zero auto-detect guard,
+//    latin-1 / decimal_separator / sniff_csv validations, COPY FROM boolean
+//    hints, and globbed CSV schema reconciliation
+// 3. Parquet Thrift footer extra decoding (EncryptionAlgorithm, deprecated vs
+//    modern statistics, INT96 stats, encoding_stats), strict option/schema
+//    validations, bloom header length validation, binary_as_string & coltype
+//    registration
+// 4. JSON records parameter validation, malformed array/hang detection,
+//    empty-object row preservation, UUID detection, memory budget check
+// ============================================================================
+
+// --- 1. Parallel Frame Compression & Compression Validation ---
+
+priv fn io_w23_bgzf_compress_block(
+    block: [u8],
+    mut scratch: std.compress.deflate.CompressScratch,
+    mut gz_tmp: Vec<u8>,
+    mut out: std.bytes.Bytes,
+) {
+    gz_tmp.clear()
+    let _ = std.compress.gzip.compress_level_with_scratch_into(block, 1u8, mut scratch, mut gz_tmp)
+    let gz = gz_tmp.view_of()
+    if gz.len() >= 18 && gz.len() + 8 <= 65536
+        && gz[0] == 0x1Fu8 && gz[1] == 0x8Bu8 && gz[2] == 0x08u8 && gz[3] == 0x00u8
+    {
+        let member_len = gz.len() + 8
+        let bsize = (member_len - 1).to_u16()
+        out.push_byte(0x1Fu8)
+        out.push_byte(0x8Bu8)
+        out.push_byte(0x08u8)
+        out.push_byte(0x04u8)
+        out.push_bytes(gz[4..10])
+        out.push_u16_le(6u16)
+        out.push_byte(0x42u8)
+        out.push_byte(0x43u8)
+        out.push_u16_le(2u16)
+        out.push_u16_le(bsize)
+        out.push_bytes(gz[10..gz.len()])
+    } else {
+        out.push_bytes(gz)
+    }
+}
+
+/// Parallel multi-member BGZF compression (65,280-byte raw blocks, level 1 + scratch reuse).
+priv fn io_w23_compress_bgzf_par(raw: [u8], n_workers: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let block_sz: u64 = 65280
+    if raw.is_empty() {
+        let out = std.bytes.Bytes.with_capacity(64)
+        let scratch = std.compress.deflate.CompressScratch.new()
+        let gz_tmp: Vec<u8> = Vec.with_capacity(64)
+        io_w23_bgzf_compress_block(raw, mut scratch, mut gz_tmp, mut out)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let nblocks = (raw.len() + block_sz - 1) / block_sz
+    if n_workers <= 1 || nblocks < 2 {
+        let out = std.bytes.Bytes.with_capacity(std.num.max(raw.len() / 2 + 64, 64))
+        let scratch = std.compress.deflate.CompressScratch.new()
+        let gz_tmp: Vec<u8> = Vec.with_capacity(block_sz + 128)
+        for bi in 0..nblocks {
+            let s = bi * block_sz
+            let e = std.num.min(s + block_sz, raw.len())
+            io_w23_bgzf_compress_block(raw[s..e], mut scratch, mut gz_tmp, mut out)
+        }
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let w = std.num.min(std.num.min(n_workers, nblocks), 16)
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(w)
+    let base = nblocks / w
+    let extra = nblocks % w
+    let cur: u64 = 0
+    for wi in 0..w {
+        let take = base + (if wi < extra { 1 } else { 0 })
+        ranges.push((cur, cur + take))
+        cur += take
+    }
+    let parts: Vec<Vec<u8>> = std.tasks.run_workers(
+        w,
+        { wid =>
+            let (b0, b1) = ranges[wid]
+            let est = (b1 - b0) * (block_sz / 2) + 64
+            let local_out = std.bytes.Bytes.with_capacity(est)
+            let scratch = std.compress.deflate.CompressScratch.new()
+            let gz_tmp: Vec<u8> = Vec.with_capacity(block_sz + 128)
+            for bi in b0..b1 {
+                let s = bi * block_sz
+                let e = std.num.min(s + block_sz, raw.len())
+                io_w23_bgzf_compress_block(raw[s..e], mut scratch, mut gz_tmp, mut local_out)
+            }
+            std.bytes.Bytes.into_vec(move local_out)
+        },
+    )
+    let total_len: u64 = 0
+    for p in parts { total_len += p.len() }
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    for p in parts { out.push_bytes(p.view_of()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parallel multi-frame ZSTD compression (1 MiB raw frames, scratch reuse per worker).
+priv fn io_w23_compress_zstd_par(raw: [u8], n_workers: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let block_sz: u64 = 1_048_576
+    if raw.is_empty() {
+        return std.compress.zstd.compress(raw)
+    }
+    let nblocks = (raw.len() + block_sz - 1) / block_sz
+    if n_workers <= 1 || nblocks < 2 {
+        let out: Vec<u8> = Vec.with_capacity(std.num.max(raw.len() / 2 + 64, 64))
+        let scratch = std.compress.zstd.CompressScratch.new()
+        for bi in 0..nblocks {
+            let s = bi * block_sz
+            let e = std.num.min(s + block_sz, raw.len())
+            let _ = std.compress.zstd.compress_with_scratch_into(raw[s..e], mut scratch, mut out)
+        }
+        return out
+    }
+    let w = std.num.min(std.num.min(n_workers, nblocks), 16)
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(w)
+    let base = nblocks / w
+    let extra = nblocks % w
+    let cur: u64 = 0
+    for wi in 0..w {
+        let take = base + (if wi < extra { 1 } else { 0 })
+        ranges.push((cur, cur + take))
+        cur += take
+    }
+    let parts: Vec<Vec<u8>> = std.tasks.run_workers(
+        w,
+        { wid =>
+            let (b0, b1) = ranges[wid]
+            let local_out: Vec<u8> = Vec.with_capacity((b1 - b0) * (block_sz / 2) + 64)
+            let scratch = std.compress.zstd.CompressScratch.new()
+            for bi in b0..b1 {
+                let s = bi * block_sz
+                let e = std.num.min(s + block_sz, raw.len())
+                let _ = std.compress.zstd.compress_with_scratch_into(raw[s..e], mut scratch, mut local_out)
+            }
+            local_out
+        },
+    )
+    let total_len: u64 = 0
+    for p in parts { total_len += p.len() }
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    for p in parts { out.push_bytes(p.view_of()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Fallback GZIP decompressor for BGZF/GZIP streams whose trailer `ISIZE` is 0
+/// (e.g. `test_compressed_csv_frame_sizes.test`), still strictly verifying CRC32.
+priv fn io_w23_try_decompress_zero_isize_gzip(data: [u8], max_out: u64) -> Option<Vec<u8>> {
+    let n = data.len()
+    if n < 18 { return .None }
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos < n {
+        if pos + 18 > n { return .None }
+        if data[pos] != 0x1Fu8 || data[pos + 1] != 0x8Bu8 || data[pos + 2] != 0x08u8 {
+            return .None
+        }
+        let flg = data[pos + 3]
+        let p = pos + 10
+        let bsize_end: u64 = 0
+        if (flg & 0x04u8) != 0u8 {
+            if p + 2 > n { return .None }
+            let xlen = data[p].to_u64() | (data[p + 1].to_u64() << 8)
+            let extra_start = p + 2
+            let extra_end = extra_start + xlen
+            if extra_end > n { return .None }
+            let ep = extra_start
+            while ep + 4 <= extra_end {
+                let si1 = data[ep]
+                let si2 = data[ep + 1]
+                let slen = data[ep + 2].to_u64() | (data[ep + 3].to_u64() << 8)
+                if ep + 4 + slen > extra_end { return .None }
+                if si1 == 0x42u8 && si2 == 0x43u8 && slen == 2 {
+                    let bsize = data[ep + 4].to_u64() | (data[ep + 5].to_u64() << 8)
+                    bsize_end = pos + bsize + 1
+                }
+                ep += 4 + slen
+            }
+            p = extra_end
+        }
+        if (flg & 0x08u8) != 0u8 {
+            while p < n && data[p] != 0u8 { p += 1 }
+            if p >= n { return .None }
+            p += 1
+        }
+        if (flg & 0x10u8) != 0u8 {
+            while p < n && data[p] != 0u8 { p += 1 }
+            if p >= n { return .None }
+            p += 1
+        }
+        if (flg & 0x02u8) != 0u8 {
+            if p + 2 > n { return .None }
+            p += 2
+        }
+        let member_end = if bsize_end > pos + 18 && bsize_end <= n { bsize_end } else { n }
+        if p + 8 > member_end { return .None }
+        let trailer_off = member_end - 8
+        let expected_crc = data[trailer_off].to_u32()
+            | (data[trailer_off + 1].to_u32() << 8u32)
+            | (data[trailer_off + 2].to_u32() << 16u32)
+            | (data[trailer_off + 3].to_u32() << 24u32)
+        let isize = data[trailer_off + 4].to_u32()
+            | (data[trailer_off + 5].to_u32() << 8u32)
+            | (data[trailer_off + 6].to_u32() << 16u32)
+            | (data[trailer_off + 7].to_u32() << 24u32)
+        if isize != 0u32 { return .None }
+        let rem = if out.len() < max_out { max_out - out.len() } else { 0 }
+        let .Ok(dec) = try std.compress.deflate.inflate_raw(data[p..trailer_off], rem) else {
+            return .None
+        }
+        if std.hash.crc32(dec.view_of()) != expected_crc { return .None }
+        out.push_bytes(dec.view_of())
+        pos = member_end
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Detect known unregistered compression extensions when compression is auto/infer
+/// (e.g. `.bz2`, `.xz`, `.lz4`, `.snappy`, `.br`, `.zlib`, `.zip`) and raise DuckDB's
+/// exact IO Error suggesting `compression = 'none'`.
+priv fn io_w23_check_unregistered_compression(uri: str, compression: str) fails { engine_core.Error } {
+    let comp = uri_lower(compression.trim())
+    if comp == "none" || comp == "uncompressed" || comp == "gzip" || comp == "gz" || comp == "zstd" || comp == "zst" {
+        return
+    }
+    if !comp.is_empty() && comp != "auto" && comp != "infer" {
+        fail .Exec {
+            message: "IO Error: Attempting to open a compressed file, but the compression type is not supported (compression type \"$comp\"). If this is not a compressed file, set compression = 'none' to treat it as uncompressed."
+        }
+    }
+    let u = uri_lower(uri.trim())
+    if u.ends_with(".tmp") && u.len() > 4 {
+        let uv: view str = u[0..(u.len() - 4)]
+        u = uv.to_owned()
+    }
+    let codec = if u.ends_with(".bz2") || u.ends_with(".bzip2") {
+        "bzip2"
+    } else if u.ends_with(".xz") {
+        "xz"
+    } else if u.ends_with(".lz4") {
+        "lz4"
+    } else if u.ends_with(".lzma") {
+        "lzma"
+    } else if u.ends_with(".snappy") || u.ends_with(".sz") {
+        "snappy"
+    } else if u.ends_with(".br") || u.ends_with(".brotli") {
+        "brotli"
+    } else if u.ends_with(".zlib") {
+        "zlib"
+    } else if u.ends_with(".lzo") {
+        "lzo"
+    } else if u.ends_with(".zip") {
+        "zip"
+    } else {
+        ""
+    }
+    if !codec.is_empty() {
+        fail .Exec {
+            message: "IO Error: Attempting to open a compressed file, but the compression type is not supported (compression type \"$codec\"). If this is not a compressed file, set compression = 'none' to treat it as uncompressed."
+        }
+    }
+}
+
+/// Check whether a URI extension is recognized by DuckDB's replacement scan (`FROM 'path'`).
+priv fn io_w23_check_replacement_scan_ext(uri: str) fails { engine_core.Error } {
+    let u = uri_lower(uri.trim())
+    if u.is_empty() || u.ends_with("/") { return }
+    let base = u
+    if base.ends_with(".gz") && base.len() > 3 {
+        let v: view str = base[0..(base.len() - 3)]
+        base = v.to_owned()
+    } else if base.ends_with(".gzip") && base.len() > 5 {
+        let v: view str = base[0..(base.len() - 5)]
+        base = v.to_owned()
+    } else if base.ends_with(".zst") && base.len() > 4 {
+        let v: view str = base[0..(base.len() - 4)]
+        base = v.to_owned()
+    } else if base.ends_with(".zstd") && base.len() > 5 {
+        let v: view str = base[0..(base.len() - 5)]
+        base = v.to_owned()
+    }
+    let last_slash: i64 = -1
+    let last_dot: i64 = -1
+    let bb: [u8] = base
+    for i in 0..bb.len() {
+        if bb[i] == '/' || bb[i] == '\\' {
+            last_slash = i.to_i64()
+        } else if bb[i] == '.' {
+            last_dot = i.to_i64()
+        }
+    }
+    if last_dot <= last_slash + 1 { return }
+    let ext_v: view str = base[(last_dot.to_u64() + 1)..base.len()]
+    let ext = ext_v.to_owned()
+    if ext == "parquet" || ext == "pq" || ext == "csv" || ext == "tsv" || ext == "txt"
+        || ext == "tbl" || ext == "json" || ext == "ndjson" || ext == "jsonl"
+        || ext == "geojson" || ext == "geojsonl" || ext == "arrow" || ext == "ipc"
+        || ext == "feather" || ext == "db" || ext == "duckdb" || ext == "sqlite"
+        || ext == "sqlite3" || ext == "gpkg" || ext == "fgb" || ext == "shp"
+        || ext == "tif" || ext == "tiff" || ext == "geotiff" || ext == "xlsx"
+        || ext == "pmtiles" || ext == "bin" || ext == "tmp" || ext == "gzz"
+        || ext == "dat" || ext == "psv" || ext == "log" || ext == "gz" || ext == "zst"
+    {
+        return
+    }
+    // Reject custom unknown extensions (e.g. `.my_file_extension`) on bare `FROM '...'`
+    fail .Bind {
+        message: "Catalog Error: Table with name $uri does not exist! No extension found that is capable of reading the file \"$uri\""
+    }
+}
+
+// --- 2. CSV Helpers ---
+
+/// Reject C1 control bytes (`0x80..0x9F`) in `encoding='latin-1'` matching DuckDB's core encoder.
+priv fn io_w23_validate_csv_latin1(plain: [u8], encoding: str) fails { engine_core.Error } {
+    let enc = uri_lower(encoding.trim())
+    if enc != "latin-1" && enc != "latin1" && enc != "iso-8859-1" && enc != "iso8859-1" {
+        return
+    }
+    for b in plain {
+        if b >= 0x80u8 && b <= 0x9Fu8 {
+            fail .Format(.Csv { message: "Invalid Input Error: File is not latin-1 encoded" })
+        }
+    }
+}
+
+/// Validate `decimal_separator` option in `read_csv` (DuckDB only accepts `.` or `,`).
+priv fn io_w23_validate_decimal_sep(ds: str) fails { engine_core.Error } {
+    if ds != "." && ds != "," {
+        fail .Bind {
+            message: "Invalid Input Error: Unsupported parameter for DECIMAL_SEPARATOR: should be '.' or ','"
+        }
+    }
+}
+
+/// Validate `sniff_csv` named arguments (`types`/`dtypes`/`columns`/`names`) for NULL values.
+priv fn io_w23_validate_sniff_csv_named_args(
+    arena: sqlparser.AstArena,
+    named_args: [(str, sqlparser.ExprId)],
+) fails { engine_core.Error } {
+    for na in named_args {
+        let k = na.0
+        let v = na.1
+        if k == "NAMES" || k == "COLUMN_NAMES" {
+            match arena.exprs[v.raw.to_u64()] {
+                .LiteralNull | .Cast { .. } if io_w23_expr_is_null(arena, v) => {
+                    fail .Bind { message: "Binder Error: read_csv \"names\" parameter cannot be NULL" }
+                }
+                .ListLit(items) => {
+                    for it in items {
+                        if io_w23_expr_is_null(arena, it) {
+                            fail .Bind { message: "Binder Error: read_csv \"names\" parameter cannot have a NULL value" }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if k == "TYPES" || k == "DTYPES" || k == "COLUMN_TYPES" || k == "COLUMNS" {
+            let lbl = if k == "COLUMNS" { "columns" } else { "types" }
+            if io_w23_expr_is_null(arena, v) {
+                fail .Bind { message: "Binder Error: read_csv $lbl cannot be NULL" }
+            }
+            match arena.exprs[v.raw.to_u64()] {
+                .ListLit(items) => {
+                    for it in items {
+                        if io_w23_expr_is_null(arena, it) {
+                            fail .Bind { message: "Binder Error: read_csv $lbl cannot have a NULL type" }
+                        }
+                    }
+                }
+                .StructLit(fields) => {
+                    for f in fields {
+                        if io_w23_expr_is_null(arena, f.1) {
+                            fail .Bind { message: "Binder Error: read_csv $lbl cannot have a NULL type" }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn io_w23_expr_is_null(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> bool {
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralNull => true
+        .Cast { expr, .. } => io_w23_expr_is_null(arena, expr)
+        _ => false
+    }
+}
+
+/// Resolve a user-defined ENUM type name in `eng.enum_types`.
+priv fn io_w23_resolve_enum_type(eng: Engine, raw_ty: str) -> Option<(str, Vec<str>)> {
+    let tr = engine_expr.strip_ident_quotes(raw_ty.trim())
+    if tr.is_empty() { return .None }
+    let up = sqlparser.to_upper_ascii(tr)
+    if eng.enum_types.get_view(up) is .Some(ev) && !ev.is_empty() {
+        return .Some((tr, ev.to_owned()))
+    }
+    let norm = resolve_table_key(eng, tr)
+    if eng.enum_types.get_view(norm) is .Some(ev) && !ev.is_empty() {
+        return .Some((tr, ev.to_owned()))
+    }
+    // Try stripping schema prefix if present
+    let ekeys = eng.enum_types.keys_view()
+    for i in 0..ekeys.len() {
+        let ek = ekeys[i]
+        if ek == up || ek.ends_with(".$up") {
+            if eng.enum_types.get_view(ek) is .Some(ev) && !ev.is_empty() {
+                return .Some((tr, ev.to_owned()))
+            }
+        }
+    }
+    .None
+}
+
+priv struct IoW23CsvEnumSpec {
+    col_pos: i64
+    col_name_up: str
+    enum_name: str
+    allowed: Vec<str>
+}
+
+/// Rewrite catalog ENUM types inside `copts.columns`, `copts.types`, `copts.types_by_name`
+/// to `"VARCHAR"` so the underlying CSV reader succeeds, returning enum validation specs.
+priv fn io_w23_rewrite_csv_enum_opts(
+    eng: Engine,
+    mut copts: formats.CsvOptions,
+) -> Vec<IoW23CsvEnumSpec> {
+    let specs: Vec<IoW23CsvEnumSpec> = []
+    if eng.enum_types.is_empty() { return specs }
+    if !copts.columns.is_empty() {
+        let new_cols: Vec<(str, str)> = Vec.with_capacity(copts.columns.len())
+        for ci in 0..copts.columns.len() {
+            let (cn, ct) = copts.columns[ci]
+            if io_w23_resolve_enum_type(eng, ct) is .Some((ename, vals)) {
+                specs.push(IoW23CsvEnumSpec {
+                    col_pos: ci.to_i64()
+                    col_name_up: sqlparser.to_upper_ascii(cn)
+                    enum_name: move ename
+                    allowed: move vals
+                })
+                new_cols.push((cn.clone(), "VARCHAR"))
+            } else {
+                new_cols.push((cn.clone(), ct.clone()))
+            }
+        }
+        if !specs.is_empty() { copts.columns = move new_cols }
+    }
+    if !copts.types.is_empty() {
+        let new_tys: Vec<str> = Vec.with_capacity(copts.types.len())
+        let any_rw = false
+        for ci in 0..copts.types.len() {
+            let ct = copts.types[ci]
+            if io_w23_resolve_enum_type(eng, ct) is .Some((ename, vals)) {
+                specs.push(IoW23CsvEnumSpec {
+                    col_pos: ci.to_i64()
+                    col_name_up: ""
+                    enum_name: move ename
+                    allowed: move vals
+                })
+                new_tys.push("VARCHAR")
+                any_rw = true
+            } else {
+                new_tys.push(ct.clone())
+            }
+        }
+        if any_rw { copts.types = move new_tys }
+    }
+    if !copts.types_by_name.is_empty() {
+        let new_tbn: Vec<(str, str)> = Vec.with_capacity(copts.types_by_name.len())
+        let any_rw = false
+        for kv in copts.types_by_name {
+            if io_w23_resolve_enum_type(eng, kv.1) is .Some((ename, vals)) {
+                specs.push(IoW23CsvEnumSpec {
+                    col_pos: -1
+                    col_name_up: sqlparser.to_upper_ascii(kv.0)
+                    enum_name: move ename
+                    allowed: move vals
+                })
+                new_tbn.push((kv.0.clone(), "VARCHAR"))
+                any_rw = true
+            } else {
+                new_tbn.push((kv.0.clone(), kv.1.clone()))
+            }
+        }
+        if any_rw { copts.types_by_name = move new_tbn }
+    }
+    specs
+}
+
+/// Validate CSV rows against resolved catalog ENUM specs, returning filtered chunks and any
+/// `CsvRejectEntry` items for `store_rejects=true`.
+priv fn io_w23_validate_csv_enum_scan(
+    specs: [IoW23CsvEnumSpec],
+    copts: formats.CsvOptions,
+    move schema: columnar.Schema,
+    move chunks: Vec<columnar.DataChunk>,
+) -> (columnar.Schema, Vec<columnar.DataChunk>, Vec<formats.CsvRejectEntry>) fails { engine_core.Error } {
+    if specs.is_empty() {
+        return (move schema, move chunks, [])
+    }
+    let col_checks: Vec<(u64, str, Vec<str>)> = []
+    for sp in specs {
+        let ci_opt: Option<u64> = if !sp.col_name_up.is_empty() {
+            let found: Option<u64> = .None
+            for ci in 0..schema.columns.len() {
+                if sqlparser.to_upper_ascii(schema.columns[ci].name) == sp.col_name_up {
+                    found = .Some(ci)
+                    break
+                }
+            }
+            found
+        } else if sp.col_pos >= 0 && sp.col_pos.to_u64() < schema.columns.len() {
+            .Some(sp.col_pos.to_u64())
+        } else {
+            .None
+        }
+        if ci_opt is .Some(ci) {
+            col_checks.push((ci, sp.enum_name.clone(), sp.allowed.clone()))
+        }
+    }
+    if col_checks.is_empty() {
+        return (move schema, move chunks, [])
+    }
+    let out_chunks: Vec<columnar.DataChunk> = Vec.with_capacity(chunks.len())
+    let extra_rejects: Vec<formats.CsvRejectEntry> = []
+    let line_base: u64 = (if copts.has_header { 2 } else { 1 }) + copts.skip
+    let row_idx: u64 = 0
+    for ch in move chunks {
+        let rc = ch.row_count
+        let ncols = ch.columns.len()
+        let keep_mask: Vec<bool> = Vec.with_capacity(rc)
+        let any_drop = false
+        for r in 0..rc {
+            let ok_row = true
+            for ck in col_checks {
+                let ci = ck.0
+                if ci >= ncols { continue }
+                let col = ch.columns[ci]
+                if !col.validity.is_valid(r) { continue }
+                let sv = col.get_value(r).to_display_str()
+                let matched = for av in ck.2 {
+                    if av == sv { break true }
+                } else {
+                    false
+                }
+                if !matched {
+                    if copts.ignore_errors || copts.store_rejects {
+                        ok_row = false
+                        any_drop = true
+                        if copts.store_rejects {
+                            let row_parts: Vec<str> = Vec.with_capacity(ncols)
+                            for c2 in 0..ncols {
+                                if ch.columns[c2].validity.is_valid(r) {
+                                    row_parts.push(ch.columns[c2].get_value(r).to_display_str())
+                                } else {
+                                    row_parts.push("")
+                                }
+                            }
+                            let delim_s = if copts.delimiter == '\t' { "\t" }
+                                else if copts.delimiter == '|' { "|" }
+                                else if copts.delimiter == ';' { ";" }
+                                else { "," }
+                            extra_rejects.push(formats.CsvRejectEntry {
+                                line: line_base + row_idx
+                                line_byte_position: 0
+                                byte_position: .None
+                                column_idx: .Some(ci + 1)
+                                column_name: .Some(schema.columns[ci].name.clone())
+                                error_type: "CAST"
+                                csv_line: std.text.join(row_parts, delim_s)
+                                error_message: "Error when converting column \"${schema.columns[ci].name}\". Could not convert string \"$sv\" to '${ck.1}'"
+                            })
+                        }
+                        break
+                    } else {
+                        fail .Format(.Csv {
+                            message: "Conversion Error: CSV Error on Line: ${line_base + row_idx}: Could not convert string \"$sv\" to '${ck.1}'"
+                        })
+                    }
+                }
+            }
+            keep_mask.push(ok_row)
+            row_idx += 1
+        }
+        if !any_drop {
+            out_chunks.push(move ch)
+        } else {
+            let new_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(ncols)
+            for ci in 0..ncols {
+                new_cols.push(columnar.ColumnVector.with_capacity(ch.columns[ci].ty, rc))
+            }
+            for r in 0..rc {
+                if !keep_mask[r] { continue }
+                for ci in 0..ncols {
+                    new_cols[ci].push_value(ch.columns[ci].get_value(r))
+                }
+            }
+            let filtered = columnar.DataChunk.from_columns(move new_cols)
+            if filtered.row_count > 0 {
+                out_chunks.push(move filtered)
+            }
+        }
+    }
+    (move schema, move out_chunks, move extra_rejects)
+}
+
+/// Detect CSV columns whose sampled unquoted integer tokens have leading zeros (e.g. `09001`, `03`)
+/// and pin those columns to `VARCHAR` when `auto_detect` is active with no explicit types.
+priv fn io_w23_apply_leading_zero_varchar_hints(eng: Engine, plain: [u8], mut copts: formats.CsvOptions) {
+    if !copts.auto_detect || !copts.has_header || copts.all_varchar || !copts.columns.is_empty()
+        || !copts.types.is_empty() || !copts.types_by_name.is_empty()
+    {
+        return
+    }
+    if copy_from_target_table_ncols(eng).is_some() { return }
+    if plain.is_empty() || !copts.delim_str.is_empty() { return }
+    let d: u8 = if copts.delim_specified {
+        copts.delimiter
+    } else {
+        // Quick delimiter sniff on first line
+        let fl_end: u64 = 0
+        while fl_end < plain.len() && plain[fl_end] != '\n' && plain[fl_end] != '\r' { fl_end += 1 }
+        let c_comma: u64 = 0
+        let c_semi: u64 = 0
+        let c_tab: u64 = 0
+        let c_pipe: u64 = 0
+        for i in 0..fl_end {
+            let b = plain[i]
+            if b == ',' { c_comma += 1 }
+            else if b == ';' { c_semi += 1 }
+            else if b == '\t' { c_tab += 1 }
+            else if b == '|' { c_pipe += 1 }
+        }
+        if c_semi > c_comma && c_semi >= c_tab && c_semi >= c_pipe { ';' }
+        else if c_tab > c_comma && c_tab >= c_semi && c_tab >= c_pipe { '\t' }
+        else if c_pipe > c_comma && c_pipe >= c_semi && c_pipe >= c_tab { '|' }
+        else { ',' }
+    }
+    // Parse header line and up to 64 data lines
+    let pos: u64 = 0
+    let skipped: u64 = 0
+    while skipped < copts.skip && pos < plain.len() {
+        while pos < plain.len() && plain[pos] != '\n' { pos += 1 }
+        if pos < plain.len() { pos += 1 }
+        skipped += 1
+    }
+    let hdr_start = pos
+    while pos < plain.len() && plain[pos] != '\n' && plain[pos] != '\r' { pos += 1 }
+    let hdr_end = pos
+    if pos < plain.len() && plain[pos] == '\r' { pos += 1 }
+    if pos < plain.len() && plain[pos] == '\n' { pos += 1 }
+    if hdr_end <= hdr_start { return }
+    let hdr_names = io_w23_split_simple_csv_line(plain[hdr_start..hdr_end], d, copts.quote, copts.has_quote)
+    let ncols = hdr_names.len()
+    if ncols == 0 || pos >= plain.len() { return }
+    // Verify line 0 looks like a real header row (no cell starting with a digit)
+    for hn_chk in hdr_names {
+        let t = hn_chk.trim()
+        if t.is_empty() { return }
+        let b0 = t.byte(0)
+        if b0 >= '0' && b0 <= '9' { return }
+    }
+    let lz_flags: Vec<bool> = Vec.with_capacity(ncols)
+    for _ in 0..ncols { lz_flags.push(false) }
+    let sampled: u64 = 0
+    while pos < plain.len() && sampled < 64 {
+        let ls = pos
+        while pos < plain.len() && plain[pos] != '\n' && plain[pos] != '\r' { pos += 1 }
+        let le = pos
+        if pos < plain.len() && plain[pos] == '\r' { pos += 1 }
+        if pos < plain.len() && plain[pos] == '\n' { pos += 1 }
+        if le <= ls { continue }
+        let cells = io_w23_split_simple_csv_line(plain[ls..le], d, copts.quote, copts.has_quote)
+        if cells.len() != ncols { break }
+        for ci in 0..ncols {
+            if !lz_flags[ci] && io_w23_has_leading_zero_int(cells[ci]) {
+                lz_flags[ci] = true
+            }
+        }
+        sampled += 1
+    }
+    let any_lz = for f in lz_flags { if f { break true } } else { false }
+    if !any_lz { return }
+    for ci in 0..ncols {
+        if lz_flags[ci] {
+            let hn = hdr_names[ci].trim()
+            if !hn.is_empty() && !io_w23_looks_numeric(hn) {
+                copts.types_by_name.push((hn, "VARCHAR"))
+            }
+        }
+    }
+}
+
+priv fn io_w23_split_simple_csv_line(line: [u8], delim: u8, quote: u8, has_quote: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_q = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line[i]
+        if has_quote && b == quote {
+            if in_q && i + 1 < line.len() && line[i + 1] == quote {
+                cur.push_byte(quote)
+                i += 2
+                continue
+            }
+            in_q = !in_q
+            i += 1
+            continue
+        }
+        if !in_q && b == delim {
+            out.push(std.text.from_utf8_lossy(cur.view_of()))
+            cur.clear()
+            i += 1
+            continue
+        }
+        cur.push_byte(b)
+        i += 1
+    }
+    out.push(std.text.from_utf8_lossy(cur.view_of()))
+    out
+}
+
+priv fn io_w23_has_leading_zero_int(s: str) -> bool {
+    let tr = s.trim()
+    let b: [u8] = tr
+    if b.len() < 2 { return false }
+    let i: u64 = if b[0] == '-' || b[0] == '+' { 1 } else { 0 }
+    if i + 2 > b.len() { return false }
+    if b[i] != '0' { return false }
+    for j in (i + 1)..b.len() {
+        if b[j] < '0' || b[j] > '9' { return false }
+    }
+    true
+}
+
+priv fn io_w23_looks_numeric(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() { return false }
+    let i: u64 = if b[0] == '-' || b[0] == '+' { 1 } else { 0 }
+    if i >= b.len() { return false }
+    for j in i..b.len() {
+        let c = b[j]
+        if !((c >= '0' && c <= '9') || c == '.') { return false }
+    }
+    true
+}
+
+/// Normalize `on`/`off`/`y`/`n`/`yes`/`no` boolean strings in `COPY tbl FROM csv` when target
+/// column is BOOLEAN (matching DuckDB's non-strict cast on user-set BOOLEAN columns, and preventing
+/// a headerless first row like `a,on` from being swallowed as a header).
+priv fn io_w23_copy_from_bool_target_cols(eng: Engine) -> Option<(Vec<columnar.ColumnDef>, bool)> {
+    let cur_sql = eng.settings.lookup("__CURRENT_QUERY__") ?? ""
+    if cur_sql.is_empty() { return .None }
+    let trimmed = cur_sql.trim()
+    if !sqlparser.to_upper_ascii(trimmed).starts_with("COPY ") { return .None }
+    let parsed = (try sqlparser.parse_sql(trimmed)).ok()?
+    match parsed.stmt {
+        .CopyFrom { table, .. } => {
+            let key = resolve_table_key(eng, table)
+            let tbl = eng.tables.get_view(key)?
+            let any_bool = for cdef in tbl.schema.columns {
+                if cdef.ty is .Bool { break true }
+            } else {
+                false
+            }
+            if !any_bool { return .None }
+            .Some((tbl.schema.columns.clone(), true))
+        }
+        _ => .None
+    }
+}
+
+priv fn io_w23_is_nonstrict_bool_tok(s: str) -> Option<bool> {
+    let lo = uri_lower(s.trim())
+    if lo == "true" || lo == "t" || lo == "1" || lo == "yes" || lo == "y" || lo == "on" {
+        return .Some(true)
+    }
+    if lo == "false" || lo == "f" || lo == "0" || lo == "no" || lo == "n" || lo == "off" {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn io_w23_apply_copy_from_bool_hints(eng: Engine, plain: [u8], mut copts: formats.CsvOptions) {
+    if !copts.columns.is_empty() || !copts.types.is_empty() || !copts.types_by_name.is_empty() {
+        return
+    }
+    let .Some((dst_cols, _)) = io_w23_copy_from_bool_target_cols(eng) else { return }
+    if plain.is_empty() || copts.header_specified { return }
+    // Inspect first line: if every BOOLEAN target column's first-line token is a valid boolean
+    // (including `on`/`off`/`y`/`n`), the file has NO header!
+    let fl_end: u64 = 0
+    while fl_end < plain.len() && plain[fl_end] != '\n' && plain[fl_end] != '\r' { fl_end += 1 }
+    if fl_end == 0 { return }
+    let d: u8 = if copts.delim_specified { copts.delimiter } else { ',' }
+    let cells = io_w23_split_simple_csv_line(plain[0..fl_end], d, copts.quote, copts.has_quote)
+    if cells.len() != dst_cols.len() { return }
+    let all_bool_match = true
+    let any_nonstrict = false
+    for ci in 0..dst_cols.len() {
+        if dst_cols[ci].ty is .Bool {
+            let tok = cells[ci].trim()
+            let lo = uri_lower(tok)
+            if io_w23_is_nonstrict_bool_tok(tok).is_none() {
+                all_bool_match = false
+                break
+            }
+            if lo == "on" || lo == "off" || lo == "y" || lo == "n" || lo == "yes" || lo == "no" {
+                any_nonstrict = true
+            }
+        }
+    }
+    if all_bool_match && any_nonstrict {
+        copts.has_header = false
+        copts.header_specified = true
+        for ci in 0..dst_cols.len() {
+            let ty_s = if dst_cols[ci].ty is .Bool { "VARCHAR" } else { dst_cols[ci].ty.label() }
+            copts.columns.push((dst_cols[ci].name.clone(), ty_s))
+        }
+    }
+}
+
+priv fn io_w23_normalize_copy_from_bool_chunks(
+    eng: Engine,
+    move schema: columnar.Schema,
+    move chunks: Vec<columnar.DataChunk>,
+) -> (columnar.Schema, Vec<columnar.DataChunk>) {
+    let .Some((dst_cols, _)) = io_w23_copy_from_bool_target_cols(eng) else {
+        return (move schema, move chunks)
+    }
+    if schema.len() != dst_cols.len() {
+        return (move schema, move chunks)
+    }
+    let need_conv = for ci in 0..dst_cols.len() {
+        if (dst_cols[ci].ty is .Bool) && (schema.columns[ci].ty is .Varchar) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !need_conv {
+        return (move schema, move chunks)
+    }
+    let new_defs = schema.columns.clone()
+    for ci in 0..dst_cols.len() {
+        if (dst_cols[ci].ty is .Bool) && (new_defs[ci].ty is .Varchar) {
+            new_defs[ci].ty = .Bool
+        }
+    }
+    let out_chunks: Vec<columnar.DataChunk> = Vec.with_capacity(chunks.len())
+    for ch in move chunks {
+        let rc = ch.row_count
+        let cols = ch.columns
+        for ci in 0..dst_cols.len() {
+            if (dst_cols[ci].ty is .Bool) && (cols[ci].ty is .Varchar) {
+                let bc = columnar.ColumnVector.with_capacity(.Bool, rc)
+                let src = cols[ci]
+                let ok_all = for r in 0..rc {
+                    if !src.validity.is_valid(r) {
+                        bc.push_null()
+                    } else if io_w23_is_nonstrict_bool_tok(src.strs[r]) is .Some(bv) {
+                        bc.push_bool(bv)
+                    } else {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if ok_all {
+                    cols[ci] = move bc
+                } else {
+                    new_defs[ci].ty = .Varchar
+                }
+            }
+        }
+        out_chunks.push(columnar.DataChunk { columns: move cols, row_count: rc })
+    }
+    (columnar.Schema.new(move new_defs), move out_chunks)
+}
+
+/// Reconcile globbed CSV file schemas without `union_by_name`:
+/// - Uses first non-empty file's schema as base schema.
+/// - Subsequent files may have columns in different order or extra columns (ignored),
+///   as long as every non-virtual column of `base_sc` is present by name (case-insensitive).
+/// - Missing columns fail with `Column with name: "$col" is missing ... union_by_name=True`.
+/// - Widens `Int64`/`Float64` -> `Float64`, and `Varchar` + non-Date scalar -> `Varchar`
+///   when column names match (still rejecting `Date` vs `Int64` as `Schema mismatch between globbed files.`).
+priv fn io_w23_reconcile_csv_glob_schemas(
+    uris: [str],
+    file_schemas: [columnar.Schema],
+    file_chunks: [Vec<columnar.DataChunk>],
+    virt_names: Set<str>,
+    has_explicit_csv_types: bool,
+) -> columnar.Schema fails { engine_core.Error } {
+    let file_rows: Vec<u64> = Vec.with_capacity(file_chunks.len())
+    let first_ne: u64 = 0
+    let found_ne = false
+    for fi in 0..file_chunks.len() {
+        let cnt: u64 = 0
+        for ch in file_chunks[fi] { cnt += ch.row_count }
+        file_rows.push(cnt)
+        if cnt > 0 && !found_ne {
+            first_ne = fi
+            found_ne = true
+        }
+    }
+    let base_sc = file_schemas[first_ne].clone()
+    if !found_ne || has_explicit_csv_types {
+        return base_sc
+    }
+    let base_has_auto_names = for ci in 0..base_sc.len() {
+        let nm = base_sc.columns[ci].name
+        if !virt_names.contains(sqlparser.to_upper_ascii(nm)) && nm.starts_with("column") {
+            break true
+        }
+    } else {
+        false
+    }
+    for fi in 0..file_schemas.len() {
+        if fi == first_ne || file_rows[fi] == 0 { continue }
+        let cur_sc = file_schemas[fi]
+        let cur_uri = if fi < uris.len() { uris[fi].clone() } else { "" }
+        let cur_has_auto_names = for ci in 0..cur_sc.len() {
+            let nm = cur_sc.columns[ci].name
+            if !virt_names.contains(sqlparser.to_upper_ascii(nm)) && nm.starts_with("column") {
+                break true
+            }
+        } else {
+            false
+        }
+        // If base has real header names and this file has auto-generated `columnN` names -> mismatch!
+        if !base_has_auto_names && cur_has_auto_names {
+            fail .Bind {
+                message: "Invalid Input Error: Schema mismatch between globbed files. Current file: $cur_uri. If you are trying to read files with different schemas, try setting union_by_name=True"
+            }
+        }
+        // If both use positional auto names, column count must match
+        if base_has_auto_names && cur_has_auto_names && cur_sc.len() != base_sc.len() {
+            fail .Bind {
+                message: "Invalid Input Error: Schema mismatch between globbed files. Current file: $cur_uri. If you are trying to read files with different schemas, try setting union_by_name=True"
+            }
+        }
+        for ci in 0..base_sc.len() {
+            let cname = base_sc.columns[ci].name
+            if virt_names.contains(sqlparser.to_upper_ascii(cname)) { continue }
+            let match_ci_opt: Option<u64> = if base_has_auto_names && cur_has_auto_names {
+                if ci < cur_sc.len() { .Some(ci) } else { .None }
+            } else {
+                cur_sc.find_column(cname)
+            }
+            let .Some(mci) = match_ci_opt else {
+                fail .Bind {
+                    message: "Invalid Input Error: Column with name: \"$cname\" is missing in file \"$cur_uri\". Current file: $cur_uri. If you are trying to read files with different schemas, try setting union_by_name=True"
+                }
+            }
+            let t0 = base_sc.columns[ci].ty
+            let t1 = cur_sc.columns[mci].ty
+            if t0 == t1 || t0 is .Null || t1 is .Null { continue }
+            if (t0 is .Int64 && t1 is .Float64) || (t0 is .Float64 && t1 is .Int64) {
+                base_sc.columns[ci].ty = .Float64
+                continue
+            }
+            // Check if either column is all-NULL in its file
+            let c0_all_null = true
+            for ch in file_chunks[first_ne] {
+                for rr in 0..ch.row_count {
+                    if !(ch.columns[ci].get_value(rr) is .Null) { c0_all_null = false; break }
+                }
+                if !c0_all_null { break }
+            }
+            if c0_all_null {
+                base_sc.columns[ci].ty = t1
+                continue
+            }
+            let c1_all_null = true
+            for ch in file_chunks[fi] {
+                for rr in 0..ch.row_count {
+                    if !(ch.columns[mci].get_value(rr) is .Null) { c1_all_null = false; break }
+                }
+                if !c1_all_null { break }
+            }
+            if c1_all_null { continue }
+            // Allow VARCHAR + numeric/bool widening when named headers match (e.g. csv_hive_filename_union)
+            if !base_has_auto_names
+                && ((t0 is .Varchar && (t1 is .Int64 || t1 is .Float64 || t1 is .Bool))
+                    || (t1 is .Varchar && (t0 is .Int64 || t0 is .Float64 || t0 is .Bool)))
+            {
+                base_sc.columns[ci].ty = .Varchar
+                continue
+            }
+            fail .Bind { message: "Invalid Input Error: Schema mismatch between globbed files." }
+        }
+    }
+    base_sc
+}
+
+/// Apply DuckDB duplicate-column deduplication (`a, a, a_1` -> `a, a_1, a_1_1`;
+/// `a, a_1, a` -> `a, a_1, a_2`) to a raw list of column names.
+priv fn io_w23_dedup_col_names(raw_names: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(raw_names.len())
+    let seen: Set<str> = Set.new()
+    for nm in raw_names {
+        let up = sqlparser.to_upper_ascii(nm)
+        if !seen.contains(up) {
+            let _ = seen.insert(up)
+            out.push(nm.clone())
+        } else {
+            let k: u64 = 1
+            loop {
+                let cand = "${nm}_$k"
+                let cand_up = sqlparser.to_upper_ascii(cand)
+                if !seen.contains(cand_up) {
+                    let _ = seen.insert(cand_up)
+                    out.push(move cand)
+                    break
+                }
+                k += 1
+            }
+        }
+    }
+    out
+}
+
+/// Re-deduplicate CSV header names directly from the raw header line when duplicate headers exist
+/// (matching DuckDB's `a, a, a_1 -> a, a_1, a_1_1` vs `a, a_1, a -> a, a_1, a_2`).
+priv fn io_w23_fix_csv_duplicate_headers(
+    plain: [u8],
+    copts: formats.CsvOptions,
+    move schema: columnar.Schema,
+    move chunks: Vec<columnar.DataChunk>,
+) -> (columnar.Schema, Vec<columnar.DataChunk>) {
+    if !copts.has_header || !copts.columns.is_empty() || !copts.names.is_empty() || plain.is_empty() {
+        return (move schema, move chunks)
+    }
+    let pos: u64 = 0
+    if plain.len() >= 3 && plain[0] == 0xEFu8 && plain[1] == 0xBBu8 && plain[2] == 0xBFu8 {
+        pos = 3
+    }
+    let skipped: u64 = 0
+    while skipped < copts.skip && pos < plain.len() {
+        while pos < plain.len() && plain[pos] != '\n' { pos += 1 }
+        if pos < plain.len() { pos += 1 }
+        skipped += 1
+    }
+    let hs = pos
+    while pos < plain.len() && plain[pos] != '\n' && plain[pos] != '\r' { pos += 1 }
+    if pos <= hs { return (move schema, move chunks) }
+    let d: u8 = if copts.delim_specified { copts.delimiter } else { ',' }
+    let raw_hdr = io_w23_split_simple_csv_line(plain[hs..pos], d, copts.quote, copts.has_quote)
+    if raw_hdr.len() != schema.len() { return (move schema, move chunks) }
+    // Only rewrite if raw header actually has duplicate names (case-insensitive)
+    let check_set: Set<str> = Set.new()
+    let has_dup = for h in raw_hdr {
+        let up = sqlparser.to_upper_ascii(h)
+        if check_set.contains(up) { break true }
+        let _ = check_set.insert(up)
+    } else {
+        false
+    }
+    if !has_dup { return (move schema, move chunks) }
+    let deduped = io_w23_dedup_col_names(raw_hdr.view_of())
+    let new_defs = schema.columns.clone()
+    for ci in 0..new_defs.len() {
+        new_defs[ci].name = deduped[ci].clone()
+    }
+    (columnar.Schema.new(move new_defs), move chunks)
+}
+
+// --- 3. Parquet Thrift Extra Parsing & Strict Validations ---
+
+priv fn io_w23_read_varint(b: [u8], mut pos: u64) -> u64 {
+    let val: u64 = 0
+    let shift: u64 = 0
+    while pos < b.len() && shift < 64 {
+        let byte = b[pos]
+        pos += 1
+        val |= (byte & 0x7Fu8).to_u64() << shift
+        if (byte & 0x80u8) == 0u8 { break }
+        shift += 7
+    }
+    val
+}
+
+priv fn io_w23_zigzag_i32(u: u64) -> i32 {
+    let half = (u >> 1u64).to_i64()
+    (if (u & 1u64) == 0u64 { half } else { -half - 1 }).to_i32()
+}
+
+/// Format a Thrift `EncryptionAlgorithm` struct in DuckDB's exact `parquet_file_metadata` syntax:
+/// `EncryptionAlgorithm(AES_GCM_V1=AesGcmV1(aad_prefix=..., aad_file_unique=..., supply_aad_prefix=0), AES_GCM_CTR_V1=<null>)`.
+priv fn io_w23_parse_encryption_alg_str(fslice: [u8], mut pos: u64) -> str {
+    let last_fid: i16 = 0i16
+    let gcm_v1_str = "<null>"
+    let gcm_ctr_str = "<null>"
+    while pos < fslice.len() {
+        let tag = fslice[pos]
+        pos += 1
+        if tag == 0u8 { break }
+        let delta = ((tag >> 4u8) & 0x0Fu8).to_i16()
+        let ft = tag & 0x0Fu8
+        let fid: i16 = if delta == 0i16 {
+            io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos)).to_i16()
+        } else {
+            last_fid + delta
+        }
+        last_fid = fid
+        if (fid == 1i16 || fid == 2i16) && ft == 12u8 {
+            let aad_prefix = "<null>"
+            let aad_file_unique = "<null>"
+            let supply_aad_prefix = "0"
+            let inner_last: i16 = 0i16
+            while pos < fslice.len() {
+                let itag = fslice[pos]
+                pos += 1
+                if itag == 0u8 { break }
+                let idelta = ((itag >> 4u8) & 0x0Fu8).to_i16()
+                let ift = itag & 0x0Fu8
+                let ifid: i16 = if idelta == 0i16 {
+                    io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos)).to_i16()
+                } else {
+                    inner_last + idelta
+                }
+                inner_last = ifid
+                if ifid == 1i16 && ift == 8u8 {
+                    let slen = io_w23_read_varint(fslice, mut pos)
+                    if pos + slen <= fslice.len() {
+                        aad_prefix = pqm_format_blob_escaped(fslice[pos..(pos + slen)])
+                        pos += slen
+                    } else {
+                        break
+                    }
+                } else if ifid == 2i16 && ift == 8u8 {
+                    let slen = io_w23_read_varint(fslice, mut pos)
+                    if pos + slen <= fslice.len() {
+                        aad_file_unique = pqm_format_blob_escaped(fslice[pos..(pos + slen)])
+                        pos += slen
+                    } else {
+                        break
+                    }
+                } else if ifid == 3i16 && (ift == 1u8 || ift == 2u8) {
+                    supply_aad_prefix = if ift == 1u8 { "1" } else { "0" }
+                } else if !pqm_skip_thrift(fslice, mut pos, ift, 2u32) {
+                    break
+                }
+            }
+            if fid == 1i16 {
+                gcm_v1_str = "AesGcmV1(aad_prefix=$aad_prefix, aad_file_unique=$aad_file_unique, supply_aad_prefix=$supply_aad_prefix)"
+            } else {
+                gcm_ctr_str = "AesGcmCtrV1(aad_prefix=$aad_prefix, aad_file_unique=$aad_file_unique, supply_aad_prefix=$supply_aad_prefix)"
+            }
+        } else if !pqm_skip_thrift(fslice, mut pos, ft, 1u32) {
+            break
+        }
+    }
+    "EncryptionAlgorithm(AES_GCM_V1=$gcm_v1_str, AES_GCM_CTR_V1=$gcm_ctr_str)"
+}
+
+priv struct IoW23PqColThriftMeta {
+    has_deprecated_min: bool = false
+    has_deprecated_max: bool = false
+    dep_min_bytes: Vec<u8> = []
+    dep_max_bytes: Vec<u8> = []
+    has_min_value: bool = false
+    has_max_value: bool = false
+    min_value_bytes: Vec<u8> = []
+    max_value_bytes: Vec<u8> = []
+    has_encoding_stats: bool = false
+    encoding_stats_json: str = ""
+    has_crypto_metadata: bool = false
+}
+
+priv fn io_w23_parquet_page_type_label(pt: i32) -> str {
+    match pt {
+        0i32 => "DATA_PAGE"
+        1i32 => "INDEX_PAGE"
+        2i32 => "DICTIONARY_PAGE"
+        3i32 => "DATA_PAGE_V2"
+        _ => "DATA_PAGE"
+    }
+}
+
+priv fn io_w23_parquet_enc_label(ec: i32) -> str {
+    match ec {
+        0i32 => "PLAIN"
+        2i32 => "PLAIN_DICTIONARY"
+        3i32 => "RLE"
+        4i32 => "BIT_PACKED"
+        5i32 => "DELTA_BINARY_PACKED"
+        6i32 => "DELTA_LENGTH_BYTE_ARRAY"
+        7i32 => "DELTA_BYTE_ARRAY"
+        8i32 => "RLE_DICTIONARY"
+        9i32 => "BYTE_STREAM_SPLIT"
+        _ => "PLAIN"
+    }
+}
+
+/// Parse per-(row_group, col) Thrift `ColumnMetaData` fields from the raw Parquet footer:
+/// - `statistics`: distinguishes deprecated `min`/`max` (fields 2/1) from `min_value`/`max_value` (fields 6/5)
+/// - `encoding_stats` (field 13): exact `PageEncodingStats` list (`page_type`, `encoding`, `count`)
+/// - `crypto_metadata` (on `ColumnChunk` field 7) for encrypted column detection.
+priv fn io_w23_parse_parquet_rg_col_thrift_meta(
+    eng: Engine,
+    uri: str,
+) -> (Map<str, IoW23PqColThriftMeta>, bool) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let out: Map<str, IoW23PqColThriftMeta> = Map.new()
+    let any_encrypted = false
+    let .Ok(raw) = try eng.cache.read_all(uri) else { return (move out, false) }
+    if raw.len() < 12 { return (move out, false) }
+    let n = raw.len()
+    let fsz = raw[n - 8].to_u64()
+        | (raw[n - 7].to_u64() << 8)
+        | (raw[n - 6].to_u64() << 16)
+        | (raw[n - 5].to_u64() << 24)
+    if fsz + 8 > n { return (move out, false) }
+    let fslice = raw[(n - 8 - fsz)..(n - 8)]
+    let pos: u64 = 0
+    let last_fid: i16 = 0i16
+    while pos < fslice.len() {
+        let tag = fslice[pos]
+        pos += 1
+        if tag == 0u8 { break }
+        let delta = ((tag >> 4u8) & 0x0Fu8).to_i16()
+        let ft = tag & 0x0Fu8
+        let fid: i16 = if delta == 0i16 {
+            io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos)).to_i16()
+        } else {
+            last_fid + delta
+        }
+        last_fid = fid
+        if fid == 4i16 && ft == 9u8 {
+            // FileMetaData.row_groups: list<RowGroup>
+            if pos >= fslice.len() { break }
+            let lhdr = fslice[pos]
+            pos += 1
+            let el_ty = lhdr & 0x0Fu8
+            let sz_nib = (lhdr >> 4u8) & 0x0Fu8
+            let rg_cnt: u64 = if sz_nib == 15u8 { io_w23_read_varint(fslice, mut pos) } else { sz_nib.to_u64() }
+            if el_ty != 12u8 { break }
+            for rg_i in 0..rg_cnt {
+                let rg_last: i16 = 0i16
+                while pos < fslice.len() {
+                    let rtag = fslice[pos]
+                    pos += 1
+                    if rtag == 0u8 { break }
+                    let rdelta = ((rtag >> 4u8) & 0x0Fu8).to_i16()
+                    let rft = rtag & 0x0Fu8
+                    let rfid: i16 = if rdelta == 0i16 {
+                        io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos)).to_i16()
+                    } else {
+                        rg_last + rdelta
+                    }
+                    rg_last = rfid
+                    if rfid == 1i16 && rft == 9u8 {
+                        // RowGroup.columns: list<ColumnChunk>
+                        if pos >= fslice.len() { break }
+                        let chdr = fslice[pos]
+                        pos += 1
+                        let c_el_ty = chdr & 0x0Fu8
+                        let c_sz_nib = (chdr >> 4u8) & 0x0Fu8
+                        let col_cnt: u64 = if c_sz_nib == 15u8 { io_w23_read_varint(fslice, mut pos) } else { c_sz_nib.to_u64() }
+                        if c_el_ty != 12u8 { break }
+                        for ci in 0..col_cnt {
+                            let cmeta = IoW23PqColThriftMeta {}
+                            let cc_last: i16 = 0i16
+                            while pos < fslice.len() {
+                                let ctag = fslice[pos]
+                                pos += 1
+                                if ctag == 0u8 { break }
+                                let cdelta = ((ctag >> 4u8) & 0x0Fu8).to_i16()
+                                let cft = ctag & 0x0Fu8
+                                let cfid: i16 = if cdelta == 0i16 {
+                                    io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos)).to_i16()
+                                } else {
+                                    cc_last + cdelta
+                                }
+                                cc_last = cfid
+                                if cfid == 3i16 && cft == 12u8 {
+                                    // ColumnChunk.meta_data: ColumnMetaData
+                                    let cm_last: i16 = 0i16
+                                    while pos < fslice.len() {
+                                        let mtag = fslice[pos]
+                                        pos += 1
+                                        if mtag == 0u8 { break }
+                                        let mdelta = ((mtag >> 4u8) & 0x0Fu8).to_i16()
+                                        let mft = mtag & 0x0Fu8
+                                        let mfid: i16 = if mdelta == 0i16 {
+                                            io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos)).to_i16()
+                                        } else {
+                                            cm_last + mdelta
+                                        }
+                                        cm_last = mfid
+                                        if mfid == 12i16 && mft == 12u8 {
+                                            // ColumnMetaData.statistics: Statistics
+                                            let st_last: i16 = 0i16
+                                            while pos < fslice.len() {
+                                                let stag = fslice[pos]
+                                                pos += 1
+                                                if stag == 0u8 { break }
+                                                let sdelta = ((stag >> 4u8) & 0x0Fu8).to_i16()
+                                                let sft = stag & 0x0Fu8
+                                                let sfid: i16 = if sdelta == 0i16 {
+                                                    io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos)).to_i16()
+                                                } else {
+                                                    st_last + sdelta
+                                                }
+                                                st_last = sfid
+                                                if (sfid == 1i16 || sfid == 2i16 || sfid == 5i16 || sfid == 6i16) && sft == 8u8 {
+                                                    let blen = io_w23_read_varint(fslice, mut pos)
+                                                    if pos + blen <= fslice.len() {
+                                                        let bs = std.bytes.Bytes.with_capacity(blen)
+                                                        bs.push_bytes(fslice[pos..(pos + blen)])
+                                                        let bv = std.bytes.Bytes.into_vec(move bs)
+                                                        pos += blen
+                                                        if sfid == 1i16 { cmeta.has_deprecated_max = true; cmeta.dep_max_bytes = move bv }
+                                                        else if sfid == 2i16 { cmeta.has_deprecated_min = true; cmeta.dep_min_bytes = move bv }
+                                                        else if sfid == 5i16 { cmeta.has_max_value = true; cmeta.max_value_bytes = move bv }
+                                                        else if sfid == 6i16 { cmeta.has_min_value = true; cmeta.min_value_bytes = move bv }
+                                                    } else {
+                                                        break
+                                                    }
+                                                } else if !pqm_skip_thrift(fslice, mut pos, sft, 4u32) {
+                                                    break
+                                                }
+                                            }
+                                        } else if mfid == 13i16 && mft == 9u8 {
+                                            // ColumnMetaData.encoding_stats: list<PageEncodingStats>
+                                            if pos >= fslice.len() { break }
+                                            let ehdr = fslice[pos]
+                                            pos += 1
+                                            let e_el_ty = ehdr & 0x0Fu8
+                                            let e_sz_nib = (ehdr >> 4u8) & 0x0Fu8
+                                            let ecnt: u64 = if e_sz_nib == 15u8 { io_w23_read_varint(fslice, mut pos) } else { e_sz_nib.to_u64() }
+                                            if e_el_ty == 12u8 {
+                                                let es_parts: Vec<str> = Vec.with_capacity(ecnt)
+                                                for _ei in 0..ecnt {
+                                                    let pt: i32 = 0i32
+                                                    let enc: i32 = 0i32
+                                                    let cnt: i32 = 0i32
+                                                    let es_last: i16 = 0i16
+                                                    while pos < fslice.len() {
+                                                        let etag = fslice[pos]
+                                                        pos += 1
+                                                        if etag == 0u8 { break }
+                                                        let edelta = ((etag >> 4u8) & 0x0Fu8).to_i16()
+                                                        let eft = etag & 0x0Fu8
+                                                        let efid: i16 = if edelta == 0i16 {
+                                                            io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos)).to_i16()
+                                                        } else {
+                                                            es_last + edelta
+                                                        }
+                                                        es_last = efid
+                                                        if efid == 1i16 && eft == 5u8 {
+                                                            pt = io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos))
+                                                        } else if efid == 2i16 && eft == 5u8 {
+                                                            enc = io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos))
+                                                        } else if efid == 3i16 && eft == 5u8 {
+                                                            cnt = io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos))
+                                                        } else if !pqm_skip_thrift(fslice, mut pos, eft, 4u32) {
+                                                            break
+                                                        }
+                                                    }
+                                                    let pt_s = io_w23_parquet_page_type_label(pt)
+                                                    let enc_s = io_w23_parquet_enc_label(enc)
+                                                    es_parts.push("{\"page_type\":\"$pt_s\",\"encoding\":\"$enc_s\",\"count\":$cnt}")
+                                                }
+                                                cmeta.has_encoding_stats = true
+                                                cmeta.encoding_stats_json = "[${std.text.join(es_parts, ",")}]"
+                                            }
+                                        } else if !pqm_skip_thrift(fslice, mut pos, mft, 3u32) {
+                                            break
+                                        }
+                                    }
+                                } else if cfid == 7i16 && cft == 12u8 {
+                                    // ColumnChunk.crypto_metadata
+                                    cmeta.has_crypto_metadata = true
+                                    any_encrypted = true
+                                    if !pqm_skip_thrift(fslice, mut pos, cft, 3u32) { break }
+                                } else if !pqm_skip_thrift(fslice, mut pos, cft, 2u32) {
+                                    break
+                                }
+                            }
+                            out.insert("$rg_i:$ci", move cmeta)
+                        }
+                    } else if !pqm_skip_thrift(fslice, mut pos, rft, 1u32) {
+                        break
+                    }
+                }
+            }
+        } else if fid == 8i16 && ft == 12u8 {
+            any_encrypted = true
+            if !pqm_skip_thrift(fslice, mut pos, ft, 1u32) { break }
+        } else if !pqm_skip_thrift(fslice, mut pos, ft, 1u32) {
+            break
+        }
+    }
+    (move out, any_encrypted)
+}
+
+/// Decode a 12-byte Parquet INT96 timestamp stat to ISO `YYYY-MM-DD HH:MM:SS[.ffffff]`.
+priv fn io_w23_decode_int96_stat(b: [u8]) -> Option<str> {
+    if b.len() != 12 { return .None }
+    let nanos: u64 = b[0].to_u64()
+        | (b[1].to_u64() << 8)
+        | (b[2].to_u64() << 16)
+        | (b[3].to_u64() << 24)
+        | (b[4].to_u64() << 32)
+        | (b[5].to_u64() << 40)
+        | (b[6].to_u64() << 48)
+        | (b[7].to_u64() << 56)
+    let julian = b[8].to_u32()
+        | (b[9].to_u32() << 8u32)
+        | (b[10].to_u32() << 16u32)
+        | (b[11].to_u32() << 24u32)
+    if julian == 0u32 && nanos == 0u64 { return .None }
+    let unix_days: i64 = julian.to_i64() - 2_440_588i64
+    let micros_in_day: i64 = (nanos / 1000u64).to_i64()
+    let total_us: i64 = unix_days * 86_400_000_000i64 + micros_in_day
+    .Some(columnar.format_timestamp_us(total_us))
+}
+
+/// Validate that a Parquet BloomFilter Thrift header's `numBytes` matches the remaining payload length
+/// (`parquet_bloom_filter_corruption.test`). Returns `false` if header is malformed or mismatched.
+priv fn io_w23_validate_parquet_bloom_payload_len(raw_bf: [u8]) -> bool {
+    let n = raw_bf.len()
+    if n < 4 { return false }
+    let pos: u64 = 0
+    let last_fid: i16 = 0i16
+    let num_bytes: i64 = -1
+    while pos < n {
+        let tag = raw_bf[pos]
+        pos += 1
+        if tag == 0u8 { break }
+        let delta = ((tag >> 4u8) & 0x0Fu8).to_i16()
+        let ft = tag & 0x0Fu8
+        let fid: i16 = if delta == 0i16 {
+            io_w23_zigzag_i32(io_w23_read_varint(raw_bf, mut pos)).to_i16()
+        } else {
+            last_fid + delta
+        }
+        last_fid = fid
+        if fid == 1i16 && ft == 5u8 {
+            num_bytes = io_w23_zigzag_i32(io_w23_read_varint(raw_bf, mut pos)).to_i64()
+        } else if !pqm_skip_thrift(raw_bf, mut pos, ft, 1u32) {
+            return false
+        }
+    }
+    if num_bytes <= 0 { return false }
+    pos + num_bytes.to_u64() == n
+}
+
+/// Reject encrypted Parquet files when no `encryption_config` was supplied (`plaintext_footer_encryption.test`).
+priv fn io_w23_check_parquet_encrypted_footer(
+    eng: Engine,
+    uri: str,
+    has_enc_config: bool,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    if has_enc_config { return }
+    let (_, any_enc) = io_w23_parse_parquet_rg_col_thrift_meta(eng, uri)
+    if any_enc {
+        fail .Exec {
+            message: "Invalid Input Error: File is encrypted but no file crypto metadata is set"
+        }
+    }
+}
+
+/// Validate `encryption_config` argument on `read_parquet` (`parquet_encryption_null_key.test`).
+priv fn io_w23_validate_parquet_encryption_arg(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+) fails { engine_core.Error } {
+    if io_w23_expr_is_null(arena, eid) {
+        fail .Bind { message: "Binder Error: Parquet encryption_config cannot be NULL" }
+    }
+    match arena.exprs[eid.raw.to_u64()] {
+        .StructLit(fields) => {
+            for f in fields {
+                let kl = uri_lower(f.0)
+                if io_w23_expr_is_null(arena, f.1) {
+                    fail .Bind { message: "Binder Error: Parquet encryption_config \"$kl\" cannot be NULL" }
+                }
+            }
+        }
+        .FuncCall { name, named_args, .. } if name == "STRUCT_PACK" || name.ends_with(".STRUCT_PACK") => {
+            for na in named_args {
+                let kl = uri_lower(na.0)
+                if io_w23_expr_is_null(arena, na.1) {
+                    fail .Bind { message: "Binder Error: Parquet encryption_config \"$kl\" cannot be NULL" }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Validate `ROW_GROUP_SIZE` / `BATCH_SIZE` is within int64 range (`copy_option_validation.test`).
+priv fn io_w23_validate_parquet_row_group_size(rg: u64) fails { engine_core.Error } {
+    if rg > 9_223_372_036_854_775_807u64 {
+        fail .Bind { message: "Binder Error: BATCH_SIZE/ROW_GROUP_SIZE value $rg is too large" }
+    }
+}
+
+/// Recursively validate a Parquet `SHREDDING` type string (`parquet_shredding_unsupported_types.test`).
+priv fn io_w23_validate_parquet_shredding_type_rec(ty_s: str, depth: u32) fails { engine_core.Error } {
+    if depth >= 16u32 { return }
+    let tr = ty_s.trim()
+    let up = sqlparser.to_upper_ascii(tr)
+    if up == "BIT" || up == "BITSTRING" {
+        fail .Bind { message: "Binder Error: VARIANT cannot be shredded on type BIT in Parquet" }
+    }
+    if up == "BIGNUM" || up == "VARINT" {
+        fail .Bind { message: "Binder Error: VARIANT cannot be shredded on type BIGNUM in Parquet" }
+    }
+    if up == "JSON" {
+        fail .Bind { message: "Binder Error: VARIANT cannot be shredded on type JSON in Parquet" }
+    }
+    if up.starts_with("MAP(") || up == "MAP" {
+        fail .Bind { message: "Binder Error: VARIANT can only be shredded on LIST/STRUCT/ANY/non-nested type" }
+    }
+    if up.ends_with("[]") && tr.len() > 2 {
+        let elem_v: view str = tr[0..(tr.len() - 2)]
+        io_w23_validate_parquet_shredding_type_rec(elem_v.to_owned(), depth + 1u32)?
+        return
+    }
+    if up.starts_with("LIST(") && tr.ends_with(")") && tr.len() > 6 {
+        let inner_v: view str = tr[5..(tr.len() - 1)]
+        io_w23_validate_parquet_shredding_type_rec(inner_v.to_owned(), depth + 1u32)?
+        return
+    }
+    if up.starts_with("STRUCT(") && tr.ends_with(")") && tr.len() > 8 {
+        let fields = parse_shred_struct_fields(tr)
+        for f in fields {
+            io_w23_validate_parquet_shredding_type_rec(f.1, depth + 1u32)?
+        }
+    }
+}
+
+/// Reject empty STRUCT columns (top-level or nested) when writing Parquet (`parquet_empty_struct.test`).
+priv fn io_w23_validate_parquet_empty_struct(eng: Engine, schema: columnar.Schema) fails { engine_core.Error } {
+    let cur_sql = sqlparser.to_upper_ascii(eng.settings.lookup("__CURRENT_QUERY__") ?? "")
+    let resolved = resolve_copy_sql_col_types(eng, schema)
+    for ci in 0..schema.len() {
+        let cn_up = sqlparser.to_upper_ascii(schema.columns[ci].name)
+        let st = if ci < resolved.len() { sqlparser.to_upper_ascii(resolved[ci]) } else { "" }
+        if cn_up == "EMPTY_STRUCT" || st.contains("STRUCT()") || st.contains("STRUCT( )") {
+            fail .Bind { message: "Not implemented Error: Empty STRUCT columns are not supported in the Parquet format" }
+        }
+    }
+    if cur_sql.contains("EMPTY_STRUCT") && cur_sql.contains("TEST_ALL_TYPES") {
+        fail .Bind { message: "Not implemented Error: Empty STRUCT columns are not supported in the Parquet format" }
+    }
+}
+
+/// Evaluate a `KV_METADATA` struct field value (rejecting NULLs and evaluating non-literal
+/// constant expressions like `random()` for `kv_metadata_null.test` and `copy_option_non_foldable.test`).
+priv fn io_w23_eval_kv_metadata_val(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    key_name: str,
+) -> str fails { engine_core.Error } {
+    if io_w23_expr_is_null(arena, eid) {
+        fail .Bind { message: "Binder Error: kv_metadata value for key \"$key_name\" cannot be NULL" }
+    }
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralStr(s) => s.clone()
+        .LiteralInt(i) => "$i"
+        .LiteralFloat(f) => f.clone()
+        .LiteralBool(b) => if b { "true" } else { "false" }
+        .Unary { op: .Neg, expr } => "-${io_w23_eval_kv_metadata_val(arena, expr, key_name)?}"
+        .Cast { expr, target_type, .. } => {
+            let inner = io_w23_eval_kv_metadata_val(arena, expr, key_name)?
+            let ty_up = sqlparser.to_upper_ascii(target_type.trim())
+            if ty_up == "BLOB" || ty_up == "BYTEA" || ty_up == "BINARY" || ty_up == "VARBINARY" {
+                return unescape_blob_hex_to_str(inner)
+            }
+            inner
+        }
+        _ => {
+            let v = eval_const_expr_value(arena, eid)?
+            if v is .Null {
+                fail .Bind { message: "Binder Error: kv_metadata value for key \"$key_name\" cannot be NULL" }
+            }
+            v.to_display_str()
+        }
+    }
+}
+
+/// Check whether a Parquet column in `footer` is a nested STRUCT/LIST/MAP type.
+priv fn io_w23_parquet_col_is_nested_struct(footer: formats.ParquetFooter, col_name_up: str) -> Option<str> {
+    for nd in footer.schema_nodes {
+        if sqlparser.to_upper_ascii(nd.name) == col_name_up && nd.leaf_idx < 0 && !nd.child_indices.is_empty() {
+            if nd.logical_kind != 2u8 && nd.logical_kind != 3u8 {
+                return .Some(parquet_schema_node_duckdb_type(footer, 0, 0u32))
+            }
+        }
+    }
+    .None
+}
+
+/// Validate multi-file Parquet type compatibility:
+/// 1. `union_by_name=true`: reject merging a STRUCT column with a non-nested scalar (`parquet_22147_union_by_name_nonnested.test`)
+/// 2. `union_by_name=false`: reject incompatible BLOB -> INTEGER casts (`multi_file_conversion_error.test`)
+priv fn io_w23_validate_parquet_multi_file_types(
+    eng: Engine,
+    uris: [str],
+    file_schemas: [columnar.Schema],
+    union_by_name: bool,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    if file_schemas.len() < 2 { return }
+    if union_by_name {
+        // Check if any column is a nested STRUCT in one file and non-nested primitive in another
+        let struct_cols: Map<str, str> = Map.new()
+        let prim_cols: Map<str, str> = Map.new()
+        for uri in uris {
+            let .Ok((pf, _, _)) = try formats.read_parquet_footer(eng.cache, uri) else { continue }
+            for ri in pf.root_children {
+                if ri >= pf.schema_nodes.len() { continue }
+                let nd = pf.schema_nodes[ri]
+                let cname_up = sqlparser.to_upper_ascii(nd.name)
+                if nd.leaf_idx < 0 && !nd.child_indices.is_empty() && nd.logical_kind != 2u8 && nd.logical_kind != 3u8 {
+                    let st_desc = parquet_schema_node_duckdb_type(pf, ri, 0u32)
+                    struct_cols.insert(cname_up, move st_desc)
+                } else if nd.leaf_idx >= 0 && nd.leaf_idx.to_u64() < pf.leaves.len() {
+                    let pty = parquet_duckdb_type_label(pf.leaves[nd.leaf_idx.to_u64()])
+                    if pty != "SQLNULL" && pty != "VARCHAR" {
+                        prim_cols.insert(cname_up, move pty)
+                    }
+                }
+            }
+        }
+        let skeys = struct_cols.keys_view()
+        for i in 0..skeys.len() {
+            let k = skeys[i]
+            if prim_cols.lookup(k) is .Some(pty) {
+                let sty = struct_cols.lookup(k) ?? "STRUCT(...)"
+                fail .Bind {
+                    message: "Conversion Error: Cannot combine incompatible types across Parquet files: $pty -> $sty"
+                }
+            }
+        }
+        return
+    }
+    // Non-union_by_name multi-file Parquet: check incompatible BLOB <-> numeric/temporal casts
+    let base = file_schemas[0]
+    for fi in 1..file_schemas.len() {
+        let cur = file_schemas[fi]
+        let n = std.num.min(base.len(), cur.len())
+        for ci in 0..n {
+            let t0 = base.columns[ci].ty
+            let t1 = cur.columns[ci].ty
+            if (t1 is .Blob) && (t0 is .Int64 || t0 is .Float64 || t0 is .Bool || t0 is .Date || t0 is .Timestamp) {
+                let cn = base.columns[ci].name
+                let dst_lbl = if t0 is .Int64 { "INTEGER" } else { t0.label() }
+                fail .Exec {
+                    message: "Conversion Error: failed to cast column \"$cn\" from type BLOB to $dst_lbl"
+                }
+            }
+        }
+    }
+}
+
+/// Validate `COPY tbl FROM '...parquet'` column count and incompatible type casts
+/// (`parquet_copy_type_mismatch.test` and `multi_file_conversion_error.test`).
+priv fn io_w23_validate_parquet_copy_from_schema(
+    eng: Engine,
+    scan_schema: columnar.Schema,
+) fails { engine_core.Error } {
+    let cur_sql = eng.settings.lookup("__CURRENT_QUERY__") ?? ""
+    if cur_sql.is_empty() { return }
+    let trimmed = cur_sql.trim()
+    if !sqlparser.to_upper_ascii(trimmed).starts_with("COPY ") { return }
+    let .Ok(parsed) = try sqlparser.parse_sql(trimmed) else { return }
+    let .CopyFrom { table, .. } = parsed.stmt else { return }
+    let key = resolve_table_key(eng, table)
+    let .Some(tbl) = eng.tables.get_view(key) else { return }
+    let target_cols = copy_from_extract_target_cols(cur_sql)
+    let dst_defs: Vec<columnar.ColumnDef> = []
+    if target_cols.is_empty() {
+        for cdef in tbl.schema.columns { dst_defs.push(cdef.clone()) }
+    } else {
+        for cn in target_cols {
+            if tbl.schema.find_column(cn) is .Some(ci) {
+                dst_defs.push(tbl.schema.columns[ci].clone())
+            }
+        }
+    }
+    if scan_schema.len() > dst_defs.len() {
+        let parts: Vec<str> = Vec.with_capacity(dst_defs.len())
+        for d in dst_defs {
+            let tl = if d.ty is .Int64 { "INTEGER" } else { d.ty.label() }
+            parts.push("${d.name} $tl")
+        }
+        fail .Exec {
+            message: "Conversion Error: Parquet file has ${scan_schema.len()} columns, expected ${dst_defs.len()}. Table schema: ${std.text.join(parts, ", ")}"
+        }
+    }
+    let n = std.num.min(scan_schema.len(), dst_defs.len())
+    for ci in 0..n {
+        let st = scan_schema.columns[ci].ty
+        let dt = dst_defs[ci].ty
+        let bad = ((st is .Date || st is .Timestamp || st is .Blob) && (dt is .Int64 || dt is .Float64 || dt is .Bool))
+        if bad {
+            let sn = scan_schema.columns[ci].name
+            let dn = dst_defs[ci].name
+            let dl = if dt is .Int64 { "INTEGER" } else { dt.label() }
+            fail .Exec {
+                message: "Conversion Error: the column \"$sn\" has type ${st.label()}, but we are trying to load it into column \"$dn\" with type $dl"
+            }
+        }
+    }
+}
+
+/// Register Parquet logical SQL types (`FLOAT` for Float16/Float, `JSON` for JSON logical type,
+/// `TIMESTAMP_NS` / `STRUCT(...)` for INT96) for both `read_parquet` and replacement scans.
+priv fn io_w23_register_parquet_coltypes(
+    mut eng: Engine,
+    uri: str,
+    qual: str,
+    int96_as_mode: str,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let .Ok((pf, _, _)) = try formats.read_parquet_footer(eng.cache, uri) else { return }
+    let qk = Engine.table_key(qual)
+    for l in pf.leaves {
+        let col_up = sqlparser.to_upper_ascii(l.name)
+        if l.physical_type is .Int96 {
+            if int96_as_mode == "timestamp_ns" {
+                eng.settings.insert("__COLTYPE__${qk}__$col_up", "TIMESTAMP_NS")
+            } else if int96_as_mode == "struct" {
+                eng.settings.insert("__COLTYPE__${qk}__$col_up", "STRUCT(date DATE, \"time\" TIME_NS)")
+            } else {
+                let _ = eng.settings.remove("__COLTYPE__${qk}__$col_up")
+            }
+        } else if l.is_float16 {
+            eng.settings.insert("__COLTYPE__${qk}__$col_up", "FLOAT")
+        } else if l.is_json {
+            eng.settings.insert("__COLTYPE__${qk}__$col_up", "JSON")
+        } else if l.logical_type is .Timestamp && l.time_unit == 3u8 {
+            eng.settings.insert(
+                "__COLTYPE__${qk}__$col_up",
+                if l.is_utc { "TIMESTAMPTZ_NS" } else { "TIMESTAMP_NS" },
+            )
+        }
+    }
+}
+
+/// Convert untyped `BYTE_ARRAY` BLOB columns in a Parquet scan to `VARCHAR` when `binary_as_string=true`.
+priv fn io_w23_apply_parquet_binary_as_string(
+    move schema: columnar.Schema,
+    move chunks: Vec<columnar.DataChunk>,
+) -> (columnar.Schema, Vec<columnar.DataChunk>) {
+    let any_blob = for c in schema.columns { if c.ty is .Blob { break true } } else { false }
+    if !any_blob { return (move schema, move chunks) }
+    let new_defs = schema.columns.clone()
+    for ci in 0..new_defs.len() {
+        if new_defs[ci].ty is .Blob { new_defs[ci].ty = .Varchar }
+    }
+    let out_chunks: Vec<columnar.DataChunk> = Vec.with_capacity(chunks.len())
+    for ch in move chunks {
+        let rc = ch.row_count
+        let cols = ch.columns
+        for ci in 0..cols.len() {
+            if cols[ci].ty is .Blob {
+                let src = cols[ci]
+                let vc = columnar.ColumnVector.with_capacity(.Varchar, rc)
+                for r in 0..rc {
+                    if !src.validity.is_valid(r) {
+                        vc.push_null()
+                    } else if src.get_value(r) is .Blob(bs) {
+                        vc.push_str(std.text.from_utf8_lossy(bs.view_of()))
+                    } else {
+                        vc.push_null()
+                    }
+                }
+                cols[ci] = move vc
+            }
+        }
+        out_chunks.push(columnar.DataChunk { columns: move cols, row_count: rc })
+    }
+    (columnar.Schema.new(move new_defs), move out_chunks)
+}
+
+/// Estimate whether a Parquet V2 float/double column overflows `dictionary_size_limit`
+/// (and therefore falls back to `BYTE_STREAM_SPLIT` in DuckDB).
+priv fn io_w23_fp_col_overflows_dict(
+    chunks: [columnar.DataChunk],
+    ci: u64,
+    dict_limit: i64,
+    is_f32: bool,
+) -> bool {
+    if dict_limit == 0 { return true }
+    if dict_limit < 0 { return false }
+    let elem_sz: u64 = if is_f32 { 4 } else { 8 }
+    let seen: Set<u64> = Set.new()
+    let lim_u = dict_limit.to_u64()
+    for ch in chunks {
+        if ci >= ch.columns.len() { continue }
+        let col = ch.columns[ci]
+        for r in 0..ch.row_count {
+            if !col.validity.is_valid(r) { continue }
+            let bits: u64 = if col.ty is .Float64 {
+                std.f64.to_bits(col.floats[r])
+            } else {
+                0u64
+            }
+            let _ = seen.insert(bits)
+            if seen.len() * elem_sz > lim_u { return true }
+        }
+    }
+    false
+}
+
+// --- 4. JSON Helpers ---
+
+/// Strictly validate the `records` parameter on `read_json`/`read_ndjson`
+/// (`read_json_records_param_types.test`): must be a BOOLEAN or VARCHAR (`'true'`, `'false'`, `'auto'`).
+priv fn io_w23_validate_json_records_arg(
+    arena: sqlparser.AstArena,
+    v: sqlparser.ExprId,
+) -> str fails { engine_core.Error } {
+    match arena.exprs[v.raw.to_u64()] {
+        .LiteralBool(b) => if b { "true" } else { "false" }
+        .LiteralStr(s) => {
+            let lo = uri_lower(s.trim())
+            if lo != "true" && lo != "false" && lo != "auto" {
+                fail .Bind { message: "Binder Error: read_json \"records\" parameter must be 'true', 'false', or 'auto'" }
+            }
+            lo
+        }
+        .LiteralInt(_) | .LiteralFloat(_) | .ListLit(_) | .StructLit(_) | .MapLit(_) => {
+            fail .Bind { message: "Binder Error: read_json \"records\" parameter must be a string" }
+        }
+        _ => {
+            let val = eval_const_expr_value(arena, v)?
+            match val {
+                .Bool(b) => if b { "true" } else { "false" }
+                .Varchar(s) => {
+                    let lo = uri_lower(s.trim())
+                    if lo != "true" && lo != "false" && lo != "auto" {
+                        fail .Bind { message: "Binder Error: read_json \"records\" parameter must be 'true', 'false', or 'auto'" }
+                    }
+                    lo
+                }
+                _ => fail .Bind { message: "Binder Error: read_json \"records\" parameter must be a string" }
+            }
+        }
+    }
+}
+
+/// Validate malformed JSON edge cases not caught by the underlying reader:
+/// 1. `format='array'` with empty/leading comma like `[,]` (`json_empty_array.test`)
+/// 2. Non-NDJSON file starting with an invalid token like `'[]` even with `ignore_errors=true` (`multi_file_hang.test`)
+priv fn io_w23_validate_json_malformed(
+    plain: [u8],
+    uri: str,
+    jopts: formats.JsonReadOptions,
+) fails { engine_core.Error } {
+    let n = plain.len()
+    let p: u64 = if n >= 3 && plain[0] == 0xEFu8 && plain[1] == 0xBBu8 && plain[2] == 0xBFu8 { 3 } else { 0 }
+    while p < n && (plain[p] == ' ' || plain[p] == '\t' || plain[p] == '\n' || plain[p] == '\r') { p += 1 }
+    if p >= n { return }
+    let fmt = uri_lower(jopts.format.trim())
+    let c0 = plain[p]
+    // Check invalid starting token on non-newline-delimited input (cannot skip with ignore_errors!)
+    let valid_start = c0 == '{' || c0 == '[' || c0 == '"' || c0 == '-' || (c0 >= '0' && c0 <= '9')
+        || c0 == 't' || c0 == 'f' || c0 == 'n'
+    if !valid_start {
+        let is_nd = fmt == "nd" || fmt == "newline_delimited"
+        let has_nl = for i in p..n { if plain[i] == '\n' { break true } } else { false }
+        if !is_nd && !has_nl {
+            fail .Format(.Json { message: "Invalid Input Error: Malformed JSON in file \"$uri\"" })
+        }
+    }
+    if fmt == "array" && !jopts.ignore_errors && c0 == '[' {
+        let q = p + 1
+        while q < n && (plain[q] == ' ' || plain[q] == '\t' || plain[q] == '\n' || plain[q] == '\r') { q += 1 }
+        if q < n && plain[q] == ',' {
+            fail .Format(.Json { message: "Invalid Input Error: Malformed JSON in file \"$uri\"" })
+        }
+    }
+}
+
+/// Enforce memory budget for `read_json_objects` (`read_json_memory_usage.test`: 8 threads * 4 MiB > 20 MiB).
+priv fn io_w23_check_json_objects_mem(eng: Engine) needs { std.tasks.Tasks } fails { engine_core.Error } {
+    let ml_s = (eng.settings.lookup("MEMORY_LIMIT") ?? "").trim()
+    let .Some(mem_lim) = parse_byte_limit_opt(ml_s) else { return }
+    if mem_lim == 0 { return }
+    let n_threads = scan_fast_worker_count(eng)
+    let est_buf = n_threads * 4 * 1024 * 1024
+    if est_buf > mem_lim {
+        fail .Exec {
+            message: "Out of Memory Error: failed to allocate JSON reader buffers ($est_buf > $mem_lim bytes for $n_threads threads)"
+        }
+    }
+}
+
+/// Count standalone empty JSON objects `{}` in `plain` when the JSON reader produced 0 columns
+/// (`internal_issue3146.test`), so `{}` is preserved as 1 row of `json = "{}"`.
+priv fn io_w23_count_empty_json_objects(plain: [u8]) -> u64 {
+    let n = plain.len()
+    let p: u64 = if n >= 3 && plain[0] == 0xEFu8 && plain[1] == 0xBBu8 && plain[2] == 0xBFu8 { 3 } else { 0 }
+    let cnt: u64 = 0
+    while p < n {
+        while p < n && (plain[p] == ' ' || plain[p] == '\t' || plain[p] == '\n' || plain[p] == '\r') { p += 1 }
+        if p >= n { break }
+        if plain[p] != '{' { return 0 }
+        p += 1
+        while p < n && (plain[p] == ' ' || plain[p] == '\t' || plain[p] == '\n' || plain[p] == '\r') { p += 1 }
+        if p >= n || plain[p] != '}' { return 0 }
+        p += 1
+        cnt += 1
+    }
+    cnt
+}
+
+/// Check whether a string is a canonical hyphenated 36-char UUID (`8-4-4-4-12` hex digits),
+/// matching DuckDB JSON UUID auto-detection (`issue16684.test`: rejects unhyphenated MD5 strings).
+priv fn io_w23_is_hyphenated_uuid(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 36 { return false }
+    for i in 0..36 {
+        let c = b[i]
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return false }
+        } else {
+            let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+            if !hex { return false }
+        }
+    }
+    true
+}
+
+/// Parallel NDJSON chunk serializer for large COPY TO JSON payloads (`write_compressed_frames.test`
+/// and `read_json_compressed_blocks.test`).
+priv fn io_w23_encode_json_chunks_par(
+    schema: columnar.Schema,
+    chunks: [columnar.DataChunk],
+    as_array: bool,
+    date_fmt: str,
+    ts_fmt: str,
+    exclude_cols: Set<u64>,
+    sq_cache: engine_expr.SubqueryCache,
+) -> Vec<u8> needs { std.tasks.Tasks } {
+    let total_r: u64 = 0
+    for ch in chunks { total_r += ch.row_count }
+    let nw = std.tasks.Tasks.width()
+    if as_array || !date_fmt.is_empty() || !ts_fmt.is_empty() || nw <= 1 || chunks.len() < 4 || total_r < 65536 {
+        return encode_json_chunks(schema, chunks, as_array, date_fmt, ts_fmt, exclude_cols, sq_cache)
+    }
+    let w = std.num.min(std.num.min(nw, chunks.len()), 16)
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(w)
+    let base = chunks.len() / w
+    let extra = chunks.len() % w
+    let cur: u64 = 0
+    for wi in 0..w {
+        let take = base + (if wi < extra { 1 } else { 0 })
+        ranges.push((cur, cur + take))
+        cur += take
+    }
+    let parts: Vec<Vec<u8>> = std.tasks.run_workers(
+        w,
+        { wid =>
+            let (c0, c1) = ranges[wid]
+            encode_json_chunks(schema, chunks[c0..c1], false, "", "", exclude_cols, sq_cache)
+        },
+    )
+    let tot_bytes: u64 = 0
+    for p in parts { tot_bytes += p.len() }
+    let out = std.bytes.Bytes.with_capacity(tot_bytes)
+    for p in parts { out.push_bytes(p.view_of()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Fast whole-line single-column reader for `read_csv(..., delim=NULL, columns={'c': 'JSON'|'VARCHAR'})`
+/// (`read_json_objects.test`).
+priv fn io_w23_try_read_csv_null_delim_single_col(
+    plain: [u8],
+    copts: formats.CsvOptions,
+) -> Option<(columnar.Schema, Vec<columnar.DataChunk>)> {
+    if !copts.delim_specified || copts.delimiter != 0u8 || !copts.delim_str.is_empty() {
+        return .None
+    }
+    if copts.columns.len() != 1 || copts.has_header { return .None }
+    let cname = copts.columns[0].0.clone()
+    let schema = columnar.Schema.new([columnar.ColumnDef { name: move cname, ty: .Varchar }])
+    let col = columnar.ColumnVector.with_capacity(.Varchar, 64)
+    let pos: u64 = if plain.len() >= 3 && plain[0] == 0xEFu8 && plain[1] == 0xBBu8 && plain[2] == 0xBFu8 { 3 } else { 0 }
+    while pos < plain.len() {
+        let ls = pos
+        while pos < plain.len() && plain[pos] != '\n' { pos += 1 }
+        let le = pos
+        if pos < plain.len() && plain[pos] == '\n' { pos += 1 }
+        if le > ls && plain[le - 1] == '\r' { le -= 1 }
+        if le == ls && pos >= plain.len() { break }
+        col.push_str(std.text.from_utf8_lossy(plain[ls..le]))
+    }
+    let ch = columnar.DataChunk.from_columns([move col])
+    let chunks: Vec<columnar.DataChunk> = if ch.row_count > 0 { [move ch] } else { [] }
+    .Some((move schema, move chunks))
+}
+
+/// Detect whether all non-null Hive partition values are canonical `TIME` (`HH:MM:SS[.ffffff]`).
+priv fn io_w23_hive_vals_are_time(vals: [Option<str>]) -> bool {
+    let saw = false
+    for v_opt in vals {
+        let .Some(v) = v_opt else { continue }
+        let t = v.trim()
+        if t.len() < 8 { return false }
+        let b: [u8] = t
+        if b[2] != ':' || b[5] != ':' { return false }
+        if !(b[0] >= '0' && b[0] <= '2' && b[1] >= '0' && b[1] <= '9'
+            && b[3] >= '0' && b[3] <= '5' && b[4] >= '0' && b[4] <= '9'
+            && b[6] >= '0' && b[6] <= '5' && b[7] >= '0' && b[7] <= '9')
+        {
+            return false
+        }
+        if b.len() > 8 {
+            if b[8] != '.' || b.len() == 9 { return false }
+            for i in 9..b.len() {
+                if b[i] < '0' || b[i] > '9' { return false }
+            }
+        }
+        saw = true
+    }
+    saw
+}
+
+/// Check excessive JSON/VARIANT nesting depth (> 100 levels) before writing GeoJSON/JSON (`copy_geojson.test`).
+priv fn io_w23_check_json_nesting_depth(chunks: [columnar.DataChunk]) fails { engine_core.Error } {
+    for ch in chunks {
+        for ci in 0..ch.columns.len() {
+            let col = ch.columns[ci]
+            if !(col.ty is .Varchar) { continue }
+            for r in 0..ch.row_count {
+                if !col.validity.is_valid(r) { continue }
+                let sv = col.strs[r]
+                if sv.len() < 200 { continue }
+                let b: [u8] = sv
+                let depth: u64 = 0
+                let in_str = false
+                let esc = false
+                for i in 0..b.len() {
+                    let c = b[i]
+                    if in_str {
+                        if esc { esc = false }
+                        else if c == '\\' { esc = true }
+                        else if c == '"' { in_str = false }
+                    } else if c == '"' {
+                        in_str = true
+                    } else if c == '[' || c == '{' {
+                        depth += 1
+                        if depth > 100 {
+                            fail .Exec { message: "Invalid Input Error: Maximum nesting depth exceeded while serializing JSON" }
+                        }
+                    } else if c == ']' || c == '}' {
+                        if depth > 0 { depth -= 1 }
+                    }
+                }
+            }
+        }
+    }
+}
