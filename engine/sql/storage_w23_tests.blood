@@ -1,0 +1,203 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave 23 Track A Unit Tests: Binary DuckDB `.db` Parsing, Metadata/Catalog
+// Corruption Validation, Compression Segment Validation, WAL Fsync & Rowid
+// ============================================================================
+
+priv fn new_w23_test_engine() -> Engine {
+    let cfg = s3fifo.CacheConfig {
+        max_bytes: 4 * 1024 * 1024
+        chunk_size: 4096
+        small_object_limit: 4096
+        coalesce_gap_bytes: 4096
+        max_coalesced_fetch: 65536
+        metadata_ttl_ns: 60_000_000_000
+        negative_ttl_ns: 15_000_000_000
+        max_parallel_fetches: 2
+    }
+    Engine.new(cfg)
+}
+
+priv fn w23_test_write_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 255u32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+priv fn w23_test_write_u64_le(mut buf: Vec<u8>, off: u64, v: u64) {
+    for k in 0..8u64 {
+        buf[off + k] = ((v >> (k * 8u64)) & 255u64).to_u8()
+    }
+}
+
+priv fn w23_test_make_min_db(block_alloc: u64, block_count: u64, storage_ver: u64) -> Vec<u8> {
+    let total = 12288u64 + block_count * block_alloc
+    let buf: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0..total { buf.push(0u8) }
+    // MainHeader magic "DUCK" at bytes 8..12, version at 12..20
+    buf[8] = 68u8
+    buf[9] = 85u8
+    buf[10] = 67u8
+    buf[11] = 75u8
+    w23_test_write_u64_le(mut buf, 12u64, storage_ver)
+    // DatabaseHeader 1 at 4096: iter=1, meta=u64::MAX, free_list=u64::MAX, block_count, block_alloc, vector_size=2048
+    w23_test_write_u64_le(mut buf, 4096u64 + 8u64, 1u64)
+    w23_test_write_u64_le(mut buf, 4096u64 + 16u64, std.u64.MAX)
+    w23_test_write_u64_le(mut buf, 4096u64 + 24u64, std.u64.MAX)
+    w23_test_write_u64_le(mut buf, 4096u64 + 32u64, block_count)
+    w23_test_write_u64_le(mut buf, 4096u64 + 40u64, block_alloc)
+    w23_test_write_u64_le(mut buf, 4096u64 + 48u64, 2048u64)
+    buf
+}
+
+test "w23 binary header, metadata chain cycle, and block_id range validation" {
+    // 1. Valid minimal v65 DB header parses cleanly and maps storage version 65 -> v1.2.0
+    let ok_db = w23_test_make_min_db(16384u64, 1u64, 65u64)
+    let hdr = w23_parse_and_validate_header(ok_db.view_of())?
+    assert hdr.storage_version == 65u64
+    assert hdr.block_alloc_size == 16384u64
+    assert hdr.meta_block_size == 248u64
+    assert w23_storage_version_num_to_str(hdr.storage_version) == "v1.2.0"
+
+    // 2. Invalid block_alloc_size (1 byte) rejected
+    let bad_ba = w23_test_make_min_db(16384u64, 1u64, 69u64)
+    w23_test_write_u64_le(mut bad_ba, 4096u64 + 40u64, 1u64)
+    assert (try w23_parse_and_validate_header(bad_ba.view_of())).is_err()
+
+    // 3. Metadata block chain cycle (sub 0 -> sub 1 -> sub 0) rejected
+    let cyc_db = w23_test_make_min_db(16384u64, 1u64, 69u64)
+    w23_test_write_u64_le(mut cyc_db, 4096u64 + 16u64, 0u64) // meta = (blk=0, sub=0)
+    // sub 0 next_ptr at 12288 + 8 -> (blk=0, sub=1)
+    w23_test_write_u64_le(mut cyc_db, 12288u64 + 8u64, 1u64 << 56u64)
+    // sub 1 next_ptr at 12288 + 8 + 248 -> (blk=0, sub=0) => cycle!
+    w23_test_write_u64_le(mut cyc_db, 12288u64 + 8u64 + 248u64, 0u64)
+    let cyc_res = try w23_parse_and_validate_header(cyc_db.view_of())
+    assert cyc_res is .Err(e) && e.message().contains("cycle")
+
+    // 4. Out-of-range block id in metadata chain rejected
+    let oob_db = w23_test_make_min_db(16384u64, 2u64, 69u64)
+    w23_test_write_u64_le(mut oob_db, 4096u64 + 16u64, 0u64)
+    w23_test_write_u64_le(mut oob_db, 12288u64 + 8u64, 999999u64)
+    let oob_res = try w23_parse_and_validate_header(oob_db.view_of())
+    assert oob_res is .Err(e) && e.message().contains("out of range")
+}
+
+test "w23 compression segment corruption validators (ALP, ALPRD, BitPacking, Uncompressed, Validity, Dictionary, DICT_FSST)" {
+    let hdr = W23BinHeader {
+        storage_version: 999u64
+        meta_block: 0u64
+        free_list: std.u64.MAX
+        block_count: 2u64
+        block_alloc_size: 16384u64
+        block_size: 16376u64
+        meta_block_size: 248u64
+        vector_size: 2048u64
+    }
+    let db = w23_test_make_min_db(16384u64, 2u64, 999u64)
+    let b1 = 12288u64 + 16384u64 + 8u64
+
+    // 1. ALP corrupt exponent (100 > 18)
+    w23_test_write_u32_le(mut db, b1, 200u32) // meta_off = 200
+    w23_test_write_u32_le(mut db, b1 + 196u64, 4u32) // vec_off[0] = 4
+    db[b1 + 4u64] = 100u8 // exponent = 100 > 18
+    db[b1 + 5u64] = 10u8  // factor
+    let alp_err = w23_validate_alp_segment(db.view_of(), b1, 16376u64, 100u64, 23u8)
+    assert alp_err is .Some(msg) && msg.contains("exponent 100 exceeds")
+
+    // 2. ALPRD dict_count = 0 is valid, dict_count = 255 is corrupt, left_bw = 16 > 3 is corrupt
+    w23_test_write_u32_le(mut db, b1, 400u32)
+    db[b1 + 4u64] = 48u8 // right_bw
+    db[b1 + 5u64] = 16u8 // left_bw > 3
+    db[b1 + 6u64] = 1u8  // dict_cnt
+    let rd_lbw = w23_validate_alprd_segment(db.view_of(), b1, 16376u64, 100u64, 23u8)
+    assert rd_lbw is .Some(msg) && msg.contains("left bit width")
+
+    db[b1 + 5u64] = 1u8
+    db[b1 + 6u64] = 255u8 // dict_cnt > 8
+    let rd_dc = w23_validate_alprd_segment(db.view_of(), b1, 16376u64, 100u64, 23u8)
+    assert rd_dc is .Some(msg) && msg.contains("dictionary size exceeds maximum")
+
+    // 3. BitPacking corrupt bit width (255 > 32 for INTEGER)
+    w23_test_write_u32_le(mut db, b1, 140u32)
+    w23_test_write_u32_le(mut db, b1 + 136u64, (5u32 << 24u32) | 8u32) // mode=5, offset=8
+    db[b1 + 12u64] = 255u8 // bit_width = 255 > 32
+    let bp_err = w23_validate_bitpacking_segment(db.view_of(), b1, 16376u64, 100u64, 13u8)
+    assert bp_err is .Some(msg) && msg.contains("bit width exceeds")
+
+    // 4. Uncompressed fixed-size & validity count overflow
+    let dp_unc = W23DataPointer {
+        row_start: 0u64
+        tuple_count: 100000u64
+        block_id: 1i64
+        block_offset: 0u64
+        compression: 1u8
+        extra_blocks: []
+        segment_size: 0u64
+        has_null: false
+        has_no_null: true
+    }
+    let unc_err = w23_validate_data_pointer(db.view_of(), hdr, dp_unc, 13u8, false)
+    assert unc_err is .Some(msg) && msg.contains("array count extends past")
+
+    let dp_val = W23DataPointer {
+        row_start: 0u64
+        tuple_count: 200000u64
+        block_id: 1i64
+        block_offset: 0u64
+        compression: 1u8
+        extra_blocks: []
+        segment_size: 0u64
+        has_null: true
+        has_no_null: true
+    }
+    let val_err = w23_validate_data_pointer(db.view_of(), hdr, dp_val, 53u8, true)
+    assert val_err is .Some(msg) && msg.contains("validity segment")
+
+    // 5. DICT_FSST corrupt indices width (40 > 32)
+    w23_test_write_u32_le(mut db, b1, 100u32) // dict_size
+    w23_test_write_u32_le(mut db, b1 + 4u64, 10u32) // dict_count
+    db[b1 + 8u64] = 0u8  // mode
+    db[b1 + 9u64] = 4u8  // str_len_width
+    db[b1 + 10u64] = 40u8 // idx_width > 32
+    w23_test_write_u32_le(mut db, b1 + 12u64, 0u32)
+    let df_err = w23_validate_dict_fsst_segment(db.view_of(), b1, 16376u64, 100u64)
+    assert df_err is .Some(msg) && msg.contains("bitpacking width exceeds 32")
+}
+
+test "w23 wal fsync failure on main vs attached db and monotonic rowid max delete" {
+    let mem = s3fifo.MemoryStoreHandle.new()
+    defer s3fifo.MemoryStoreHandle.release(move mem)
+    let eng = new_w23_test_engine()
+    defer Engine.release(move eng)
+
+    provide {
+        s3fifo.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+        LocalHostExt,
+    } {
+
+        // 1. Monotonic rowid DELETE WHERE rowid=(SELECT max(rowid) FROM t) after prior DELETE FROM t
+        let _ = eng.execute_sql_host("CREATE TABLE build(county VARCHAR, state INTEGER)")?
+        let _ = eng.execute_sql_host("INSERT INTO build SELECT (i % 3)::VARCHAR, (i % 3)::INTEGER FROM range(100) t(i)")?
+        let _ = eng.execute_sql_host("DELETE FROM build")?
+        let _ = eng.execute_sql_host("INSERT INTO build SELECT (i % 3)::VARCHAR, (i % 3)::INTEGER FROM range(200) t(i)")?
+        let _ = eng.execute_sql_host("DELETE FROM build WHERE rowid = (SELECT max(rowid) FROM build)")?
+        let r_cnt = eng.execute_sql_host("SELECT count(*) FROM build")?
+        assert r_cnt.get_cell(0, 0).key_eq(.Int64(199))
+
+        // 2. Main DB WAL fsync failure rolls back write, keeps reads working, blocks further writes
+        eng.settings.insert("__ATTACH_URI__MAIN", "/tmp/opencode/w23_test_wal_fsync.db")
+        assert !db_is_in_memory(eng, "MAIN")
+        let _ = eng.execute_sql_host("CREATE TABLE wt(i INTEGER)")?
+        let _ = eng.execute_sql_host("INSERT INTO wt VALUES (1)")?
+        let _ = eng.execute_sql_host("SET debug_force_wal_fsync_failure=true")?
+        assert (try eng.execute_sql_host("INSERT INTO wt VALUES (2)")).is_err()
+        let r_wt = eng.execute_sql_host("SELECT count(*) FROM wt")?
+        assert r_wt.get_cell(0, 0).key_eq(.Int64(1))
+        let r_w3 = try eng.execute_sql_host("INSERT INTO wt VALUES (3)")
+        assert r_w3 is .Err(e) && e.message().contains("previous sync of this WAL has failed")
+    }
+}
