@@ -1,0 +1,234 @@
+namespace engine_core
+
+// ============================================================================
+// Unified Thread-Safe MemoryPool Governor (`engine/core/mem_pool.blood`)
+// ============================================================================
+
+/// Outcome of an operator memory reservation request against `MemoryPool`.
+///
+/// Only `.Granted` mutates `operator_bytes`; all other outcomes leave the
+/// reservation unchanged so callers can shrink caches, spill, or fail cleanly
+/// with zero leaked bytes.
+@derive(Eq, Copy, Show)
+pub enum MemoryReserveOutcome {
+    /// Reservation succeeded and `operator_bytes` has been incremented.
+    Granted
+    /// Caches should shrink down to `target_cache_bytes` before retrying.
+    ShrinkCache { target_cache_bytes: u64 }
+    /// Existing operator state must spill to temp disk and release bytes before retrying.
+    NeedSpill
+    /// Request cannot fit within `limit_bytes` (e.g. single request exceeds limit or overflows).
+    Exceeded
+}
+
+/// Point-in-time atomic accounting snapshot of a `MemoryPool`.
+@derive(Eq, Copy, Show)
+pub struct MemoryPoolStats {
+    pub limit_bytes: u64
+    pub cache_bytes: u64
+    pub operator_bytes: u64
+    pub total_bytes: u64
+    pub spilled_bytes: u64
+    pub spill_count: u64
+    pub peak_operator_bytes: u64
+    pub peak_total_bytes: u64
+}
+
+/// Unified thread-safe memory governor coordinating S3-FIFO block cache,
+/// decompressed page cache, and operator budgets (`HashAgg`, `HashJoin`,
+/// `Sort`, `Window`) under a single `MEMORY_LIMIT` (`0` = unlimited).
+pub struct MemoryPool {
+    pub limit_bytes: u64
+    pub cache_bytes: std.sync.Atomic<u64>
+    pub operator_bytes: std.sync.Atomic<u64>
+    pub spilled_bytes: std.sync.Atomic<u64>
+    pub spill_count: std.sync.Atomic<u64>
+    pub peak_operator_bytes: std.sync.Atomic<u64>
+    pub peak_total_bytes: std.sync.Atomic<u64>
+}
+
+/// Compute `floor(limit * 0.90)` exactly without intermediate `u64` overflow.
+@inline(always)
+priv fn mem_pool_soft_limit(limit: u64) -> u64 {
+    (limit / 10u64) * 9u64 + ((limit % 10u64) * 9u64) / 10u64
+}
+
+/// Saturating `a + b` for `u64` counters.
+@inline(always)
+priv fn mem_pool_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+/// Atomically raise `peak` to `max(peak, candidate)`.
+@inline(always)
+priv fn mem_pool_update_peak(peak: std.sync.Atomic<u64>, candidate: u64) {
+    let cur = peak.load(.Relaxed)
+    while candidate > cur {
+        let (prev, ok) = peak.compare_exchange(cur, candidate, .AcqRel, .Relaxed)
+        if ok { return }
+        cur = prev
+    }
+}
+
+/// Create a new `MemoryPool` governed by `limit_bytes` (`0` = unlimited).
+pub fn MemoryPool.new(limit_bytes: u64) -> MemoryPool {
+    MemoryPool {
+        limit_bytes
+        cache_bytes: std.sync.Atomic.new(0u64)
+        operator_bytes: std.sync.Atomic.new(0u64)
+        spilled_bytes: std.sync.Atomic.new(0u64)
+        spill_count: std.sync.Atomic.new(0u64)
+        peak_operator_bytes: std.sync.Atomic.new(0u64)
+        peak_total_bytes: std.sync.Atomic.new(0u64)
+    }
+}
+
+/// Construct a `MemoryPool` configured from `settings["MEMORY_LIMIT"]`.
+pub fn MemoryPool.from_settings(settings: Map<str, str>) -> MemoryPool {
+    MemoryPool.new(parse_memory_limit_setting(settings))
+}
+
+/// Current configured memory limit in bytes (`0` = unlimited).
+@inline(always)
+pub fn MemoryPool.limit(pool: MemoryPool) -> u64 {
+    pool.limit_bytes
+}
+
+/// Compute the target cache byte budget leaving room for `op_bytes` within 90%
+/// of `limit_bytes` (returns `std.u64.MAX` when unlimited).
+@inline(always)
+pub fn MemoryPool.cache_budget_for_operators(pool: MemoryPool, op_bytes: u64) -> u64 {
+    let limit = pool.limit_bytes
+    if limit == 0u64 { return std.u64.MAX }
+    let soft = mem_pool_soft_limit(limit)
+    if op_bytes >= soft { 0u64 } else { soft - op_bytes }
+}
+
+/// Attempt to reserve `bytes` for an execution operator (`HashAgg`, `HashJoin`,
+/// `Sort`, `Window`).
+///
+/// Under a finite `limit_bytes`:
+/// - Single requests exceeding `limit_bytes` (or overflowing `u64`) return `.Exceeded`.
+/// - If `operator_bytes + bytes` fits within `limit_bytes` but combined with
+///   `cache_bytes` exceeds the 90% soft ceiling and `cache_bytes` is above what
+///   operators leave of 90% of `limit_bytes`, returns `.ShrinkCache { target_cache_bytes }`
+///   so caches evict before operators spill.
+/// - If `operator_bytes + bytes > limit_bytes` while `bytes <= limit_bytes`
+///   (meaning existing operators hold memory that can be spilled), returns `.NeedSpill`.
+/// - Otherwise atomically reserves `bytes` and returns `.Granted`.
+pub fn MemoryPool.try_reserve_operator(pool: MemoryPool, bytes: u64) -> MemoryReserveOutcome {
+    if bytes == 0u64 { return .Granted }
+    let limit = pool.limit_bytes
+    if limit == 0u64 {
+        let cur = pool.operator_bytes.load(.Acquire)
+        while true {
+            if bytes > std.u64.MAX - cur { return .Exceeded }
+            let next_op = cur + bytes
+            let (prev, ok) = pool.operator_bytes.compare_exchange(cur, next_op, .AcqRel, .Acquire)
+            if ok {
+                mem_pool_update_peak(pool.peak_operator_bytes, next_op)
+                let cur_cache = pool.cache_bytes.load(.Acquire)
+                mem_pool_update_peak(pool.peak_total_bytes, mem_pool_sat_add(next_op, cur_cache))
+                return .Granted
+            }
+            cur = prev
+        }
+        return .Exceeded
+    }
+
+    if bytes > limit {
+        return .Exceeded
+    }
+
+    let soft = mem_pool_soft_limit(limit)
+    let cur_op = pool.operator_bytes.load(.Acquire)
+    while true {
+        if bytes > std.u64.MAX - cur_op { return .Exceeded }
+        let next_op = cur_op + bytes
+        if next_op > limit {
+            return if cur_op > 0u64 { .NeedSpill } else { .Exceeded }
+        }
+        let cur_cache = pool.cache_bytes.load(.Acquire)
+        let target_cache = if next_op >= soft { 0u64 } else { soft - next_op }
+        let total_after = mem_pool_sat_add(next_op, cur_cache)
+        if total_after > soft && cur_cache > target_cache {
+            return .ShrinkCache { target_cache_bytes: target_cache }
+        }
+        if total_after > limit {
+            return if cur_cache > 0u64 {
+                .ShrinkCache { target_cache_bytes: target_cache }
+            } else {
+                .NeedSpill
+            }
+        }
+        let (prev, ok) = pool.operator_bytes.compare_exchange(cur_op, next_op, .AcqRel, .Acquire)
+        if ok {
+            mem_pool_update_peak(pool.peak_operator_bytes, next_op)
+            mem_pool_update_peak(pool.peak_total_bytes, total_after)
+            return .Granted
+        }
+        cur_op = prev
+    }
+    .Exceeded
+}
+
+/// Release `bytes` previously reserved by an execution operator (saturating at 0).
+pub fn MemoryPool.release_operator(pool: MemoryPool, bytes: u64) {
+    if bytes == 0u64 { return }
+    let cur = pool.operator_bytes.load(.Acquire)
+    while cur > 0u64 {
+        let next = if cur >= bytes { cur - bytes } else { 0u64 }
+        let (prev, ok) = pool.operator_bytes.compare_exchange(cur, next, .AcqRel, .Acquire)
+        if ok { return }
+        cur = prev
+    }
+}
+
+/// Update current resident cache footprint (S3-FIFO block cache + decompressed page cache).
+pub fn MemoryPool.set_cache_bytes(pool: MemoryPool, bytes: u64) {
+    pool.cache_bytes.store(bytes, .Release)
+    let cur_op = pool.operator_bytes.load(.Acquire)
+    mem_pool_update_peak(pool.peak_total_bytes, mem_pool_sat_add(cur_op, bytes))
+}
+
+/// Shrink `cache_bytes` down to what operators leave of 90% of `limit_bytes`
+/// before operators spill, and return the resulting target cache budget in bytes.
+///
+/// When `limit_bytes == 0` (unlimited), leaves `cache_bytes` untouched and
+/// returns `std.u64.MAX`.
+pub fn MemoryPool.reclaim_cache_budget(pool: MemoryPool) -> u64 {
+    let limit = pool.limit_bytes
+    if limit == 0u64 { return std.u64.MAX }
+    let soft = mem_pool_soft_limit(limit)
+    let cur_op = pool.operator_bytes.load(.Acquire)
+    let allowed = if cur_op >= soft { 0u64 } else { soft - cur_op }
+    let cur_cache = pool.cache_bytes.load(.Acquire)
+    while cur_cache > allowed {
+        let (prev, ok) = pool.cache_bytes.compare_exchange(cur_cache, allowed, .AcqRel, .Acquire)
+        if ok { return allowed }
+        cur_cache = prev
+    }
+    allowed
+}
+
+/// Record a completed spill of `bytes` to temp disk (increments `spilled_bytes` and `spill_count`).
+pub fn MemoryPool.record_spill(pool: MemoryPool, bytes: u64) {
+    let _ = pool.spilled_bytes.fetch_add(bytes, .AcqRel)
+    let _ = pool.spill_count.fetch_add(1u64, .AcqRel)
+}
+
+/// Capture an atomic snapshot of all `MemoryPool` counters.
+pub fn MemoryPool.snapshot(pool: MemoryPool) -> MemoryPoolStats {
+    let cache_b = pool.cache_bytes.load(.Acquire)
+    let op_b = pool.operator_bytes.load(.Acquire)
+    MemoryPoolStats {
+        limit_bytes: pool.limit_bytes
+        cache_bytes: cache_b
+        operator_bytes: op_b
+        total_bytes: mem_pool_sat_add(cache_b, op_b)
+        spilled_bytes: pool.spilled_bytes.load(.Acquire)
+        spill_count: pool.spill_count.load(.Acquire)
+        peak_operator_bytes: pool.peak_operator_bytes.load(.Acquire)
+        peak_total_bytes: pool.peak_total_bytes.load(.Acquire)
+    }
+}
