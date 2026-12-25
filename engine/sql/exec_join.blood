@@ -616,16 +616,11 @@ priv fn exec_mark_join(
     on: Option<sqlparser.ExprId>,
     ctes: Map<str, TableData>,
     outer_vals: Map<str, columnar.Value>,
-) -> ScanOutput needs { std.sys.Clock } fails { engine_core.Error } {
+) -> ScanOutput needs { std.sys.Clock, std.tasks.Tasks } fails { engine_core.Error } {
     let plan = validate_explicit_mark_on(arena, on, lscan.scope, rscan.scope)?
     let .Some(on_id) = on else {
         fail .Bind { message: "Binder Error: Unsupported explicit MARK join conditions" }
     }
-    let lchunk = fast_flatten_chunks(lscan.scope.schema, lscan.chunks.view_of())
-    let rchunk = fast_flatten_chunks(rscan.scope.schema, rscan.chunks.view_of())
-    let ln = lchunk.row_count
-    let rn = rchunk.row_count
-
     let out_cols: Vec<columnar.ColumnDef> = []
     let out_quals: Vec<str> = []
     let full_cols: Vec<columnar.ColumnDef> = []
@@ -645,6 +640,27 @@ priv fn exec_mark_join(
     let out_schema = columnar.Schema.new(move out_cols)
     let out_scope = engine_expr.EvalScope { schema: out_schema.clone(), qualifiers: move out_quals }
     let full_scope = engine_expr.EvalScope { schema: columnar.Schema.new(move full_cols), qualifiers: move full_quals }
+
+    // Fast chunked runtime-filtered & parallel MARK equi-join (avoids flattening probe side!).
+    if !expr_has_collate(arena, on_id) && plan.grouped_prefix_len == 0 && plan.conjuncts.len() == 1
+        && plan.all_eq_cross && !expr_has_seq_call_iter(arena, on_id)
+    {
+        if arena.exprs[plan.conjuncts[0].raw.to_u64()] is .Binary { left: l_e0, right: r_e0, .. } {
+            let (l_expr, r_expr) = if expr_refs_scope(arena, l_e0, rscan.scope) && expr_refs_scope(arena, r_e0, lscan.scope) {
+                (r_e0, l_e0)
+            } else {
+                (l_e0, r_e0)
+            }
+            if try_exec_fast_mark_join(arena, lscan, rscan, out_scope, l_expr, r_expr) is .Some(fast_mark) {
+                return fast_mark
+            }
+        }
+    }
+
+    let lchunk = fast_flatten_chunks(lscan.scope.schema, lscan.chunks.view_of())
+    let rchunk = fast_flatten_chunks(rscan.scope.schema, rscan.chunks.view_of())
+    let ln = lchunk.row_count
+    let rn = rchunk.row_count
 
     let marker_col = columnar.ColumnVector.with_capacity(.Bool, ln)
     if ln == 0 {
@@ -4312,13 +4328,13 @@ priv fn exec_hash_join(
     std.tasks.Tasks,
     HostExt,
 } fails { engine_core.Error } {
-    let lchunk = fast_flatten_chunks(lscan.scope.schema, lscan.chunks.view_of())
-    let rchunk = fast_flatten_chunks(rscan.scope.schema, rscan.chunks.view_of())
-    let ln = lchunk.row_count
-    let rn = rchunk.row_count
+    let ln = join_chunks_total_rows(lscan.chunks.view_of())
+    let rn = join_chunks_total_rows(rscan.chunks.view_of())
 
     // POSITIONAL JOIN: O(max(ln, rn)) row-by-row zip!
     if using_cols.len() == 1 && using_cols[0] == "__POSITIONAL__" {
+        let lchunk = fast_flatten_chunks(lscan.scope.schema, lscan.chunks.view_of())
+        let rchunk = fast_flatten_chunks(rscan.scope.schema, rscan.chunks.view_of())
         let out_n = std.num.max(ln, rn)
         let out_cols: Vec<columnar.ColumnDef> = []
         let out_quals: Vec<str> = []
@@ -4355,6 +4371,8 @@ priv fn exec_hash_join(
 
     // NEAREST [k] BY DISTANCE|SIMILARITY <score_expr> [ON <filter_expr>] join!
     if using_cols.len() >= 3 && using_cols[0] == "__NEAREST__" {
+        let lchunk = fast_flatten_chunks(lscan.scope.schema, lscan.chunks.view_of())
+        let rchunk = fast_flatten_chunks(rscan.scope.schema, rscan.chunks.view_of())
         let by_sim = using_cols[1] == "SIMILARITY"
         let k_lim = (try std.num.parse_u64(using_cols[2])).ok() ?? 1u64
         let full_cols: Vec<columnar.ColumnDef> = []
@@ -4617,13 +4635,20 @@ priv fn exec_hash_join(
     }
     let l_scope = lscan.scope.clone()
     let r_scope = rscan.scope.clone()
-    if on is .Some(on_id_r) && expr_refs_ident_up(arena, on_id_r, "ROWID", 0u32) {
+    let has_rowid_ref = on is .Some(on_id_r) && expr_refs_ident_up(arena, on_id_r, "ROWID", 0u32)
+    let lchunk_opt: Option<columnar.DataChunk> = .None
+    let rchunk_opt: Option<columnar.DataChunk> = .None
+    if has_rowid_ref && on is .Some(on_id_r) {
+        let lc_r = fast_flatten_chunks(lscan.scope.schema, lscan.chunks.view_of())
+        let rc_r = fast_flatten_chunks(rscan.scope.schema, rscan.chunks.view_of())
         if expr_refs_rowid_for_scope(arena, on_id_r, l_scope) {
-            maybe_attach_join_virt_rowid(eng, mut l_scope, mut lchunk)
+            maybe_attach_join_virt_rowid(eng, mut l_scope, mut lc_r)
         }
         if expr_refs_rowid_for_scope(arena, on_id_r, r_scope) {
-            maybe_attach_join_virt_rowid(eng, mut r_scope, mut rchunk)
+            maybe_attach_join_virt_rowid(eng, mut r_scope, mut rc_r)
         }
+        lchunk_opt = .Some(move lc_r)
+        rchunk_opt = .Some(move rc_r)
     }
     let full_cols: Vec<columnar.ColumnDef> = []
     let full_quals: Vec<str> = []
@@ -4676,6 +4701,25 @@ priv fn exec_hash_join(
     }
 
     let non_empty = ln > 0 && rn > 0
+    // Fast chunked runtime-filtered & parallel single-key equi-join (avoids flattening probe chunks!).
+    if !has_rowid_ref && !is_asof_kind && non_empty && lkeys.len() == 1 && residuals.is_empty() {
+        validate_join_cmp_types(l_scope.schema.columns[lkeys[0]].ty, r_scope.schema.columns[rkeys[0]].ty, non_empty)?
+        if try_exec_fast_equi_join(
+            lscan, rscan, l_scope, r_scope, out_scope, eff_kind,
+            lkeys[0], rkeys[0], null_safe[0],
+            using_l_to_r, skip_right_cols, out_using_cols, ln, rn,
+        ) is .Some(fast_out) {
+            return fast_out
+        }
+    }
+    let lchunk = match lchunk_opt {
+        .Some(c) => c
+        .None => fast_flatten_chunks(lscan.scope.schema, lscan.chunks.view_of())
+    }
+    let rchunk = match rchunk_opt {
+        .Some(c) => c
+        .None => fast_flatten_chunks(rscan.scope.schema, rscan.chunks.view_of())
+    }
     for ki in 0..lkeys.len() {
         validate_join_cmp_types(lchunk.columns[lkeys[ki]].ty, rchunk.columns[rkeys[ki]].ty, non_empty)?
     }
@@ -4875,6 +4919,11 @@ priv fn exec_hash_join(
                         continue
                     }
                 }
+            }
+            if try_extract_between_fast_cmps(
+                work_arena, rid, l_scope, r_scope, lchunk, rchunk, eng.fts_indexes, join_sq, non_empty, mut fast_cmps,
+            )? {
+                continue
             }
             kept_res.push(rid)
         }
@@ -5321,6 +5370,13 @@ priv fn exec_hash_join(
                 }
             }
         }
+    } else if join_corr.is_empty() && residuals.is_empty() && try_exec_fast_range_join(
+        fast_cmps.view_of(), ln, rn,
+        has_l_mask, l_mask.view_of(), has_r_mask, r_mask.view_of(),
+        eff_kind, mut l_match_rows, mut r_match_rows,
+    ) is .Some((lh_n, rh_n)) {
+        l_has_nulls = lh_n
+        r_has_nulls = rh_n
     } else if join_corr.is_empty() && {
         for fi in 0..fast_cmps.len() {
             let op = fast_cmps[fi].op
