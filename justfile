@@ -57,6 +57,18 @@ test-go: build-capi
       CGO_CFLAGS="-I$(pwd)/../capi" \
       go test -v ./...
 
+# Pack built linux-amd64 binaries + Thorn glibc/CA base layer into an OCI tarball (no Dockerfile)
+image tag="duckblood:local" out=".tmp/duckblood-image.tar" bin=".tmp/duckblood" lib=".tmp/libduckblood.so":
+    scripts/pack-oci.sh \
+      --bin "{{bin}}" \
+      --lib "{{lib}}" \
+      --header bindings/capi/duckblood.h \
+      --base "$(duckblood-oci-base)" \
+      --tag "{{tag}}" \
+      -o "{{out}}"
+    crane validate --tarball "{{out}}"
+    ls -lh "{{out}}"
+
 # Run built-in Speed-of-Light and object-cache benchmarks
 bench: build
     .tmp/duckblood --bench

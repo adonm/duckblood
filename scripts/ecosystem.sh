@@ -37,7 +37,7 @@ Usage: scripts/ecosystem.sh <command> [args...]
 Commands:
   status                            Show git branch, latest tag, commits ahead, and dirty count
   verify                            Run blood check, blood lint, and blood test across all 9 repos
-  bump-toolchain <ver> [--dry-run]  Update BLOOD_VERSION in workflows/Dockerfile and re-lock/fetch
+  bump-toolchain <ver> [--dry-run]  Update BLOOD_VERSION in workflows/thorn and re-lock/fetch
 
 Environment:
   BLOOD_DEV_ROOT                 Parent directory of the 9 repos (default: /var/home/adonm/dev)

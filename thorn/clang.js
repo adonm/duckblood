@@ -1,5 +1,7 @@
 // Linux x86-64 prebuilt Clang 19 + LLD 19 toolchain unpacked from pinned Debian 12
-// snapshot packages (zero source builds). Uses gcc-bootstrap for CRT/libgcc sysroot.
+// snapshot packages (zero source builds), pinned to Thorn's glibc 2.36 sysroot so
+// every linked binary is portable across modern Linux distros and runs cleanly in
+// thorn/oci-base.js containers without host glibc leakage.
 if (thorn.platform !== "linux-amd64") {
   throw new Error(`thorn/clang.js is linux-amd64 only (got ${thorn.platform})`)
 }
@@ -45,10 +47,27 @@ export default thorn.build({
     CXX: cxxruntime.path(),
   },
   script: `
-    mkdir -p "$out/bin"
+    mkdir -p "$out/bin" "$out/sysroot/lib64" "$out/sysroot/usr/lib/x86_64-linux-gnu"
+    ln -s "$LIBC/lib" "$out/sysroot/lib"
+    ln -s ../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 "$out/sysroot/lib64/ld-linux-x86-64.so.2"
+    ln -s "$LIBC/include" "$out/sysroot/usr/include"
+    ln -s "$LIBC/lib/x86_64-linux-gnu"/* "$out/sysroot/usr/lib/x86_64-linux-gnu/"
+    if [ -e "$CXX/lib/x86_64-linux-gnu/libgcc_s.so.1" ]; then
+      ln -sf "$CXX/lib/x86_64-linux-gnu/libgcc_s.so.1" "$out/sysroot/usr/lib/x86_64-linux-gnu/libgcc_s.so.1"
+    fi
+    ln -s "$GCC/lib/gcc" "$out/sysroot/usr/lib/gcc"
+
     LIBDIR="$RAW/lib/x86_64-linux-gnu:$GCC/lib/x86_64-linux-gnu:$CXX/lib/x86_64-linux-gnu"
 
-    write_wrapper() {
+    write_cc_wrapper() {
+      name="$1"
+      target="$2"
+      printf '#!/bin/sh\nexport LD_LIBRARY_PATH="%s\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"\nexec "%s" --sysroot="%s/sysroot" --gcc-toolchain="%s/sysroot/usr" -B"%s/bin" -B"%s/bin" "\$@"\n' \
+        "$LIBDIR" "$target" "$out" "$out" "$out" "$GCC" > "$out/bin/$name"
+      chmod 755 "$out/bin/$name"
+    }
+
+    write_ld_wrapper() {
       name="$1"
       target="$2"
       printf '#!/bin/sh\nexport LD_LIBRARY_PATH="%s\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"\nexec "%s" "\$@"\n' \
@@ -56,13 +75,13 @@ export default thorn.build({
       chmod 755 "$out/bin/$name"
     }
 
-    write_wrapper clang "$RAW/bin/clang-19"
-    write_wrapper clang-19 "$RAW/bin/clang-19"
-    write_wrapper clang++ "$RAW/bin/clang++-19"
-    write_wrapper clang++-19 "$RAW/bin/clang++-19"
-    write_wrapper ld.lld "$RAW/bin/ld.lld-19"
-    write_wrapper ld.lld-19 "$RAW/bin/ld.lld-19"
-    write_wrapper lld "$RAW/bin/lld-19"
-    write_wrapper lld-19 "$RAW/bin/lld-19"
+    write_cc_wrapper clang "$RAW/bin/clang-19"
+    write_cc_wrapper clang-19 "$RAW/bin/clang-19"
+    write_cc_wrapper clang++ "$RAW/bin/clang++-19"
+    write_cc_wrapper clang++-19 "$RAW/bin/clang++-19"
+    write_ld_wrapper ld.lld "$RAW/bin/ld.lld-19"
+    write_ld_wrapper ld.lld-19 "$RAW/bin/ld.lld-19"
+    write_ld_wrapper lld "$RAW/bin/lld-19"
+    write_ld_wrapper lld-19 "$RAW/bin/lld-19"
   `,
 })
