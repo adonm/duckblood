@@ -58,7 +58,7 @@ Measured on Linux `x86_64` (Intel Core Ultra X7 358H, Blood `v0.0.19`, official 
 | **FTS BM25 + Roaring search (5K docs, conjunctive top-10)** | **13.78 µs/query** (72.5K QPS) | — | Positional + Roaring intersection |
 | **Hardware SIMD reduction (1M × 20)** | **`i64` 35.3 GiB/s · `f64x4` 36.5 GiB/s** | — | Native AVX2 `std.simd` |
 
-See [`BENCHMARKS.md`](BENCHMARKS.md) for full reproduction steps, live `floci` AWS S3 + S3 Tables verification, and live PostgreSQL 19 DuckLake results.
+See [`BENCHMARKS.md`](BENCHMARKS.md) for full reproduction steps, live `floci` AWS S3 + S3 Tables verification, and live PostgreSQL 19 DuckLake results, and [`ROADMAP.md`](ROADMAP.md) for the Wave 23–25 conformance, adaptive execution, and lakehouse roadmap.
 
 ## Quickstart
 

@@ -82,16 +82,27 @@ conformance: build
     .tmp/duckblood --conformance
 
 # Run upstream DuckDB SLT sweep for specific categories (e.g. just slt-cat storage/compression,index/art)
-slt-cat cats baseline=".tmp/w22-baseline.json":
+slt-cat cats baseline=".tmp/w23-baseline.json":
     PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/slt-sweep.py --cat "{{cats}}" --baseline "{{baseline}}"
 
 # Run full 6,156-file upstream DuckDB SLT sweep
-slt-sweep out=".tmp/slt-sweep.json" baseline=".tmp/w22-baseline.json":
+slt-sweep out=".tmp/slt-sweep.json" baseline=".tmp/w23-baseline.json":
     PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/slt-sweep.py --out "{{out}}" --baseline "{{baseline}}"
 
 # Run paired OLAP microbenchmarks against baseline binary
-perf-bench base=".tmp/duckblood-w22-base" cand=".tmp/duckblood-slt" filter="":
+perf-bench base=".tmp/duckblood-w23-base" cand=".tmp/duckblood-slt" filter="":
     PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/perf-bench.py --base "{{base}}" --cand "{{cand}}" --filter "{{filter}}"
+
+# Run paired OLAP microbenchmarks with Linux glibc 2 MiB THP + large heap tunables
+perf-bench-thp base=".tmp/duckblood-w23-base" cand=".tmp/duckblood-slt" filter="":
+    GLIBC_TUNABLES="glibc.malloc.hugetlb=1:glibc.malloc.top_pad=67108864:glibc.malloc.mmap_threshold=33554432" \
+      PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/perf-bench.py --base "{{base}}" --cand "{{cand}}" --filter "{{filter}}"
+
+# Profile a SQL script or SLT file under valgrind callgrind (instruction count regression hunting)
+profile-callgrind file bin=".tmp/duckblood-slt" out=".tmp/callgrind.out":
+    mkdir -p .tmp
+    PATH="$PATH:/usr/bin:/usr/local/bin" valgrind --tool=callgrind --callgrind-out-file="{{out}}" "{{bin}}" "{{file}}"
+    callgrind_annotate --auto=no "{{out}}" | head -n 45
 
 # Full local verification gate (check + lint + test + build + conformance + bench)
 verify: check lint test build conformance bench
