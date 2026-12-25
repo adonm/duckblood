@@ -81,6 +81,18 @@ bench-duckdb: build
 conformance: build
     .tmp/duckblood --conformance
 
+# Run upstream DuckDB SLT sweep for specific categories (e.g. just slt-cat storage/compression,index/art)
+slt-cat cats baseline=".tmp/w22-baseline.json":
+    PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/slt-sweep.py --cat "{{cats}}" --baseline "{{baseline}}"
+
+# Run full 6,156-file upstream DuckDB SLT sweep
+slt-sweep out=".tmp/slt-sweep.json" baseline=".tmp/w22-baseline.json":
+    PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/slt-sweep.py --out "{{out}}" --baseline "{{baseline}}"
+
+# Run paired OLAP microbenchmarks against baseline binary
+perf-bench base=".tmp/duckblood-w22-base" cand=".tmp/duckblood-slt" filter="":
+    PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" python3 scripts/perf-bench.py --base "{{base}}" --cand "{{cand}}" --filter "{{filter}}"
+
 # Full local verification gate (check + lint + test + build + conformance + bench)
 verify: check lint test build conformance bench
 
