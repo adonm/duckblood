@@ -1,0 +1,253 @@
+namespace duckblood.engine
+
+priv fn w22_test_engine_cfg() -> s3fifo.CacheConfig {
+    s3fifo.CacheConfig {
+        max_bytes: 8 * 1024 * 1024
+        chunk_size: 4096
+        small_object_limit: 4096
+        coalesce_gap_bytes: 4096
+        max_coalesced_fetch: 262144
+        metadata_ttl_ns: 60_000_000_000
+        negative_ttl_ns: 15_000_000_000
+        max_parallel_fetches: 4
+    }
+}
+
+priv fn w22_explain_text(res: QueryResult) -> str {
+    let out = ""
+    for r in 0..res.row_count() {
+        let v = res.get_cell(r, 1).to_display_str()
+        out.push(v)
+        out.push("\n")
+    }
+    out
+}
+
+test "w22 chunked top-n fast path and top-n row-group pruning" {
+    let mem = s3fifo.MemoryStoreHandle.new()
+    defer s3fifo.MemoryStoreHandle.release(move mem)
+    let eng = Engine.new(w22_test_engine_cfg())
+    defer Engine.release(move eng)
+
+    provide {
+        s3fifo.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+    } {
+        let _ = eng.execute_sql("SET profiling_renderer_settings = MAP {'operator_casing': 'upper'}")?
+        let _ = eng.execute_sql("SET read_ahead_depth = 0")?
+        let _ = eng.execute_sql("ATTACH ':memory:' AS topndb (ROW_GROUP_SIZE 2048)")?
+        let _ = eng.execute_sql("USE topndb")?
+
+        let _ = eng.execute_sql("CREATE TABLE t(i BIGINT)")?
+        let _ = eng.execute_sql("INSERT INTO t SELECT 0 UNION ALL SELECT i FROM repeat(3, 2047) t1(i)")?
+        let _ = eng.execute_sql("INSERT INTO t SELECT 0 UNION ALL SELECT i FROM repeat(3, 2047) t1(i)")?
+        let _ = eng.execute_sql("INSERT INTO t SELECT 1 UNION ALL SELECT i FROM repeat(5, 2047) t1(i)")?
+        let _ = eng.execute_sql("INSERT INTO t SELECT i FROM repeat(4, 2047) t1(i) UNION ALL SELECT 6")?
+        let _ = eng.execute_sql("INSERT INTO t SELECT 7 UNION ALL SELECT i FROM repeat(8, 2047) t1(i)")?
+        let _ = eng.execute_sql("INSERT INTO t SELECT i FROM repeat(NULL, 50000) t1(i)")?
+
+        // Single-key tie pruning: DESC LIMIT 6144 and LIMIT 8190 only need 4 RGs (8,192 rows), not 5!
+        let p1 = w22_explain_text(eng.execute_sql("EXPLAIN ANALYZE SELECT * FROM t ORDER BY i DESC LIMIT 6144")?)
+        assert p1.contains("8,192 rows")
+        let p2 = w22_explain_text(eng.execute_sql("EXPLAIN ANALYZE SELECT * FROM t ORDER BY i DESC LIMIT 8190")?)
+        assert p2.contains("8,192 rows")
+
+        // Chunk-aligned new RG after partial NULL tail: DESC LIMIT 3 scans 2 RGs (4,096 rows)
+        let _ = eng.execute_sql("INSERT INTO t SELECT 9 UNION ALL SELECT i FROM repeat(NULL, 2046) t1(i) UNION ALL SELECT 10")?
+        let p3 = w22_explain_text(eng.execute_sql("EXPLAIN ANALYZE SELECT i FROM t ORDER BY i DESC LIMIT 3")?)
+        assert p3.contains("4,096 rows")
+
+        let top3 = eng.execute_sql("SELECT i FROM t ORDER BY i DESC LIMIT 3")?
+        assert top3.row_count() == 3
+        assert top3.get_cell(0, 0).key_eq(.Int64(10))
+        assert top3.get_cell(1, 0).key_eq(.Int64(9))
+        assert top3.get_cell(2, 0).key_eq(.Int64(8))
+
+        // Verify OFFSET + NULLS FIRST via chunked fast path
+        let top_off = eng.execute_sql("SELECT i FROM t ORDER BY i ASC LIMIT 2 OFFSET 1")?
+        assert top_off.row_count() == 2
+        assert top_off.get_cell(0, 0).key_eq(.Int64(0))
+        assert top_off.get_cell(1, 0).key_eq(.Int64(1))
+    }
+}
+
+test "w22 large filter pushdown equivalence classes and contradictions" {
+    let mem = s3fifo.MemoryStoreHandle.new()
+    defer s3fifo.MemoryStoreHandle.release(move mem)
+    let eng = Engine.new(w22_test_engine_cfg())
+    defer Engine.release(move eng)
+
+    provide {
+        s3fifo.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+    } {
+        let _ = eng.execute_sql("CREATE TABLE vals1 AS SELECT i AS i, i AS j FROM range(0, 2000, 1) t1(i)")?
+        let _ = eng.execute_sql("CREATE TABLE vals2 AS SELECT i AS k, i AS l FROM range(0, 2000, 1) t1(i)")?
+
+        // Pushdown past DISTINCT
+        let r1 = eng.execute_sql("SELECT i, k FROM (SELECT DISTINCT i, k FROM vals1, vals2) tbl1 WHERE i = k AND i < 5 ORDER BY i")?
+        assert r1.row_count() == 5
+        assert r1.get_cell(4, 0).key_eq(.Int64(4))
+
+        // Pushdown past GROUP BY
+        let r2 = eng.execute_sql("SELECT i, k, s FROM (SELECT i, k, SUM(j) AS s FROM vals1, vals2 GROUP BY i, k) tbl1 WHERE i = k AND i < 3 ORDER BY i")?
+        assert r2.row_count() == 3
+
+        // LEFT OUTER JOIN ON 1=1 -> INNER JOIN
+        let r3 = eng.execute_sql("SELECT * FROM vals1 LEFT OUTER JOIN vals2 ON 1 = 1 WHERE i = k AND k = 5")?
+        assert r3.row_count() == 1
+        assert r3.get_cell(0, 0).key_eq(.Int64(5))
+
+        // Pushdown into UNION / EXCEPT / INTERSECT
+        let r4 = eng.execute_sql("SELECT * FROM (SELECT * FROM vals1, vals2 UNION SELECT * FROM vals1, vals2) tbl1 WHERE i = 3 AND k = 5")?
+        assert r4.row_count() == 1
+        let r5 = eng.execute_sql("SELECT * FROM (SELECT * FROM vals1, vals2 EXCEPT SELECT * FROM vals1, vals2) tbl1 WHERE i = 3 AND k = 5")?
+        assert r5.row_count() == 0
+
+        // Equivalence-class propagation across 4-way cross-join subqueries
+        let r6 = eng.execute_sql("SELECT COUNT(*) FROM (SELECT * FROM vals1, vals2) tbl1, (SELECT * FROM vals1, vals2) tbl2 WHERE tbl1.i = tbl1.k AND tbl1.i = tbl2.k AND tbl1.i = tbl2.i AND tbl1.i = 500")?
+        assert r6.get_cell(0, 0).key_eq(.Int64(1))
+
+        // Transitive contradiction -> instant empty result
+        let r7 = eng.execute_sql("SELECT COUNT(*) FROM (SELECT * FROM vals1, vals2) tbl1, (SELECT * FROM vals1, vals2) tbl2 WHERE tbl1.i = 500 AND tbl1.i = tbl2.i AND tbl2.i <> 500")?
+        assert r7.get_cell(0, 0).key_eq(.Int64(0))
+
+        // Constant scalar projection contradiction
+        let r8 = eng.execute_sql("SELECT * FROM (SELECT 1 AS a FROM vals1, vals2) a1 WHERE a = 0")?
+        assert r8.row_count() == 0
+    }
+}
+
+test "w22 explain empty result, or null, constant_or_null, cte inlining and views" {
+    let mem = s3fifo.MemoryStoreHandle.new()
+    defer s3fifo.MemoryStoreHandle.release(move mem)
+    let eng = Engine.new(w22_test_engine_cfg())
+    defer Engine.release(move eng)
+
+    provide {
+        s3fifo.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+    } {
+        let _ = eng.execute_sql("CREATE TABLE t(x INTEGER, g INTEGER)")?
+        let _ = eng.execute_sql("INSERT INTO t SELECT i, i % 4 FROM range(100) r(i)")?
+
+        // Contradictory filters & LIMIT 0 -> Empty Result
+        assert w22_explain_text(eng.execute_sql("EXPLAIN SELECT * FROM t WHERE false")?).contains("Empty Result")
+        assert w22_explain_text(eng.execute_sql("EXPLAIN SELECT * FROM t WHERE x > 10 AND x < 5")?).contains("Empty Result")
+        assert w22_explain_text(eng.execute_sql("EXPLAIN SELECT * FROM t LIMIT 0")?).contains("Empty Result")
+
+        // OR NULL simplification
+        let p_orn = w22_explain_text(eng.execute_sql("EXPLAIN SELECT count(*) FROM t WHERE x = 5 OR NULL")?)
+        assert !p_orn.contains("NULL")
+        assert w22_explain_text(eng.execute_sql("EXPLAIN SELECT count(*) FROM t WHERE NULL OR NULL::BOOLEAN")?).contains("Empty Result")
+        let p_jon = w22_explain_text(eng.execute_sql("EXPLAIN SELECT count(*) FROM (VALUES (1)) l(x) JOIN (VALUES (1)) r(y) ON l.x = r.y OR NULL")?)
+        assert p_jon.contains("Conditions: x = y")
+
+        // constant_or_null for HAVING min(x) >= 0 and NOT constant_or_null / ENUM full domain
+        let p_hav = w22_explain_text(eng.execute_sql("EXPLAIN SELECT g, min(x) AS m FROM t GROUP BY g HAVING m >= 0")?)
+        assert p_hav.contains("constant_or_null(true, m, 0)")
+
+        let _ = eng.execute_sql("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')")?
+        let _ = eng.execute_sql("CREATE TABLE person(mood mood)")?
+        let _ = eng.execute_sql("INSERT INTO person VALUES ('sad'), (NULL)")?
+        let p_enum = w22_explain_text(eng.execute_sql("EXPLAIN SELECT NOT (mood IN ('sad', 'ok', 'happy')) FROM person")?)
+        assert p_enum.contains("constant_or_null(false, mood)")
+        let p_notc = w22_explain_text(eng.execute_sql("EXPLAIN SELECT NOT constant_or_null(false, mood = 'sad') FROM person")?)
+        assert p_notc.contains("constant_or_null(true,")
+
+        // CTE inlining when CTE body is EMPTY_RESULT
+        let _ = eng.execute_sql("SET profiling_renderer_settings = MAP {'operator_casing': 'upper'}")?
+        let p_cte = w22_explain_text(eng.execute_sql("EXPLAIN WITH q AS (SELECT x AS c0 FROM t WHERE NULL LIMIT 10) SELECT t5.c0 FROM q t5 JOIN q t6 ON t5.c0 = t6.c0")?)
+        assert p_cte.contains("EMPTY_RESULT")
+        assert !p_cte.contains("CTE")
+
+        // Regular view stats empty vs secure view preserving boundary
+        let _ = eng.execute_sql("CREATE VIEW rv AS SELECT * FROM t")?
+        let _ = eng.execute_sql("CREATE SECURE VIEW sv AS SELECT * FROM t")?
+        let _ = eng.execute_sql("CREATE SECURE VIEW fsv AS SELECT * FROM t WHERE x < 10")?
+        assert w22_explain_text(eng.execute_sql("EXPLAIN SELECT * FROM rv WHERE x > 10000")?).contains("EMPTY_RESULT")
+        let p_fsv = w22_explain_text(eng.execute_sql("EXPLAIN SELECT * FROM fsv WHERE x > 10000")?)
+        assert p_fsv.contains("SECURE_VIEW")
+        assert !p_fsv.contains("EMPTY_RESULT")
+        assert w22_explain_text(eng.execute_sql("EXPLAIN SELECT * FROM sv WHERE x > 50")?).contains("~49 rows")
+    }
+}
+
+test "w22 explain index scan, cast proof, ie_join, monotone preimage and interval pruning" {
+    let mem = s3fifo.MemoryStoreHandle.new()
+    defer s3fifo.MemoryStoreHandle.release(move mem)
+    let eng = Engine.new(w22_test_engine_cfg())
+    defer Engine.release(move eng)
+
+    provide {
+        s3fifo.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+    } {
+        let _ = eng.execute_sql("CREATE TABLE tbl AS SELECT i::BIGINT AS i, i::VARCHAR AS s FROM range(1000) r(i)")?
+        let _ = eng.execute_sql("CREATE INDEX idx_i ON tbl(i)")?
+
+        // IS NOT DISTINCT FROM non-null -> Index Scan; NULL (with NULL row present) / negated -> Sequential Scan
+        assert w22_explain_text(eng.execute_sql("EXPLAIN ANALYZE SELECT count(*) FROM tbl WHERE i IS NOT DISTINCT FROM 500")?).contains("Type: Index Scan")
+        let _ = eng.execute_sql("INSERT INTO tbl VALUES (NULL, NULL)")?
+        assert w22_explain_text(eng.execute_sql("EXPLAIN ANALYZE SELECT count(*) FROM tbl WHERE i IS NOT DISTINCT FROM NULL")?).contains("Sequential Scan")
+        assert w22_explain_text(eng.execute_sql("EXPLAIN ANALYZE SELECT count(*) FROM tbl WHERE NOT (i IS NOT DISTINCT FROM 500)")?).contains("Sequential Scan")
+
+        // OR equality -> Index Scan; mixed OR range -> Sequential Scan
+        assert w22_explain_text(eng.execute_sql("EXPLAIN ANALYZE SELECT i FROM tbl WHERE i = 5 OR i = 7")?).contains("Type: Index Scan")
+        assert w22_explain_text(eng.execute_sql("EXPLAIN ANALYZE SELECT i FROM tbl WHERE i = 5 OR i > 998")?).contains("Sequential Scan")
+
+        // Join dynamic IN filter Index Scan + cast proof TRY_CAST fallback
+        let _ = eng.execute_sql("CREATE TABLE tbl_pk AS SELECT i::BIGINT AS i FROM range(1000) r(i)")?
+        let _ = eng.execute_sql("ALTER TABLE tbl_pk ADD PRIMARY KEY (i)")?
+        let _ = eng.execute_sql("CREATE TABLE keys AS SELECT (i * 10)::BIGINT AS g FROM range(10) r(i)")?
+        let p_cast_ok = w22_explain_text(eng.execute_sql("EXPLAIN ANALYZE SELECT i FROM tbl_pk SEMI JOIN keys ON i::SMALLINT = g::SMALLINT")?)
+        assert p_cast_ok.contains("Type: Index Scan")
+        assert p_cast_ok.contains("optional: (i IN (")
+
+        let _ = eng.execute_sql("CREATE TABLE wide AS SELECT i::BIGINT AS k FROM range(100) r(i) UNION ALL SELECT 40000::BIGINT")?
+        let p_cast_bad = w22_explain_text(eng.execute_sql("EXPLAIN ANALYZE SELECT count(*) FROM (SELECT * FROM wide WHERE k < 10 OR k = 39999) w SEMI JOIN keys ON k::SMALLINT = g::SMALLINT")?)
+        assert p_cast_bad.contains("TRY_CAST(k AS SMALLINT) IS NULL")
+
+        // IE_JOIN / PIECEWISE_MERGE_JOIN / NESTED_LOOP_JOIN selection
+        let _ = eng.execute_sql("SET profiling_renderer_settings = MAP {'operator_casing': 'upper'}")?
+        let _ = eng.execute_sql("CREATE TABLE bigtbl AS FROM range(1000) t(i)")?
+        let _ = eng.execute_sql("CREATE TABLE smalltbl AS SELECT i AS low, i + 1 AS high FROM range(100) t(i)")?
+        let _ = eng.execute_sql("SET merge_join_threshold = 0")?
+        let _ = eng.execute_sql("SET nested_loop_join_threshold = 0")?
+        assert w22_explain_text(eng.execute_sql("EXPLAIN SELECT COUNT(*) FROM bigtbl JOIN smalltbl ON (bigtbl.i BETWEEN low AND high)")?).contains("IE_JOIN")
+        let _ = eng.execute_sql("SET merge_join_threshold = 1000")?
+        assert w22_explain_text(eng.execute_sql("EXPLAIN SELECT COUNT(*) FROM bigtbl JOIN smalltbl ON (bigtbl.i BETWEEN low AND high)")?).contains("PIECEWISE_MERGE_JOIN")
+        let _ = eng.execute_sql("SET prefer_range_joins = true")?
+        let _ = eng.execute_sql("SET merge_join_threshold = 0")?
+        assert w22_explain_text(eng.execute_sql("EXPLAIN SELECT a.i FROM bigtbl a SEMI JOIN smalltbl b ON a.i > b.low AND a.i < b.high AND a.i = b.low")?).contains("IE_JOIN")
+
+        // Monotone preimage rewrite + Row Groups Scanned + Interval row-group pruning
+        let _ = eng.execute_sql("ATTACH ':memory:' AS rgdb (ROW_GROUP_SIZE 2048)")?
+        let _ = eng.execute_sql("USE rgdb")?
+        let _ = eng.execute_sql("SET explain_output = 'OPTIMIZED_ONLY'")?
+        let _ = eng.execute_sql("CREATE TABLE d AS SELECT (DATE '1970-01-01' + INTERVAL (range * 10) DAY)::DATE AS dt FROM range(6144)")?
+        let p_yr = w22_explain_text(eng.execute_sql("EXPLAIN SELECT count(*) FROM d WHERE year(dt) = 2020")?)
+        assert p_yr.contains("dt >= '2020-01-01'")
+        assert p_yr.contains("dt <= '2020-12-31'")
+        assert !p_yr.contains("year")
+
+        let p_yr_rg = w22_explain_text(eng.execute_sql("EXPLAIN ANALYZE SELECT count(*) FROM d WHERE year(dt) = 2020")?)
+        assert p_yr_rg.contains("Row Groups Scanned: 1 / 3")
+
+        // Interval row-group pruning
+        let _ = eng.execute_sql("CREATE TABLE intervals AS SELECT range * INTERVAL '1 day' AS iv, range::BIGINT AS i FROM range(6144)")?
+        let p_iv_rg = w22_explain_text(eng.execute_sql("EXPLAIN ANALYZE SELECT sum(i) FROM intervals WHERE iv > INTERVAL '5000 days'")?)
+        assert p_iv_rg.contains("Row Groups Scanned: 1 / 3")
+
+        // Predicate factoring collapses `a >= 1 AND a <= 1` -> `a = 1`
+        let _ = eng.execute_sql("SET explain_output = 'PHYSICAL_ONLY'")?
+        let _ = eng.execute_sql("CREATE TABLE pf(a INTEGER, b INTEGER, c INTEGER)")?
+        let _ = eng.execute_sql("INSERT INTO pf VALUES (1, 5, 3), (2, 5, 3)")?
+        let p_pf = w22_explain_text(eng.execute_sql("EXPLAIN SELECT * FROM pf WHERE (a = 1 AND b > 3) OR (a = 1 AND c < 5)")?)
+        assert p_pf.contains("Filters: a = 1")
+    }
+}
