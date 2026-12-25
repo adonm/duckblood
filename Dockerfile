@@ -1,33 +1,30 @@
 # syntax=docker/dockerfile:1.7
-# Multi-stage pure-Blood build for DuckBlood (CLI + BusyBox GDAL/OGR symlinks + C-ABI lib).
+# Multi-stage pure-Blood build for DuckBlood (linux/amd64: CLI + BusyBox GDAL/OGR symlinks + C-ABI lib).
 # Resulting image is ~32 MiB on gcr.io/distroless/base-debian12:nonroot (glibc + libm + CA certs only).
 
 ARG BLOOD_VERSION=0.0.22
-ARG BLOOD_CPU=generic
 
 FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS source
 WORKDIR /src
 COPY . .
 
-FROM debian:bookworm-slim AS builder
+FROM --platform=linux/amd64 debian:bookworm-slim AS builder
 ARG BLOOD_VERSION
-ARG BLOOD_CPU
-ARG TARGETARCH
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl clang lld xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
-# Install pinned Blood toolchain matching TARGETARCH (amd64 -> linux-x86_64, arm64 -> linux-arm64)
+# Install pinned Blood toolchain (linux-x86_64) verified against upstream SHA256SUMS.txt
 RUN set -eu; \
-    case "${TARGETARCH}" in \
-      amd64) host="linux-x86_64" ;; \
-      arm64) host="linux-arm64" ;; \
-      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
-    esac; \
+    base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"; \
+    tarball="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"; \
+    curl -fsSL "${base}/${tarball}" -o "/tmp/${tarball}"; \
+    curl -fsSL "${base}/SHA256SUMS.txt" -o /tmp/SHA256SUMS.txt; \
+    (cd /tmp && grep " ${tarball}\$" SHA256SUMS.txt | sha256sum -c -); \
     mkdir -p /opt/blood; \
-    curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${host}.tar.gz" \
-      | tar -xz -C /opt/blood --strip-components=0; \
+    tar -xz -f "/tmp/${tarball}" -C /opt/blood; \
+    rm -f "/tmp/${tarball}" /tmp/SHA256SUMS.txt; \
     if [ -d /opt/blood/bin ]; then ln -sf /opt/blood/bin/blood /usr/local/bin/blood; else ln -sf /opt/blood/blood /usr/local/bin/blood; fi; \
     blood --version
 
@@ -37,7 +34,6 @@ COPY --from=source /src /src
 RUN --mount=type=cache,target=/root/.blood \
     set -eu; \
     export BLOOD_CC=clang; \
-    if [ "${TARGETARCH}" = "arm64" ]; then export BLOOD_CPU="${BLOOD_CPU}"; fi; \
     blood pkg fetch; \
     mkdir -p /rootfs/usr/local/bin /rootfs/usr/local/lib /rootfs/usr/local/include; \
     blood build duckblood.main -o /rootfs/usr/local/bin/duckblood; \
@@ -46,7 +42,6 @@ RUN --mount=type=cache,target=/root/.blood \
         --emit-header /rootfs/usr/local/include/duckblood.h \
         -o /rootfs/usr/local/lib/libduckblood.so; \
     fi; \
-    # BusyBox-style multi-call GDAL/OGR symlinks over the same single binary! \
     for tool in ogr2ogr ogrinfo gdalinfo gdal_translate gdalwarp gdaladdo gdal; do \
       ln -s duckblood "/rootfs/usr/local/bin/${tool}"; \
     done; \

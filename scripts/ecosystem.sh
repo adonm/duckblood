@@ -232,6 +232,20 @@ cmd_bump_toolchain() {
             fi
         fi
 
+        local tb="${dir}/thorn/blood.js"
+        if [[ -f "$tb" ]] && grep -qE '^const version = ' "$tb"; then
+            if [[ "$dry_run" -eq 1 ]]; then
+                echo "  [dry-run] update const version = \"${ver}\" in ${tb} && thorn lock"
+            else
+                sed -i -E "s|^(const version = )\"[^\"]+\"|\1\"${ver}\"|" "$tb"
+                echo "  updated ${tb}"
+                if command -v thorn >/dev/null 2>&1 && [[ -f "${dir}/project.js" ]]; then
+                    (cd "$dir" && thorn lock)
+                    echo "  updated ${dir}/thorn.lock"
+                fi
+            fi
+        fi
+
         if [[ "$dry_run" -eq 1 ]]; then
             echo "  [dry-run] (cd ${dir} && blood pkg update && blood pkg lock && blood pkg fetch)"
         else
