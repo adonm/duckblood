@@ -1,0 +1,1548 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave 24 Track C: High-Performance Analytical Execution Kernels
+//   1. Shared `CASE WHEN c THEN x [ELSE NULL] END` -> `agg(x) FILTER (WHERE c)`
+//      Rewrite & Single-Pass Deduplicated Chunk Filter Evaluation (`case_filter`)
+//   2. Adaptive `HashAgg` with Adjacent Equal-Key Run Reduction (`key_runs`)
+//      & Cardinality Pre-Sizing + Unique-Hash Bitmap Estimation
+//   3. Sample-Partitioned 64-Bit Prefix LSD Radix Sort (`radix_sort`)
+//      (Zero Final Merge Parallel Driver + Stability Preservation)
+//   4. Row-Major Packed Build-Side Join Payload (`W24PackedJoinRows`) &
+//      Lock-Free Atomic Dynamic Mid-Flight Morsel Work-Stealing (`W24MorselQueue`)
+// ============================================================================
+
+priv const W24_RADIX_PAR_THRESHOLD: u64 = 32768u64
+priv const W24_KEY_RUNS_MIN_REPEAT_PCT: u64 = 15u64
+priv const W24_MORSEL_SPLIT_THRESHOLD: u64 = 8192u64
+priv const W24_PACKED_INLINE_STR_MAX: u64 = 15u64
+priv const W24_PACKED_STR_OVERFLOW_TAG: u64 = 255u64
+
+// ----------------------------------------------------------------------------
+// 1. Shared `CASE WHEN c THEN x [ELSE NULL] END` -> `FILTER (WHERE c)`
+//    & Single-Pass Chunk Filter Evaluation (`case_filter`)
+// ----------------------------------------------------------------------------
+
+/// Conservative non-fallible check for `THEN` branches: rejects div/mod/power/shifts/casts/calls
+/// so evaluating `THEN` on rows where `WHEN` is false can NEVER trap.
+priv fn w24_expr_is_non_fallible(arena: sqlparser.AstArena, eid: sqlparser.ExprId, depth: u32) -> bool {
+    if depth >= 24u32 { return false }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralNull | .LiteralBool(_) | .LiteralInt(_) | .LiteralFloat(_)
+            | .LiteralStr(_) | .LiteralDate(_) | .LiteralTimestamp(_) | .ColumnRef { .. } => true
+        .Unary { op, expr } => {
+            let safe = op is .Not || op is .IsNull || op is .IsNotNull || op is .IsTrue || op is .IsNotTrue
+                || op is .IsFalse || op is .IsNotFalse || op is .IsUnknown || op is .IsNotUnknown || op is .BitNot
+            safe && w24_expr_is_non_fallible(arena, expr, nd)
+        }
+        .Binary { op, left, right } => {
+            let safe = op is .Add || op is .Sub || op is .Mul || op is .Concat
+                || op is .BitAnd || op is .BitOr || op is .BitXor
+                || op is .Eq || op is .Ne || op is .Lt || op is .Le || op is .Gt || op is .Ge
+                || op is .And || op is .Or || op is .IsDistinctFrom || op is .IsNotDistinctFrom
+            safe && w24_expr_is_non_fallible(arena, left, nd) && w24_expr_is_non_fallible(arena, right, nd)
+        }
+        .Between { expr, lo, hi, .. } =>
+            w24_expr_is_non_fallible(arena, expr, nd)
+                && w24_expr_is_non_fallible(arena, lo, nd)
+                && w24_expr_is_non_fallible(arena, hi, nd)
+        _ => false
+    }
+}
+
+@inline(always)
+priv fn w24_expr_is_non_null_literal(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> bool {
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralBool(_) | .LiteralInt(_) | .LiteralFloat(_) | .LiteralStr(_) | .LiteralDate(_) | .LiteralTimestamp(_) => true
+        _ => false
+    }
+}
+
+@inline(always)
+priv fn w24_is_case_filter_agg_name(name: str) -> bool {
+    name == "COUNT" || name == "SUM" || name == "MIN" || name == "MAX" || name == "AVG" || name == "MEAN"
+}
+
+/// Safely rewrites eligible `agg(CASE WHEN cond THEN val [ELSE NULL] END)` specs
+/// into `agg(val) FILTER (WHERE cond)` in place while preserving `expr_id`.
+priv fn w24_rewrite_case_filter_specs(
+    settings: Map<str, str>,
+    arena: sqlparser.AstArena,
+    scope: engine_expr.EvalScope,
+    mut specs: Vec<engine_expr.AggSpec>,
+) -> u64 {
+    if !engine_core.shortcut_enabled(settings, "case_filter") { return 0u64 }
+    let rewritten: u64 = 0u64
+    for ai in 0..specs.len() {
+        let sp = specs[ai]
+        if !w24_is_case_filter_agg_name(sp.name) { continue }
+        if sp.distinct || sp.star_arg || sp.filter_expr.is_some()
+            || !sp.order_by.is_empty() || sp.arg2_expr.is_some()
+            || sp.export_state || sp.top_n > 0u64 || sp.top_n_expr.is_some()
+        {
+            continue
+        }
+        let .Some(ae) = sp.arg_expr else { continue }
+        let .Case { operand, whens, else_expr } = arena.exprs[ae.raw.to_u64()] else { continue }
+        if operand.is_some() || whens.len() != 1u64 { continue }
+        let else_is_null = match else_expr {
+            .None => true
+            .Some(el) => arena.exprs[el.raw.to_u64()] is .LiteralNull
+        }
+        if !else_is_null { continue }
+        let cond_eid = whens[0].0
+        let then_eid = whens[0].1
+        if arena.exprs[then_eid.raw.to_u64()] is .LiteralNull { continue }
+        if !w24_expr_is_non_fallible(arena, then_eid, 0u32) { continue }
+        if !fast_agg_expr_is_pure(settings, arena, cond_eid) || !fast_agg_expr_is_pure(settings, arena, then_eid) {
+            continue
+        }
+        if !(engine_expr.infer_expr_type(arena, cond_eid, scope) is .Bool) { continue }
+        specs[ai].arg_expr = .Some(then_eid)
+        specs[ai].filter_expr = .Some(cond_eid)
+        rewritten += 1u64
+    }
+    rewritten
+}
+
+/// Deduplicates structurally identical `FILTER` condition expressions across sibling aggregates.
+priv fn w24_dedup_filter_exprs(
+    arena: sqlparser.AstArena,
+    specs: [engine_expr.AggSpec],
+) -> (Vec<sqlparser.ExprId>, Vec<Option<u64>>) {
+    let unique_conds: Vec<sqlparser.ExprId> = []
+    let mapping: Vec<Option<u64>> = Vec.with_capacity(specs.len())
+    for ai in 0..specs.len() {
+        if specs[ai].filter_expr is .Some(fe) {
+            let found: Option<u64> = .None
+            for ui in 0..unique_conds.len() {
+                if engine_expr.expr_structurally_eq(arena, unique_conds[ui], fe, 0u32) {
+                    found = .Some(ui)
+                    break
+                }
+            }
+            if found is .Some(ui) {
+                mapping.push(.Some(ui))
+            } else {
+                let ui = unique_conds.len()
+                unique_conds.push(fe)
+                mapping.push(.Some(ui))
+            }
+        } else {
+            mapping.push(.None)
+        }
+    }
+    (move unique_conds, move mapping)
+}
+
+/// Extracts all row indices where boolean column `fcol` is valid and true into `sel`.
+priv fn w24_bool_col_to_sel(fcol: columnar.ColumnVector, mut sel: Vec<u64>) {
+    let n = fcol.len
+    sel.clear()
+    if n == 0u64 { return }
+    let fb = fcol.bools.view_of()
+    if fcol.validity.all_valid {
+        for r in 0..n {
+            if fb[r] != 0u8 { sel.push(r) }
+        }
+    } else {
+        for r in 0..n {
+            if fcol.validity.is_valid(r) && fb[r] != 0u8 { sel.push(r) }
+        }
+    }
+}
+
+/// Updates a global aggregate accumulator from borrowed column `ac` over selection mask `sel`.
+priv fn w24_global_update_col_with_sel(
+    mut acc: FastGlobalAcc,
+    ac: columnar.ColumnVector,
+    sel: [u64],
+) {
+    let m = sel.len()
+    if m == 0u64 { return }
+    let kind = acc.kind
+    let all_v = ac.validity.all_valid
+    if kind == FAST_AGG_COUNT_COL {
+        if all_v { acc.cnt += m; return }
+        let c: u64 = 0u64
+        for i in 0..m { if ac.validity.is_valid(sel[i]) { c += 1u64 } }
+        acc.cnt += c
+        return
+    }
+    if kind == FAST_AGG_SUM_I64 || kind == FAST_AGG_AVG_I64 {
+        let is_avg = kind == FAST_AGG_AVG_I64
+        let ints = ac.ints.view_of()
+        if all_v {
+            for i in 0..m { fast_global_add_i64_val(mut acc, ints[sel[i]]) }
+            if is_avg { acc.cnt += m }
+            acc.has_val = true
+        } else {
+            for i in 0..m {
+                let r = sel[i]
+                if ac.validity.is_valid(r) {
+                    fast_global_add_i64_val(mut acc, ints[r])
+                    if is_avg { acc.cnt += 1u64 }
+                    acc.has_val = true
+                }
+            }
+        }
+        return
+    }
+    if kind == FAST_AGG_SUM_F64 || kind == FAST_AGG_AVG_F64 {
+        let flts = ac.floats.view_of()
+        let s = acc.f64_v
+        let c: u64 = 0u64
+        if all_v {
+            for i in 0..m { s += flts[sel[i]] }
+            c = m
+        } else {
+            for i in 0..m {
+                let r = sel[i]
+                if ac.validity.is_valid(r) { s += flts[r]; c += 1u64 }
+            }
+        }
+        if c > 0u64 { acc.f64_v = s; acc.cnt += c; acc.has_val = true }
+        return
+    }
+    if kind == FAST_AGG_MIN_I64 || kind == FAST_AGG_MAX_I64 {
+        let is_min = kind == FAST_AGG_MIN_I64
+        let ints = ac.ints.view_of()
+        for i in 0..m {
+            let r = sel[i]
+            if !all_v && !ac.validity.is_valid(r) { continue }
+            let x = ints[r]
+            if !acc.has_val || (if is_min { x < acc.i64_v } else { x > acc.i64_v }) {
+                acc.i64_v = x
+                acc.has_val = true
+            }
+        }
+        return
+    }
+    if kind == FAST_AGG_MIN_F64 || kind == FAST_AGG_MAX_F64 {
+        let is_min = kind == FAST_AGG_MIN_F64
+        let flts = ac.floats.view_of()
+        for i in 0..m {
+            let r = sel[i]
+            if !all_v && !ac.validity.is_valid(r) { continue }
+            let x = flts[r]
+            if !acc.has_val {
+                acc.f64_v = x; acc.has_val = true
+            } else if is_min {
+                if !std.f64.is_nan(x) && (x < acc.f64_v || std.f64.is_nan(acc.f64_v)) { acc.f64_v = x }
+            } else {
+                if x > acc.f64_v || std.f64.is_nan(x) { acc.f64_v = x }
+            }
+        }
+    }
+}
+
+priv fn w24_eval_shared_filter_global_range(
+    arena: sqlparser.AstArena,
+    scope: engine_expr.EvalScope,
+    chunks: [columnar.DataChunk],
+    c_start: u64,
+    c_end: u64,
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: engine_expr.SubqueryCache,
+    unique_conds: [sqlparser.ExprId],
+    spec_to_cond: [Option<u64>],
+    agg_kinds: [u8],
+    agg_out_tys: [columnar.LogicalType],
+    arg_tys: [Option<columnar.LogicalType>],
+    arg_exprs: [Option<sqlparser.ExprId>],
+    arg_col_idxs: [Option<u64>],
+) -> FastGlobalWorkerRes {
+    let naggs = agg_kinds.len()
+    let n_uconds = unique_conds.len()
+    let accs: Vec<FastGlobalAcc> = Vec.with_capacity(naggs)
+    for ai in 0..naggs { accs.push(FastGlobalAcc { kind: agg_kinds[ai], out_ty: agg_out_tys[ai] }) }
+    let sel_masks: Vec<Vec<u64>> = Vec.with_capacity(n_uconds)
+    for _u in 0..n_uconds { sel_masks.push(Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)) }
+    let status: u8 = 0u8
+    let err_opt: Option<engine_core.Error> = .None
+    for ci in c_start..c_end {
+        let ch = chunks[ci]
+        if ch.row_count == 0u64 { continue }
+        for ui in 0..n_uconds {
+            match try engine_expr.eval_expr_chunk_full(arena, unique_conds[ui], scope, ch, fts_indexes, sq_cache) {
+                .Ok(fc) => {
+                    if !(fc.ty is .Bool) { status = 1u8; break }
+                    w24_bool_col_to_sel(fc, mut sel_masks[ui])
+                }
+                .Err(e) => { status = 2u8; err_opt = .Some(move e); break }
+            }
+        }
+        if status != 0u8 { break }
+        for ai in 0..naggs {
+            if spec_to_cond[ai] is .Some(ui) {
+                let s_view = sel_masks[ui].view_of()
+                if s_view.is_empty() { continue }
+                if agg_kinds[ai] == FAST_AGG_COUNT_STAR {
+                    accs[ai].cnt += s_view.len()
+                } else if arg_col_idxs[ai] is .Some(col_i) && col_i < ch.columns.len() {
+                    if arg_tys[ai] is .Some(ety) && ch.columns[col_i].ty != ety { status = 1u8; break }
+                    w24_global_update_col_with_sel(mut accs[ai], ch.columns[col_i], s_view)
+                } else if arg_exprs[ai] is .Some(ae) {
+                    match try engine_expr.eval_expr_chunk_full(arena, ae, scope, ch, fts_indexes, sq_cache) {
+                        .Ok(ac) => {
+                            if arg_tys[ai] is .Some(ety) && ac.ty != ety { status = 1u8; break }
+                            w24_global_update_col_with_sel(mut accs[ai], ac, s_view)
+                        }
+                        .Err(e) => { status = 2u8; err_opt = .Some(move e); break }
+                    }
+                }
+            } else if agg_kinds[ai] == FAST_AGG_COUNT_STAR {
+                accs[ai].cnt += ch.row_count
+            } else if arg_col_idxs[ai] is .Some(col_i) && col_i < ch.columns.len() {
+                if arg_tys[ai] is .Some(ety) && ch.columns[col_i].ty != ety { status = 1u8; break }
+                fast_global_update_col(mut accs[ai], ch.columns[col_i])
+            } else if arg_exprs[ai] is .Some(ae) {
+                match try engine_expr.eval_expr_chunk_full(arena, ae, scope, ch, fts_indexes, sq_cache) {
+                    .Ok(ac) => {
+                        if arg_tys[ai] is .Some(ety) && ac.ty != ety { status = 1u8; break }
+                        fast_global_update_col(mut accs[ai], ac)
+                    }
+                    .Err(e) => { status = 2u8; err_opt = .Some(move e); break }
+                }
+            }
+        }
+        if status != 0u8 { break }
+    }
+    if status == 1u8 { FastGlobalWorkerRes.TypeMismatch }
+    else if status == 2u8 {
+        let .Some(e) = err_opt else { return FastGlobalWorkerRes.TypeMismatch }
+        FastGlobalWorkerRes.Err(move e)
+    } else { FastGlobalWorkerRes.Ok(move accs) }
+}
+
+/// Evaluates all unique `FILTER` conditions ONCE per chunk into selection masks and
+/// drives all sibling global aggregate accumulators (serial or parallel).
+priv fn w24_try_exec_shared_filter_global_agg(
+    settings: Map<str, str>,
+    arena: sqlparser.AstArena,
+    scope: engine_expr.EvalScope,
+    chunks: [columnar.DataChunk],
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: engine_expr.SubqueryCache,
+    agg_specs: [engine_expr.AggSpec],
+    corr_queries: Set<sqlparser.QueryId>,
+    mem_limit_opt: Option<u64>,
+    mut states: Vec<engine_expr.AggState>,
+) -> bool needs { std.tasks.Tasks } fails { engine_core.Error } {
+    if !engine_core.shortcut_enabled(settings, "case_filter") { return false }
+    let naggs = agg_specs.len()
+    if naggs == 0u64 || chunks.is_empty() || !corr_queries.is_empty() || mem_limit_opt.is_some() { return false }
+    let (unique_conds, spec_to_cond) = w24_dedup_filter_exprs(arena, agg_specs)
+    let n_uconds = unique_conds.len()
+    if n_uconds == 0u64 { return false }
+
+    let total_rows: u64 = 0u64
+    let first_ci: u64 = chunks.len()
+    for ci in 0..chunks.len() {
+        let rc = chunks[ci].row_count
+        if rc > 0u64 && first_ci == chunks.len() { first_ci = ci }
+        total_rows += rc
+    }
+    if total_rows == 0u64 || first_ci == chunks.len() { return false }
+    for ai in 0..naggs {
+        if !fast_agg_spec_is_global_par_candidate(agg_specs[ai]) { return false }
+        if !agg_specs[ai].star_arg {
+            let .Some(ae) = agg_specs[ai].arg_expr else { return false }
+            if !fast_agg_expr_is_pure(settings, arena, ae) { return false }
+        }
+        if agg_specs[ai].filter_expr is .Some(fe) && !fast_agg_expr_is_pure(settings, arena, fe) { return false }
+    }
+    let first_ch = chunks[first_ci]
+    for ui in 0..n_uconds {
+        let fc = engine_expr.eval_expr_chunk_full(arena, unique_conds[ui], scope, first_ch, fts_indexes, sq_cache)?
+        if !(fc.ty is .Bool) { return false }
+    }
+
+    let agg_kinds: Vec<u8> = Vec.with_capacity(naggs)
+    let agg_out_tys: Vec<columnar.LogicalType> = Vec.with_capacity(naggs)
+    let arg_tys: Vec<Option<columnar.LogicalType>> = Vec.with_capacity(naggs)
+    let arg_exprs: Vec<Option<sqlparser.ExprId>> = Vec.with_capacity(naggs)
+    let arg_col_idxs: Vec<Option<u64>> = Vec.with_capacity(naggs)
+    for ai in 0..naggs {
+        let sp = agg_specs[ai]
+        if sp.star_arg || (sp.name == "COUNT" && sp.arg_expr is .Some(ae_lit) && w24_expr_is_non_null_literal(arena, ae_lit)) {
+            agg_kinds.push(FAST_AGG_COUNT_STAR); agg_out_tys.push(.Int64)
+            arg_tys.push(.None); arg_exprs.push(.None); arg_col_idxs.push(.None)
+        } else {
+            let .Some(ae) = sp.arg_expr else { return false }
+            let ac = engine_expr.eval_expr_chunk_full(arena, ae, scope, first_ch, fts_indexes, sq_cache)?
+            let sp_nf = sp.clone()
+            sp_nf.filter_expr = .None
+            let .Some((fk, oty)) = fast_agg_classify_spec(sp_nf, .Some(ac.ty)) else { return false }
+            agg_kinds.push(fk); agg_out_tys.push(oty)
+            arg_tys.push(.Some(ac.ty)); arg_exprs.push(.Some(ae))
+            arg_col_idxs.push(dense_resolve_direct_col_idx(arena, scope, ae))
+        }
+    }
+
+    let n_chunks = chunks.len()
+    let n_threads = std.tasks.Tasks.width()
+    let use_par = total_rows >= PAR_HASH_AGG_ROW_THRESHOLD && n_chunks >= 2u64 && n_threads > 1u64
+    let w_results: Vec<FastGlobalWorkerRes> = if !use_par {
+        [w24_eval_shared_filter_global_range(
+            arena, scope, chunks, 0u64, n_chunks, fts_indexes, sq_cache,
+            unique_conds.view_of(), spec_to_cond.view_of(),
+            agg_kinds.view_of(), agg_out_tys.view_of(), arg_tys.view_of(), arg_exprs.view_of(), arg_col_idxs.view_of(),
+        )]
+    } else {
+        let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16u64)
+        let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
+        std.tasks.run_workers(n_workers, { wid =>
+            let (cs, ce) = ranges[wid]
+            w24_eval_shared_filter_global_range(
+                arena, scope, chunks, cs, ce, fts_indexes, sq_cache,
+                unique_conds.view_of(), spec_to_cond.view_of(),
+                agg_kinds.view_of(), agg_out_tys.view_of(), arg_tys.view_of(), arg_exprs.view_of(), arg_col_idxs.view_of(),
+            )
+        })
+    }
+    for wi in 0..w_results.len() {
+        match w_results[wi] {
+            .Err(e) => fail e.clone()
+            .TypeMismatch => return false
+            .Ok(_) => {}
+        }
+    }
+    let merged: Vec<FastGlobalAcc> = Vec.with_capacity(naggs)
+    for ai in 0..naggs { merged.push(FastGlobalAcc { kind: agg_kinds[ai], out_ty: agg_out_tys[ai] }) }
+    for wi in 0..w_results.len() {
+        if w_results[wi] is .Ok(w_accs) {
+            for ai in 0..naggs { fast_global_merge(mut merged[ai], w_accs[ai]) }
+        }
+    }
+    for ai in 0..naggs { fast_global_write_into_state(merged[ai], mut states[ai]) }
+    true
+}
+
+/// Scatters filtered rows (via selection mask `sel`) from borrowed `ac` into grouped `FastAggState`.
+priv fn w24_fast_agg_scatter_col_with_sel(
+    mut acc: FastAggState,
+    row_gids: [u64],
+    ac: columnar.ColumnVector,
+    sel: [u64],
+) {
+    let m = sel.len()
+    if m == 0u64 { return }
+    let kind = acc.kind
+    let all_v = ac.validity.all_valid
+    if kind == FAST_AGG_COUNT_COL {
+        if all_v { for i in 0..m { acc.cnt[row_gids[sel[i]]] += 1u64 } }
+        else { for i in 0..m { let r = sel[i]; if ac.validity.is_valid(r) { acc.cnt[row_gids[r]] += 1u64 } } }
+        return
+    }
+    if kind == FAST_AGG_SUM_I64 || kind == FAST_AGG_AVG_I64 {
+        let is_avg = kind == FAST_AGG_AVG_I64
+        let ints = ac.ints.view_of()
+        for i in 0..m {
+            let r = sel[i]
+            if !all_v && !ac.validity.is_valid(r) { continue }
+            let g = row_gids[r]
+            let x = ints[r]
+            if !acc.i128_active {
+                let prev = acc.i64_v[g]
+                let next = prev.wrapping_add(x)
+                if ((prev ^ next) & (x ^ next)) < 0i64 {
+                    fast_agg_ensure_i128(mut acc)
+                    let (nh, nl) = engine_expr.agg_i128_add(acc.i128_hi[g], prev.to_u64(), x)
+                    acc.i128_hi[g] = nh; acc.i64_v[g] = nl.to_i64()
+                } else { acc.i64_v[g] = next }
+            } else {
+                let (nh, nl) = engine_expr.agg_i128_add(acc.i128_hi[g], acc.i64_v[g].to_u64(), x)
+                acc.i128_hi[g] = nh; acc.i64_v[g] = nl.to_i64()
+            }
+            if is_avg { acc.cnt[g] += 1u64 } else { acc.has_val[g] = 1u8 }
+        }
+        return
+    }
+    if kind == FAST_AGG_SUM_F64 || kind == FAST_AGG_AVG_F64 {
+        let is_avg = kind == FAST_AGG_AVG_F64
+        let flts = ac.floats.view_of()
+        for i in 0..m {
+            let r = sel[i]
+            if !all_v && !ac.validity.is_valid(r) { continue }
+            let g = row_gids[r]
+            acc.f64_v[g] += flts[r]
+            if is_avg { acc.cnt[g] += 1u64 } else { acc.has_val[g] = 1u8 }
+        }
+        return
+    }
+    if kind == FAST_AGG_MIN_I64 || kind == FAST_AGG_MAX_I64 {
+        let is_min = kind == FAST_AGG_MIN_I64
+        let ints = ac.ints.view_of()
+        for i in 0..m {
+            let r = sel[i]
+            if !all_v && !ac.validity.is_valid(r) { continue }
+            let g = row_gids[r]
+            let x = ints[r]
+            if acc.has_val[g] == 0u8 || (if is_min { x < acc.i64_v[g] } else { x > acc.i64_v[g] }) {
+                acc.i64_v[g] = x; acc.has_val[g] = 1u8
+            }
+        }
+        return
+    }
+    if kind == FAST_AGG_MIN_F64 || kind == FAST_AGG_MAX_F64 {
+        let is_min = kind == FAST_AGG_MIN_F64
+        let flts = ac.floats.view_of()
+        for i in 0..m {
+            let r = sel[i]
+            if !all_v && !ac.validity.is_valid(r) { continue }
+            let g = row_gids[r]
+            let x = flts[r]
+            if acc.has_val[g] == 0u8 { acc.f64_v[g] = x; acc.has_val[g] = 1u8 }
+            else if is_min {
+                if !std.f64.is_nan(x) && (x < acc.f64_v[g] || std.f64.is_nan(acc.f64_v[g])) { acc.f64_v[g] = x }
+            } else {
+                if x > acc.f64_v[g] || std.f64.is_nan(x) { acc.f64_v[g] = x }
+            }
+        }
+    }
+}
+
+priv fn w24_eval_shared_filter_grouped_range(
+    arena: sqlparser.AstArena,
+    scope: engine_expr.EvalScope,
+    chunks: [columnar.DataChunk],
+    c_start: u64,
+    c_end: u64,
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: engine_expr.SubqueryCache,
+    gb_exprs: [sqlparser.ExprId],
+    key_mode: u8,
+    key_tys: [columnar.LogicalType],
+    unique_conds: [sqlparser.ExprId],
+    spec_to_cond: [Option<u64>],
+    agg_kinds: [u8],
+    agg_out_tys: [columnar.LogicalType],
+    arg_tys: [Option<columnar.LogicalType>],
+    arg_exprs: [Option<sqlparser.ExprId>],
+    arg_col_idxs: [Option<u64>],
+    init_cap: u64,
+) -> FastGroupWorkerRes {
+    let ngroups = gb_exprs.len()
+    let naggs = agg_kinds.len()
+    let n_uconds = unique_conds.len()
+    let tbl = fast_gt_new(key_mode, key_tys, agg_kinds, agg_out_tys, init_cap)
+    let row_gids: Vec<u64> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
+    let scratch_hashes: Vec<u64> = []
+    let sel_masks: Vec<Vec<u64>> = Vec.with_capacity(n_uconds)
+    for _u in 0..n_uconds { sel_masks.push(Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)) }
+    let status: u8 = 0u8
+    let err_opt: Option<engine_core.Error> = .None
+    for ci in c_start..c_end {
+        let ch = chunks[ci]
+        if ch.row_count == 0u64 { continue }
+        let kcs: Vec<columnar.ColumnVector> = Vec.with_capacity(ngroups)
+        for gi in 0..ngroups {
+            match try engine_expr.eval_expr_chunk_full(arena, gb_exprs[gi], scope, ch, fts_indexes, sq_cache) {
+                .Ok(kc) => {
+                    if kc.ty != key_tys[gi] { status = 1u8; break }
+                    kcs.push(move kc)
+                }
+                .Err(e) => { status = 2u8; err_opt = .Some(move e); break }
+            }
+        }
+        if status != 0u8 { break }
+        for ui in 0..n_uconds {
+            match try engine_expr.eval_expr_chunk_full(arena, unique_conds[ui], scope, ch, fts_indexes, sq_cache) {
+                .Ok(fc) => {
+                    if !(fc.ty is .Bool) { status = 1u8; break }
+                    w24_bool_col_to_sel(fc, mut sel_masks[ui])
+                }
+                .Err(e) => { status = 2u8; err_opt = .Some(move e); break }
+            }
+        }
+        if status != 0u8 { break }
+        fast_gt_probe_chunk(mut tbl, kcs.view_of(), ch.row_count, mut row_gids, mut scratch_hashes)
+        let rg_v = row_gids.view_of()
+        for ai in 0..naggs {
+            if spec_to_cond[ai] is .Some(ui) {
+                let s_view = sel_masks[ui].view_of()
+                if s_view.is_empty() { continue }
+                if agg_kinds[ai] == FAST_AGG_COUNT_STAR {
+                    for i in 0..s_view.len() { tbl.aggs[ai].cnt[rg_v[s_view[i]]] += 1u64 }
+                } else if arg_col_idxs[ai] is .Some(col_i) && col_i < ch.columns.len() {
+                    if arg_tys[ai] is .Some(ety) && ch.columns[col_i].ty != ety { status = 1u8; break }
+                    w24_fast_agg_scatter_col_with_sel(mut tbl.aggs[ai], rg_v, ch.columns[col_i], s_view)
+                } else if arg_exprs[ai] is .Some(ae) {
+                    match try engine_expr.eval_expr_chunk_full(arena, ae, scope, ch, fts_indexes, sq_cache) {
+                        .Ok(ac) => {
+                            if arg_tys[ai] is .Some(ety) && ac.ty != ety { status = 1u8; break }
+                            w24_fast_agg_scatter_col_with_sel(mut tbl.aggs[ai], rg_v, ac, s_view)
+                        }
+                        .Err(e) => { status = 2u8; err_opt = .Some(move e); break }
+                    }
+                }
+            } else if agg_kinds[ai] == FAST_AGG_COUNT_STAR {
+                fast_agg_scatter_chunk(mut tbl.aggs[ai], rg_v, .None)
+            } else if arg_col_idxs[ai] is .Some(col_i) && col_i < ch.columns.len() {
+                if arg_tys[ai] is .Some(ety) && ch.columns[col_i].ty != ety { status = 1u8; break }
+                dense_scatter_col_direct(mut tbl.aggs[ai], rg_v, ch.columns[col_i])
+            } else if arg_exprs[ai] is .Some(ae) {
+                match try engine_expr.eval_expr_chunk_full(arena, ae, scope, ch, fts_indexes, sq_cache) {
+                    .Ok(ac) => {
+                        if arg_tys[ai] is .Some(ety) && ac.ty != ety { status = 1u8; break }
+                        dense_scatter_col_direct(mut tbl.aggs[ai], rg_v, ac)
+                    }
+                    .Err(e) => { status = 2u8; err_opt = .Some(move e); break }
+                }
+            }
+        }
+        if status != 0u8 { break }
+    }
+    if status == 1u8 { FastGroupWorkerRes.TypeMismatch }
+    else if status == 2u8 {
+        let .Some(e) = err_opt else { return FastGroupWorkerRes.TypeMismatch }
+        FastGroupWorkerRes.Err(move e)
+    } else { FastGroupWorkerRes.Ok(move tbl) }
+}
+
+/// Evaluates unique `FILTER` masks once per chunk for grouped hash aggregation
+/// and returns `Some(parts)` ready for emission in `try_exec_fast_grouped_agg`.
+priv fn w24_try_exec_shared_filter_grouped_parts(
+    settings: Map<str, str>,
+    arena: sqlparser.AstArena,
+    scope: engine_expr.EvalScope,
+    chunks: [columnar.DataChunk],
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: engine_expr.SubqueryCache,
+    eff_group_by: [sqlparser.ExprId],
+    key_mode: u8,
+    key_tys: [columnar.LogicalType],
+    agg_specs: [engine_expr.AggSpec],
+    agg_kinds: [u8],
+    agg_out_tys: [columnar.LogicalType],
+    arg_tys: [Option<columnar.LogicalType>],
+    arg_exprs: [Option<sqlparser.ExprId>],
+    first_kc0: columnar.ColumnVector,
+    total_rows: u64,
+) -> Option<Vec<FastGroupTable>> needs { std.tasks.Tasks } fails { engine_core.Error } {
+    if !engine_core.shortcut_enabled(settings, "case_filter") { return .None }
+    let (unique_conds, spec_to_cond) = w24_dedup_filter_exprs(arena, agg_specs)
+    if unique_conds.is_empty() { return .None }
+    let naggs = agg_specs.len()
+    let arg_col_idxs: Vec<Option<u64>> = Vec.with_capacity(naggs)
+    for ai in 0..naggs {
+        if arg_exprs[ai] is .Some(ae) { arg_col_idxs.push(dense_resolve_direct_col_idx(arena, scope, ae)) }
+        else { arg_col_idxs.push(.None) }
+    }
+    let n_chunks = chunks.len()
+    let n_threads = std.tasks.Tasks.width()
+    let use_par = total_rows >= PAR_HASH_AGG_ROW_THRESHOLD && n_chunks >= 2u64 && n_threads > 1u64
+    let n_workers = if use_par { std.num.min(std.num.min(n_threads, n_chunks), 16u64) } else { 1u64 }
+    let init_cap = w24_estimate_group_capacity(first_kc0, total_rows, n_workers)
+    let gb_vec: Vec<sqlparser.ExprId> = Vec.with_capacity(eff_group_by.len())
+    for gi in 0..eff_group_by.len() { gb_vec.push(eff_group_by[gi]) }
+
+    let w_results: Vec<FastGroupWorkerRes> = if !use_par {
+        [w24_eval_shared_filter_grouped_range(
+            arena, scope, chunks, 0u64, n_chunks, fts_indexes, sq_cache,
+            gb_vec.view_of(), key_mode, key_tys, unique_conds.view_of(), spec_to_cond.view_of(),
+            agg_kinds, agg_out_tys, arg_tys, arg_exprs, arg_col_idxs.view_of(), init_cap,
+        )]
+    } else {
+        let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
+        std.tasks.run_workers(n_workers, { wid =>
+            let (cs, ce) = ranges[wid]
+            w24_eval_shared_filter_grouped_range(
+                arena, scope, chunks, cs, ce, fts_indexes, sq_cache,
+                gb_vec.view_of(), key_mode, key_tys, unique_conds.view_of(), spec_to_cond.view_of(),
+                agg_kinds, agg_out_tys, arg_tys, arg_exprs, arg_col_idxs.view_of(), init_cap,
+            )
+        })
+    }
+    let local_tables: Vec<FastGroupTable> = Vec.with_capacity(n_workers)
+    let sum_local_groups: u64 = 0u64
+    for w_res in move w_results {
+        match move w_res {
+            .Err(e) => fail e
+            .TypeMismatch => return .None
+            .Ok(t) => if t.n_groups > 0u64 { sum_local_groups += t.n_groups; local_tables.push(move t) }
+        }
+    }
+    if local_tables.is_empty() { return .None }
+    if local_tables.len() == 1u64 { return .Some(move local_tables) }
+    if sum_local_groups < 8192u64 {
+        let .Ok(merged) = try local_tables.pop() else { return .None }
+        for wi in 0..local_tables.len() { fast_gt_merge_into(mut merged, local_tables[wi], 0u64, 1u64) }
+        return .Some([move merged])
+    }
+    let n_parts: u64 = 1u64
+    while n_parts * 2u64 <= n_workers { n_parts = n_parts * 2u64 }
+    let part_cap = agg_next_pow2(std.num.max((sum_local_groups / n_parts) * 2u64, 64u64))
+    let parts: Vec<FastGroupTable> = std.tasks.run_workers(n_parts, { pid =>
+        let ptbl = fast_gt_new(key_mode, key_tys, agg_kinds, agg_out_tys, part_cap)
+        for wi in 0..local_tables.len() { fast_gt_merge_into(mut ptbl, local_tables[wi], pid, n_parts) }
+        ptbl
+    })
+    .Some(move parts)
+}
+
+// ----------------------------------------------------------------------------
+// 2. Adaptive `HashAgg` with Adjacent Equal-Key Run Reduction (`key_runs`)
+//    & Cardinality Pre-Sizing + Unique-Hash Bitmap Estimation
+// ----------------------------------------------------------------------------
+
+/// Fast 1024-bit (16-word) unique-hash bitmap estimator on the first up-to-512 rows.
+/// Returns `(sample_n, est_distinct, all_unique_in_sample)`.
+@overflow(wrap)
+priv fn w24_unique_hash_bitmap_estimate(kc: columnar.ColumnVector) -> (u64, u64, bool) {
+    let n = kc.len
+    if n == 0u64 { return (0u64, 0u64, false) }
+    let sample_n = std.num.min(n, 512u64)
+    let bits = Vec.filled(16u64, 0u64)
+    let bslice = bits.view_of_mut()
+    let distinct: u64 = 0u64
+    let collisions: u64 = 0u64
+    let all_v = kc.validity.all_valid
+    for r in 0..sample_n {
+        let h: u64 = if !all_v && !kc.validity.is_valid(r) {
+            0x517cc1b727220a95u64
+        } else {
+            match kc.ty {
+                .Int64 | .Date | .Timestamp => columnar.hash_u64_mix(kc.ints[r].to_u64())
+                .Float64 => columnar.hash_u64_mix(columnar.canonical_f64_bits(kc.floats[r]))
+                .Varchar => { let sb: [u8] = kc.strs[r]; columnar.hash_bytes_fnv(sb) }
+                .Bool => if kc.bools[r] != 0u8 { 0x100000001b3u64 } else { 0x100000001b2u64 }
+                _ => r
+            }
+        }
+        let bit_idx = h & 1023u64
+        let word_idx = bit_idx >> 6u64
+        let mask = 1u64 << (bit_idx & 63u64)
+        let w = bslice[word_idx]
+        if (w & mask) == 0u64 { bslice[word_idx] = w | mask; distinct += 1u64 }
+        else { collisions += 1u64 }
+    }
+    (sample_n, distinct, collisions == 0u64 && sample_n >= 16u64)
+}
+
+/// Estimates initial hash table capacity using the unique-hash bitmap sample.
+priv fn w24_estimate_group_capacity(first_kc: columnar.ColumnVector, total_rows: u64, n_workers: u64) -> u64 {
+    let per_worker = std.num.max(total_rows / std.num.max(n_workers, 1u64), 1u64)
+    let (sample_n, est_distinct, all_unique) = w24_unique_hash_bitmap_estimate(first_kc)
+    if sample_n == 0u64 { return 64u64 }
+    let est_groups: u64 = if all_unique || est_distinct * 10u64 >= sample_n * 8u64 {
+        per_worker
+    } else {
+        std.num.max((per_worker * est_distinct) / sample_n, est_distinct * 2u64)
+    }
+    agg_next_pow2(std.num.min(std.num.max(est_groups * 2u64, 64u64), 524288u64))
+}
+
+/// Returns `true` iff an `i64` key chunk has >= 15% adjacent equal keys on a quick 128-row probe.
+priv fn w24_i64_chunk_repeat_rate_ok(kc: columnar.ColumnVector, row_count: u64) -> bool {
+    if row_count < 8u64 { return false }
+    let probe_n = std.num.min(row_count, 128u64)
+    let ints = kc.ints.view_of()
+    let adj_eq: u64 = 0u64
+    if kc.validity.all_valid {
+        let prev = ints[0]
+        for r in 1..probe_n {
+            let cur = ints[r]
+            if cur == prev { adj_eq += 1u64 }
+            prev = cur
+        }
+    } else {
+        let prev_v = kc.validity.is_valid(0u64)
+        let prev = if prev_v { ints[0] } else { 0i64 }
+        for r in 1..probe_n {
+            let cur_v = kc.validity.is_valid(r)
+            let cur = if cur_v { ints[r] } else { 0i64 }
+            if cur_v == prev_v && (!cur_v || cur == prev) { adj_eq += 1u64 }
+            prev_v = cur_v; prev = cur
+        }
+    }
+    adj_eq * 100u64 >= (probe_n - 1u64) * W24_KEY_RUNS_MIN_REPEAT_PCT
+}
+
+@inline(always)
+priv fn w24_gt_probe_one_i64(mut tbl: FastGroupTable, is_null: bool, v: i64) -> u64 {
+    if is_null {
+        if tbl.null_gid == std.u64.MAX {
+            let ng = tbl.n_groups
+            tbl.null_gid = ng
+            tbl.keys_i64.push(0i64)
+            tbl.n_groups = ng + 1u64
+            fast_aggs_push_empty(mut tbl.aggs)
+        }
+        return tbl.null_gid
+    }
+    let mask = tbl.ht_mask
+    let slot = columnar.hash_u64_mix(v.to_u64()) & mask
+    loop {
+        let g = tbl.ht_gids[slot]
+        if g == std.u64.MAX {
+            let ng = tbl.n_groups
+            tbl.ht_gids[slot] = ng
+            tbl.ht_i64_k0[slot] = v
+            tbl.keys_i64.push(v)
+            tbl.n_groups = ng + 1u64
+            fast_aggs_push_empty(mut tbl.aggs)
+            if tbl.n_groups * 10u64 >= tbl.ht_cap * 6u64 { fast_gt_grow_i64(mut tbl) }
+            return ng
+        }
+        if tbl.ht_i64_k0[slot] == v { return g }
+        slot = (slot + 1u64) & mask
+    }
+}
+
+@inline(always)
+priv fn w24_run_add_i64(mut r_sum: i64, mut r_hi: i64, mut r_i128: bool, x: i64) {
+    if !r_i128 {
+        let next = r_sum.wrapping_add(x)
+        if ((r_sum ^ next) & (x ^ next)) < 0i64 {
+            r_i128 = true
+            let p_hi: i64 = if r_sum < 0i64 { -1i64 } else { 0i64 }
+            let (nh, nl) = engine_expr.agg_i128_add(p_hi, r_sum.to_u64(), x)
+            r_hi = nh; r_sum = nl.to_i64()
+        } else { r_sum = next }
+    } else {
+        let (nh, nl) = engine_expr.agg_i128_add(r_hi, r_sum.to_u64(), x)
+        r_hi = nh; r_sum = nl.to_i64()
+    }
+}
+
+/// Pre-accumulates a consecutive equal-key run `[r_start, r_end)` in registers and merges once into `g`.
+priv fn w24_apply_i64_run_to_agg(
+    mut acc: FastAggState,
+    g: u64,
+    ac_opt: Option<columnar.ColumnVector>,
+    r_start: u64,
+    r_end: u64,
+) {
+    let run_len = r_end - r_start
+    let kind = acc.kind
+    if kind == FAST_AGG_COUNT_STAR { acc.cnt[g] += run_len; return }
+    let .Some(ac) = ac_opt else { return }
+    let all_v = ac.validity.all_valid
+    if kind == FAST_AGG_COUNT_COL {
+        if all_v { acc.cnt[g] += run_len; return }
+        let c: u64 = 0u64
+        for r in r_start..r_end { if ac.validity.is_valid(r) { c += 1u64 } }
+        acc.cnt[g] += c
+        return
+    }
+    if kind == FAST_AGG_SUM_I64 || kind == FAST_AGG_AVG_I64 {
+        let is_avg = kind == FAST_AGG_AVG_I64
+        let ints = ac.ints.view_of()
+        let r_sum: i64 = 0i64
+        let r_hi: i64 = 0i64
+        let r_i128 = false
+        let r_cnt: u64 = 0u64
+        if all_v {
+            for r in r_start..r_end { w24_run_add_i64(mut r_sum, mut r_hi, mut r_i128, ints[r]) }
+            r_cnt = run_len
+        } else {
+            for r in r_start..r_end {
+                if ac.validity.is_valid(r) { r_cnt += 1u64; w24_run_add_i64(mut r_sum, mut r_hi, mut r_i128, ints[r]) }
+            }
+        }
+        if r_cnt == 0u64 { return }
+        if !acc.i128_active && !r_i128 {
+            let prev = acc.i64_v[g]
+            let next = prev.wrapping_add(r_sum)
+            if ((prev ^ next) & (r_sum ^ next)) < 0i64 {
+                fast_agg_add_i128_at(mut acc, g, if r_sum < 0i64 { -1i64 } else { 0i64 }, r_sum.to_u64())
+            } else { acc.i64_v[g] = next }
+        } else if r_i128 {
+            fast_agg_add_i128_at(mut acc, g, r_hi, r_sum.to_u64())
+        } else {
+            fast_agg_add_i128_at(mut acc, g, if r_sum < 0i64 { -1i64 } else { 0i64 }, r_sum.to_u64())
+        }
+        if is_avg { acc.cnt[g] += r_cnt } else { acc.has_val[g] = 1u8 }
+        return
+    }
+    if kind == FAST_AGG_SUM_F64 || kind == FAST_AGG_AVG_F64 {
+        let is_avg = kind == FAST_AGG_AVG_F64
+        let flts = ac.floats.view_of()
+        let s = 0.0
+        let c: u64 = 0u64
+        if all_v { for r in r_start..r_end { s += flts[r] }; c = run_len }
+        else { for r in r_start..r_end { if ac.validity.is_valid(r) { s += flts[r]; c += 1u64 } } }
+        if c > 0u64 { acc.f64_v[g] += s; if is_avg { acc.cnt[g] += c } else { acc.has_val[g] = 1u8 } }
+        return
+    }
+    if kind == FAST_AGG_MIN_I64 || kind == FAST_AGG_MAX_I64 {
+        let is_min = kind == FAST_AGG_MIN_I64
+        let ints = ac.ints.view_of()
+        let found = false
+        let best: i64 = 0i64
+        for r in r_start..r_end {
+            if !all_v && !ac.validity.is_valid(r) { continue }
+            let x = ints[r]
+            if !found || (if is_min { x < best } else { x > best }) { best = x; found = true }
+        }
+        if found && (acc.has_val[g] == 0u8 || (if is_min { best < acc.i64_v[g] } else { best > acc.i64_v[g] })) {
+            acc.i64_v[g] = best; acc.has_val[g] = 1u8
+        }
+        return
+    }
+    if kind == FAST_AGG_MIN_F64 || kind == FAST_AGG_MAX_F64 {
+        let is_min = kind == FAST_AGG_MIN_F64
+        let flts = ac.floats.view_of()
+        let found = false
+        let best = 0.0
+        for r in r_start..r_end {
+            if !all_v && !ac.validity.is_valid(r) { continue }
+            let x = flts[r]
+            if !found { best = x; found = true }
+            else if is_min { if !std.f64.is_nan(x) && (x < best || std.f64.is_nan(best)) { best = x } }
+            else { if x > best || std.f64.is_nan(x) { best = x } }
+        }
+        if found {
+            if acc.has_val[g] == 0u8 { acc.f64_v[g] = best; acc.has_val[g] = 1u8 }
+            else if is_min { if !std.f64.is_nan(best) && (best < acc.f64_v[g] || std.f64.is_nan(acc.f64_v[g])) { acc.f64_v[g] = best } }
+            else { if best > acc.f64_v[g] || std.f64.is_nan(best) { acc.f64_v[g] = best } }
+        }
+    }
+}
+
+/// Detects adjacent equal-key runs on an `i64` key column, pre-accumulates aggregates per run,
+/// and probes the hash table once per run. Auto-disables (<15% repeat rate) and returns `false`.
+priv fn w24_collapse_i64_key_runs(
+    mut tbl: FastGroupTable,
+    kc: columnar.ColumnVector,
+    arg_cols: [Option<columnar.ColumnVector>],
+    row_count: u64,
+) -> bool {
+    if row_count < 8u64 || tbl.key_mode != FAST_KEY_I64 { return false }
+    if !w24_i64_chunk_repeat_rate_ok(kc, row_count) { return false }
+    let ints = kc.ints.view_of()
+    let naggs = tbl.aggs.len()
+    let r: u64 = 0u64
+    if kc.validity.all_valid {
+        while r < row_count {
+            let k = ints[r]
+            let r_start = r
+            r += 1u64
+            while r < row_count && ints[r] == k { r += 1u64 }
+            let g = w24_gt_probe_one_i64(mut tbl, false, k)
+            for ai in 0..naggs { w24_apply_i64_run_to_agg(mut tbl.aggs[ai], g, arg_cols[ai], r_start, r) }
+        }
+    } else {
+        while r < row_count {
+            let is_v = kc.validity.is_valid(r)
+            let k = if is_v { ints[r] } else { 0i64 }
+            let r_start = r
+            r += 1u64
+            if is_v { while r < row_count && kc.validity.is_valid(r) && ints[r] == k { r += 1u64 } }
+            else { while r < row_count && !kc.validity.is_valid(r) { r += 1u64 } }
+            let g = w24_gt_probe_one_i64(mut tbl, !is_v, k)
+            for ai in 0..naggs { w24_apply_i64_run_to_agg(mut tbl.aggs[ai], g, arg_cols[ai], r_start, r) }
+        }
+    }
+    true
+}
+
+priv fn w24_ingest_chunk_adaptive(
+    key_runs_on: bool,
+    mut tbl: FastGroupTable,
+    key_cols: [columnar.ColumnVector],
+    arg_cols: [Option<columnar.ColumnVector>],
+    row_count: u64,
+    mut row_gids: Vec<u64>,
+    mut scratch_hashes: Vec<u64>,
+) {
+    if key_runs_on && tbl.key_mode == FAST_KEY_I64 && key_cols.len() == 1u64 {
+        if w24_collapse_i64_key_runs(mut tbl, key_cols[0], arg_cols, row_count) { return }
+    }
+    fast_gt_ingest_chunk(mut tbl, key_cols, arg_cols, row_count, mut row_gids, mut scratch_hashes)
+}
+
+// ----------------------------------------------------------------------------
+// 3. Sample-Partitioned 64-Bit Prefix LSD Radix Sort (`radix_sort`)
+// ----------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn w24_i64_to_sortable_u64(v: i64, desc: bool) -> u64 {
+    let flipped = (v ^ std.i64.MIN).to_u64()
+    if desc { ~flipped } else { flipped }
+}
+
+priv fn w24_radix_scatter_pass(
+    sk: [u64],
+    si: [u64],
+    mut dk: [u64],
+    mut di: [u64],
+    mut h_mut: [u64],
+    base: u64,
+    shift: u64,
+    mask: u64,
+) {
+    let n = sk.len()
+    for i in 0..n {
+        let kv = sk[i]
+        let b = (kv >> shift) & mask
+        let pos = h_mut[base + b]
+        h_mut[base + b] = pos + 1u64
+        dk[pos] = kv
+        di[pos] = si[i]
+    }
+}
+
+/// Stable 11-bit (6-pass: 11+11+11+11+11+9) single-histogram LSD radix sort on `(keys, idx)`.
+priv fn w24_lsd_radix_sort_u64_pairs(mut keys: Vec<u64>, mut idx: Vec<u64>) {
+    let n = keys.len()
+    if n <= 1u64 { return }
+    if n < 256u64 {
+        let k_mut = keys.view_of_mut()
+        let i_mut = idx.view_of_mut()
+        for i in 1..n {
+            let kv = k_mut[i]
+            let iv = i_mut[i]
+            let j = i
+            while j > 0u64 && k_mut[j - 1u64] > kv {
+                k_mut[j] = k_mut[j - 1u64]; i_mut[j] = i_mut[j - 1u64]; j -= 1u64
+            }
+            k_mut[j] = kv; i_mut[j] = iv
+        }
+        return
+    }
+    let hist = Vec.filled(10752u64, 0u64)
+    let h_mut = hist.view_of_mut()
+    let k_view = keys.view_of()
+    for i in 0..n {
+        let k = k_view[i]
+        h_mut[k & 0x7FFu64] += 1u64
+        h_mut[2048u64 + ((k >> 11u64) & 0x7FFu64)] += 1u64
+        h_mut[4096u64 + ((k >> 22u64) & 0x7FFu64)] += 1u64
+        h_mut[6144u64 + ((k >> 33u64) & 0x7FFu64)] += 1u64
+        h_mut[8192u64 + ((k >> 44u64) & 0x7FFu64)] += 1u64
+        h_mut[10240u64 + ((k >> 55u64) & 0x1FFu64)] += 1u64
+    }
+    let k0 = k_view[0]
+    let active: u64 = 0u64
+    for p in 0..6u64 {
+        let shift = p * 11u64
+        let mask: u64 = if p == 5u64 { 0x1FFu64 } else { 0x7FFu64 }
+        if h_mut[(p * 2048u64) + ((k0 >> shift) & mask)] < n { active += 1u64 }
+    }
+    if active == 0u64 { return }
+
+    let tmp_keys = Vec.filled(n, 0u64)
+    let tmp_idx = Vec.filled(n, 0u64)
+    let in_tmp = false
+    for p in 0..6u64 {
+        let shift = p * 11u64
+        let buckets: u64 = if p == 5u64 { 512u64 } else { 2048u64 }
+        let mask = buckets - 1u64
+        let base = p * 2048u64
+        if h_mut[base + ((k0 >> shift) & mask)] == n { continue }
+        let acc: u64 = 0u64
+        for b in 0..buckets { let c = h_mut[base + b]; h_mut[base + b] = acc; acc += c }
+        if !in_tmp {
+            w24_radix_scatter_pass(keys.view_of(), idx.view_of(), mut tmp_keys.view_of_mut(), mut tmp_idx.view_of_mut(), mut h_mut, base, shift, mask)
+        } else {
+            w24_radix_scatter_pass(tmp_keys.view_of(), tmp_idx.view_of(), mut keys.view_of_mut(), mut idx.view_of_mut(), mut h_mut, base, shift, mask)
+        }
+        in_tmp = !in_tmp
+    }
+    if in_tmp {
+        let sk = tmp_keys.view_of(); let si = tmp_idx.view_of()
+        let dk = keys.view_of_mut(); let di = idx.view_of_mut()
+        for i in 0..n { dk[i] = sk[i]; di[i] = si[i] }
+    }
+}
+
+priv fn w24_radix_sort_i64_serial(col: columnar.ColumnVector, desc: bool, nulls_first: bool) -> Vec<u64> {
+    let n = col.len
+    if n <= 1u64 { return if n == 1u64 { [0u64] } else { [] } }
+    let ints = col.ints.view_of()
+    if col.validity.all_valid {
+        let keys = Vec.filled(n, 0u64)
+        let idx = Vec.filled(n, 0u64)
+        let km = keys.view_of_mut(); let im = idx.view_of_mut()
+        for r in 0..n { km[r] = w24_i64_to_sortable_u64(ints[r], desc); im[r] = r }
+        w24_lsd_radix_sort_u64_pairs(mut keys, mut idx)
+        return idx
+    }
+    let keys: Vec<u64> = Vec.with_capacity(n)
+    let valid_idx: Vec<u64> = Vec.with_capacity(n)
+    let null_idx: Vec<u64> = []
+    for r in 0..n {
+        if col.validity.is_valid(r) { keys.push(w24_i64_to_sortable_u64(ints[r], desc)); valid_idx.push(r) }
+        else { null_idx.push(r) }
+    }
+    w24_lsd_radix_sort_u64_pairs(mut keys, mut valid_idx)
+    if null_idx.is_empty() { return valid_idx }
+    let out = Vec.filled(n, 0u64)
+    let om = out.view_of_mut()
+    let vn = valid_idx.len(); let nn = null_idx.len()
+    let vv = valid_idx.view_of(); let nv = null_idx.view_of()
+    if nulls_first {
+        for i in 0..nn { om[i] = nv[i] }
+        for i in 0..vn { om[nn + i] = vv[i] }
+    } else {
+        for i in 0..vn { om[i] = vv[i] }
+        for i in 0..nn { om[vn + i] = nv[i] }
+    }
+    out
+}
+
+@inline(always)
+priv fn w24_find_pivot_bucket(pivots: [u64], k: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi = pivots.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if k < pivots[mid] { hi = mid } else { lo = mid + 1u64 }
+    }
+    lo
+}
+
+priv struct W24RadixScatterOut {
+    part_keys: Vec<Vec<u64>>
+    part_rows: Vec<Vec<u64>>
+    null_rows: Vec<u64>
+}
+
+/// Sample-partitioned parallel 64-bit LSD radix sort with ZERO final merge.
+priv fn w24_parallel_radix_sort_i64(
+    col: columnar.ColumnVector,
+    desc: bool,
+    nulls_first: bool,
+) -> Vec<u64> needs { std.tasks.Tasks } {
+    let n = col.len
+    if n <= 1u64 { return if n == 1u64 { [0u64] } else { [] } }
+    let n_threads = std.tasks.Tasks.width()
+    if n < W24_RADIX_PAR_THRESHOLD || n_threads <= 1u64 {
+        return w24_radix_sort_i64_serial(col, desc, nulls_first)
+    }
+    let n_workers = std.num.min(n_threads, 16u64)
+    let sample_target = n_workers * 64u64
+    let stride = std.num.max(n / sample_target, 1u64)
+    let samples: Vec<u64> = Vec.with_capacity(sample_target + 2u64)
+    let ints = col.ints.view_of()
+    let all_v = col.validity.all_valid
+    let pos: u64 = 0u64
+    while pos < n {
+        if all_v || col.validity.is_valid(pos) { samples.push(w24_i64_to_sortable_u64(ints[pos], desc)) }
+        pos += stride
+    }
+    if samples.len() < n_workers * 2u64 { return w24_radix_sort_i64_serial(col, desc, nulls_first) }
+    samples.sort_u64()
+    let sn = samples.len()
+    let raw_pivots: Vec<u64> = Vec.with_capacity(n_workers - 1u64)
+    for j in 1..n_workers {
+        let pv = samples[(j * sn) / n_workers]
+        if raw_pivots.is_empty() || raw_pivots[raw_pivots.len() - 1u64] < pv { raw_pivots.push(pv) }
+    }
+    if raw_pivots.is_empty() { return w24_radix_sort_i64_serial(col, desc, nulls_first) }
+    let n_parts = raw_pivots.len() + 1u64
+    let input_ranges = make_worker_chunk_ranges(n, n_workers)
+
+    let scattered: Vec<W24RadixScatterOut> = std.tasks.run_workers(n_workers, { wid =>
+        let (rs, re) = input_ranges[wid]
+        let est = ((re - rs) / n_parts) + 16u64
+        let p_keys: Vec<Vec<u64>> = Vec.with_capacity(n_parts)
+        let p_rows: Vec<Vec<u64>> = Vec.with_capacity(n_parts)
+        for _p in 0..n_parts { p_keys.push(Vec.with_capacity(est)); p_rows.push(Vec.with_capacity(est)) }
+        let nulls: Vec<u64> = []
+        let piv_v = raw_pivots.view_of()
+        if all_v {
+            for r in rs..re {
+                let k = w24_i64_to_sortable_u64(ints[r], desc)
+                let b = w24_find_pivot_bucket(piv_v, k)
+                p_keys[b].push(k); p_rows[b].push(r)
+            }
+        } else {
+            for r in rs..re {
+                if col.validity.is_valid(r) {
+                    let k = w24_i64_to_sortable_u64(ints[r], desc)
+                    let b = w24_find_pivot_bucket(piv_v, k)
+                    p_keys[b].push(k); p_rows[b].push(r)
+                } else { nulls.push(r) }
+            }
+        }
+        W24RadixScatterOut { part_keys: move p_keys, part_rows: move p_rows, null_rows: move nulls }
+    })
+
+    let sorted_parts: Vec<Vec<u64>> = std.tasks.run_workers(n_parts, { pid =>
+        let total_p: u64 = 0u64
+        for wi in 0..scattered.len() { total_p += scattered[wi].part_keys[pid].len() }
+        if total_p == 0u64 { return [] }
+        let pk = Vec.filled(total_p, 0u64)
+        let pr = Vec.filled(total_p, 0u64)
+        let pkm = pk.view_of_mut(); let prm = pr.view_of_mut()
+        let off: u64 = 0u64
+        for wi in 0..scattered.len() {
+            let wk = scattered[wi].part_keys[pid].view_of()
+            let wr = scattered[wi].part_rows[pid].view_of()
+            let wl = wk.len()
+            for i in 0..wl { pkm[off + i] = wk[i]; prm[off + i] = wr[i] }
+            off += wl
+        }
+        w24_lsd_radix_sort_u64_pairs(mut pk, mut pr)
+        pr
+    })
+
+    let out = Vec.filled(n, 0u64)
+    let om = out.view_of_mut()
+    let cursor: u64 = 0u64
+    if nulls_first {
+        for wi in 0..scattered.len() {
+            let nv = scattered[wi].null_rows.view_of()
+            for i in 0..nv.len() { om[cursor + i] = nv[i] }
+            cursor += nv.len()
+        }
+    }
+    for pid in 0..n_parts {
+        let pv = sorted_parts[pid].view_of()
+        for i in 0..pv.len() { om[cursor + i] = pv[i] }
+        cursor += pv.len()
+    }
+    if !nulls_first {
+        for wi in 0..scattered.len() {
+            let nv = scattered[wi].null_rows.view_of()
+            for i in 0..nv.len() { om[cursor + i] = nv[i] }
+            cursor += nv.len()
+        }
+    }
+    out
+}
+
+/// Thin hook target for `exec_select.blood`: single-key `i64`/`Date`/`Timestamp` ORDER BY.
+priv fn w24_try_exec_select_radix_order_by(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    order_by: [sqlparser.OrderItem],
+    settings: Map<str, str>,
+    schema: columnar.Schema,
+    chunks: [columnar.DataChunk],
+    fallback_scope: Option<engine_expr.EvalScope>,
+    fallback_chunks: [columnar.DataChunk],
+    sq_cache: engine_expr.SubqueryCache,
+    corr_queries: Set<sqlparser.QueryId>,
+) -> Option<Vec<columnar.DataChunk>> needs { std.tasks.Tasks } fails { engine_core.Error } {
+    if order_by.len() != 1u64 || !engine_core.shortcut_enabled(settings, "radix_sort") { return .None }
+    let oe = order_by[0].expr
+    if !corr_queries.is_empty() && has_any_corr(collect_expr_subquery_refs(arena, oe), corr_queries) { return .None }
+    validate_order_by_items_strict(arena, order_by, settings, schema)?
+    let (eff_schema, flat) = w22_flatten_chunks_null_safe(schema, chunks)
+    let n = flat.row_count
+    if n <= 1u64 { return .Some(chunkify(flat)) }
+    let resolved_ob = resolve_order_items_with_default(settings, order_by)
+    let scope = engine_expr.EvalScope.from_schema(eff_schema, "")
+
+    let ord_col_opt: Option<columnar.ColumnVector> = if arena.exprs[oe.raw.to_u64()] is .LiteralInt(pos1)
+        && pos1 >= 1i64 && pos1.to_u64() <= flat.columns.len()
+    {
+        .Some(flat.columns[(pos1 - 1i64).to_u64()].clone())
+    } else if arena.exprs[oe.raw.to_u64()] is .PositionalCol(pos1)
+        && pos1 >= 1u64 && pos1 <= flat.columns.len()
+    {
+        .Some(flat.columns[pos1 - 1u64].clone())
+    } else {
+        match try engine_expr.eval_expr_chunk_full(arena, oe, scope, flat, eng.fts_indexes, sq_cache) {
+            .Ok(c) => .Some(move c)
+            .Err(_) => if fallback_scope is .Some(fs) {
+                let (efb_sch, ff) = w22_flatten_chunks_null_safe(fs.schema, fallback_chunks)
+                if ff.row_count == n {
+                    let nfs = fs.clone(); nfs.schema = efb_sch
+                    (try engine_expr.eval_expr_chunk_full(arena, oe, nfs, ff, eng.fts_indexes, sq_cache)).ok()
+                } else { .None }
+            } else { .None }
+        }
+    }
+    let .Some(ord_col) = ord_col_opt else { return .None }
+    if !(ord_col.ty is .Int64 || ord_col.ty is .Date || ord_col.ty is .Timestamp) { return .None }
+    let idx = w24_parallel_radix_sort_i64(ord_col, resolved_ob[0].desc, resolved_ob[0].nulls_first)
+    let sel_vec = Vec.filled(n, 0u32)
+    let sm = sel_vec.view_of_mut(); let iv = idx.view_of()
+    for i in 0..n { sm[i] = iv[i].to_u32() }
+    .Some(chunkify(flat.apply_selection(columnar.SelectionVector { indices: move sel_vec })))
+}
+
+// ----------------------------------------------------------------------------
+// 4. Row-Major Packed Build-Side Join Payload (`W24PackedJoinRows`) &
+//    Lock-Free Dynamic Mid-Flight Morsel Work-Stealing (`W24MorselQueue`)
+// ----------------------------------------------------------------------------
+
+/// Compact row-major storage for narrow build-side join payloads (`i64`/`Date`/`Timestamp`/
+/// `f64`/`bool`/short strings): 1 cache-line touch per probe match instead of 1 per column.
+priv struct W24PackedJoinRows {
+    col_tys: Vec<columnar.LogicalType>
+    col_word_offs: Vec<u64>
+    row_words: u64
+    row_count: u64
+    data: Vec<u64>
+    overflow_strs: Vec<str>
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn w24_pack_inline_str(s: str, mut overflow_strs: Vec<str>) -> (u64, u64) {
+    let b: [u8] = s
+    let n = b.len()
+    if n > W24_PACKED_INLINE_STR_MAX {
+        let ov_idx = overflow_strs.len()
+        overflow_strs.push(s.clone())
+        return (W24_PACKED_STR_OVERFLOW_TAG, ov_idx)
+    }
+    let w0: u64 = n
+    let lim0 = std.num.min(n, 7u64)
+    for i in 0..lim0 { w0 = w0 | (b[i].to_u64() << ((i + 1u64) * 8u64)) }
+    let w1: u64 = 0u64
+    for i in 7..n { w1 = w1 | (b[i].to_u64() << ((i - 7u64) * 8u64)) }
+    (w0, w1)
+}
+
+@overflow(wrap)
+priv fn w24_unpack_inline_str(w0: u64, w1: u64, overflow_strs: [str]) -> str {
+    let tag = w0 & 0xFFu64
+    if tag == W24_PACKED_STR_OVERFLOW_TAG { return overflow_strs[w1].clone() }
+    if tag == 0u64 { return "" }
+    let bytes = Vec.filled(tag, 0u8)
+    let bm = bytes.view_of_mut()
+    let lim0 = std.num.min(tag, 7u64)
+    for i in 0..lim0 { bm[i] = ((w0 >> ((i + 1u64) * 8u64)) & 0xFFu64).to_u8() }
+    for i in 7..tag { bm[i] = ((w1 >> ((i - 7u64) * 8u64)) & 0xFFu64).to_u8() }
+    (try std.text.from_utf8(bytes)).ok() ?? ""
+}
+
+priv fn w24_packed_can_pack(cols: [columnar.ColumnVector]) -> bool {
+    if cols.len() > 64u64 { return false }
+    for c in 0..cols.len() {
+        let ok = match cols[c].ty {
+            .Int64 | .Date | .Timestamp | .Float64 | .Bool | .Varchar => true
+            _ => false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn w24_packed_join_rows_pack(cols: [columnar.ColumnVector], row_count: u64) -> W24PackedJoinRows {
+    let ncols = cols.len()
+    let col_tys: Vec<columnar.LogicalType> = Vec.with_capacity(ncols)
+    let col_word_offs: Vec<u64> = Vec.with_capacity(ncols)
+    let cur_w: u64 = 1u64
+    for c in 0..ncols {
+        let ty = cols[c].ty
+        col_tys.push(ty); col_word_offs.push(cur_w)
+        cur_w += if ty is .Varchar { 2u64 } else { 1u64 }
+    }
+    let data = Vec.filled(row_count * cur_w, 0u64)
+    let dm = data.view_of_mut()
+    let overflow_strs: Vec<str> = []
+    for r in 0..row_count {
+        let base = r * cur_w
+        let vmask: u64 = 0u64
+        for c in 0..ncols {
+            let col = cols[c]
+            if !col.validity.all_valid && !col.validity.is_valid(r) { continue }
+            vmask = vmask | (1u64 << c)
+            let woff = base + col_word_offs[c]
+            match col.ty {
+                .Int64 | .Date | .Timestamp => { dm[woff] = col.ints[r].to_u64() }
+                .Float64 => { dm[woff] = std.f64.to_bits(col.floats[r]) }
+                .Bool => { dm[woff] = if col.bools[r] != 0u8 { 1u64 } else { 0u64 } }
+                .Varchar => {
+                    let (w0, w1) = w24_pack_inline_str(col.strs[r], mut overflow_strs)
+                    dm[woff] = w0; dm[woff + 1u64] = w1
+                }
+                _ => {}
+            }
+        }
+        dm[base] = vmask
+    }
+    W24PackedJoinRows {
+        col_tys: move col_tys, col_word_offs: move col_word_offs, row_words: cur_w,
+        row_count, data: move data, overflow_strs: move overflow_strs,
+    }
+}
+
+priv fn w24_packed_read_value(packed: W24PackedJoinRows, row: u64, col_idx: u64) -> columnar.Value {
+    let base = row * packed.row_words
+    if ((packed.data[base] >> col_idx) & 1u64) == 0u64 { return .Null }
+    let woff = base + packed.col_word_offs[col_idx]
+    match packed.col_tys[col_idx] {
+        .Int64 => .Int64(packed.data[woff].to_i64())
+        .Date => .Date(packed.data[woff].to_i64())
+        .Timestamp => .Timestamp(packed.data[woff].to_i64())
+        .Float64 => .Float64(std.f64.from_bits(packed.data[woff]))
+        .Bool => .Bool(packed.data[woff] != 0u64)
+        .Varchar => .Varchar(w24_unpack_inline_str(packed.data[woff], packed.data[woff + 1u64], packed.overflow_strs.view_of()))
+        _ => .Null
+    }
+}
+
+priv fn w24_packed_gather_columns(packed: W24PackedJoinRows, match_rows: [u32]) -> Vec<columnar.ColumnVector> {
+    let ncols = packed.col_tys.len()
+    let m = match_rows.len()
+    let out: Vec<columnar.ColumnVector> = Vec.with_capacity(ncols)
+    for c in 0..ncols { out.push(columnar.ColumnVector.with_capacity(packed.col_tys[c], m)) }
+    let dv = packed.data.view_of(); let ov = packed.overflow_strs.view_of()
+    let rw = packed.row_words; let offs = packed.col_word_offs.view_of(); let tys = packed.col_tys.view_of()
+    for i in 0..m {
+        let mr = match_rows[i]
+        if mr == JOIN_NO_ROW { for c in 0..ncols { out[c].push_null() }; continue }
+        let base = mr.to_u64() * rw
+        let vmask = dv[base]
+        for c in 0..ncols {
+            if ((vmask >> c) & 1u64) == 0u64 { out[c].push_null(); continue }
+            let woff = base + offs[c]
+            match tys[c] {
+                .Int64 | .Date | .Timestamp => out[c].push_i64(dv[woff].to_i64())
+                .Float64 => out[c].push_f64(std.f64.from_bits(dv[woff]))
+                .Bool => out[c].push_bool(dv[woff] != 0u64)
+                .Varchar => out[c].push_str(w24_unpack_inline_str(dv[woff], dv[woff + 1u64], ov))
+                _ => out[c].push_null()
+            }
+        }
+    }
+    out
+}
+
+/// Lock-free atomic morsel dispenser with dynamic mid-flight work-stealing (gated by `"morsel_relay"`).
+priv struct W24MorselQueue {
+    next_row: std.sync.Atomic<u64>
+    splits_count: std.sync.Atomic<u64>
+    slots: Vec<std.sync.Atomic<u64>>
+    total_rows: u64
+    base_batch: u64
+    min_batch: u64
+    n_workers: u64
+    dynamic_split: bool
+}
+
+priv fn w24_morsel_queue_new(
+    total_rows: u64, n_workers: u64, base_batch: u64, min_batch: u64, dynamic_split: bool,
+) -> W24MorselQueue {
+    let eff_w = std.num.max(n_workers, 1u64)
+    let eff_min = std.num.max(min_batch, 1u64)
+    W24MorselQueue {
+        next_row: std.sync.Atomic.new(0u64)
+        splits_count: std.sync.Atomic.new(0u64)
+        slots: Vec.zeroed_atomic_u64(eff_w)
+        total_rows, base_batch: std.num.max(base_batch, eff_min), min_batch: eff_min,
+        n_workers: eff_w, dynamic_split,
+    }
+}
+
+priv fn w24_morsel_queue_for_settings(
+    settings: Map<str, str>, total_rows: u64, n_workers: u64, base_batch: u64, min_batch: u64,
+) -> W24MorselQueue {
+    w24_morsel_queue_new(total_rows, n_workers, base_batch, min_batch, engine_core.shortcut_enabled(settings, "morsel_relay"))
+}
+
+@inline(always)
+priv fn w24_morsel_pack_slot(cur: u64, end: u64) -> u64 { (cur << 32u64) | (end & 0xFFFF_FFFFu64) }
+
+@inline(always)
+priv fn w24_slot_load(slots: Vec<std.sync.Atomic<u64>>, idx: u64) -> u64 {
+    if slots.get_view(idx) is .Some(s) { s.load(.Acquire) } else { 0u64 }
+}
+
+@inline(always)
+priv fn w24_slot_store(slots: Vec<std.sync.Atomic<u64>>, idx: u64, val: u64) {
+    if slots.get_view(idx) is .Some(s) { s.store(val, .Release) }
+}
+
+@inline(always)
+priv fn w24_slot_cas(slots: Vec<std.sync.Atomic<u64>>, idx: u64, expected: u64, desired: u64) -> bool {
+    if slots.get_view(idx) is .Some(s) {
+        let (_, ok) = s.compare_exchange(expected, desired, .AcqRel, .Acquire)
+        ok
+    } else { false }
+}
+
+priv fn w24_morsel_pop_own_slot(q: W24MorselQueue, wid: u64) -> Option<(u64, u64)> {
+    if wid >= q.slots.len() { return .None }
+    loop {
+        let packed = w24_slot_load(q.slots, wid)
+        if packed == 0u64 { return .None }
+        let cur = packed >> 32u64
+        let end = packed & 0xFFFF_FFFFu64
+        if cur >= end { let _ = w24_slot_cas(q.slots, wid, packed, 0u64); return .None }
+        let rem = end - cur
+        let take = if rem > W24_MORSEL_SPLIT_THRESHOLD {
+            std.num.min(W24_MORSEL_SPLIT_THRESHOLD >> 1u64, rem)
+        } else { std.num.min(q.min_batch, rem) }
+        let ncur = cur + take
+        let desired = if ncur >= end { 0u64 } else { w24_morsel_pack_slot(ncur, end) }
+        if w24_slot_cas(q.slots, wid, packed, desired) { return .Some((cur, ncur)) }
+    }
+}
+
+priv fn w24_morsel_steal_from_peers(q: W24MorselQueue, thief_wid: u64) -> Option<(u64, u64)> {
+    if !q.dynamic_split || q.total_rows > 0xFFFF_FFFFu64 { return .None }
+    let nw = q.slots.len()
+    let min_steal = std.num.max(q.min_batch * 2u64, 2u64)
+    for off in 1..nw {
+        let victim = (thief_wid + off) % nw
+        loop {
+            let packed = w24_slot_load(q.slots, victim)
+            if packed == 0u64 { break }
+            let cur = packed >> 32u64
+            let end = packed & 0xFFFF_FFFFu64
+            if end <= cur || (end - cur) < min_steal { break }
+            let mid = cur + ((end - cur) >> 1u64)
+            if w24_slot_cas(q.slots, victim, packed, w24_morsel_pack_slot(cur, mid)) {
+                let _ = q.splits_count.fetch_add(1u64, .Relaxed)
+                return .Some((mid, end))
+            }
+        }
+    }
+    .None
+}
+
+priv fn w24_morsel_claim_for_worker(q: W24MorselQueue, wid: u64) -> Option<(u64, u64)> {
+    if q.dynamic_split {
+        if w24_morsel_pop_own_slot(q, wid) is .Some(seg) { return .Some(seg) }
+    }
+    let claimed: Option<(u64, u64)> = loop {
+        let cur = q.next_row.load(.Acquire)
+        if cur >= q.total_rows { break .None }
+        let rem = q.total_rows - cur
+        let take: u64 = if !q.dynamic_split {
+            std.num.min(q.base_batch, rem)
+        } else if rem <= q.min_batch {
+            rem
+        } else if rem < q.base_batch * q.n_workers {
+            let guided = std.num.max(rem / (q.n_workers * 2u64), q.min_batch)
+            std.num.min(std.num.min(q.base_batch, rem >> 1u64), guided)
+        } else if q.base_batch > W24_MORSEL_SPLIT_THRESHOLD {
+            q.base_batch >> 1u64
+        } else { q.base_batch }
+        let eff_take = std.num.max(1u64, std.num.min(take, rem))
+        let next = cur + eff_take
+        let (_, ok) = q.next_row.compare_exchange(cur, next, .AcqRel, .Acquire)
+        if ok {
+            if q.dynamic_split && eff_take < q.base_batch && eff_take < rem {
+                let _ = q.splits_count.fetch_add(1u64, .Relaxed)
+            }
+            break .Some((cur, next))
+        }
+    }
+    if claimed is .Some((s, e)) {
+        let seg_len = e - s
+        if q.dynamic_split && q.total_rows <= 0xFFFF_FFFFu64 && wid < q.slots.len()
+            && (seg_len > W24_MORSEL_SPLIT_THRESHOLD || seg_len >= q.min_batch * 2u64)
+        {
+            let pub_start = s + std.num.min(q.min_batch, seg_len)
+            if pub_start < e { w24_slot_store(q.slots, wid, w24_morsel_pack_slot(pub_start, e)) }
+            return .Some((s, pub_start))
+        }
+        return .Some((s, e))
+    }
+    if w24_morsel_steal_from_peers(q, wid) is .Some((st_s, st_e)) {
+        let seg_len = st_e - st_s
+        if q.total_rows <= 0xFFFF_FFFFu64 && wid < q.slots.len() && seg_len >= q.min_batch * 2u64 {
+            let pub_start = st_s + std.num.min(q.min_batch, seg_len)
+            if pub_start < st_e { w24_slot_store(q.slots, wid, w24_morsel_pack_slot(pub_start, st_e)) }
+            return .Some((st_s, pub_start))
+        }
+        return .Some((st_s, st_e))
+    }
+    .None
+}
+
+priv fn w24_morsel_splits_count(q: W24MorselQueue) -> u64 { q.splits_count.load(.Relaxed) }

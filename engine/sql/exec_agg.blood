@@ -3969,6 +3969,7 @@ priv fn exec_hash_aggregate_set(
         hist_arg2_meta.push(move meta)
     }
     let mem_limit_opt = agg_get_memory_limit_bytes(eng)
+    let _ = w24_rewrite_case_filter_specs(eng.settings, arena, scope, mut agg_specs)
 
     if ngroups == 0 {
         // Global ungrouped SIMD + Parallel fast-path (with FILTER, 2-arg aggs, and agg ORDER BY support)!
@@ -4003,7 +4004,10 @@ priv fn exec_hash_aggregate_set(
             }
             states.push(move st)
         }
-        let ran_par_global = try_exec_parallel_global_agg(
+        let ran_par_global = w24_try_exec_shared_filter_global_agg(
+            eng.settings, arena, scope, chunks, fts_indexes, sq_cache,
+            agg_specs.view_of(), corr_queries, mem_limit_opt, mut states,
+        )? || try_exec_parallel_global_agg(
             eng.settings,
             arena,
             scope,
@@ -7523,8 +7527,20 @@ priv fn try_exec_fast_grouped_agg(
     if total_rows == 0 || first_ci == chunks.len() { return .None }
 
     // Pre-check candidate eligibility & expression purity before evaluating any chunk
+    let has_any_filter = false
     for ai in 0..naggs {
-        if !fast_agg_spec_is_candidate(agg_specs[ai]) { return .None }
+        if agg_specs[ai].filter_expr.is_some() { has_any_filter = true }
+    }
+    if has_any_filter && !engine_core.shortcut_enabled(eng.settings, "case_filter") { return .None }
+    for ai in 0..naggs {
+        if has_any_filter {
+            if !fast_agg_spec_is_global_par_candidate(agg_specs[ai]) { return .None }
+            if agg_specs[ai].filter_expr is .Some(fe) && !fast_agg_expr_is_pure(eng.settings, arena, fe) {
+                return .None
+            }
+        } else if !fast_agg_spec_is_candidate(agg_specs[ai]) {
+            return .None
+        }
         if !agg_specs[ai].star_arg {
             let .Some(ae) = agg_specs[ai].arg_expr else { return .None }
             if !fast_agg_expr_is_pure(eng.settings, arena, ae) { return .None }
@@ -7568,7 +7584,7 @@ priv fn try_exec_fast_grouped_agg(
     let arg_exprs: Vec<Option<sqlparser.ExprId>> = Vec.with_capacity(naggs)
     for ai in 0..naggs {
         let sp = agg_specs[ai]
-        if sp.star_arg {
+        if sp.star_arg || (has_any_filter && sp.name == "COUNT" && sp.arg_expr is .Some(ae_lit) && w24_expr_is_non_null_literal(arena, ae_lit)) {
             agg_kinds.push(FAST_AGG_COUNT_STAR)
             agg_out_tys.push(.Int64)
             arg_tys.push(.None)
@@ -7577,7 +7593,12 @@ priv fn try_exec_fast_grouped_agg(
         } else {
             let .Some(ae) = sp.arg_expr else { return .None }
             let ac = engine_expr.eval_expr_chunk_full(arena, ae, scope, first_ch, fts_indexes, sq_cache)?
-            let .Some((fk, oty)) = fast_agg_classify_spec(sp, .Some(ac.ty)) else { return .None }
+            let sp_cls = if has_any_filter {
+                let s2 = sp.clone()
+                s2.filter_expr = .None
+                s2
+            } else { sp }
+            let .Some((fk, oty)) = fast_agg_classify_spec(sp_cls, .Some(ac.ty)) else { return .None }
             agg_kinds.push(fk)
             agg_out_tys.push(oty)
             arg_tys.push(.Some(ac.ty))
@@ -7586,14 +7607,24 @@ priv fn try_exec_fast_grouped_agg(
         }
     }
 
-    // Build group hash table(s): dense direct-array fast path, serial, or multi-threaded partition-and-merge
+    // Build group hash table(s): shared-filter, dense direct-array, adaptive key_runs, or parallel
     let weak_hash = engine_core.weak_hash_tags_enabled(eng.settings)
     let n_threads = std.tasks.Tasks.width()
     let use_par = engine_core.shortcut_enabled(eng.settings, "parallel_scan")
         && total_rows >= PAR_HASH_AGG_ROW_THRESHOLD && chunks.len() >= 2 && n_threads > 1
+    let key_runs_on = engine_core.shortcut_enabled(eng.settings, "key_runs")
     let parts: Vec<FastGroupTable> = []
     let ran_dense = false
-    if key_mode == FAST_KEY_I64 && ngroups == 1 && total_rows >= 4096u64
+    if has_any_filter {
+        let .Some(f_parts) = w24_try_exec_shared_filter_grouped_parts(
+            eng.settings, arena, scope, chunks, fts_indexes, sq_cache,
+            eff_group_by, key_mode, key_tys.view_of(), agg_specs,
+            agg_kinds.view_of(), agg_out_tys.view_of(), arg_tys.view_of(), arg_exprs.view_of(),
+            first_kcs[0], total_rows,
+        )? else { return .None }
+        parts = move f_parts
+        ran_dense = true
+    } else if key_mode == FAST_KEY_I64 && ngroups == 1 && total_rows >= 4096u64
         && engine_core.shortcut_enabled(eng.settings, "dense_agg") && !weak_hash
     {
         if try_exec_dense_i64_grouped_agg(
@@ -7609,12 +7640,16 @@ priv fn try_exec_fast_grouped_agg(
         }
     }
     if !ran_dense && !use_par {
-        let init_cap = agg_next_pow2(std.num.min(std.num.max(total_rows / 4, 64), 65536))
+        let init_cap = if key_runs_on {
+            w24_estimate_group_capacity(first_kcs[0], total_rows, 1u64)
+        } else {
+            agg_next_pow2(std.num.min(std.num.max(total_rows / 4, 64), 65536))
+        }
         let tbl = fast_gt_new(key_mode, key_tys.view_of(), agg_kinds.view_of(), agg_out_tys.view_of(), init_cap)
         tbl.weak_hash = weak_hash
         let row_gids: Vec<u64> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
         let scratch_hashes: Vec<u64> = []
-        fast_gt_ingest_chunk(mut tbl, first_kcs.view_of(), first_acs.view_of(), first_ch.row_count, mut row_gids, mut scratch_hashes)
+        w24_ingest_chunk_adaptive(key_runs_on, mut tbl, first_kcs.view_of(), first_acs.view_of(), first_ch.row_count, mut row_gids, mut scratch_hashes)
         for ci in (first_ci + 1)..chunks.len() {
             let ch = chunks[ci]
             if ch.row_count == 0 { continue }
@@ -7634,7 +7669,7 @@ priv fn try_exec_fast_grouped_agg(
                     acs.push(.None)
                 }
             }
-            fast_gt_ingest_chunk(mut tbl, kcs.view_of(), acs.view_of(), ch.row_count, mut row_gids, mut scratch_hashes)
+            w24_ingest_chunk_adaptive(key_runs_on, mut tbl, kcs.view_of(), acs.view_of(), ch.row_count, mut row_gids, mut scratch_hashes)
         }
         parts.push(move tbl)
     } else if !ran_dense {
@@ -7649,7 +7684,11 @@ priv fn try_exec_fast_grouped_agg(
             ranges.push((cur_c, cur_c + take))
             cur_c += take
         }
-        let w_init_cap = agg_next_pow2(std.num.min(std.num.max(total_rows / (n_workers * 4), 64), 32768))
+        let w_init_cap = if key_runs_on {
+            w24_estimate_group_capacity(first_kcs[0], total_rows, n_workers)
+        } else {
+            agg_next_pow2(std.num.min(std.num.max(total_rows / (n_workers * 4), 64), 32768))
+        }
         let gb_exprs_vec: Vec<sqlparser.ExprId> = Vec.with_capacity(ngroups)
         for gi in 0..ngroups { gb_exprs_vec.push(eff_group_by[gi]) }
 
@@ -7706,7 +7745,7 @@ priv fn try_exec_fast_grouped_agg(
                         }
                     }
                     if status != 0u8 { break }
-                    fast_gt_ingest_chunk(mut tbl, kcs.view_of(), acs.view_of(), ch.row_count, mut row_gids, mut scratch_hashes)
+                    w24_ingest_chunk_adaptive(key_runs_on, mut tbl, kcs.view_of(), acs.view_of(), ch.row_count, mut row_gids, mut scratch_hashes)
                 }
                 if status == 1u8 {
                     FastGroupWorkerRes.TypeMismatch
