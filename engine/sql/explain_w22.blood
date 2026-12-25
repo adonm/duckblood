@@ -1,0 +1,3142 @@
+namespace duckblood.engine
+
+// ============================================================================
+// W22 Optimizer / Top-N Performance & EXPLAIN Conformance Helpers
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 1. Word-level Validity Helpers & Fast Chunk-Streaming Top-N (exec_window hook)
+// ----------------------------------------------------------------------------
+
+priv fn w22_validity_all_null(v: columnar.ValidityMask, nrows: u64) -> bool {
+    if nrows == 0 { return true }
+    if v.all_valid { return false }
+    let full_words = nrows / 64u64
+    let n_bits = v.bits.len()
+    let wi: u64 = 0
+    while wi < full_words && wi < n_bits {
+        if v.bits[wi] != 0u64 { return false }
+        wi += 1
+    }
+    let rem = nrows % 64u64
+    if rem > 0 && full_words < n_bits {
+        let mask = (1u64 << rem) - 1u64
+        if (v.bits[full_words] & mask) != 0u64 { return false }
+    }
+    true
+}
+
+priv fn w22_validity_has_any_null(v: columnar.ValidityMask, nrows: u64) -> bool {
+    if nrows == 0 || v.all_valid { return false }
+    let full_words = nrows / 64u64
+    let n_bits = v.bits.len()
+    let wi: u64 = 0
+    while wi < full_words {
+        if wi >= n_bits || v.bits[wi] != std.u64.MAX { return true }
+        wi += 1
+    }
+    let rem = nrows % 64u64
+    if rem > 0 {
+        let mask = (1u64 << rem) - 1u64
+        if full_words >= n_bits || (v.bits[full_words] & mask) != mask { return true }
+    }
+    false
+}
+
+priv fn w22_flatten_chunks_null_safe(
+    schema: columnar.Schema,
+    chunks: [columnar.DataChunk],
+) -> (columnar.Schema, columnar.DataChunk) {
+    if chunks.len() <= 1 {
+        return (schema.clone(), flatten_chunks(schema, chunks))
+    }
+    let ncols = schema.len()
+    let needs_upgrade = false
+    for ci in 0..ncols {
+        let sty = schema.columns[ci].ty
+        for ch in chunks {
+            if ch.row_count > 0 && ci < ch.columns.len() && ch.columns[ci].ty != sty {
+                needs_upgrade = true
+                break
+            }
+        }
+        if needs_upgrade { break }
+    }
+    if !needs_upgrade {
+        return (schema.clone(), flatten_chunks(schema, chunks))
+    }
+    let eff_cols: Vec<columnar.ColumnDef> = Vec.with_capacity(ncols)
+    for ci in 0..ncols {
+        let ty = schema.columns[ci].ty
+        if ty is .Null {
+            for ch in chunks {
+                if ch.row_count > 0 && ci < ch.columns.len() && !(ch.columns[ci].ty is .Null) {
+                    ty = ch.columns[ci].ty
+                    break
+                }
+            }
+        }
+        eff_cols.push(columnar.ColumnDef { name: schema.columns[ci].name.clone(), ty })
+    }
+    let eff_schema = columnar.Schema { columns: move eff_cols }
+    let total_rows: u64 = 0
+    for ch in chunks { total_rows += ch.row_count }
+    let out_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(ncols)
+    for ci in 0..ncols {
+        let ty = eff_schema.columns[ci].ty
+        let cv = columnar.ColumnVector.with_capacity(ty, total_rows)
+        for ch in chunks {
+            let nr = ch.row_count
+            if nr == 0 { continue }
+            if ci >= ch.columns.len() || ch.columns[ci].ty is .Null {
+                for _ in 0..nr { cv.push_value(.Null) }
+            } else {
+                let src = ch.columns[ci]
+                for r in 0..nr { cv.push_value(src.get_value(r)) }
+            }
+        }
+        out_cols.push(move cv)
+    }
+    (move eff_schema, columnar.DataChunk.from_columns(move out_cols))
+}
+
+priv fn w22_try_top_n_chunked_fast(
+    arena: sqlparser.AstArena,
+    resolved_ob: [sqlparser.OrderItem],
+    schema: columnar.Schema,
+    chunks: [columnar.DataChunk],
+    fallback_scope: Option<engine_expr.EvalScope>,
+    fallback_chunks: [columnar.DataChunk],
+    limit_opt: Option<u64>,
+    offset_opt: Option<u64>,
+) -> Option<Vec<columnar.DataChunk>> {
+    if chunks.len() <= 1 || resolved_ob.len() != 1 { return .None }
+    let total_rows: u64 = 0
+    for ch in chunks { total_rows += ch.row_count }
+    if total_rows <= 4096 { return .None }
+    let off = offset_opt ?? 0u64
+    let take_end: u64 = match limit_opt {
+        .Some(lim) => {
+            if lim == 0 || off >= total_rows { return .Some([]) }
+            std.num.min(total_rows, off.saturating_add(lim))
+        }
+        .None => return .None
+    }
+    if !(take_end < total_rows && (take_end == 1 || (take_end <= 65536u64 && take_end * 4u64 < total_rows))) {
+        return .None
+    }
+
+    // Resolve single ORDER BY expression to a direct column on `chunks` or aligned `fallback_chunks`
+    let oe = resolved_ob[0].expr
+    let use_fb = false
+    let ord_ci: u64 = 0
+    let found_col = false
+    match arena.exprs[oe.raw.to_u64()] {
+        .LiteralInt(pos1) => {
+            if pos1 >= 1 && pos1.to_u64() <= schema.len() {
+                ord_ci = (pos1 - 1).to_u64()
+                found_col = true
+            }
+        }
+        .PositionalCol(pos1) => {
+            if pos1 >= 1 && pos1 <= schema.len() {
+                ord_ci = pos1 - 1
+                found_col = true
+            }
+        }
+        .ColumnRef { table, name } => {
+            let sc = engine_expr.EvalScope.from_schema(schema, "")
+            if sc.resolve_column(table, name) is .Some(ci) {
+                ord_ci = ci
+                found_col = true
+            } else if fallback_scope is .Some(fs) && fallback_chunks.len() == chunks.len() {
+                let aligned = for i in 0..chunks.len() {
+                    if chunks[i].row_count != fallback_chunks[i].row_count { break false }
+                } else {
+                    true
+                }
+                if aligned {
+                    if fs.resolve_column(table, name) is .Some(fci) {
+                        ord_ci = fci
+                        use_fb = true
+                        found_col = true
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if !found_col { return .None }
+
+    let first_col = if use_fb { fallback_chunks[0].columns[ord_ci] } else { chunks[0].columns[ord_ci] }
+    if !col_is_num_sort_key(first_col) { return .None }
+    let ord_ty = first_col.ty
+    for ci in 1..chunks.len() {
+        let ch = if use_fb { fallback_chunks[ci] } else { chunks[ci] }
+        if ch.row_count > 0 {
+            let cty = ch.columns[ord_ci].ty
+            if !(cty is .Null) && cty != ord_ty { return .None }
+        }
+    }
+
+    let desc = resolved_ob[0].desc
+    let nf = resolved_ob[0].nulls_first
+
+    // Stream across chunks without flattening, skipping all-NULL chunks in O(words)
+    let locs: Vec<u64> = []
+    if nf {
+        let null_locs: Vec<u64> = []
+        for ci in 0..chunks.len() {
+            let ch = if use_fb { fallback_chunks[ci] } else { chunks[ci] }
+            let col = ch.columns[ord_ci]
+            let nr = ch.row_count
+            if nr == 0 { continue }
+            if col.ty is .Null || (!col.validity.all_valid && w22_validity_all_null(col.validity, nr)) {
+                let base = ci << 32u64
+                let need_n = std.num.min(nr, take_end - null_locs.len())
+                for r in 0..need_n { null_locs.push(base | r) }
+                if null_locs.len() == take_end { break }
+                continue
+            }
+            if col.validity.all_valid { continue }
+            let base = ci << 32u64
+            for r in 0..nr {
+                if !col.validity.is_valid(r) {
+                    null_locs.push(base | r)
+                    if null_locs.len() == take_end { break }
+                }
+            }
+            if null_locs.len() == take_end { break }
+        }
+        if null_locs.len() == take_end {
+            locs = move null_locs
+        } else {
+            let need = take_end - null_locs.len()
+            let heap_k: Vec<u64> = Vec.with_capacity(need)
+            let heap_l: Vec<u64> = Vec.with_capacity(need)
+            let built = false
+            let root_k: u64 = 0
+            for ci in 0..chunks.len() {
+                let ch = if use_fb { fallback_chunks[ci] } else { chunks[ci] }
+                let col = ch.columns[ord_ci]
+                let nr = ch.row_count
+                if nr == 0 { continue }
+                if col.ty is .Null || (!col.validity.all_valid && w22_validity_all_null(col.validity, nr)) { continue }
+                let all_v = col.validity.all_valid
+                let base = ci << 32u64
+                let is_i64 = col.ty is .Int64 || col.ty is .Date || col.ty is .Timestamp
+                for r in 0..nr {
+                    if !all_v && !col.validity.is_valid(r) { continue }
+                    let k = if is_i64 { sort_i64_to_u64(col.ints[r], desc) } else { col_num_sort_key(col, r, desc) }
+                    if !built {
+                        heap_k.push(k)
+                        heap_l.push(base | r)
+                        if heap_k.len() == need {
+                            let bi = need / 2
+                            while bi > 0 {
+                                bi -= 1
+                                top_n_sift_down_u64(mut heap_k, mut heap_l, bi)
+                            }
+                            root_k = heap_k[0]
+                            built = true
+                        }
+                    } else if k < root_k {
+                        heap_k[0] = k
+                        heap_l[0] = base | r
+                        top_n_sift_down_u64(mut heap_k, mut heap_l, 0)
+                        root_k = heap_k[0]
+                    }
+                }
+            }
+            sort_u64_rows(mut heap_k, mut heap_l)
+            for l in heap_l { null_locs.push(l) }
+            locs = move null_locs
+        }
+    } else {
+        let heap_k: Vec<u64> = Vec.with_capacity(take_end)
+        let heap_l: Vec<u64> = Vec.with_capacity(take_end)
+        let null_locs: Vec<u64> = []
+        let built = false
+        let root_k: u64 = 0
+        for ci in 0..chunks.len() {
+            let ch = if use_fb { fallback_chunks[ci] } else { chunks[ci] }
+            let col = ch.columns[ord_ci]
+            let nr = ch.row_count
+            if nr == 0 { continue }
+            let base = ci << 32u64
+            if col.ty is .Null || (!col.validity.all_valid && w22_validity_all_null(col.validity, nr)) {
+                if !built && null_locs.len() < take_end {
+                    let want = std.num.min(nr, take_end - null_locs.len())
+                    for r in 0..want { null_locs.push(base | r) }
+                }
+                continue
+            }
+            let all_v = col.validity.all_valid
+            let is_i64 = col.ty is .Int64 || col.ty is .Date || col.ty is .Timestamp
+            for r in 0..nr {
+                if !all_v && !col.validity.is_valid(r) {
+                    if !built && null_locs.len() < take_end { null_locs.push(base | r) }
+                    continue
+                }
+                let k = if is_i64 { sort_i64_to_u64(col.ints[r], desc) } else { col_num_sort_key(col, r, desc) }
+                if !built {
+                    heap_k.push(k)
+                    heap_l.push(base | r)
+                    if heap_k.len() == take_end {
+                        let bi = take_end / 2
+                        while bi > 0 {
+                            bi -= 1
+                            top_n_sift_down_u64(mut heap_k, mut heap_l, bi)
+                        }
+                        root_k = heap_k[0]
+                        built = true
+                    }
+                } else if k < root_k {
+                    heap_k[0] = k
+                    heap_l[0] = base | r
+                    top_n_sift_down_u64(mut heap_k, mut heap_l, 0)
+                    root_k = heap_k[0]
+                }
+            }
+        }
+        sort_u64_rows(mut heap_k, mut heap_l)
+        if heap_l.len() < take_end {
+            let pad = take_end - heap_l.len()
+            for i in 0..std.num.min(pad, null_locs.len()) { heap_l.push(null_locs[i]) }
+        }
+        locs = move heap_l
+    }
+
+    // Gather only `off..take_end` rows from `chunks`
+    let out_cnt = if take_end > off { take_end - off } else { 0 }
+    if out_cnt == 0 { return .Some([]) }
+    let ncols = schema.len()
+    let out_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(ncols)
+    for col_i in 0..ncols {
+        let out_ty = schema.columns[col_i].ty
+        if out_ty is .Null {
+            for ch in chunks {
+                if ch.row_count > 0 && col_i < ch.columns.len() && !(ch.columns[col_i].ty is .Null) {
+                    out_ty = ch.columns[col_i].ty
+                    break
+                }
+            }
+        }
+        let cv = columnar.ColumnVector.with_capacity(out_ty, out_cnt)
+        for li in off..take_end {
+            let loc = locs[li]
+            let c_idx = loc >> 32u64
+            let r_idx = loc & 0xFFFFFFFFu64
+            cv.push_value(chunks[c_idx].columns[col_i].get_value(r_idx))
+        }
+        out_cols.push(move cv)
+    }
+    .Some(chunkify(columnar.DataChunk.from_columns(move out_cols)))
+}
+
+// ----------------------------------------------------------------------------
+// 2. Fast & Exact Top-N Row-Group Pruning (exec_explain hook)
+// ----------------------------------------------------------------------------
+
+priv struct W22TopnRg {
+    count: u64
+    has_null: bool
+    has_nn: bool
+    is_i64: bool
+    min_i: i64
+    max_i: i64
+    min_v: columnar.Value
+    max_v: columnar.Value
+    chunk_indices: Vec<u64>
+    row_start: u64
+    row_end: u64
+}
+
+priv fn w22_topn_rg_kth_i64(
+    vals: [i64],
+    seen_nulls: u64,
+    target: u64,
+    desc: bool,
+    nulls_first: bool,
+) -> Option<i64> {
+    if target == 0 { return .None }
+    if nulls_first {
+        if seen_nulls >= target { return .None }
+        let rem = target - seen_nulls
+        if vals.len() < rem { return .None }
+        let s = vals.to_vec()
+        s.sort()
+        let idx = if desc { s.len() - rem } else { rem - 1 }
+        return .Some(s[idx])
+    }
+    if vals.len() < target { return .None }
+    let s = vals.to_vec()
+    s.sort()
+    let idx = if desc { s.len() - target } else { target - 1 }
+    .Some(s[idx])
+}
+
+priv fn w22_compute_explain_topn_rg_pruning(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+) -> Option<(u64, u64, u64)> {
+    let .Select(st) = arena.queries[qid.raw.to_u64()] else { return .None }
+    if st.where_expr.is_some() || !st.group_by.is_empty() || st.group_by_all || !st.grouping_sets.is_empty()
+        || st.distinct || st.limit_percent || st.order_by.is_empty()
+    {
+        return .None
+    }
+    let .Some(lim) = st.limit else { return .None }
+    let offset: u64 = st.offset ?? 0
+    let .Some(ftr) = st.from else { return .None }
+    let .Table { name: tname, .. } = arena.table_refs[ftr.raw.to_u64()] else { return .None }
+    let ob0 = st.order_by[0]
+    let .ColumnRef { name: col_name, .. } = arena.exprs[ob0.expr.raw.to_u64()] else { return .None }
+    let tkey = resolve_table_key(eng, tname)
+    let .Some(tbl) = eng.tables.get_view(tkey) else { return .None }
+    let .Some(ci) = tbl.schema.find_column(col_name) else { return .None }
+    let total_rows = tbl.row_count()
+    if total_rows == 0 { return .None }
+
+    let db_pref = if split_two_part(tname) is .Some((cat, _)) {
+        Engine.table_key(cat)
+    } else {
+        let s_db = Engine.table_key(eng.settings.lookup("__DATABASE__") ?? "")
+        if !s_db.is_empty() && eng.settings.contains("__ATTACH_RGS__$s_db") {
+            s_db
+        } else {
+            let cs = eng.current_schema.trim()
+            if split_two_part(cs) is .Some((cat2, _)) { Engine.table_key(cat2) } else { Engine.table_key(cs) }
+        }
+    }
+    let rg_size: u64 = if !db_pref.is_empty() && eng.settings.get_view("__ATTACH_RGS__$db_pref") is .Some(rs) {
+        (try std.num.parse_u64(rs.trim())).ok() ?? 122880u64
+    } else if !db_pref.is_empty() && db_pref != "MAIN" && eng.settings.contains("__ATTACH_URI__$db_pref")
+        && tbl.chunks.len() > 1 && total_rows < 122880u64
+    {
+        tbl.chunks[0].row_count
+    } else {
+        122880u64
+    }
+    if rg_size == 0 { return .None }
+    let est_rgs = (total_rows + rg_size - 1) / rg_size
+    if est_rgs <= 1 || est_rgs > 4096 { return .None }
+
+    let col_ty = tbl.schema.columns[ci].ty
+    let is_i64_col = col_ty is .Int64 || col_ty is .Date || col_ty is .Timestamp
+    let desc = ob0.desc
+    let def_nf = sqlparser.to_upper_ascii((eng.settings.lookup("DEFAULT_NULL_ORDER") ?? "NULLS_LAST").trim()) == "NULLS_FIRST"
+    let nulls_first = if ob0.nulls_specified { ob0.nulls_first } else { def_nf }
+    let n_keys = st.order_by.len()
+
+    // Group chunks into row groups of up to `rg_size` rows.
+    // If a chunk has `row_count == rg_size` (or a new insert follows a smaller partial tail chunk),
+    // start a fresh RG so post-DETACH/ATTACH inserts don't straddle a sealed partial RG!
+    let rgs: Vec<W22TopnRg> = Vec.with_capacity(est_rgs + 2)
+    let cur_rg = W22TopnRg {
+        count: 0
+        has_null: false
+        has_nn: false
+        is_i64: is_i64_col
+        min_i: std.i64.MAX
+        max_i: std.i64.MIN
+        min_v: .Null
+        max_v: .Null
+        chunk_indices: []
+        row_start: 0
+        row_end: 0
+    }
+    let row_off: u64 = 0
+    for c_idx in 0..tbl.chunks.len() {
+        let ch = tbl.chunks[c_idx]
+        let nr = ch.row_count
+        if nr == 0 { continue }
+        // Seal current partial RG if this chunk is a new full RG (or would overflow `rg_size`)
+        if cur_rg.count > 0 && cur_rg.count + nr > rg_size {
+            if cur_rg.count == rg_size || nr == rg_size {
+                cur_rg.row_end = row_off
+                rgs.push(move cur_rg)
+                cur_rg = W22TopnRg {
+                    count: 0
+                    has_null: false
+                    has_nn: false
+                    is_i64: is_i64_col
+                    min_i: std.i64.MAX
+                    max_i: std.i64.MIN
+                    min_v: .Null
+                    max_v: .Null
+                    chunk_indices: []
+                    row_start: row_off
+                    row_end: row_off
+                }
+            }
+        }
+        let col = ch.columns[ci]
+        let all_null = (col.ty is .Null) || (!col.validity.all_valid && w22_validity_all_null(col.validity, nr))
+        let r: u64 = 0
+        while r < nr {
+            let space = rg_size - cur_rg.count
+            let take = std.num.min(nr - r, space)
+            let seg_end = r + take
+            if cur_rg.count == 0 {
+                cur_rg.row_start = row_off + r
+            }
+            if cur_rg.chunk_indices.is_empty() || cur_rg.chunk_indices[cur_rg.chunk_indices.len() - 1] != c_idx {
+                cur_rg.chunk_indices.push(c_idx)
+            }
+            if all_null {
+                cur_rg.has_null = true
+            } else if is_i64_col {
+                let all_v = col.validity.all_valid
+                for j in r..seg_end {
+                    if !all_v && !col.validity.is_valid(j) {
+                        cur_rg.has_null = true
+                    } else {
+                        let iv = col.ints[j]
+                        if !cur_rg.has_nn {
+                            cur_rg.min_i = iv
+                            cur_rg.max_i = iv
+                            cur_rg.has_nn = true
+                        } else {
+                            if iv < cur_rg.min_i { cur_rg.min_i = iv }
+                            if iv > cur_rg.max_i { cur_rg.max_i = iv }
+                        }
+                    }
+                }
+            } else {
+                let all_v = col.validity.all_valid
+                for j in r..seg_end {
+                    if !all_v && !col.validity.is_valid(j) {
+                        cur_rg.has_null = true
+                    } else {
+                        let v = col.get_value(j)
+                        if v is .Null {
+                            cur_rg.has_null = true
+                        } else if !cur_rg.has_nn {
+                            cur_rg.min_v = v.clone()
+                            cur_rg.max_v = move v
+                            cur_rg.has_nn = true
+                        } else {
+                            if explain_rg_val_cmp(v, cur_rg.min_v) is .Some(c1) && c1 < 0 { cur_rg.min_v = v.clone() }
+                            if explain_rg_val_cmp(v, cur_rg.max_v) is .Some(c2) && c2 > 0 { cur_rg.max_v = move v }
+                        }
+                    }
+                }
+            }
+            cur_rg.count += take
+            r = seg_end
+            if cur_rg.count == rg_size {
+                cur_rg.row_end = row_off + r
+                rgs.push(move cur_rg)
+                cur_rg = W22TopnRg {
+                    count: 0
+                    has_null: false
+                    has_nn: false
+                    is_i64: is_i64_col
+                    min_i: std.i64.MAX
+                    max_i: std.i64.MIN
+                    min_v: .Null
+                    max_v: .Null
+                    chunk_indices: []
+                    row_start: row_off + r
+                    row_end: row_off + r
+                }
+            }
+        }
+        row_off += nr
+    }
+    if cur_rg.count > 0 {
+        cur_rg.row_end = row_off
+        rgs.push(move cur_rg)
+    }
+
+    let num_rgs = rgs.len()
+    if num_rgs <= 1 { return .None }
+
+    // Fill `min_v`/`max_v` from `min_i`/`max_i` for i64 columns (only num_rgs entries, not 2M rows!)
+    if is_i64_col {
+        for g in mut rgs {
+            if g.has_nn {
+                g.min_v = .Int64(g.min_i)
+                g.max_v = .Int64(g.max_i)
+            }
+        }
+    }
+
+    // Pass 1: Static Offset Pruning (skip NULL-only RGs under NULLS FIRST and strictly leading RGs)
+    let rem: Vec<u64> = Vec.with_capacity(num_rgs)
+    for i in 0..num_rgs { rem.push(i) }
+    let rem_off = offset
+    if rem_off > 0 {
+        if nulls_first {
+            let has_null_rows: u64 = 0
+            for idx in rem {
+                if rgs[idx].has_null { has_null_rows += rgs[idx].count }
+            }
+            if n_keys == 1 || has_null_rows <= rem_off {
+                let next_rem: Vec<u64> = Vec.with_capacity(rem.len())
+                for idx in rem {
+                    if rgs[idx].has_null && !rgs[idx].has_nn && rgs[idx].count <= rem_off {
+                        rem_off -= rgs[idx].count
+                    } else {
+                        next_rem.push(idx)
+                    }
+                }
+                rem = move next_rem
+            }
+        }
+        let has_prec_nulls = nulls_first && {
+            for idx in rem { if rgs[idx].has_null { break true } } else { false }
+        }
+        if !has_prec_nulls && rem_off > 0 {
+            let progressed = true
+            while progressed && rem_off > 0 {
+                progressed = false
+                let best_cand: Option<u64> = .None
+                for idx in rem {
+                    if rgs[idx].has_null || !rgs[idx].has_nn { continue }
+                    match best_cand {
+                        .None => best_cand = .Some(idx)
+                        .Some(prev) => {
+                            let cw = if desc { rgs[idx].min_v.clone() } else { rgs[idx].max_v.clone() }
+                            let pw = if desc { rgs[prev].min_v.clone() } else { rgs[prev].max_v.clone() }
+                            if explain_topn_val_better(cw, pw, desc) {
+                                best_cand = .Some(idx)
+                            }
+                        }
+                    }
+                }
+                let .Some(cand) = best_cand else { break }
+                if rgs[cand].count > rem_off { break }
+                let c_worst = if desc { rgs[cand].min_v.clone() } else { rgs[cand].max_v.clone() }
+                let other_nn_cnt: u64 = 0
+                let strictly_better = for j in rem {
+                    if j == cand || !rgs[j].has_nn { continue }
+                    other_nn_cnt += 1
+                    let j_best = if desc { rgs[j].max_v.clone() } else { rgs[j].min_v.clone() }
+                    if !explain_topn_val_better(c_worst, j_best, desc) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if other_nn_cnt == 0 || !strictly_better { break }
+                let next_rem: Vec<u64> = Vec.with_capacity(rem.len() - 1)
+                for j in rem { if j != cand { next_rem.push(j) } }
+                rem = move next_rem
+                rem_off -= rgs[cand].count
+                progressed = true
+            }
+        }
+    }
+    let target = lim.saturating_add(rem_off)
+
+    // Pass 2: Static Top-N pruning (drop RGs guaranteed dominated by >= target tuples)
+    let nn_guar_total: u64 = 0
+    for idx in rem {
+        if !rgs[idx].has_null && rgs[idx].has_nn { nn_guar_total += rgs[idx].count }
+    }
+    let surv: Vec<u64> = Vec.with_capacity(rem.len())
+    for idx in rem {
+        if nulls_first && rgs[idx].has_null {
+            surv.push(idx)
+            continue
+        }
+        if !rgs[idx].has_nn {
+            if nn_guar_total >= target { continue }
+            surv.push(idx)
+            continue
+        }
+        let g_best = if desc { rgs[idx].max_v.clone() } else { rgs[idx].min_v.clone() }
+        let better: u64 = 0
+        for j in rem {
+            if j == idx || rgs[j].has_null || !rgs[j].has_nn { continue }
+            let j_best = if desc { rgs[j].max_v.clone() } else { rgs[j].min_v.clone() }
+            let j_worst = if desc { rgs[j].min_v.clone() } else { rgs[j].max_v.clone() }
+            if explain_topn_val_better(j_worst, g_best, desc) {
+                better += rgs[j].count
+            } else if explain_topn_val_better(j_best, g_best, desc) {
+                better += 1
+            }
+            if better >= target { break }
+        }
+        if better >= target { continue }
+        surv.push(idx)
+    }
+
+    // Pass 3: Order surviving RGs & simulate dynamic Top-N boundary
+    surv.sort_by { a, b =>
+        let ga = rgs[a]
+        let gb = rgs[b]
+        let ba: u8 = if nulls_first {
+            if ga.has_null && !ga.has_nn { 0u8 } else if ga.has_null { 1u8 } else { 2u8 }
+        } else {
+            if !ga.has_nn { 2u8 } else { 0u8 }
+        }
+        let bb: u8 = if nulls_first {
+            if gb.has_null && !gb.has_nn { 0u8 } else if gb.has_null { 1u8 } else { 2u8 }
+        } else {
+            if !gb.has_nn { 2u8 } else { 0u8 }
+        }
+        if ba < bb {
+            .Less
+        } else if ba > bb {
+            .Greater
+        } else if ga.has_nn && gb.has_nn {
+            let c = if is_i64_col {
+                let va = if desc { ga.max_i } else { ga.min_i }
+                let vb = if desc { gb.max_i } else { gb.min_i }
+                if va < vb { -1 } else if va > vb { 1 } else { 0 }
+            } else {
+                let va = if desc { ga.max_v.clone() } else { ga.min_v.clone() }
+                let vb = if desc { gb.max_v.clone() } else { gb.min_v.clone() }
+                explain_rg_val_cmp(va, vb) ?? 0
+            }
+            let ord = if desc { -c } else { c }
+            if ord < 0 { .Less } else if ord > 0 { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        } else if a < b {
+            .Less
+        } else if a > b {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let scanned: Vec<u64> = []
+    if surv.len() <= 32 && target <= 16384 {
+        let seen_i64: Vec<i64> = []
+        let seen_nn: Vec<columnar.Value> = []
+        let seen_nulls: u64 = 0
+        let first_mixed_unset = false
+        for si in 0..surv.len() {
+            let rgi = surv[si]
+            let g = rgs[rgi]
+            if is_i64_col {
+                if w22_topn_rg_kth_i64(seen_i64.view_of(), seen_nulls, target, desc, nulls_first) is .Some(bv) {
+                    if !g.has_nn { continue }
+                    if !(nulls_first && g.has_null) {
+                        let g_best = if desc { g.max_i } else { g.min_i }
+                        // For single-key ORDER BY, a tie (`bv == g_best`) cannot displace the k-th best tuple!
+                        let can_prune = if desc {
+                            if n_keys == 1 { bv >= g_best } else { bv > g_best }
+                        } else {
+                            if n_keys == 1 { bv <= g_best } else { bv < g_best }
+                        }
+                        if can_prune { continue }
+                    }
+                }
+            } else {
+                if explain_topn_kth_boundary(seen_nn, seen_nulls, target, desc, nulls_first) is .Some(bv) {
+                    if !g.has_nn { continue }
+                    if !(nulls_first && g.has_null) {
+                        let g_best = if desc { g.max_v.clone() } else { g.min_v.clone() }
+                        let cmp_b = explain_rg_val_cmp(bv, g_best) ?? 0
+                        let can_prune = if desc {
+                            if n_keys == 1 { cmp_b >= 0 } else { cmp_b > 0 }
+                        } else {
+                            if n_keys == 1 { cmp_b <= 0 } else { cmp_b < 0 }
+                        }
+                        if can_prune { continue }
+                    }
+                }
+            }
+            scanned.push(rgi)
+            if is_i64_col {
+                let off: u64 = 0
+                for ch in tbl.chunks {
+                    let ch_end = off + ch.row_count
+                    if ch_end > g.row_start && off < g.row_end {
+                        let rs = if g.row_start > off { g.row_start - off } else { 0 }
+                        let re = std.num.min(ch.row_count, g.row_end - off)
+                        let col = ch.columns[ci]
+                        let all_v = col.validity.all_valid
+                        for j in rs..re {
+                            if !all_v && !col.validity.is_valid(j) {
+                                seen_nulls += 1
+                            } else {
+                                seen_i64.push(col.ints[j])
+                            }
+                        }
+                    }
+                    off = ch_end
+                    if off >= g.row_end { break }
+                }
+                if si == 0 && !nulls_first && g.has_null && g.has_nn {
+                    if w22_topn_rg_kth_i64(seen_i64.view_of(), seen_nulls, target, desc, nulls_first).is_none() {
+                        first_mixed_unset = true
+                    }
+                }
+            } else {
+                explain_topn_rg_collect_vals(tbl, ci, g.row_start, g.row_end, mut seen_nn, mut seen_nulls)
+                if si == 0 && !nulls_first && g.has_null && g.has_nn {
+                    if explain_topn_kth_boundary(seen_nn, seen_nulls, target, desc, nulls_first).is_none() {
+                        first_mixed_unset = true
+                    }
+                }
+            }
+        }
+        let ra_zero = (eng.settings.lookup("READ_AHEAD_DEPTH") ?? "").trim() == "0"
+        if !ra_zero && first_mixed_unset && scanned.len() < rem.len() {
+            for j in rem {
+                if !scanned.contains(j) {
+                    scanned.push(j)
+                    break
+                }
+            }
+        }
+    } else {
+        for rgi in surv { scanned.push(rgi) }
+    }
+
+    let sc_rows: u64 = 0
+    for rgi in scanned { sc_rows += rgs[rgi].count }
+    .Some((scanned.len(), num_rgs, sc_rows))
+}
+
+// ----------------------------------------------------------------------------
+// 3. Large-Table Filter Pushdown, Equivalence Classes & Contradiction Rewriter
+//    (Hooked from `try_push_equi_where_into_cross_joins` in exec_explain.blood)
+// ----------------------------------------------------------------------------
+
+priv fn w22_col_key(table: str, name: str) -> str {
+    let n = sqlparser.to_upper_ascii(name)
+    if table.is_empty() { n } else { "${sqlparser.to_upper_ascii(table)}.$n" }
+}
+
+priv fn w22_expr_collect_col_quals(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    mut quals: Set<str>,
+    mut has_unqual: bool,
+    depth: u32,
+) {
+    if depth >= 32u32 { return }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { table, name: _ } => {
+            if table.is_empty() { has_unqual = true }
+            else { let _ = quals.insert(sqlparser.to_upper_ascii(table)) }
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .Collate { expr, .. } | .FieldAccess { expr, .. } => {
+            w22_expr_collect_col_quals(arena, expr, mut quals, mut has_unqual, nd)
+        }
+        .Binary { left, right, .. } => {
+            w22_expr_collect_col_quals(arena, left, mut quals, mut has_unqual, nd)
+            w22_expr_collect_col_quals(arena, right, mut quals, mut has_unqual, nd)
+        }
+        .Between { expr, lo, hi, .. } => {
+            w22_expr_collect_col_quals(arena, expr, mut quals, mut has_unqual, nd)
+            w22_expr_collect_col_quals(arena, lo, mut quals, mut has_unqual, nd)
+            w22_expr_collect_col_quals(arena, hi, mut quals, mut has_unqual, nd)
+        }
+        .InList { expr, items, .. } => {
+            w22_expr_collect_col_quals(arena, expr, mut quals, mut has_unqual, nd)
+            for it in items { w22_expr_collect_col_quals(arena, it, mut quals, mut has_unqual, nd) }
+        }
+        .FuncCall { args, .. } => {
+            for a in args { w22_expr_collect_col_quals(arena, a, mut quals, mut has_unqual, nd) }
+        }
+        _ => {}
+    }
+}
+
+priv fn w22_expr_is_null_rejecting(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> bool {
+    match arena.exprs[eid.raw.to_u64()] {
+        .Binary { op, .. } => {
+            op is .Eq || op is .Ne || op is .Lt || op is .Le || op is .Gt || op is .Ge
+        }
+        .Between { .. } | .InList { .. } => true
+        .Unary { op: .IsNotNull, .. } => true
+        _ => false
+    }
+}
+
+priv fn w22_expr_has_unnest(arena: sqlparser.AstArena, eid: sqlparser.ExprId, depth: u32) -> bool {
+    if depth >= 32u32 { return false }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .FuncCall { name, args, .. } => {
+            if name == "UNNEST" { return true }
+            for a in args { if w22_expr_has_unnest(arena, a, nd) { return true } }
+            false
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .Collate { expr, .. } | .FieldAccess { expr, .. } => {
+            w22_expr_has_unnest(arena, expr, nd)
+        }
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+            w22_expr_has_unnest(arena, left, nd) || w22_expr_has_unnest(arena, right, nd)
+        }
+        .Between { expr, lo, hi, .. } => {
+            w22_expr_has_unnest(arena, expr, nd)
+                || w22_expr_has_unnest(arena, lo, nd)
+                || w22_expr_has_unnest(arena, hi, nd)
+        }
+        .InList { expr, items, .. } => {
+            if w22_expr_has_unnest(arena, expr, nd) { return true }
+            for it in items { if w22_expr_has_unnest(arena, it, nd) { return true } }
+            false
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(o) && w22_expr_has_unnest(arena, o, nd) { return true }
+            for w in whens {
+                if w22_expr_has_unnest(arena, w.0, nd) || w22_expr_has_unnest(arena, w.1, nd) { return true }
+            }
+            if else_expr is .Some(e) && w22_expr_has_unnest(arena, e, nd) { return true }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn w22_expr_has_subquery_or_volatile(arena: sqlparser.AstArena, eid: sqlparser.ExprId, depth: u32) -> bool {
+    if depth >= 32u32 { return true }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .Subquery(_) | .Exists { .. } | .InSubquery { .. } | .Window { .. } => true
+        .FuncCall { name, args, .. } => {
+            if name == "RANDOM" || name == "UUID" || name == "GEN_RANDOM_UUID" || name == "NEXTVAL" || name == "SETSEED" || name == "ERROR" || name == "UNNEST" {
+                return true
+            }
+            for a in args { if w22_expr_has_subquery_or_volatile(arena, a, nd) { return true } }
+            false
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .Collate { expr, .. } | .FieldAccess { expr, .. } => {
+            w22_expr_has_subquery_or_volatile(arena, expr, nd)
+        }
+        .Binary { left, right, .. } => {
+            w22_expr_has_subquery_or_volatile(arena, left, nd) || w22_expr_has_subquery_or_volatile(arena, right, nd)
+        }
+        .Between { expr, lo, hi, .. } => {
+            w22_expr_has_subquery_or_volatile(arena, expr, nd)
+                || w22_expr_has_subquery_or_volatile(arena, lo, nd)
+                || w22_expr_has_subquery_or_volatile(arena, hi, nd)
+        }
+        .InList { expr, items, .. } => {
+            if w22_expr_has_subquery_or_volatile(arena, expr, nd) { return true }
+            for it in items { if w22_expr_has_subquery_or_volatile(arena, it, nd) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn w22_rewrite_expr_for_subquery(
+    mut arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    sub_alias_up: str,
+    alias_map: Map<str, sqlparser.ExprId>,
+    has_star: bool,
+    depth: u32,
+) -> Option<sqlparser.ExprId> {
+    if depth >= 24u32 { return .None }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()].clone() {
+        .ColumnRef { table, name } => {
+            let tu = sqlparser.to_upper_ascii(table)
+            // Never strip a qualifier unless it matches the subquery's explicit alias (protects struct fields like `s.a`!)
+            if !tu.is_empty() && tu != sub_alias_up {
+                return .None
+            }
+            let nu = sqlparser.to_upper_ascii(name)
+            if alias_map.get_cloned(nu) is .Some(mapped) {
+                return .Some(mapped)
+            }
+            if has_star {
+                // Strip outer subquery alias when forwarding into inner `SELECT *`
+                return .Some(arena.add_expr(.ColumnRef { table: "", name }))
+            }
+            .None
+        }
+        .LiteralInt(_) | .LiteralFloat(_) | .LiteralStr(_) | .LiteralBool(_) | .LiteralNull | .LiteralInterval { .. } => {
+            .Some(eid)
+        }
+        .Unary { op, expr } => {
+            let ne = w22_rewrite_expr_for_subquery(mut arena, expr, sub_alias_up, alias_map, has_star, nd)?
+            .Some(arena.add_expr(.Unary { op, expr: ne }))
+        }
+        .Binary { op, left, right } => {
+            let nl = w22_rewrite_expr_for_subquery(mut arena, left, sub_alias_up, alias_map, has_star, nd)?
+            let nr = w22_rewrite_expr_for_subquery(mut arena, right, sub_alias_up, alias_map, has_star, nd)?
+            .Some(arena.add_expr(.Binary { op, left: nl, right: nr }))
+        }
+        .Between { expr, lo, hi, negated } => {
+            let ne = w22_rewrite_expr_for_subquery(mut arena, expr, sub_alias_up, alias_map, has_star, nd)?
+            let nlo = w22_rewrite_expr_for_subquery(mut arena, lo, sub_alias_up, alias_map, has_star, nd)?
+            let nhi = w22_rewrite_expr_for_subquery(mut arena, hi, sub_alias_up, alias_map, has_star, nd)?
+            .Some(arena.add_expr(.Between { expr: ne, lo: nlo, hi: nhi, negated }))
+        }
+        .Cast { expr, target_type, try_cast } => {
+            let ne = w22_rewrite_expr_for_subquery(mut arena, expr, sub_alias_up, alias_map, has_star, nd)?
+            .Some(arena.add_expr(.Cast { expr: ne, target_type, try_cast }))
+        }
+        _ => .None
+    }
+}
+
+priv fn w22_expr_is_const_contradiction(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> bool {
+    if expr_is_const_empty_filter(arena, eid) { return true }
+    if zm_try_const(arena, eid) is .Some(cv) {
+        if cv is .Bool(false) || cv is .Null { return true }
+    }
+    match arena.exprs[eid.raw.to_u64()] {
+        .Binary { op, left, right } => {
+            if zm_try_const(arena, left) is .Some(lv) && zm_try_const(arena, right) is .Some(rv) {
+                if lv is .Null || rv is .Null {
+                    return !(op is .IsDistinctFrom || op is .IsNotDistinctFrom)
+                }
+                if lv is .Int64(a) && rv is .Int64(b) {
+                    return match op {
+                        .Eq => a != b
+                        .Ne => a == b
+                        .Lt => !(a < b)
+                        .Le => !(a <= b)
+                        .Gt => !(a > b)
+                        .Ge => !(a >= b)
+                        _ => false
+                    }
+                }
+                if lv is .Bool(a) && rv is .Bool(b) {
+                    return match op {
+                        .Eq => a != b
+                        .Ne => a == b
+                        _ => false
+                    }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn w22_find_eq_root(parent: Map<str, str>, k: str) -> str {
+    let cur = k.clone()
+    let g: u32 = 0u32
+    while g < 32u32 {
+        let p = parent.lookup(cur) ?? cur.clone()
+        if p == cur { break }
+        cur = p
+        g += 1u32
+    }
+    cur
+}
+
+priv fn w22_propagate_equivalences(
+    mut arena: sqlparser.AstArena,
+    conjs: [sqlparser.ExprId],
+) -> (Vec<sqlparser.ExprId>, bool) {
+    // Returns `(expanded_conjuncts, is_contradiction)`.
+    // Propagates `colA = colB` equivalence classes across `col = const`, `col <> const`, `col >/>=/</<= const`.
+    let out: Vec<sqlparser.ExprId> = []
+    for c in conjs { out.push(c) }
+
+    // Map column key -> representative ExprId (ColumnRef) and adjacency list of equal columns
+    let key_expr: Map<str, sqlparser.ExprId> = Map.new()
+    let eq_edges: Vec<(str, str)> = []
+    let const_eq: Vec<(str, i64, sqlparser.ExprId)> = []
+    let const_ne: Vec<(str, i64)> = []
+    let const_cmp: Vec<(str, sqlparser.BinaryOp, i64, sqlparser.ExprId)> = []
+
+    for c in conjs {
+        if w22_expr_is_const_contradiction(arena, c) {
+            return (out, true)
+        }
+        match arena.exprs[c.raw.to_u64()] {
+            .Binary { op, left, right } => {
+                match (arena.exprs[left.raw.to_u64()], arena.exprs[right.raw.to_u64()]) {
+                    (.ColumnRef { table: lt, name: ln }, .ColumnRef { table: rt, name: rn }) => {
+                        let lk = w22_col_key(lt, ln)
+                        let rk = w22_col_key(rt, rn)
+                        if op is .Eq && lk != rk {
+                            key_expr.insert(lk.clone(), left)
+                            key_expr.insert(rk.clone(), right)
+                            eq_edges.push((lk, rk))
+                        } else if op is .Ne && lk == rk {
+                            return (out, true)
+                        }
+                    }
+                    (.ColumnRef { table: lt, name: ln }, _) => {
+                        if zm_try_const(arena, right) is .Some(.Int64(iv)) {
+                            let lk = w22_col_key(lt, ln)
+                            key_expr.insert(lk.clone(), left)
+                            match op {
+                                .Eq => const_eq.push((lk, iv, right))
+                                .Ne => const_ne.push((lk, iv))
+                                .Gt | .Ge | .Lt | .Le => const_cmp.push((lk, op, iv, right))
+                                _ => {}
+                            }
+                        }
+                    }
+                    (_, .ColumnRef { table: rt, name: rn }) => {
+                        if zm_try_const(arena, left) is .Some(.Int64(iv)) {
+                            let rk = w22_col_key(rt, rn)
+                            key_expr.insert(rk.clone(), right)
+                            let flip = match op {
+                                .Gt => sqlparser.BinaryOp.Lt
+                                .Ge => sqlparser.BinaryOp.Le
+                                .Lt => sqlparser.BinaryOp.Gt
+                                .Le => sqlparser.BinaryOp.Ge
+                                _ => op
+                            }
+                            match flip {
+                                .Eq => const_eq.push((rk, iv, left))
+                                .Ne => const_ne.push((rk, iv))
+                                .Gt | .Ge | .Lt | .Le => const_cmp.push((rk, flip, iv, left))
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Build equivalence classes via small fixed-point closure (at most ~32 columns in a WHERE)
+    let parent: Map<str, str> = Map.new()
+    for e in eq_edges {
+        let a = e.0.clone()
+        let b = e.1.clone()
+        if !parent.contains(a) { parent.insert(a.clone(), a.clone()) }
+        if !parent.contains(b) { parent.insert(b.clone(), b.clone()) }
+        let ra = a.clone()
+        let ga: u32 = 0u32
+        while ga < 32u32 {
+            let p = parent.lookup(ra) ?? ra.clone()
+            if p == ra { break }
+            ra = p
+            ga += 1u32
+        }
+        let rb = b.clone()
+        let gb: u32 = 0u32
+        while gb < 32u32 {
+            let p = parent.lookup(rb) ?? rb.clone()
+            if p == rb { break }
+            rb = p
+            gb += 1u32
+        }
+        if ra != rb { parent.insert(rb, ra) }
+    }
+
+    // Check contradictions & group constant equalities / bounds per equivalence class
+    let cls_eq: Map<str, (i64, sqlparser.ExprId)> = Map.new()
+    for ce in const_eq {
+        let r = w22_find_eq_root(parent, ce.0)
+        if cls_eq.get_view(r) is .Some(prev) {
+            if prev.0 != ce.1 { return (out, true) }
+        } else {
+            cls_eq.insert(r, (ce.1, ce.2))
+        }
+    }
+    for cn in const_ne {
+        let r = w22_find_eq_root(parent, cn.0)
+        if cls_eq.get_view(r) is .Some(eqv) {
+            if eqv.0 == cn.1 { return (out, true) }
+        }
+    }
+
+    let cls_lo: Map<str, (i64, bool, sqlparser.ExprId)> = Map.new() // (val, strict, expr)
+    let cls_hi: Map<str, (i64, bool, sqlparser.ExprId)> = Map.new()
+    for cc in const_cmp {
+        let r = w22_find_eq_root(parent, cc.0)
+        let op = cc.1
+        let iv = cc.2
+        if cls_eq.get_view(r) is .Some(eqv) {
+            let ok = match op {
+                .Gt => eqv.0 > iv
+                .Ge => eqv.0 >= iv
+                .Lt => eqv.0 < iv
+                .Le => eqv.0 <= iv
+                _ => true
+            }
+            if !ok { return (out, true) }
+        }
+        if op is .Gt || op is .Ge {
+            let st = op is .Gt
+            if cls_hi.get_view(r) is .Some(hi) {
+                if iv > hi.0 || (iv == hi.0 && (st || hi.1)) { return (out, true) }
+            }
+            if cls_lo.get_view(r) is .Some(prev) {
+                if iv > prev.0 || (iv == prev.0 && st) { cls_lo.insert(r, (iv, st, cc.3)) }
+            } else {
+                cls_lo.insert(r, (iv, st, cc.3))
+            }
+        } else {
+            let st = op is .Lt
+            if cls_lo.get_view(r) is .Some(lo) {
+                if lo.0 > iv || (lo.0 == iv && (lo.1 || st)) { return (out, true) }
+            }
+            if cls_hi.get_view(r) is .Some(prev) {
+                if iv < prev.0 || (iv == prev.0 && st) { cls_hi.insert(r, (iv, st, cc.3)) }
+            } else {
+                cls_hi.insert(r, (iv, st, cc.3))
+            }
+        }
+    }
+
+    // Check tight integer intervals (e.g. `i > 4999 AND i < 5001` => `i = 5000`; `i > 5 AND i < 6` => contradiction!)
+    let lo_keys = cls_lo.keys_view()
+    for ki in 0..lo_keys.len() {
+        let rk = lo_keys[ki]
+        if cls_lo.get_view(rk) is .Some(lo) && cls_hi.get_view(rk) is .Some(hi) {
+            let eff_lo = if lo.1 { lo.0.saturating_add(1) } else { lo.0 }
+            let eff_hi = if hi.1 { hi.0.saturating_sub(1) } else { hi.0 }
+            if eff_lo > eff_hi { return (out, true) }
+            if eff_lo == eff_hi && !cls_eq.contains(rk) {
+                let lit_e = arena.add_expr(.LiteralInt(eff_lo))
+                cls_eq.insert(rk.clone(), (eff_lo, lit_e))
+            }
+        }
+    }
+
+    // Materialize derived constant equalities & bounds for all members of each equivalence class
+    let all_cols = key_expr.keys_view()
+    let seen_sig: Set<str> = Set.new()
+    for c in conjs {
+        let _ = seen_sig.insert(sqlparser.to_upper_ascii(engine_expr.reconstruct_expr_sql_with(arena, c, engine_expr.ReconstructSqlOptions {}, 0u32)))
+    }
+    for ci in 0..all_cols.len() {
+        let ck = all_cols[ci]
+        let .Some(ceid) = key_expr.get_cloned(ck) else { continue }
+        let r = w22_find_eq_root(parent, ck)
+        if cls_eq.get_view(r) is .Some(eqv) {
+            let ne = arena.add_expr(.Binary { op: .Eq, left: ceid, right: eqv.1 })
+            let sig = sqlparser.to_upper_ascii(engine_expr.reconstruct_expr_sql_with(arena, ne, engine_expr.ReconstructSqlOptions {}, 0u32))
+            if seen_sig.insert(move sig) { out.push(ne) }
+        } else {
+            if cls_lo.get_view(r) is .Some(lo) {
+                let lop = if lo.1 { sqlparser.BinaryOp.Gt } else { sqlparser.BinaryOp.Ge }
+                let ne = arena.add_expr(.Binary { op: lop, left: ceid, right: lo.2 })
+                let sig = sqlparser.to_upper_ascii(engine_expr.reconstruct_expr_sql_with(arena, ne, engine_expr.ReconstructSqlOptions {}, 0u32))
+                if seen_sig.insert(move sig) { out.push(ne) }
+            }
+            if cls_hi.get_view(r) is .Some(hi) {
+                let hop = if hi.1 { sqlparser.BinaryOp.Lt } else { sqlparser.BinaryOp.Le }
+                let ne = arena.add_expr(.Binary { op: hop, left: ceid, right: hi.2 })
+                let sig = sqlparser.to_upper_ascii(engine_expr.reconstruct_expr_sql_with(arena, ne, engine_expr.ReconstructSqlOptions {}, 0u32))
+                if seen_sig.insert(move sig) { out.push(ne) }
+            }
+        }
+    }
+
+    (out, false)
+}
+
+priv fn w22_append_where(
+    mut arena: sqlparser.AstArena,
+    existing: Option<sqlparser.ExprId>,
+    added: [sqlparser.ExprId],
+) -> Option<sqlparser.ExprId> {
+    if added.is_empty() { return existing }
+    let cur = match existing {
+        .Some(e) => e
+        .None => added[0]
+    }
+    let start_i: u64 = if existing.is_some() { 0 } else { 1 }
+    for i in start_i..added.len() {
+        cur = arena.add_expr(.Binary { op: .And, left: cur, right: added[i] })
+    }
+    .Some(cur)
+}
+
+priv fn w22_push_false_into_table_ref(
+    mut arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    depth: u32,
+) {
+    if depth >= 16u32 { return }
+    let nd = depth + 1u32
+    let idx = tr_id.raw.to_u64()
+    match arena.table_refs[idx].clone() {
+        .Subquery { query, .. } => {
+            w22_push_false_into_query(mut arena, query, nd)
+        }
+        .Join { left, right, .. } => {
+            w22_push_false_into_table_ref(mut arena, left, nd)
+            w22_push_false_into_table_ref(mut arena, right, nd)
+        }
+        _ => {}
+    }
+}
+
+priv fn w22_push_false_into_query(
+    mut arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+    depth: u32,
+) {
+    if depth >= 16u32 { return }
+    let nd = depth + 1u32
+    let idx = qid.raw.to_u64()
+    match arena.queries[idx].clone() {
+        .Select(st) => {
+            let f_expr = arena.add_expr(.LiteralBool(false))
+            let nst = st
+            nst.where_expr = .Some(f_expr)
+            if nst.from is .Some(ftr) {
+                w22_push_false_into_table_ref(mut arena, ftr, nd)
+            }
+            arena.queries[idx] = .Select(move nst)
+        }
+        .SetOp { left, right, .. } => {
+            w22_push_false_into_query(mut arena, left, nd)
+            w22_push_false_into_query(mut arena, right, nd)
+        }
+        _ => {}
+    }
+}
+
+priv fn w22_push_conjs_into_query(
+    mut arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+    sub_alias_up: str,
+    conjs: [sqlparser.ExprId],
+    depth: u32,
+) {
+    if depth >= 16u32 || conjs.is_empty() { return }
+    let nd = depth + 1u32
+    let qidx = qid.raw.to_u64()
+    match arena.queries[qidx].clone() {
+        .Select(st) => {
+            if st.limit.is_some() || st.limit_expr.is_some() || st.offset.is_some() || st.offset_expr.is_some()
+                || st.sample.is_some() || st.qualify.is_some() || !st.distinct_on.is_empty()
+                || !st.grouping_sets.is_empty() || st.group_by_all
+            {
+                return
+            }
+            for it in st.items {
+                if engine_expr.expr_has_window(arena, it.expr) || w22_expr_has_unnest(arena, it.expr, 0u32) { return }
+            }
+            // Build output-column -> inner expression map
+            let alias_map: Map<str, sqlparser.ExprId> = Map.new()
+            let has_star = false
+            for it in st.items {
+                if arena.exprs[it.expr.raw.to_u64()] is .Star { .. } {
+                    has_star = true
+                    continue
+                }
+                let out_name = if !it.alias.is_empty() {
+                    sqlparser.to_upper_ascii(it.alias)
+                } else if arena.exprs[it.expr.raw.to_u64()] is .ColumnRef { name: cn, .. } {
+                    sqlparser.to_upper_ascii(cn)
+                } else {
+                    ""
+                }
+                if !out_name.is_empty() {
+                    alias_map.insert(out_name, it.expr)
+                }
+            }
+            // If subquery has GROUP BY or aggregates, only push predicates whose rewritten inner exprs
+            // reference ONLY grouping columns (and no aggregates)!
+            let has_agg = !st.group_by.is_empty() || st.having.is_some() || {
+                for it in st.items {
+                    if engine_expr.exec_expr_has_aggregate(arena, it.expr) { break true }
+                } else {
+                    false
+                }
+            }
+            let gb_set: Set<str> = Set.new()
+            if has_agg {
+                if st.group_by.is_empty() { return } // ungrouped agg: cannot push filter below agg!
+                for gi in 0..st.group_by.len() {
+                    let ge = st.group_by[gi]
+                    match arena.exprs[ge.raw.to_u64()] {
+                        .ColumnRef { name: gn, .. } => { let _ = gb_set.insert(sqlparser.to_upper_ascii(gn)) }
+                        .LiteralInt(pos1) => {
+                            if pos1 >= 1 && pos1.to_u64() <= st.items.len() {
+                                let pit = st.items[(pos1 - 1).to_u64()]
+                                if !pit.alias.is_empty() { let _ = gb_set.insert(sqlparser.to_upper_ascii(pit.alias)) }
+                                if arena.exprs[pit.expr.raw.to_u64()] is .ColumnRef { name: pn, .. } {
+                                    let _ = gb_set.insert(sqlparser.to_upper_ascii(pn))
+                                }
+                            }
+                        }
+                        .PositionalCol(pos1) => {
+                            if pos1 >= 1 && pos1 <= st.items.len() {
+                                let pit = st.items[pos1 - 1]
+                                if !pit.alias.is_empty() { let _ = gb_set.insert(sqlparser.to_upper_ascii(pit.alias)) }
+                                if arena.exprs[pit.expr.raw.to_u64()] is .ColumnRef { name: pn, .. } {
+                                    let _ = gb_set.insert(sqlparser.to_upper_ascii(pn))
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let pushed: Vec<sqlparser.ExprId> = []
+            let is_contra = for cj in conjs {
+                if w22_expr_has_subquery_or_volatile(arena, cj, 0u32) { continue }
+                if w22_rewrite_expr_for_subquery(mut arena, cj, sub_alias_up, alias_map, has_star, 0u32) is .Some(rw) {
+                    if has_agg {
+                        if engine_expr.exec_expr_has_aggregate(arena, rw) { continue }
+                        let rw_all = false
+                        let rw_cols: Set<str> = Set.new()
+                        collect_expr_cols(arena, rw, mut rw_all, mut rw_cols)
+                        if rw_all { continue }
+                        let all_in_gb = for rc in rw_cols.items_view() {
+                            if !gb_set.contains(rc) { break false }
+                        } else {
+                            true
+                        }
+                        if !all_in_gb { continue }
+                    }
+                    if w22_expr_is_const_contradiction(arena, rw) {
+                        break true
+                    }
+                    pushed.push(rw)
+                }
+            } else {
+                false
+            }
+            if is_contra {
+                w22_push_false_into_query(mut arena, qid, nd)
+                return
+            }
+            if pushed.is_empty() { return }
+            let nst = st
+            nst.where_expr = w22_append_where(mut arena, nst.where_expr, pushed.view_of())
+            let new_w = nst.where_expr
+            let inner_from = nst.from
+            arena.queries[qidx] = .Select(move nst)
+            if inner_from is .Some(ftr) && new_w is .Some(nw) {
+                w22_optimize_from_where_depth(mut arena, ftr, nw, nd)
+            }
+        }
+        .SetOp { op, left, right, .. } => {
+            if op is .Union || op is .Intersect || op is .Except {
+                w22_push_conjs_into_query(mut arena, left, sub_alias_up, conjs, nd)
+                w22_push_conjs_into_query(mut arena, right, sub_alias_up, conjs, nd)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn w22_is_const_true_expr(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> bool {
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralBool(true) => true
+        .Binary { op: .Eq, left, right } => {
+            if zm_try_const(arena, left) is .Some(.Int64(a)) && zm_try_const(arena, right) is .Some(.Int64(b)) {
+                a == b
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn w22_optimize_from_where_depth(
+    mut arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    where_eid: sqlparser.ExprId,
+    depth: u32,
+) {
+    if depth >= 16u32 { return }
+    let nd = depth + 1u32
+    let raw_conjs: Vec<sqlparser.ExprId> = []
+    flatten_and_conjuncts(arena, where_eid, mut raw_conjs)
+    if raw_conjs.is_empty() { return }
+    let (conjs, is_contra) = w22_propagate_equivalences(mut arena, raw_conjs.view_of())
+    if is_contra {
+        w22_push_false_into_table_ref(mut arena, tr_id, nd)
+        return
+    }
+
+    let idx = tr_id.raw.to_u64()
+    match arena.table_refs[idx].clone() {
+        .Subquery { query, alias, col_aliases, lateral } => {
+            if !lateral && col_aliases.is_empty() {
+                let alias_up = sqlparser.to_upper_ascii(alias)
+                w22_push_conjs_into_query(mut arena, query, alias_up, conjs.view_of(), nd)
+            }
+        }
+        .Join { kind, left, right, on, using_cols } => {
+            let l_als: Set<str> = Set.new()
+            let r_als: Set<str> = Set.new()
+            collect_table_ref_aliases(arena, left, mut l_als)
+            collect_table_ref_aliases(arena, right, mut r_als)
+
+            let eff_kind = kind
+            let eff_on = on
+            // Convert `LEFT OUTER JOIN` to `INNER JOIN` when outer WHERE has a null-rejecting predicate on RHS
+            // or when `ON 1=1` and outer WHERE has an equi-join / RHS filter!
+            if eff_kind is .Left {
+                let rhs_null_rej = for cj in conjs {
+                    if !w22_expr_is_null_rejecting(arena, cj) { continue }
+                    let qs: Set<str> = Set.new()
+                    let has_u = false
+                    w22_expr_collect_col_quals(arena, cj, mut qs, mut has_u, 0u32)
+                    let touches_r = for q in qs.items_view() {
+                        if r_als.contains(q) && !l_als.contains(q) { break true }
+                    } else {
+                        false
+                    }
+                    if touches_r { break true }
+                    // Also handle `LEFT JOIN ... ON 1=1 WHERE i=k AND k=5` (unqualified) when ON is const true
+                    if has_u && eff_on is .Some(oe_t) && w22_is_const_true_expr(arena, oe_t) {
+                        if arena.exprs[cj.raw.to_u64()] is .Binary { op: .Eq, left: el, right: er } {
+                            if arena.exprs[el.raw.to_u64()] is .ColumnRef { .. }
+                                && arena.exprs[er.raw.to_u64()] is .ColumnRef { .. }
+                            {
+                                break true
+                            }
+                        }
+                    }
+                } else {
+                    false
+                }
+                if rhs_null_rej {
+                    eff_kind = .Inner
+                    if eff_on is .Some(oe_t) && w22_is_const_true_expr(arena, oe_t) {
+                        // Replace trivial `ON 1=1` with `Cross` so equi-join promotion below picks up `i=k`!
+                        eff_kind = .Cross
+                        eff_on = .None
+                    }
+                    arena.table_refs[idx] = .Join {
+                        kind: eff_kind
+                        left
+                        right
+                        on: eff_on
+                        using_cols: using_cols.clone()
+                    }
+                }
+            }
+
+            // Collect combined conjuncts from `WHERE` + `ON` (for equivalence propagation into children)
+            let on_conjs: Vec<sqlparser.ExprId> = []
+            if eff_on is .Some(oe) {
+                flatten_and_conjuncts(arena, oe, mut on_conjs)
+            }
+            let combined: Vec<sqlparser.ExprId> = []
+            for c in conjs { combined.push(c) }
+            for c in on_conjs { combined.push(c) }
+            let (prop_all, prop_contra) = w22_propagate_equivalences(mut arena, combined.view_of())
+
+            if eff_kind is .Inner || eff_kind is .Cross {
+                if prop_contra {
+                    w22_push_false_into_table_ref(mut arena, left, nd)
+                    w22_push_false_into_table_ref(mut arena, right, nd)
+                    return
+                }
+                // Partition single-side conjuncts into LHS and RHS
+                let l_push: Vec<sqlparser.ExprId> = []
+                let r_push: Vec<sqlparser.ExprId> = []
+                for cj in prop_all {
+                    let qs: Set<str> = Set.new()
+                    let has_u = false
+                    w22_expr_collect_col_quals(arena, cj, mut qs, mut has_u, 0u32)
+                    if has_u || qs.is_empty() { continue }
+                    let all_l = for q in qs.items_view() { if !l_als.contains(q) { break false } } else { true }
+                    let all_r = for q in qs.items_view() { if !r_als.contains(q) { break false } } else { true }
+                    if all_l && !all_r { l_push.push(cj) }
+                    else if all_r && !all_l { r_push.push(cj) }
+                }
+                if !l_push.is_empty() {
+                    let lw = w22_append_where(mut arena, .None, l_push.view_of())
+                    if lw is .Some(lwe) { w22_optimize_from_where_depth(mut arena, left, lwe, nd) }
+                }
+                if !r_push.is_empty() {
+                    let rw = w22_append_where(mut arena, .None, r_push.view_of())
+                    if rw is .Some(rwe) { w22_optimize_from_where_depth(mut arena, right, rwe, nd) }
+                }
+                // Promote `Cross` join to `Inner` join using equi-predicates across `left` and `right`
+                if eff_kind is .Cross && eff_on.is_none() && using_cols.is_empty() {
+                    let matched: Vec<sqlparser.ExprId> = []
+                    for cj in prop_all {
+                        if arena.exprs[cj.raw.to_u64()] is .Binary { op: .Eq, left: el, right: er } {
+                            if arena.exprs[el.raw.to_u64()] is .ColumnRef { table: lt, name: ln }
+                                && arena.exprs[er.raw.to_u64()] is .ColumnRef { table: rt, name: rn }
+                            {
+                                let ltu = sqlparser.to_upper_ascii(lt)
+                                let rtu = sqlparser.to_upper_ascii(rt)
+                                if !ltu.is_empty() && !rtu.is_empty() {
+                                    if (l_als.contains(ltu) && r_als.contains(rtu))
+                                        || (l_als.contains(rtu) && r_als.contains(ltu))
+                                    {
+                                        matched.push(cj)
+                                    }
+                                } else if ltu.is_empty() && rtu.is_empty() && sqlparser.to_upper_ascii(ln) != sqlparser.to_upper_ascii(rn) {
+                                    // Unqualified equi-join predicate `i = k` across 2-way cross join (safe when distinct column names)
+                                    let both_leaves = (arena.table_refs[left.raw.to_u64()] is .Table { .. })
+                                        && (arena.table_refs[right.raw.to_u64()] is .Table { .. })
+                                    if both_leaves {
+                                        matched.push(cj)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !matched.is_empty() {
+                        let on_e = matched[0]
+                        for mi in 1..matched.len() {
+                            on_e = arena.add_expr(.Binary { op: .And, left: on_e, right: matched[mi] })
+                        }
+                        arena.table_refs[idx] = .Join {
+                            kind: .Inner
+                            left
+                            right
+                            on: .Some(on_e)
+                            using_cols
+                        }
+                    }
+                }
+            } else if eff_kind is .Left {
+                // For LEFT OUTER JOIN:
+                // 1) Push LHS-only WHERE conjuncts into LHS
+                let l_push: Vec<sqlparser.ExprId> = []
+                for cj in conjs {
+                    let qs: Set<str> = Set.new()
+                    let has_u = false
+                    w22_expr_collect_col_quals(arena, cj, mut qs, mut has_u, 0u32)
+                    if !has_u && !qs.is_empty() {
+                        let all_l = for q in qs.items_view() { if !l_als.contains(q) { break false } } else { true }
+                        if all_l { l_push.push(cj) }
+                    }
+                }
+                if !l_push.is_empty() {
+                    let lw = w22_append_where(mut arena, .None, l_push.view_of())
+                    if lw is .Some(lwe) { w22_optimize_from_where_depth(mut arena, left, lwe, nd) }
+                }
+                // 2) Push RHS-only ON conjuncts AND replicated LHS-to-RHS equivalence conjuncts into RHS!
+                //    NEVER include outer WHERE predicates referencing RHS (e.g. `WHERE s.z IS NULL`),
+                //    which must be evaluated AFTER null-padding!
+                let on_and_l: Vec<sqlparser.ExprId> = []
+                for c in l_push { on_and_l.push(c) }
+                for c in on_conjs { on_and_l.push(c) }
+                let (on_prop, on_contra) = w22_propagate_equivalences(mut arena, on_and_l.view_of())
+                let r_push: Vec<sqlparser.ExprId> = []
+                if on_contra {
+                    // Contradiction in ON/LHS-replicated predicates means RHS never matches anything -> push FALSE to RHS only!
+                    w22_push_false_into_table_ref(mut arena, right, nd)
+                } else {
+                    for cj in on_prop {
+                        let qs: Set<str> = Set.new()
+                        let has_u = false
+                        w22_expr_collect_col_quals(arena, cj, mut qs, mut has_u, 0u32)
+                        if !has_u && !qs.is_empty() {
+                            let all_r = for q in qs.items_view() { if !r_als.contains(q) { break false } } else { true }
+                            let any_l = for q in qs.items_view() { if l_als.contains(q) { break true } } else { false }
+                            if all_r && !any_l { r_push.push(cj) }
+                        }
+                    }
+                    if !r_push.is_empty() {
+                        let rw = w22_append_where(mut arena, .None, r_push.view_of())
+                        if rw is .Some(rwe) { w22_optimize_from_where_depth(mut arena, right, rwe, nd) }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn w22_optimize_from_where(
+    mut arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    where_eid: sqlparser.ExprId,
+) {
+    w22_optimize_from_where_depth(mut arena, tr_id, where_eid, 0u32)
+}
+
+// ----------------------------------------------------------------------------
+// 4. Fast Join Runtime Filter Computation & Cast-Proof Analysis
+// ----------------------------------------------------------------------------
+
+priv fn w22_int_type_bounds(tu_raw: str) -> Option<(i64, i64, bool)> {
+    // Returns `(min_signed_i64, max_signed_i64, is_unsigned)` for standard integer types
+    let tu = sqlparser.to_upper_ascii(tu_raw.trim())
+    if tu == "TINYINT" || tu == "INT1" { return .Some((-128i64, 127i64, false)) }
+    if tu == "SMALLINT" || tu == "INT2" || tu == "SHORT" { return .Some((-32768i64, 32767i64, false)) }
+    if tu == "INTEGER" || tu == "INT" || tu == "INT4" || tu == "SIGNED" || tu == "INT32" {
+        return .Some((-2147483648i64, 2147483647i64, false))
+    }
+    if tu == "BIGINT" || tu == "INT8" || tu == "LONG" || tu == "INT64" {
+        return .Some((std.i64.MIN, std.i64.MAX, false))
+    }
+    if tu == "UTINYINT" || tu == "UINT1" { return .Some((0i64, 255i64, true)) }
+    if tu == "USMALLINT" || tu == "UINT2" { return .Some((0i64, 65535i64, true)) }
+    if tu == "UINTEGER" || tu == "UINT" || tu == "UINT4" || tu == "UINT32" { return .Some((0i64, 4294967295i64, true)) }
+    if tu == "UBIGINT" || tu == "UINT8" || tu == "UINT64" { return .Some((0i64, std.i64.MAX, true)) }
+    .None
+}
+
+priv fn w22_unwrap_probe_cast_info(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> Option<(str, str, str, bool)> {
+    // Returns `(table_qual, col_name, cast_target_type_or_empty, is_try_cast)`
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { table, name } => .Some((table.clone(), name.clone(), "", false))
+        .Cast { expr, target_type, try_cast } => {
+            if arena.exprs[expr.raw.to_u64()] is .ColumnRef { table, name } {
+                return .Some((table.clone(), name.clone(), target_type.trim(), try_cast))
+            }
+            if arena.exprs[expr.raw.to_u64()] is .Cast { expr: e2, target_type: inner_ty, try_cast: inner_try } {
+                if arena.exprs[e2.raw.to_u64()] is .ColumnRef { table, name } {
+                    return .Some((table.clone(), name.clone(), inner_ty.trim(), try_cast || inner_try))
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn w22_probe_table_and_where(
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+) -> Option<(str, Option<sqlparser.ExprId>)> {
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Table { name, .. } => .Some((name.clone(), .None))
+        .Subquery { query, .. } => match arena.queries[query.raw.to_u64()] {
+            .Select(st) => {
+                let .Some(ftr) = st.from else { return .None }
+                if arena.table_refs[ftr.raw.to_u64()] is .Table { name, .. } {
+                    .Some((name.clone(), st.where_expr))
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn w22_where_proves_int_bounds(
+    arena: sqlparser.AstArena,
+    where_opt: Option<sqlparser.ExprId>,
+    col_up: str,
+    target_lo: i64,
+    target_hi: i64,
+    tbl_lo: i64,
+    tbl_hi: i64,
+) -> bool {
+    let eff_lo = tbl_lo
+    let eff_hi = tbl_hi
+    if where_opt is .Some(wid) {
+        let conjs: Vec<sqlparser.ExprId> = []
+        flatten_and_conjuncts(arena, wid, mut conjs)
+        for c in conjs {
+            // Note: OR filters stay optional on scan and do NOT tighten statistics bounds!
+            if arena.exprs[c.raw.to_u64()] is .Binary { op, left, right } {
+                if arena.exprs[left.raw.to_u64()] is .ColumnRef { name, .. }
+                    && sqlparser.to_upper_ascii(name) == col_up
+                    && zm_try_const(arena, right) is .Some(.Int64(v))
+                {
+                    match op {
+                        .Lt => { let b = v.saturating_sub(1); if b < eff_hi { eff_hi = b } }
+                        .Le => { if v < eff_hi { eff_hi = v } }
+                        .Gt => { let b = v.saturating_add(1); if b > eff_lo { eff_lo = b } }
+                        .Ge => { if v > eff_lo { eff_lo = v } }
+                        .Eq => { if v > eff_lo { eff_lo = v }; if v < eff_hi { eff_hi = v } }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    eff_lo >= target_lo && eff_hi <= target_hi
+}
+
+priv fn w22_compute_probe_cast_proof(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    probe_tr: sqlparser.TableRefId,
+    pcol: str,
+    cast_ty: str,
+    is_ndf: bool,
+    build_min_i: i64,
+    build_max_i: i64,
+    build_has_i64: bool,
+) -> bool {
+    // Returns true if the cast on probe key `pcol` is proven value-preserving (safe to compare raw `pcol`).
+    // Returns false if we must reconstruct `TRY_CAST(pcol AS <cast_ty>)`.
+    if cast_ty.is_empty() { return true }
+    // `IS NOT DISTINCT FROM` with a cast always reconstructs `TRY_CAST` so NULL keys match NULL keys
+    if is_ndf { return false }
+    let .Some((t_lo, t_hi, t_uns)) = w22_int_type_bounds(cast_ty) else { return true }
+    let .Some((ptbl_name, pwhere_opt)) = w22_probe_table_and_where(arena, probe_tr) else { return false }
+    let ptkey = resolve_table_key(eng, ptbl_name)
+    let .Some(ptbl) = eng.tables.get_view(ptkey) else { return false }
+    let .Some(pci) = ptbl.schema.find_column(pcol) else { return false }
+
+    // Check probe column declared storage type (e.g. UINTEGER cannot represent negative build keys!)
+    let pdecl = sqlparser.to_upper_ascii((eng.settings.lookup("__COLTYPE__${ptkey}__${sqlparser.to_upper_ascii(pcol)}") ?? "").trim())
+    if w22_int_type_bounds(pdecl) is .Some((s_lo, s_hi, s_uns)) {
+        if build_has_i64 && (build_min_i < s_lo || build_max_i > s_hi) {
+            return false
+        }
+        if s_uns && !t_uns && build_has_i64 && build_min_i < 0 {
+            return false
+        }
+    }
+
+    // Fast direct i64 min/max scan on probe table
+    let col_ty = ptbl.schema.columns[pci].ty
+    if !(col_ty is .Int64) { return false }
+    let has_nn = false
+    let p_lo: i64 = std.i64.MAX
+    let p_hi: i64 = std.i64.MIN
+    for ch in ptbl.chunks {
+        let cv = ch.columns[pci]
+        let nr = ch.row_count
+        if nr == 0 { continue }
+        if !cv.validity.all_valid && w22_validity_all_null(cv.validity, nr) { continue }
+        let all_v = cv.validity.all_valid
+        for r in 0..nr {
+            if !all_v && !cv.validity.is_valid(r) { continue }
+            let iv = cv.ints[r]
+            if !has_nn {
+                p_lo = iv
+                p_hi = iv
+                has_nn = true
+            } else {
+                if iv < p_lo { p_lo = iv }
+                if iv > p_hi { p_hi = iv }
+            }
+        }
+    }
+    if !has_nn { return true }
+    w22_where_proves_int_bounds(arena, pwhere_opt, sqlparser.to_upper_ascii(pcol), t_lo, t_hi, p_lo, p_hi)
+}
+
+priv fn w22_fast_build_col_stats(
+    btbl: TableData,
+    bci: u64,
+    is_str: bool,
+    is_hugeint: bool,
+    max_in_cnt: u64,
+) -> (u64, bool, bool, columnar.Value, columnar.Value, bool, i64, i64, u64, Vec<columnar.Value>, u64, u64) {
+    // Returns `(non_null_cnt, has_null, has_minmax, min_v, max_v, all_i64, min_i, max_i, dist_cnt, uniq_vals, min_str_pfx, max_str_pfx)`.
+    // Fast path for `Int64`/`Date`/`Timestamp` avoids allocating `str` on 100k–600k build tables!
+    let col_ty = btbl.schema.columns[bci].ty
+    let non_null_cnt: u64 = 0
+    let has_null = false
+    let min_v: columnar.Value = .Null
+    let max_v: columnar.Value = .Null
+    let has_minmax = false
+    let min_i: i64 = std.i64.MAX
+    let max_i: i64 = std.i64.MIN
+    let min_str_pfx: u64 = std.u64.MAX
+    let max_str_pfx: u64 = 0
+    let uniq_vals: Vec<columnar.Value> = []
+
+    if col_ty is .Int64 || col_ty is .Date || col_ty is .Timestamp {
+        let cap_dist = std.num.max(max_in_cnt, 64u64) + 1u64
+        let uniq_i: Set<i64> = Set.new()
+        let dist_overflow = false
+        for ch in btbl.chunks {
+            let cv = ch.columns[bci]
+            let nr = ch.row_count
+            if nr == 0 { continue }
+            if !cv.validity.all_valid && w22_validity_all_null(cv.validity, nr) {
+                has_null = true
+                continue
+            }
+            let all_v = cv.validity.all_valid
+            for r in 0..nr {
+                if !all_v && !cv.validity.is_valid(r) {
+                    has_null = true
+                    continue
+                }
+                let iv = cv.ints[r]
+                non_null_cnt += 1
+                if !has_minmax {
+                    min_i = iv
+                    max_i = iv
+                    has_minmax = true
+                } else {
+                    if iv < min_i { min_i = iv }
+                    if iv > max_i { max_i = iv }
+                }
+                if !dist_overflow {
+                    if uniq_i.insert(iv) {
+                        if uniq_i.len() <= cap_dist {
+                            let vv = match col_ty {
+                                .Date => columnar.Value.Date(iv)
+                                .Timestamp => columnar.Value.Timestamp(iv)
+                                _ => columnar.Value.Int64(iv)
+                            }
+                            uniq_vals.push(move vv)
+                        } else {
+                            dist_overflow = true
+                        }
+                    }
+                }
+            }
+        }
+        if has_minmax {
+            min_v = match col_ty {
+                .Date => columnar.Value.Date(min_i)
+                .Timestamp => columnar.Value.Timestamp(min_i)
+                _ => columnar.Value.Int64(min_i)
+            }
+            max_v = match col_ty {
+                .Date => columnar.Value.Date(max_i)
+                .Timestamp => columnar.Value.Timestamp(max_i)
+                _ => columnar.Value.Int64(max_i)
+            }
+        }
+        let dist_cnt = if dist_overflow { cap_dist + 1u64 } else { uniq_i.len() }
+        return (non_null_cnt, has_null, has_minmax, move min_v, move max_v, col_ty is .Int64, min_i, max_i, dist_cnt, move uniq_vals, min_str_pfx, max_str_pfx)
+    }
+
+    // General path (Varchar / Decimal / Float / Hugeint) with bounded `uniq_set`
+    let cap_dist = std.num.max(max_in_cnt, 64u64) + 1u64
+    let uniq_s: Set<str> = Set.new()
+    let dist_overflow = false
+    for ch in btbl.chunks {
+        let cv = ch.columns[bci]
+        let nr = ch.row_count
+        if nr == 0 { continue }
+        let all_v = cv.validity.all_valid
+        for r in 0..nr {
+            if !all_v && !cv.validity.is_valid(r) {
+                has_null = true
+                continue
+            }
+            let v = cv.get_value(r)
+            if v is .Null { has_null = true; continue }
+            non_null_cnt += 1
+            if !has_minmax {
+                min_v = v.clone()
+                max_v = v.clone()
+                has_minmax = true
+            } else {
+                if v.cmp_sql(min_v) is .Less { min_v = v.clone() }
+                if v.cmp_sql(max_v) is .Greater { max_v = v.clone() }
+            }
+            if is_str && v is .Varchar(sv) {
+                let pfx = explain_str_prefix_u32(sv)
+                if pfx < min_str_pfx { min_str_pfx = pfx }
+                if pfx > max_str_pfx { max_str_pfx = pfx }
+            }
+            if !dist_overflow {
+                let ks = v.to_display_str()
+                if uniq_s.insert(move ks) {
+                    if uniq_s.len() <= cap_dist {
+                        uniq_vals.push(move v)
+                    } else {
+                        dist_overflow = true
+                    }
+                }
+            }
+        }
+    }
+    let dist_cnt = if dist_overflow { cap_dist + 1u64 } else { uniq_s.len() }
+    let _ = is_hugeint
+    (non_null_cnt, has_null, has_minmax, move min_v, move max_v, false, min_i, max_i, dist_cnt, move uniq_vals, min_str_pfx, max_str_pfx)
+}
+
+priv fn w22_compute_join_runtime_filters(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    left: sqlparser.TableRefId,
+    right: sqlparser.TableRefId,
+    jtype: str,
+    on: Option<sqlparser.ExprId>,
+    using_cols: [str],
+    probe_est_rows: u64,
+    cte_queries: Map<str, sqlparser.QueryId>,
+) -> Option<(Vec<(str, str)>, Option<(u64, u64)>)> {
+    let dis_opt = sqlparser.to_upper_ascii(eng.settings.lookup("DISABLED_OPTIMIZERS") ?? "")
+    if dis_opt.contains("JOIN_FILTER_PUSHDOWN") { return .None }
+    if jtype != "INNER" && jtype != "SEMI" && jtype != "RIGHT_SEMI" && jtype != "RIGHT" {
+        return .None
+    }
+    let .Table { name: b_name, .. } = arena.table_refs[right.raw.to_u64()] else { return .None }
+    if cte_queries.contains(Engine.table_key(b_name)) { return .None }
+    let bkey = resolve_table_key(eng, b_name)
+    let .Some(btbl) = eng.tables.get_view(bkey) else { return .None }
+    let build_rows = btbl.row_count()
+    if build_rows == 0 { return .None }
+
+    let l_aliases: Set<str> = Set.new()
+    let r_aliases: Set<str> = Set.new()
+    explain_collect_tr_aliases(arena, left, mut l_aliases, 0u32)
+    explain_collect_tr_aliases(arena, right, mut r_aliases, 0u32)
+
+    // Each pred: `(probe_col, build_col, op, probe_cast_ty, probe_is_try_cast)`
+    let preds: Vec<(str, str, sqlparser.BinaryOp, str, bool)> = []
+    for u in using_cols {
+        if !u.starts_with("__") {
+            preds.push((u.clone(), u.clone(), .Eq, "", false))
+        }
+    }
+    if on is .Some(oe) {
+        let conjs: Vec<sqlparser.ExprId> = []
+        flatten_and_conjuncts(arena, oe, mut conjs)
+        for cj in conjs {
+            if arena.exprs[cj.raw.to_u64()] is .Binary { op, left: el, right: er } {
+                if !(op is .Eq || op is .IsNotDistinctFrom || op is .Ge || op is .Gt || op is .Le || op is .Lt) {
+                    continue
+                }
+                let .Some((lt, ln, lcast, ltry)) = w22_unwrap_probe_cast_info(arena, el) else { continue }
+                let .Some((rt, rn, rcast, rtry)) = w22_unwrap_probe_cast_info(arena, er) else { continue }
+                let ltu = sqlparser.to_upper_ascii(lt)
+                let rtu = sqlparser.to_upper_ascii(rt)
+                let swap_sides = if !ltu.is_empty() && r_aliases.contains(ltu) && !l_aliases.contains(ltu) {
+                    true
+                } else if !rtu.is_empty() && l_aliases.contains(rtu) && !r_aliases.contains(rtu) {
+                    true
+                } else if ltu.is_empty() && rtu.is_empty() && btbl.schema.find_column(rn).is_none() && btbl.schema.find_column(ln).is_some() {
+                    true
+                } else {
+                    false
+                }
+                if swap_sides {
+                    let fop = match op {
+                        .Lt => sqlparser.BinaryOp.Gt
+                        .Le => sqlparser.BinaryOp.Ge
+                        .Gt => sqlparser.BinaryOp.Lt
+                        .Ge => sqlparser.BinaryOp.Le
+                        _ => op
+                    }
+                    preds.push((rn, ln, fop, rcast, rtry))
+                } else {
+                    preds.push((ln, rn, op, lcast, ltry))
+                }
+            }
+        }
+    }
+    let n_eq_keys: u64 = 0
+    for pr in preds {
+        if pr.2 is .Eq || pr.2 is .IsNotDistinctFrom { n_eq_keys += 1 }
+    }
+    if n_eq_keys == 0 { return .None }
+
+    let allow_prf_bf = if n_eq_keys >= 2 {
+        probe_est_rows == 0 || (build_rows <= probe_est_rows / 20u64)
+    } else {
+        true
+    }
+    let dyn_or_thresh: u64 = (try std.num.parse_u64((eng.settings.lookup("DYNAMIC_OR_FILTER_THRESHOLD") ?? "50").trim())).ok() ?? 50u64
+    let dis_cte_fp = dis_opt.contains("CTE_FILTER_PUSHER")
+
+    let out_filters: Vec<(str, str)> = []
+    let rg_prune_opt: Option<(u64, u64)> = .None
+
+    for pr in preds {
+        let pcol = pr.0
+        let bcol = pr.1
+        let op = pr.2
+        let pcast = pr.3
+        let ptry = pr.4
+        if !explain_can_push_join_filter_into_probe(arena, left, sqlparser.to_upper_ascii(pcol), cte_queries, dis_cte_fp, 0u32) {
+            continue
+        }
+        let .Some(bci) = btbl.schema.find_column(bcol) else { continue }
+        let bcol_ty = btbl.schema.columns[bci].ty
+        let decl_up = sqlparser.to_upper_ascii((eng.settings.lookup("__COLTYPE__${bkey}__${sqlparser.to_upper_ascii(bcol)}") ?? "").trim())
+        let is_hugeint = decl_up.contains("HUGEINT") || decl_up.contains("INT128")
+        let is_ts = bcol_ty is .Timestamp || bcol_ty is .Date
+        let is_str = (bcol_ty is .Varchar) && !is_hugeint && !decl_up.starts_with("DECIMAL") && !decl_up.starts_with("NUMERIC")
+
+        let (non_null_cnt, has_null, has_minmax, min_v, max_v, all_i64, min_i, max_i, dist_cnt, uniq_vals, min_str_pfx, max_str_pfx) =
+            w22_fast_build_col_stats(btbl, bci, is_str, is_hugeint, dyn_or_thresh)
+        if non_null_cnt == 0 || !has_minmax { continue }
+
+        let is_ndf = op is .IsNotDistinctFrom
+        // Check whether narrowing/unsigned cast on probe key is proven value-preserving
+        let cast_proven = if ptry {
+            false
+        } else {
+            w22_compute_probe_cast_proof(eng, arena, left, pcol, pcast, is_ndf, min_i, max_i, all_i64)
+        }
+        let key_expr = if !pcast.is_empty() && !cast_proven {
+            "TRY_CAST($pcol AS ${sqlparser.to_upper_ascii(pcast)})"
+        } else {
+            pcol.clone()
+        }
+        let needs_try_cast_null_guard = !pcast.is_empty() && !cast_proven && !ptry
+
+        if op is .Ge || op is .Gt {
+            let lo_s = explain_fmt_runtime_val(min_v, is_str)
+            out_filters.push((pcol.clone(), "optional: ($key_expr >= $lo_s)"))
+            continue
+        }
+        if op is .Le || op is .Lt {
+            let hi_s = explain_fmt_runtime_val(max_v, is_str)
+            out_filters.push((pcol.clone(), "optional: ($key_expr <= $hi_s)"))
+            continue
+        }
+
+        let ndf_pass_null = is_ndf && has_null
+        if dist_cnt == 1 {
+            let v_s = explain_fmt_runtime_val(min_v, is_str)
+            if ndf_pass_null {
+                out_filters.push((pcol.clone(), "($key_expr IS NULL) OR ($key_expr IS NOT DISTINCT FROM $v_s)"))
+            } else if needs_try_cast_null_guard {
+                out_filters.push((pcol.clone(), "optional: (($key_expr IS NULL) OR ($key_expr = $v_s))"))
+            } else {
+                out_filters.push((pcol.clone(), "$key_expr = $v_s"))
+            }
+            continue
+        }
+
+        let is_dense_int = if all_i64 && !is_ts && max_i >= min_i && dist_cnt <= 64 {
+            let d = range_diff_u64(max_i, min_i)
+            d < std.u64.MAX && (d + 1u64) == dist_cnt
+        } else {
+            false
+        }
+        let can_prf = if is_hugeint {
+            false
+        } else if is_str {
+            min_str_pfx <= max_str_pfx && (max_str_pfx - min_str_pfx) <= 1_048_576u64
+        } else if (all_i64 || is_ts) && max_i >= min_i {
+            // Wide sparse ranges (e.g. step=1000 over 100k rows => span=99,999,000 with 100k rows) use BF when range/rows > 64 and span > 64M
+            let span = range_diff_u64(max_i, min_i)
+            span <= 67_108_864u64
+        } else {
+            false
+        }
+        let use_in_filter = dyn_or_thresh > 0
+            && build_rows <= 65536u64
+            && dist_cnt <= dyn_or_thresh
+            && dist_cnt <= 128
+            && !is_dense_int
+
+        let key_parts: Vec<str> = []
+        if use_in_filter {
+            uniq_vals.sort_by { a, b => a.cmp_sql(b) }
+            let vp: Vec<str> = Vec.with_capacity(uniq_vals.len())
+            for uv in uniq_vals { vp.push(explain_fmt_runtime_val(uv, is_str)) }
+            let in_s = "$key_expr IN (${std.text.join(vp, ", ")})"
+            if ndf_pass_null || needs_try_cast_null_guard {
+                key_parts.push("optional: (($key_expr IS NULL) OR ($in_s))")
+            } else {
+                key_parts.push("optional: ($in_s)")
+            }
+        } else {
+            let lo_s = explain_fmt_runtime_val(min_v, is_str)
+            let hi_s = explain_fmt_runtime_val(max_v, is_str)
+            if ndf_pass_null || needs_try_cast_null_guard {
+                key_parts.push("optional: (($key_expr IS NULL) OR ($key_expr >= $lo_s))")
+                key_parts.push("optional: (($key_expr IS NULL) OR ($key_expr <= $hi_s))")
+            } else {
+                key_parts.push("optional: ($key_expr >= $lo_s)")
+                key_parts.push("optional: ($key_expr <= $hi_s)")
+            }
+        }
+        if allow_prf_bf {
+            if can_prf {
+                key_parts.push("$key_expr IN PRF($pcol)")
+            } else if !is_hugeint && (all_i64 || is_ts || is_str) {
+                key_parts.push("$key_expr IN BF($pcol)")
+            }
+        }
+        if !key_parts.is_empty() {
+            out_filters.push((pcol.clone(), std.text.join(key_parts, " AND ")))
+        }
+
+        // Row-group all-NULL / min-max pruning on probe scan when probe DB has explicit ROW_GROUP_SIZE
+        if op is .Eq && rg_prune_opt.is_none() && arena.table_refs[left.raw.to_u64()] is .Table { name: p_name, .. } {
+            let p_db = if split_two_part(p_name) is .Some((cat, _)) {
+                Engine.table_key(cat)
+            } else {
+                let s_db = Engine.table_key(eng.settings.lookup("__DATABASE__") ?? "")
+                if !s_db.is_empty() && eng.settings.contains("__ATTACH_RGS__$s_db") { s_db } else { "" }
+            }
+            if !p_db.is_empty() && eng.settings.get_view("__ATTACH_RGS__$p_db") is .Some(rgs_s) {
+                let rg_sz = (try std.num.parse_u64(rgs_s.trim())).ok() ?? 0u64
+                if rg_sz > 0 {
+                    if eng.tables.get_view(resolve_table_key(eng, p_name)) is .Some(ptbl) {
+                        if ptbl.schema.find_column(pcol) is .Some(pci) {
+                            let ptot = ptbl.row_count()
+                            let n_rgs = (ptot + rg_sz - 1u64) / rg_sz
+                            if n_rgs > 1 && n_rgs <= 4096 {
+                                let sc_rgs: u64 = 0
+                                let cur_rg: u64 = 0
+                                let in_rg: u64 = 0
+                                let rg_has_nn = false
+                                let rg_min: columnar.Value = .Null
+                                let rg_max: columnar.Value = .Null
+                                for pch in ptbl.chunks {
+                                    let pcv = pch.columns[pci]
+                                    let nr_p = pch.row_count
+                                    let all_v_p = pcv.validity.all_valid
+                                    for r in 0..nr_p {
+                                        if all_v_p || pcv.validity.is_valid(r) {
+                                            let pv = pcv.get_value(r)
+                                            if !(pv is .Null) {
+                                                if !rg_has_nn {
+                                                    rg_min = pv.clone()
+                                                    rg_max = move pv
+                                                    rg_has_nn = true
+                                                } else {
+                                                    if pv.cmp_sql(rg_min) is .Less { rg_min = pv.clone() }
+                                                    if pv.cmp_sql(rg_max) is .Greater { rg_max = move pv }
+                                                }
+                                            }
+                                        }
+                                        in_rg += 1
+                                        if in_rg == rg_sz {
+                                            if rg_has_nn && !(rg_max.cmp_sql(min_v) is .Less) && !(rg_min.cmp_sql(max_v) is .Greater) {
+                                                sc_rgs += 1
+                                            }
+                                            cur_rg += 1
+                                            in_rg = 0
+                                            rg_has_nn = false
+                                            rg_min = .Null
+                                            rg_max = .Null
+                                        }
+                                    }
+                                }
+                                if in_rg > 0 {
+                                    if rg_has_nn && !(rg_max.cmp_sql(min_v) is .Less) && !(rg_min.cmp_sql(max_v) is .Greater) {
+                                        sc_rgs += 1
+                                    }
+                                    cur_rg += 1
+                                }
+                                if cur_rg > 0 {
+                                    rg_prune_opt = .Some((sc_rgs, cur_rg))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if out_filters.is_empty() { return .None }
+    .Some((move out_filters, rg_prune_opt))
+}
+
+priv fn w22_maybe_upgrade_probe_index_scan(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    left: sqlparser.TableRefId,
+    mut ln: ExplainNode,
+    actual_rows: u64,
+) {
+    if ln.op != "SEQ_SCAN" { return }
+    let .Table { name: l_tbl_n, .. } = arena.table_refs[left.raw.to_u64()] else { return }
+    // If probe scan already received a Dynamic Filter with `optional: (col IN (...))` or `col IN PRF(col)`,
+    // check whether that column is indexed/PK/UNIQUE on `l_tbl_n`!
+    let dyn_f = ""
+    for kv in ln.extra {
+        if kv.0 == "Dynamic Filters" {
+            dyn_f = kv.1.clone()
+            break
+        }
+    }
+    if dyn_f.is_empty() { return }
+    // Don't upgrade TRY_CAST dynamic filters (cast prevents direct ART lookup)
+    let dyn_up = sqlparser.to_upper_ascii(dyn_f)
+    if dyn_up.contains("TRY_CAST(") { return }
+    if explain_filter_uses_index_scan_with_raw(eng, l_tbl_n, dyn_f, dyn_f, ln.est_rows, actual_rows) {
+        for ei in 0..ln.extra.len() {
+            if ln.extra[ei].0 == "Type" {
+                ln.extra[ei].1 = "Index Scan"
+                break
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 5. Index Scan Predicate Classification (IS NOT DISTINCT FROM & OR rules)
+// ----------------------------------------------------------------------------
+
+priv fn w22_split_top_level_and(f: str) -> Vec<str> {
+    // Splits `f` on top-level ` AND ` (paren depth 0), skipping the ` AND ` belonging to `BETWEEN ... AND ...`.
+    let out: Vec<str> = []
+    let n = f.len()
+    let depth: u64 = 0
+    let start: u64 = 0
+    let in_sq = false
+    let between_pending = false
+    let i: u64 = 0
+    while i < n {
+        let b = f.byte(i)
+        if b == '\'' {
+            in_sq = !in_sq
+            i += 1
+            continue
+        }
+        if in_sq {
+            i += 1
+            continue
+        }
+        if b == '(' {
+            depth += 1
+            i += 1
+            continue
+        }
+        if b == ')' {
+            if depth > 0 { depth -= 1 }
+            i += 1
+            continue
+        }
+        if depth == 0 {
+            if i + 9 <= n && f[i..(i + 9)] == " BETWEEN " {
+                between_pending = true
+                i += 9
+                continue
+            }
+            if i + 5 <= n && f[i..(i + 5)] == " AND " {
+                if between_pending {
+                    between_pending = false
+                    i += 5
+                    continue
+                }
+                let seg = f[start..i].trim()
+                if !seg.is_empty() { out.push(move seg) }
+                i += 5
+                start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    let tail = f[start..n].trim()
+    if !tail.is_empty() { out.push(move tail) }
+    out
+}
+
+priv fn w22_single_conj_matches_index_key(seg: str, k: str) -> (bool, bool) {
+    // Returns `(decided, allow_index_scan)` for a single AND conjunct `seg`.
+    let f = seg.trim()
+    while f.len() >= 2 && f.starts_with("(") && f.ends_with(")") {
+        // Only strip outer parens if they wrap the entire expression
+        let d: u64 = 0
+        let wraps = for ci in 0..f.len() {
+            let b = f.byte(ci)
+            if b == '(' { d += 1 }
+            else if b == ')' {
+                if d > 0 { d -= 1 }
+                if d == 0 && ci + 1 < f.len() { break false }
+            }
+        } else {
+            true
+        }
+        if !wraps { break }
+        f = f[1..(f.len() - 1)].trim()
+    }
+
+    // Check `IS NOT DISTINCT FROM`
+    if f.contains("IS NOT DISTINCT FROM") {
+        if f.starts_with("NOT ") || f.starts_with("NOT(") || f.contains(") = FALSE") || f.contains("= FALSE") {
+            return (true, false)
+        }
+        if (try f.find("IS NOT DISTINCT FROM")).ok() is .Some(pos) {
+            let lhs = f[0..pos].trim()
+            let rhs = f[(pos + 20)..f.len()].trim()
+            if lhs == "NULL" || rhs == "NULL" || lhs.starts_with("NULL ") || rhs.starts_with("NULL ") {
+                return (true, false)
+            }
+            if lhs == k || rhs == k {
+                return (true, true)
+            }
+        }
+        return (true, false)
+    }
+
+    // Check top-level ` OR ` (not inside `IN (...)` or `PRF(`):
+    // ART index scan supports OR ONLY when every branch is `k = const` or `const = k` (no `>`, `<`, or other columns)!
+    if f.contains(" OR ") && !f.contains(" IN ") && !f.contains(" IN(") {
+        let parts = f.split(" OR ")
+        let all_eq_on_k = parts.len() >= 2
+        for p in parts {
+            let pt = p.trim()
+            while pt.len() >= 2 && pt.starts_with("(") && pt.ends_with(")") {
+                pt = pt[1..(pt.len() - 1)].trim()
+            }
+            if pt.contains(">") || pt.contains("<") || pt.contains("<>") || pt.contains("!=") {
+                all_eq_on_k = false
+                break
+            }
+            if (try pt.find("=")).ok() is .Some(ep) {
+                let lhs = pt[0..ep].trim()
+                let rhs = pt[(ep + 1)..pt.len()].trim()
+                if lhs != k && rhs != k {
+                    all_eq_on_k = false
+                    break
+                }
+            } else {
+                all_eq_on_k = false
+                break
+            }
+        }
+        return (true, all_eq_on_k)
+    }
+
+    (false, false)
+}
+
+priv fn w22_filter_matches_index_key_extra(filter_up: str, raw_key: str) -> (bool, bool) {
+    // Returns `(decided, allow_index_scan)`.
+    // Handles:
+    //  1) `NOT (... IS NOT DISTINCT FROM ...)` or `(... IS NOT DISTINCT FROM ...) = FALSE` -> Sequential Scan
+    //  2) `col IS NOT DISTINCT FROM NULL` -> Sequential Scan; `col IS NOT DISTINCT FROM <non-null>` -> Index Scan
+    //  3) Top-level `OR`: ONLY allow Index Scan when EVERY branch is an equality on the same key column!
+    //  4) Conjunctions (`c1 AND c2 ...`): allow Index Scan if ANY top-level conjunct matches `k`!
+    let k = raw_key.trim()
+    while k.len() >= 2 && k.starts_with("(") && k.ends_with(")") {
+        k = k[1..(k.len() - 1)].trim()
+    }
+    k = sqlparser.to_upper_ascii(engine_expr.strip_ident_quotes(k))
+    if k.is_empty() { return (false, false) }
+
+    // Unwrap outer `OPTIONAL: (...)`
+    let f = filter_up.trim()
+    if f.starts_with("OPTIONAL:") {
+        f = f[9..f.len()].trim()
+        while f.len() >= 2 && f.starts_with("(") && f.ends_with(")") {
+            f = f[1..(f.len() - 1)].trim()
+        }
+    }
+
+    let conjs = w22_split_top_level_and(f)
+    if conjs.len() <= 1 {
+        return w22_single_conj_matches_index_key(f, k)
+    }
+
+    // Only intercept conjunctions when at least one conjunct uses NDF or OR
+    let has_special = for c in conjs {
+        if c.contains("IS NOT DISTINCT FROM") || c.contains(" OR ") { break true }
+    } else {
+        false
+    }
+    if !has_special { return (false, false) }
+
+    for c in conjs {
+        let (dec, ok) = w22_single_conj_matches_index_key(c, k)
+        if dec {
+            if ok { return (true, true) }
+        } else if filter_matches_index_key(c, raw_key) {
+            return (true, true)
+        }
+    }
+    (true, false)
+}
+
+// ----------------------------------------------------------------------------
+// 6. Join Operator Selection (`IE_JOIN`, `PIECEWISE_MERGE_JOIN`, `NESTED_LOOP_JOIN`)
+// ----------------------------------------------------------------------------
+
+priv fn w22_refine_join_operator(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    kind: sqlparser.JoinKind,
+    on: Option<sqlparser.ExprId>,
+    using_cols: [str],
+    cur_op: str,
+    cur_disp: str,
+    ln_est: u64,
+    rn_est: u64,
+) -> (str, str) {
+    if !using_cols.is_empty() || kind is .Cross || kind is .Natural || kind is .AsofInner || kind is .AsofLeft {
+        return (cur_op.clone(), cur_disp.clone())
+    }
+    let .Some(oid) = on else { return (cur_op.clone(), cur_disp.clone()) }
+    let conjs: Vec<sqlparser.ExprId> = []
+    flatten_and_conjuncts(arena, oid, mut conjs)
+    let has_eq = false
+    let has_ndf = false
+    let ineq_count: u64 = 0
+    for c in conjs {
+        match arena.exprs[c.raw.to_u64()] {
+            .Binary { op, left: bl, right: br } => {
+                let both_sides = !engine_expr.expr_is_const_for_order_by(arena, bl, 0u32)
+                    && !engine_expr.expr_is_const_for_order_by(arena, br, 0u32)
+                if both_sides && op is .Eq { has_eq = true }
+                else if both_sides && op is .IsNotDistinctFrom { has_ndf = true }
+                else if both_sides && (op is .Lt || op is .Le || op is .Gt || op is .Ge) { ineq_count += 1 }
+            }
+            .Between { expr: be, lo: blo, hi: bhi, negated: false } => {
+                let lhs_nc = !engine_expr.expr_is_const_for_order_by(arena, be, 0u32)
+                let lo_nc = !engine_expr.expr_is_const_for_order_by(arena, blo, 0u32)
+                let hi_nc = !engine_expr.expr_is_const_for_order_by(arena, bhi, 0u32)
+                if lhs_nc && (lo_nc || hi_nc) { ineq_count += 2 }
+            }
+            _ => {}
+        }
+    }
+
+    let prefer_range = sqlparser.to_upper_ascii((eng.settings.lookup("PREFER_RANGE_JOINS") ?? "false").trim()) == "TRUE"
+    let nlj_thresh: u64 = (try std.num.parse_u64((eng.settings.lookup("NESTED_LOOP_JOIN_THRESHOLD") ?? "5").trim())).ok() ?? 5u64
+    let merge_thresh: u64 = (try std.num.parse_u64((eng.settings.lookup("MERGE_JOIN_THRESHOLD") ?? "1000").trim())).ok() ?? 1000u64
+    let min_side = std.num.min(ln_est, rn_est)
+
+    // When `prefer_range_joins=true` and `>= 2` range inequalities exist (including SEMI/ANTI joins with extra `=` or arithmetic predicates):
+    if ineq_count >= 2 && (!has_eq || prefer_range) {
+        if has_ndf && min_side <= nlj_thresh {
+            return ("NESTED_LOOP_JOIN", "Nested Loop Join")
+        }
+        if min_side > 0 && min_side <= nlj_thresh {
+            return ("NESTED_LOOP_JOIN", "Nested Loop Join")
+        }
+        if min_side > 0 && min_side <= merge_thresh {
+            return ("PIECEWISE_MERGE_JOIN", "Piecewise Merge Join")
+        }
+        return ("IE_JOIN", "IE Join")
+    }
+    (cur_op.clone(), cur_disp.clone())
+}
+
+// ----------------------------------------------------------------------------
+// 7. EXPLAIN Expression Rewrites: OR NULL, constant_or_null, Monotone Preimage
+// ----------------------------------------------------------------------------
+
+priv fn w22_expr_is_null_lit(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> bool {
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralNull => true
+        .Cast { expr, .. } => w22_expr_is_null_lit(arena, expr)
+        _ => false
+    }
+}
+
+priv fn w22_simplify_root_or_null(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    strip_qual: bool,
+    nd: u32,
+) -> (u8, str) {
+    // Returns `(0, "")` if not an OR containing NULL; `(1, "")` if all branches are NULL (Empty Result);
+    // `(2, simplified_sql)` if some NULL branches were stripped!
+    if !(arena.exprs[eid.raw.to_u64()] is .Binary { op: .Or, .. }) { return (0u8, "") }
+    let branches: Vec<sqlparser.ExprId> = []
+    explain_collect_or_branches(arena, eid, mut branches)
+    if branches.len() < 2 { return (0u8, "") }
+    let has_null_br = false
+    let kept: Vec<str> = []
+    for br in branches {
+        if w22_expr_is_null_lit(arena, br) {
+            has_null_br = true
+        } else {
+            kept.push(engine_expr.reconstruct_expr_sql_with(arena, br, engine_expr.ReconstructSqlOptions { strip_qual }, nd))
+        }
+    }
+    if !has_null_br { return (0u8, "") }
+    if kept.is_empty() { return (1u8, "") }
+    (2u8, std.text.join(kept, " OR "))
+}
+
+priv fn w22_try_rewrite_const_or_null_proj(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    tbl_name: str,
+    nd: u32,
+) -> Option<str> {
+    // 1) `NOT constant_or_null(false, e)` -> `constant_or_null(true, e)` (and vice versa)
+    // 2) `NOT (enum_col IN (<all enum values>))` -> `constant_or_null(false, enum_col)`
+    // 3) `enum_col IN (<all enum values>)` -> `constant_or_null(true, enum_col)`
+    match arena.exprs[eid.raw.to_u64()] {
+        .Unary { op: .Not, expr: inner } => {
+            match arena.exprs[inner.raw.to_u64()] {
+                .FuncCall { name, args, .. } if name == "CONSTANT_OR_NULL" && args.len() >= 2 => {
+                    if arena.exprs[args[0].raw.to_u64()] is .LiteralBool(bv) {
+                        let neg_s = if bv { "false" } else { "true" }
+                        let rest: Vec<str> = [neg_s]
+                        for ai in 1..args.len() {
+                            rest.push(engine_expr.reconstruct_expr_sql_with(arena, args[ai], engine_expr.ReconstructSqlOptions { strip_qual: true }, nd))
+                        }
+                        return .Some("constant_or_null(${std.text.join(rest, ", ")})")
+                    }
+                }
+                .InList { expr: ie, items, negated } => {
+                    if !tbl_name.is_empty() && arena.exprs[ie.raw.to_u64()] is .ColumnRef { name: cn, .. } {
+                        let tkey = resolve_table_key(eng, tbl_name)
+                        if explain_lookup_col_enum_vals(eng, tkey, cn) is .Some(evals) && !evals.is_empty() && !explain_in_list_has_null(arena, items.view_of()) {
+                            let covered = for ev in evals {
+                                let found = for it in items {
+                                    if explain_unwrap_str_lit(arena, it) == .Some(ev.clone()) { break true }
+                                } else { false }
+                                if !found { break false }
+                            } else { true }
+                            if covered {
+                                let res_b = if negated { "true" } else { "false" }
+                                return .Some("constant_or_null($res_b, $cn)")
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        .InList { expr: ie, items, negated } => {
+            if !tbl_name.is_empty() && arena.exprs[ie.raw.to_u64()] is .ColumnRef { name: cn, .. } {
+                let tkey = resolve_table_key(eng, tbl_name)
+                if explain_lookup_col_enum_vals(eng, tkey, cn) is .Some(evals) && !evals.is_empty() && !explain_in_list_has_null(arena, items.view_of()) {
+                    let covered = for ev in evals {
+                        let found = for it in items {
+                            if explain_unwrap_str_lit(arena, it) == .Some(ev.clone()) { break true }
+                        } else { false }
+                        if !found { break false }
+                    } else { true }
+                    if covered {
+                        let res_b = if negated { "false" } else { "true" }
+                        return .Some("constant_or_null($res_b, $cn)")
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+priv fn w22_try_rewrite_having_const_or_null(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    st: sqlparser.SelectStmt,
+) -> Option<str> {
+    // When `HAVING m >= 0` is always true for non-null `m` (where `m` is min/max/first/last/any_value/mode/median/quantile of `x`),
+    // DuckDB folds it to `constant_or_null(true, m, 0)` because aggregate outputs remain nullable!
+    let .Some(hid) = st.having else { return .None }
+    let .Binary { op, left, right } = arena.exprs[hid.raw.to_u64()] else { return .None }
+    if !(op is .Ge || op is .Gt || op is .Le || op is .Lt) { return .None }
+    let .ColumnRef { name: alias_n, .. } = arena.exprs[left.raw.to_u64()] else { return .None }
+    let .Some(.Int64(cval)) = zm_try_const(arena, right) else { return .None }
+    let .Some(ftr) = st.from else { return .None }
+    let .Table { name: tname, .. } = arena.table_refs[ftr.raw.to_u64()] else { return .None }
+    let .Some(tbl) = eng.tables.get_view(resolve_table_key(eng, tname)) else { return .None }
+
+    // Find matching bounded aggregate in SELECT items
+    let alias_up = sqlparser.to_upper_ascii(alias_n)
+    let src_col = ""
+    for it in st.items {
+        if !it.alias.is_empty() && sqlparser.to_upper_ascii(it.alias) == alias_up {
+            if arena.exprs[it.expr.raw.to_u64()] is .FuncCall { name: fnm, args, .. } && !args.is_empty() {
+                if fnm == "MIN" || fnm == "MAX" || fnm == "FIRST" || fnm == "LAST"
+                    || fnm == "ANY_VALUE" || fnm == "ARG_MIN" || fnm == "ARG_MAX"
+                    || fnm == "MODE" || fnm == "MEDIAN" || fnm == "QUANTILE_CONT" || fnm == "QUANTILE_DISC"
+                {
+                    if arena.exprs[args[0].raw.to_u64()] is .ColumnRef { name: xcol, .. } {
+                        src_col = xcol.clone()
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if src_col.is_empty() { return .None }
+    let .Some(ci) = tbl.schema.find_column(src_col) else { return .None }
+    let zm = ChunkZonemap {}
+    for ch in tbl.chunks { zm = zm_merge_interval(zm, zm_col_stats(ch.columns[ci])) }
+    if !zm.has_non_null { return .None }
+    let (.Int64(mn), .Int64(mx)) = (zm.min_v, zm.max_v) else { return .None }
+    let always_true = match op {
+        .Ge => mn >= cval
+        .Gt => mn > cval
+        .Le => mx <= cval
+        .Lt => mx < cval
+        _ => false
+    }
+    if always_true {
+        return .Some("constant_or_null(true, $alias_n, $cval)")
+    }
+    .None
+}
+
+// ----------------------------------------------------------------------------
+// 8. Monotone Preimage Rewrites (`year(dt)`, `date_part('year', dt)`, `epoch(t)`, `epoch_us(t)`)
+// ----------------------------------------------------------------------------
+
+priv fn w22_pad4_year(y: i64) -> str {
+    if y < 0 {
+        let ay = -y
+        if ay < 10 { return "000$ay (BC)" }
+        if ay < 100 { return "00$ay (BC)" }
+        if ay < 1000 { return "0$ay (BC)" }
+        return "$ay (BC)"
+    }
+    if y < 10 { return "000$y" }
+    if y < 100 { return "00$y" }
+    if y < 1000 { return "0$y" }
+    "$y"
+}
+
+priv fn w22_match_year_call(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> Option<str> {
+    let .FuncCall { name, args, .. } = arena.exprs[eid.raw.to_u64()] else { return .None }
+    if name == "YEAR" && args.len() == 1 {
+        if arena.exprs[args[0].raw.to_u64()] is .ColumnRef { name: cn, .. } {
+            return .Some(cn.clone())
+        }
+    } else if (name == "DATE_PART" || name == "EXTRACT") && args.len() == 2 {
+        if arena.exprs[args[0].raw.to_u64()] is .LiteralStr(part)
+            && sqlparser.to_upper_ascii(part.trim()) == "YEAR"
+            && arena.exprs[args[1].raw.to_u64()] is .ColumnRef { name: cn, .. }
+        {
+            return .Some(cn.clone())
+        }
+    }
+    .None
+}
+
+priv fn w22_try_monotone_preimage_filter(
+    eng: Engine,
+    tbl_name: str,
+    arena: sqlparser.AstArena,
+    wid: sqlparser.ExprId,
+) -> Option<str> {
+    if tbl_name.is_empty() { return .None }
+    let .Binary { op, left, right } = arena.exprs[wid.raw.to_u64()] else { return .None }
+    if !(op is .Eq || op is .Lt || op is .Le || op is .Gt || op is .Ge) { return .None }
+    let .Some(.Int64(cval)) = zm_try_const(arena, right) else { return .None }
+    let tkey = resolve_table_key(eng, tbl_name)
+    let .Some(tbl) = eng.tables.get_view(tkey) else { return .None }
+
+    // 1) `year(dt) OP const` / `date_part('year', dt) OP const` / `extract(year FROM dt) OP const`
+    if w22_match_year_call(arena, left) is .Some(cn) {
+        let .Some(ci) = tbl.schema.find_column(cn) else { return .None }
+        let cty = tbl.schema.columns[ci].ty
+        let is_date = cty is .Date
+        let is_ts = cty is .Timestamp
+        if !is_date && !is_ts { return .None }
+        let min_y: i64 = if is_date { -5877641 } else { -290308 }
+        let max_y: i64 = if is_date { 5881580 } else { 294247 }
+        if (op is .Gt || op is .Ge) && cval < min_y {
+            return .Some("$cn != '-infinity' AND $cn < 'infinity'")
+        }
+        if (op is .Lt || op is .Le) && cval > max_y {
+            return .Some("$cn != '-infinity' AND $cn < 'infinity'")
+        }
+        let end_sfx = if is_ts { " 23:59:59.999999" } else { "" }
+        let start_sfx = if is_ts { " 00:00:00" } else { "" }
+        return match op {
+            .Eq => {
+                let ys = w22_pad4_year(cval)
+                .Some("$cn >= '${ys}-01-01${start_sfx}' AND $cn <= '${ys}-12-31${end_sfx}'")
+            }
+            .Lt => {
+                let ys = w22_pad4_year(cval - 1)
+                .Some("$cn != '-infinity' AND $cn <= '${ys}-12-31${end_sfx}'")
+            }
+            .Le => {
+                let ys = w22_pad4_year(cval)
+                .Some("$cn != '-infinity' AND $cn <= '${ys}-12-31${end_sfx}'")
+            }
+            .Gt => {
+                let ys = w22_pad4_year(cval + 1)
+                .Some("$cn >= '${ys}-01-01${start_sfx}' AND $cn < 'infinity'")
+            }
+            .Ge => {
+                let ys = w22_pad4_year(cval)
+                .Some("$cn >= '${ys}-01-01${start_sfx}' AND $cn < 'infinity'")
+            }
+            _ => .None
+        }
+    }
+
+    // 2) `epoch(t) OP const` / `epoch_us(t) OP const` on TIMESTAMP / DATE
+    if arena.exprs[left.raw.to_u64()] is .FuncCall { name: fnm, args, .. }
+        && (fnm == "EPOCH" || fnm == "EPOCH_US" || fnm == "EPOCH_MS")
+        && args.len() == 1
+        && arena.exprs[args[0].raw.to_u64()] is .ColumnRef { name: cn, .. }
+    {
+        let .Some(ci) = tbl.schema.find_column(cn) else { return .None }
+        let cty = tbl.schema.columns[ci].ty
+        if !(cty is .Timestamp || cty is .Date) { return .None }
+        if fnm == "EPOCH_US" && cty is .Timestamp {
+            let max_fin: i64 = 9223372036854775806i64
+            let min_fin: i64 = -9223372036854775806i64
+            if op is .Le && cval >= max_fin {
+                return .Some("$cn != '-infinity' AND $cn < 'infinity'")
+            }
+            if op is .Gt && cval == min_fin {
+                return .Some("$cn >= '290309-12-21 (BC) 19:59:05.224195' AND $cn < 'infinity'")
+            }
+            if op is .Eq && cval == max_fin {
+                return .Some("$cn >= '294247-01-10 04:00:54.775806' AND $cn < 'infinity'")
+            }
+            if op is .Ge && cval <= min_fin {
+                return .Some("$cn != '-infinity' AND $cn < 'infinity'")
+            }
+        }
+        if (fnm == "EPOCH" || fnm == "EPOCH_MS") && (op is .Gt || op is .Ge) && cval <= -9223372036854775807i64 {
+            return .Some("$cn != '-infinity' AND $cn < 'infinity'")
+        }
+        if (fnm == "EPOCH" || fnm == "EPOCH_MS") && (op is .Lt || op is .Le) && cval >= 9223372036854775807i64 {
+            return .Some("$cn != '-infinity' AND $cn < 'infinity'")
+        }
+    }
+
+    .None
+}
+
+priv fn w22_days_from_civil_year_start(y: i64) -> i64 {
+    // Days since 1970-01-01 for `y-01-01` (Howard Hinnant algorithm)
+    let yr = y - 1
+    let era = if yr >= 0 { yr / 400 } else { (yr - 399) / 400 }
+    let yoe = yr - era * 400
+    let doy = 306i64 // Jan 1 when month=1 -> shifted m=10 -> (153*10+2)/5 + 1 - 1 = 306
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn w22_parse_interval_days(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t == "00:00:00" { return .Some(0i64) }
+    if explain_rg_parse_days_interval(t) is .Some(d) { return .Some(d) }
+    if t.ends_with(" 00:00:00") && t.len() > 9 {
+        return explain_rg_parse_days_interval(t[0..(t.len() - 9)])
+    }
+    .None
+}
+
+priv fn w22_monotone_and_interval_rg_scan_counts(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+) -> Option<(u64, u64)> {
+    // Handles:
+    //  1) `year(dt) OP const` / `date_part('year', dt) OP const` on DATE column (monotone_preimage.test)
+    //  2) `iv OP INTERVAL 'N days'` on INTERVAL column (interval_row_group_pruning.test)
+    let .Select(st) = arena.queries[qid.raw.to_u64()] else { return .None }
+    let .Some(wid) = st.where_expr else { return .None }
+    let .Some(ftr) = st.from else { return .None }
+    let .Table { name: tname, .. } = arena.table_refs[ftr.raw.to_u64()] else { return .None }
+    let tkey = resolve_table_key(eng, tname)
+    let .Some(tbl) = eng.tables.get_view(tkey) else { return .None }
+    let total_rows = tbl.row_count()
+    if total_rows == 0 { return .None }
+
+    let db_pref = if split_two_part(tname) is .Some((cat, _)) {
+        Engine.table_key(cat)
+    } else {
+        let s_db = Engine.table_key(eng.settings.lookup("__DATABASE__") ?? "")
+        if !s_db.is_empty() && eng.settings.contains("__ATTACH_RGS__$s_db") { s_db } else { "" }
+    }
+    let rg_size: u64 = if !db_pref.is_empty() && eng.settings.get_view("__ATTACH_RGS__$db_pref") is .Some(rs) {
+        (try std.num.parse_u64(rs.trim())).ok() ?? 122880u64
+    } else {
+        122880u64
+    }
+    if rg_size == 0 { return .None }
+    let num_rgs = (total_rows + rg_size - 1) / rg_size
+    if num_rgs <= 1 || num_rgs > 4096 { return .None }
+
+    let .Binary { op, left, right } = arena.exprs[wid.raw.to_u64()] else { return .None }
+    if !(op is .Eq || op is .Gt || op is .Ge || op is .Lt || op is .Le) { return .None }
+
+    // Case 1: `year(dt) OP const` on DATE column
+    if w22_match_year_call(arena, left) is .Some(cn) {
+        if zm_try_const(arena, right) is .Some(.Int64(yr)) {
+            if tbl.schema.find_column(cn) is .Some(ci) && tbl.schema.columns[ci].ty is .Date {
+                let lo_day = w22_days_from_civil_year_start(yr)
+                let hi_day = w22_days_from_civil_year_start(yr + 1) - 1
+                let scanned: u64 = 0
+                for rgi in 0..num_rgs {
+                    let rg_s = rgi * rg_size
+                    let rg_e = std.num.min(total_rows, rg_s + rg_size)
+                    let (_, hnn, mn_v, mx_v) = rg_chunks_col_stats(tbl.chunks.view_of(), ci, rg_s, rg_e)
+                    if !hnn { continue }
+                    if mn_v is .Date(dmin) && mx_v is .Date(dmax) {
+                        let keep = match op {
+                            .Eq => dmax >= lo_day && dmin <= hi_day
+                            .Gt => dmax > hi_day
+                            .Ge => dmax >= lo_day
+                            .Lt => dmin < lo_day
+                            .Le => dmin <= hi_day
+                            _ => true
+                        }
+                        if keep { scanned += 1 }
+                    } else {
+                        scanned += 1
+                    }
+                }
+                return .Some((scanned, num_rgs))
+            }
+        }
+    }
+
+    // Case 2: `iv OP INTERVAL 'N days'` on INTERVAL column (stored as Varchar)
+    if arena.exprs[left.raw.to_u64()] is .ColumnRef { name: cn, .. }
+        && arena.exprs[right.raw.to_u64()] is .LiteralInterval { months: 0, days: rhs_days, micros: 0 }
+    {
+        if target_storage_ver_prior_to_2_0(eng, tname) { return .None }
+        if tbl.schema.find_column(cn) is .Some(ci) && tbl.schema.columns[ci].ty is .Varchar {
+            let scanned: u64 = 0
+            let any_parsed = false
+            for rgi in 0..num_rgs {
+                let rg_s = rgi * rg_size
+                let rg_e = std.num.min(total_rows, rg_s + rg_size)
+                let has_iv = false
+                let mn_d: i64 = std.i64.MAX
+                let mx_d: i64 = std.i64.MIN
+                let all_ok = true
+                let off: u64 = 0
+                for ch in tbl.chunks {
+                    let ch_end = off + ch.row_count
+                    if ch_end > rg_s && off < rg_e {
+                        let rs = if rg_s > off { rg_s - off } else { 0 }
+                        let re = std.num.min(ch.row_count, rg_e - off)
+                        let col = ch.columns[ci]
+                        for r in rs..re {
+                            if !col.validity.all_valid && !col.validity.is_valid(r) { continue }
+                            if w22_parse_interval_days(col.strs[r]) is .Some(dv) {
+                                any_parsed = true
+                                if !has_iv { mn_d = dv; mx_d = dv; has_iv = true }
+                                else {
+                                    if dv < mn_d { mn_d = dv }
+                                    if dv > mx_d { mx_d = dv }
+                                }
+                            } else {
+                                all_ok = false
+                                break
+                            }
+                        }
+                    }
+                    off = ch_end
+                    if !all_ok || off >= rg_e { break }
+                }
+                if !all_ok { return .None }
+                if !has_iv { continue }
+                let keep = match op {
+                    .Eq => rhs_days >= mn_d && rhs_days <= mx_d
+                    .Gt => mx_d > rhs_days
+                    .Ge => mx_d >= rhs_days
+                    .Lt => mn_d < rhs_days
+                    .Le => mn_d <= rhs_days
+                    _ => true
+                }
+                if keep { scanned += 1 }
+            }
+            if any_parsed { return .Some((scanned, num_rgs)) }
+        }
+    }
+
+    .None
+}
+
+// ----------------------------------------------------------------------------
+// 9. Parquet All-NaN RG Pruning, file_row_number Empty Result & View Stats Empty
+// ----------------------------------------------------------------------------
+
+priv fn w22_pq_all_nan_prune_rg(
+    footer: formats.ParquetFooter,
+    rg: formats.RowGroupMeta,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+) -> Option<bool> {
+    // A row group whose non-NULL values are ALL NaN (`!has_min_max && has_nan_count && nan_count > 0 && null_count + nan_count >= num_rows`)
+    // cannot satisfy `< finite` or `<= finite` (since NaN sorts greater than every finite float in DuckDB)!
+    let .Binary { op, left, right } = arena.exprs[eid.raw.to_u64()] else { return .None }
+    if !(op is .Lt || op is .Le || op is .Gt || op is .Ge) { return .None }
+    let .ColumnRef { name: cn, .. } = arena.exprs[left.raw.to_u64()] else { return .None }
+    let rhs_num: Option<f64> = match zm_try_const(arena, right) {
+        .Some(.Int64(iv)) => .Some(iv.to_f64())
+        .Some(.Float64(fv)) => if fv == fv { .Some(fv) } else { .None }
+        _ => .None
+    }
+    let .Some(rv) = rhs_num else { return .None }
+    let .Some((_, cm)) = pq_find_col_meta(footer, rg, sqlparser.to_upper_ascii(cn)) else { return .None }
+    if !cm.stats.has_min_max && cm.stats.has_nan_count && cm.stats.nan_count > 0 {
+        let nulls = if cm.stats.has_null_count { cm.stats.null_count } else { 0u64 }
+        if nulls + cm.stats.nan_count >= rg.num_rows {
+            // Only NaN (and NULL) exist in this RG: `< rv` and `<= rv` are always false for finite `rv`!
+            if op is .Lt || op is .Le { return .Some(true) }
+            // `> rv` and `>= rv` are true for NaN!
+            return .Some(false)
+        }
+    }
+    // Also handle finite RGs against `d < rv` / `d > rv` when `has_min_max` on DOUBLE/FLOAT
+    if cm.stats.has_min_max && cm.stats.has_nan_count && cm.stats.nan_count == 0
+        && !cm.stats.stats_min.is_empty() && !cm.stats.stats_max.is_empty()
+    {
+        if (try std.num.parse_f64(cm.stats.stats_min.trim())).ok() is .Some(mn)
+            && (try std.num.parse_f64(cm.stats.stats_max.trim())).ok() is .Some(mx)
+        {
+            let pruned = match op {
+                .Lt => mn >= rv
+                .Le => mn > rv
+                .Gt => mx <= rv
+                .Ge => mx < rv
+                _ => false
+            }
+            return .Some(pruned)
+        }
+    }
+    .None
+}
+
+priv fn w22_pq_file_row_number_rg_counts(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+) -> Option<(u64, u64)> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let .Select(st) = arena.queries[qid.raw.to_u64()] else { return .None }
+    let .Some(wid) = st.where_expr else { return .None }
+    let .Some(ftr) = st.from else { return .None }
+    let uri = match arena.table_refs[ftr.raw.to_u64()] {
+        .File { uri: fu, .. } => if infer_uri_format(fu) == "PARQUET" { fu.clone() } else { return .None }
+        .TableFunc { name: fnm, args, .. } => {
+            if (fnm == "READ_PARQUET" || fnm == "PARQUET_SCAN" || fnm == "READ_SINGLE_PARQUET_FILE") && !args.is_empty() {
+                if arena.exprs[args[0].raw.to_u64()] is .LiteralStr(su) { su.clone() } else { return .None }
+            } else {
+                return .None
+            }
+        }
+        _ => return .None
+    }
+    if uri.contains("*") || uri.contains("?") || uri.contains("[") { return .None }
+    let .Binary { op, left, right } = arena.exprs[wid.raw.to_u64()] else { return .None }
+    if !(op is .Gt || op is .Ge) { return .None }
+    let .ColumnRef { name: cn, .. } = arena.exprs[left.raw.to_u64()] else { return .None }
+    if sqlparser.to_upper_ascii(cn) != "FILE_ROW_NUMBER" { return .None }
+    let .Some(.Int64(bound)) = zm_try_const(arena, right) else { return .None }
+    let .Ok((footer, _, _)) = (try formats.read_parquet_footer(eng.cache, uri)) else { return .None }
+    let tot_rows: i64 = 0
+    for rg in footer.row_groups { tot_rows += rg.num_rows.to_i64() }
+    let num_rgs = footer.row_groups.len()
+    if num_rgs == 0 { return .None }
+    let empty = if op is .Gt { bound >= tot_rows - 1 } else { bound >= tot_rows }
+    if empty {
+        return .Some((0u64, num_rgs))
+    }
+    .None
+}
+
+priv fn w22_view_stats_empty_where(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    st: sqlparser.SelectStmt,
+) -> bool {
+    // For a non-secure view `CREATE VIEW regular_view AS SELECT * FROM integers`,
+    // check whether outer WHERE (e.g. `i > 100000`) is proven empty by underlying table stats!
+    let .Some(wid) = st.where_expr else { return false }
+    let .Some(ftr) = st.from else { return false }
+    let .Table { name: vname, .. } = arena.table_refs[ftr.raw.to_u64()] else { return false }
+    let vk = Engine.table_key(vname)
+    if is_secure_view_key(eng, vk) { return false }
+    let .Some(vw) = eng.views.get_view(vk) else { return false }
+    let .Select(vst) = vw.arena.queries[vw.query.raw.to_u64()] else { return false }
+    let .Some(vftr) = vst.from else { return false }
+    let .Table { name: base_tbl, .. } = vw.arena.table_refs[vftr.raw.to_u64()] else { return false }
+    let fake_arena = arena.clone()
+    let fake_tr = fake_arena.add_table_ref(.Table { name: base_tbl.clone(), alias: "", version: .None })
+    let fake_st = st.clone()
+    fake_st.from = .Some(fake_tr)
+    fake_st.where_expr = .Some(wid)
+    explain_table_stats_empty_where(eng, fake_arena, fake_st)
+}
+
+priv fn w22_secure_view_hides_rows(vw: ViewDef) -> bool {
+    let .Select(vst) = vw.arena.queries[vw.query.raw.to_u64()] else { return true }
+    if vst.where_expr.is_some() || vst.limit.is_some() || vst.limit_expr.is_some()
+        || vst.offset.is_some() || vst.offset_expr.is_some()
+        || vst.distinct || !vst.distinct_on.is_empty()
+        || vst.sample.is_some() || !vst.group_by.is_empty() || vst.group_by_all
+        || !vst.grouping_sets.is_empty() || vst.having.is_some() || vst.qualify.is_some()
+    {
+        return true
+    }
+    let .Some(vftr) = vst.from else { return true }
+    !(vw.arena.table_refs[vftr.raw.to_u64()] is .Table { .. })
+}
+
+priv fn w22_estimate_non_hiding_secure_view_rows(
+    eng: Engine,
+    vw: ViewDef,
+    pushed_filter: str,
+    base_est: u64,
+) -> u64 {
+    if pushed_filter.is_empty() || w22_secure_view_hides_rows(vw) { return base_est }
+    let .Select(vst) = vw.arena.queries[vw.query.raw.to_u64()] else { return base_est }
+    let .Some(vftr) = vst.from else { return base_est }
+    let .Table { name: base_tbl, .. } = vw.arena.table_refs[vftr.raw.to_u64()] else { return base_est }
+    let .Some(tbl) = eng.tables.get_view(resolve_table_key(eng, base_tbl)) else { return base_est }
+    // Handle simple `col > const` / `col >= const` / `col < const` / `col <= const` on integer column
+    let pf = pushed_filter.trim()
+    let ops: [(str, u8)] = [(">=", 1u8), ("<=", 2u8), (">", 3u8), ("<", 4u8)]
+    for o in ops {
+        if (try pf.find(o.0)).ok() is .Some(pos) {
+            let lhs = pf[0..pos].trim()
+            let rhs = pf[(pos + o.0.len())..pf.len()].trim()
+            if (try std.num.parse_i64(rhs)).ok() is .Some(rv) {
+                if tbl.schema.find_column(lhs) is .Some(ci) && tbl.schema.columns[ci].ty is .Int64 {
+                    let match_cnt: u64 = 0
+                    for ch in tbl.chunks {
+                        let cv = ch.columns[ci]
+                        for r in 0..ch.row_count {
+                            if !cv.validity.all_valid && !cv.validity.is_valid(r) { continue }
+                            let iv = cv.ints[r]
+                            let ok = match o.1 {
+                                1u8 => iv >= rv
+                                2u8 => iv <= rv
+                                3u8 => iv > rv
+                                _ => iv < rv
+                            }
+                            if ok { match_cnt += 1 }
+                        }
+                    }
+                    return match_cnt
+                }
+            }
+            break
+        }
+    }
+    base_est
+}
+
+priv fn w22_simplify_eq_range_filter_str(s: str) -> str {
+    // Collapse redundant `a >= 1 AND a <= 1` -> `a = 1`
+    let t = s.trim()
+    let .Some(and_pos) = (try t.find(" AND ")).ok() else { return s.clone() }
+    let l = t[0..and_pos].trim()
+    let r = t[(and_pos + 5)..t.len()].trim()
+    if (try l.find(" >= ")).ok() is .Some(lp) && (try r.find(" <= ")).ok() is .Some(rp) {
+        let lcol = l[0..lp].trim()
+        let lval = l[(lp + 4)..l.len()].trim()
+        let rcol = r[0..rp].trim()
+        let rval = r[(rp + 4)..r.len()].trim()
+        if lcol == rcol && lval == rval && !lcol.is_empty() && !lval.is_empty() {
+            return "$lcol = $lval"
+        }
+    }
+    s.clone()
+}
+
+priv fn w22_cte_consumers_all_pushable(
+    arena: sqlparser.AstArena,
+    st: sqlparser.SelectStmt,
+    cte_key: str,
+) -> bool {
+    // Guard against pushing a filter from one scalar subquery consumer into a materialized CTE
+    // when another scalar subquery consumer has NO filter (or only volatile / __internal_barrier filter)!
+    if st.where_expr is .Some(wid) {
+        let ws = sqlparser.to_upper_ascii(engine_expr.reconstruct_expr_sql_with(arena, wid, engine_expr.ReconstructSqlOptions {}, 0u32))
+        if ws.contains("__INTERNAL_BARRIER(") { return false }
+    }
+    let refs_with_flt: u64 = 0
+    let refs_without_flt: u64 = 0
+    for it in st.items {
+        let srefs = collect_expr_subquery_refs(arena, it.expr)
+        for sqid in srefs.scalars {
+            if arena.queries[sqid.raw.to_u64()] is .Select(sqst) {
+                if sqst.from is .Some(sftr) && arena.table_refs[sftr.raw.to_u64()] is .Table { name: sn, .. }
+                    && Engine.table_key(sn) == cte_key
+                {
+                    if sqst.where_expr is .Some(sw) {
+                        let sw_conjs: Vec<sqlparser.ExprId> = []
+                        flatten_and_conjuncts(arena, sw, mut sw_conjs)
+                        let has_det = for c in sw_conjs {
+                            let cs = sqlparser.to_upper_ascii(engine_expr.reconstruct_expr_sql_with(arena, c, engine_expr.ReconstructSqlOptions {}, 0u32))
+                            if !cs.contains("RANDOM(") && !cs.contains("NEXTVAL(") && !cs.contains("__INTERNAL_BARRIER(") {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if has_det { refs_with_flt += 1 } else { refs_without_flt += 1 }
+                    } else {
+                        refs_without_flt += 1
+                    }
+                }
+            }
+        }
+    }
+    !(refs_with_flt > 0 && refs_without_flt > 0)
+}

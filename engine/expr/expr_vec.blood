@@ -1,0 +1,4152 @@
+namespace engine_expr
+
+// ============================================================================
+// Vectorized Unboxed Expression, String, CASE/COALESCE, and Filter Kernels
+// ============================================================================
+
+/// Compiled SQL `LIKE` / `ILIKE` execution plan for constant patterns.
+pub enum VecLikePlan {
+    /// Matches every non-NULL string (`%`, `%%`, ...).
+    MatchAll
+    /// Exact literal match (no `%` or `_` wildcards).
+    Exact(str)
+    /// Prefix match (`foo%`).
+    Prefix(str)
+    /// Suffix match (`%bar`).
+    Suffix(str)
+    /// Substring match (`%baz%`).
+    Contains(str)
+    /// Prefix + suffix match (`foo%bar`).
+    PrefixSuffix { prefix: str, suffix: str }
+    /// General pattern containing `_`, multiple `%`, or non-ASCII ILIKE literal.
+    General { pattern: str, escape: str }
+}
+
+priv fn vec_is_ascii_bytes(b: [u8]) -> bool {
+    for i in 0..b.len() {
+        if b[i] >= 128u8 { return false }
+    }
+    true
+}
+
+priv fn vec_ascii_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+priv fn vec_ascii_eq_ci(a: [u8], b_lower: [u8]) -> bool {
+    if a.len() != b_lower.len() { return false }
+    for i in 0..a.len() {
+        if vec_ascii_lower_byte(a[i]) != b_lower[i] { return false }
+    }
+    true
+}
+
+priv fn vec_ascii_starts_with_ci(a: [u8], p_lower: [u8]) -> bool {
+    if a.len() < p_lower.len() { return false }
+    for i in 0..p_lower.len() {
+        if vec_ascii_lower_byte(a[i]) != p_lower[i] { return false }
+    }
+    true
+}
+
+priv fn vec_ascii_ends_with_ci(a: [u8], s_lower: [u8]) -> bool {
+    if a.len() < s_lower.len() { return false }
+    let off = a.len() - s_lower.len()
+    for i in 0..s_lower.len() {
+        if vec_ascii_lower_byte(a[off + i]) != s_lower[i] { return false }
+    }
+    true
+}
+
+priv fn vec_ascii_contains_ci(hay: [u8], ned_lower: [u8]) -> bool {
+    let nlen = ned_lower.len()
+    if nlen == 0 { return true }
+    if hay.len() < nlen { return false }
+    let first = ned_lower[0]
+    let limit = hay.len() - nlen
+    let i: u64 = 0
+    while i <= limit {
+        if vec_ascii_lower_byte(hay[i]) == first {
+            let ok = for j in 1..nlen {
+                if vec_ascii_lower_byte(hay[i + j]) != ned_lower[j] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Zero-allocation byte-level ASCII wildcard matcher for general `LIKE` / `ILIKE` patterns.
+/// Matches DuckDB's streaming trailing-escape semantics: a trailing escape character only errors
+/// when the matcher actually reaches it during matching of a given row.
+priv fn vec_ascii_like_general(
+    text: [u8],
+    pat: [u8],
+    has_esc: bool,
+    esc_b: u8,
+    ci: bool,
+) -> bool fails { engine_core.Error } {
+    let ti: u64 = 0
+    let pi: u64 = 0
+    let star_pi: u64 = std.u64.MAX
+    let star_ti: u64 = 0
+    while ti < text.len() {
+        if pi < pat.len() {
+            let p = pat[pi]
+            if has_esc && p == esc_b {
+                if pi + 1 >= pat.len() {
+                    fail .Exec { message: "Syntax Error: Like pattern must not end with escape character" }
+                }
+                let lit = pat[pi + 1]
+                let hit = if ci {
+                    vec_ascii_lower_byte(text[ti]) == vec_ascii_lower_byte(lit)
+                } else {
+                    text[ti] == lit
+                }
+                if hit {
+                    ti += 1
+                    pi += 2
+                    continue
+                }
+            } else if p == '%' {
+                star_pi = pi
+                star_ti = ti
+                pi += 1
+                continue
+            } else if p == '_' {
+                ti += 1
+                pi += 1
+                continue
+            } else {
+                let hit = if ci {
+                    vec_ascii_lower_byte(text[ti]) == vec_ascii_lower_byte(p)
+                } else {
+                    text[ti] == p
+                }
+                if hit {
+                    ti += 1
+                    pi += 1
+                    continue
+                }
+            }
+        }
+        if star_pi != std.u64.MAX {
+            pi = star_pi + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() {
+        if has_esc && pat[pi] == esc_b {
+            if pi + 1 >= pat.len() {
+                fail .Exec { message: "Syntax Error: Like pattern must not end with escape character" }
+            }
+            return false
+        }
+        if pat[pi] == '%' {
+            pi += 1
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Compile a constant SQL `LIKE` / `ILIKE` pattern (validating escape syntax once per chunk).
+pub fn VecLikePlan.compile(
+    pattern: str,
+    escape: str,
+    case_insensitive: bool,
+) -> VecLikePlan fails { engine_core.Error } {
+    let eb: [u8] = escape
+    if eb.len() > 1 {
+        fail .Exec { message: "Syntax Error: Invalid escape string" }
+    }
+    let has_esc = eb.len() == 1
+    let esc_b: u8 = if has_esc { eb[0] } else { 0u8 }
+    let pb: [u8] = pattern
+
+    // Parse pattern into unescaped literal segments separated by `%` runs; abort to General on `_`
+    // or trailing escape character (DuckDB only errors on trailing escape when reached per row).
+    let has_underscore = false
+    let starts_pct = false
+    let ends_pct = false
+    let segments: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < pb.len() {
+        let c = pb[i]
+        if has_esc && c == esc_b {
+            if i + 1 >= pb.len() {
+                return .General { pattern: pattern.clone(), escape: escape.clone() }
+            }
+            cur.push_byte(pb[i + 1])
+            i += 2
+            continue
+        }
+        if c == '_' {
+            has_underscore = true
+            i += 1
+            continue
+        }
+        if c == '%' {
+            if segments.is_empty() && cur.is_empty() && !has_underscore {
+                starts_pct = true
+            }
+            if !cur.is_empty() {
+                segments.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+            while i < pb.len() && pb[i] == '%' && !(has_esc && esc_b == '%') {
+                i += 1
+            }
+            if i == pb.len() {
+                ends_pct = true
+            }
+            continue
+        }
+        cur.push_byte(c)
+        i += 1
+    }
+    if !cur.is_empty() {
+        segments.push(cur.to_str() ?? "")
+    }
+    if has_underscore {
+        return .General { pattern: pattern.clone(), escape: escape.clone() }
+    }
+    if segments.is_empty() {
+        if starts_pct || ends_pct {
+            return .MatchAll
+        }
+        return .Exact("")
+    }
+    if case_insensitive {
+        // For ILIKE, fast ASCII plans require all literal segment bytes < 128 so Unicode folding
+        // (e.g. İ -> i, K -> k) is delegated accurately.
+        for seg in segments {
+            let sb: [u8] = seg
+            if !vec_is_ascii_bytes(sb) {
+                return .General { pattern: pattern.clone(), escape: escape.clone() }
+            }
+        }
+    }
+    if segments.len() == 1 {
+        let lit = if case_insensitive { to_lower_ascii(segments[0]) } else { segments[0].clone() }
+        if !starts_pct && !ends_pct {
+            return .Exact(move lit)
+        }
+        if !starts_pct && ends_pct {
+            return .Prefix(move lit)
+        }
+        if starts_pct && !ends_pct {
+            return .Suffix(move lit)
+        }
+        return .Contains(move lit)
+    }
+    if segments.len() == 2 && !starts_pct && !ends_pct {
+        let p = if case_insensitive { to_lower_ascii(segments[0]) } else { segments[0].clone() }
+        let s = if case_insensitive { to_lower_ascii(segments[1]) } else { segments[1].clone() }
+        return .PrefixSuffix { prefix: move p, suffix: move s }
+    }
+    .General { pattern: pattern.clone(), escape: escape.clone() }
+}
+
+/// Match a single non-NULL string against a compiled `VecLikePlan`.
+pub fn vec_like_match_compiled(
+    plan: VecLikePlan,
+    orig_pat: str,
+    escape: str,
+    ci: bool,
+    text: str,
+) -> bool fails { engine_core.Error } {
+    if !ci {
+        return match plan {
+            .MatchAll => true
+            .Exact(lit) => text == lit
+            .Prefix(p) => text.starts_with(p)
+            .Suffix(s) => text.ends_with(s)
+            .Contains(sub) => text.contains(sub)
+            .PrefixSuffix { prefix, suffix } => {
+                text.len() >= prefix.len() + suffix.len()
+                    && text.starts_with(prefix)
+                    && text.ends_with(suffix)
+            }
+            .General { pattern, escape: esc } => {
+                let tb: [u8] = text
+                let pb: [u8] = pattern
+                let eb: [u8] = esc
+                if vec_is_ascii_bytes(tb) && vec_is_ascii_bytes(pb) {
+                    vec_ascii_like_general(tb, pb, eb.len() == 1, if eb.len() == 1 { eb[0] } else { 0u8 }, false)?
+                } else {
+                    eval_like_escape_impl(text, pattern, esc, false)?
+                }
+            }
+        }
+    }
+    let tb: [u8] = text
+    if !vec_is_ascii_bytes(tb) {
+        return eval_like_escape_impl(text, orig_pat, escape, true)?
+    }
+    match plan {
+        .MatchAll => true
+        .Exact(lit) => {
+            let lb: [u8] = lit
+            vec_ascii_eq_ci(tb, lb)
+        }
+        .Prefix(p) => {
+            let pb: [u8] = p
+            vec_ascii_starts_with_ci(tb, pb)
+        }
+        .Suffix(s) => {
+            let sb: [u8] = s
+            vec_ascii_ends_with_ci(tb, sb)
+        }
+        .Contains(sub) => {
+            let sb: [u8] = sub
+            vec_ascii_contains_ci(tb, sb)
+        }
+        .PrefixSuffix { prefix, suffix } => {
+            let pb: [u8] = prefix
+            let sb: [u8] = suffix
+            tb.len() >= pb.len() + sb.len()
+                && vec_ascii_starts_with_ci(tb, pb)
+                && vec_ascii_ends_with_ci(tb, sb)
+        }
+        .General { pattern, escape: esc } => {
+            let pb: [u8] = pattern
+            let eb: [u8] = esc
+            if vec_is_ascii_bytes(pb) {
+                vec_ascii_like_general(tb, pb, eb.len() == 1, if eb.len() == 1 { eb[0] } else { 0u8 }, true)?
+            } else {
+                eval_like_escape_impl(text, pattern, esc, true)?
+            }
+        }
+    }
+}
+
+/// Evaluate `col LIKE/ILIKE 'const_pat'` (with optional escape and negation) directly into a Bool `ColumnVector`.
+priv fn vec_eval_like_const_col(
+    lv: columnar.ColumnVector,
+    pattern: str,
+    escape: str,
+    ci: bool,
+    negated: bool,
+) -> columnar.ColumnVector fails { engine_core.Error } {
+    let n = lv.len
+    if n == 0 {
+        return columnar.ColumnVector.with_capacity(.Bool, 0)
+    }
+    let plan = VecLikePlan.compile(pattern, escape, ci)?
+    let ss = lv.strs.view_of()
+    if lv.validity.all_valid {
+        let bs: Vec<u8> = Vec.with_capacity(n)
+        for r in 0..n {
+            let m = vec_like_match_compiled(plan, pattern, escape, ci, ss[r])?
+            let keep = if negated { !m } else { m }
+            bs.push(if keep { 1u8 } else { 0u8 })
+        }
+        return columnar.ColumnVector.from_bool(move bs)
+    }
+    let out = columnar.ColumnVector.with_capacity(.Bool, n)
+    for r in 0..n {
+        if !lv.validity.is_valid(r) {
+            out.push_null()
+        } else {
+            let m = vec_like_match_compiled(plan, pattern, escape, ci, ss[r])?
+            out.push_bool(if negated { !m } else { m })
+        }
+    }
+    out
+}
+
+/// Evaluate `col LIKE/ILIKE col` without `columnar.Value` boxing.
+pub fn vec_eval_like_cols(
+    lv: columnar.ColumnVector,
+    rv: columnar.ColumnVector,
+    ci: bool,
+    n: u64,
+) -> columnar.ColumnVector {
+    let ls = lv.strs.view_of()
+    let rs = rv.strs.view_of()
+    let la_all = lv.validity.all_valid
+    let ra_all = rv.validity.all_valid
+    if la_all && ra_all {
+        let bs: Vec<u8> = Vec.with_capacity(n)
+        for r in 0..n {
+            let tb: [u8] = ls[r]
+            let pb: [u8] = rs[r]
+            let hit = if vec_is_ascii_bytes(tb) && vec_is_ascii_bytes(pb) {
+                (try vec_ascii_like_general(tb, pb, false, 0u8, ci)).ok() ?? false
+            } else {
+                sql_like_match(ls[r], rs[r], ci)
+            }
+            bs.push(if hit { 1u8 } else { 0u8 })
+        }
+        return columnar.ColumnVector.from_bool(move bs)
+    }
+    let out = columnar.ColumnVector.with_capacity(.Bool, n)
+    for r in 0..n {
+        if (!la_all && !lv.validity.is_valid(r)) || (!ra_all && !rv.validity.is_valid(r)) {
+            out.push_null()
+        } else {
+            let tb: [u8] = ls[r]
+            let pb: [u8] = rs[r]
+            let hit = if vec_is_ascii_bytes(tb) && vec_is_ascii_bytes(pb) {
+                (try vec_ascii_like_general(tb, pb, false, 0u8, ci)).ok() ?? false
+            } else {
+                sql_like_match(ls[r], rs[r], ci)
+            }
+            out.push_bool(hit)
+        }
+    }
+    out
+}
+
+/// Hook for `LIKE_ESCAPE` / `NOT_LIKE_ESCAPE` / `ILIKE_ESCAPE` / `NOT_ILIKE_ESCAPE` with constant pattern+escape.
+pub fn try_vec_eval_like_escape_chunk(
+    arena: sqlparser.AstArena,
+    name: str,
+    args: [sqlparser.ExprId],
+    scope: EvalScope,
+    chunk: columnar.DataChunk,
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: SubqueryCache,
+    next_d: u32,
+    max_depth: u32,
+) -> Option<columnar.ColumnVector> fails { engine_core.Error } {
+    if chunk.row_count == 0 || args.len() != 3 { return .None }
+    let pat_e = unwrap_collate_expr(arena, args[1])
+    let .LiteralStr(pat) = arena.exprs[pat_e.raw.to_u64()] else { return .None }
+    let .LiteralStr(esc) = arena.exprs[args[2].raw.to_u64()] else { return .None }
+    if esc.len() > 1 { return .None }
+    let ci = name == "ILIKE_ESCAPE" || name == "NOT_ILIKE_ESCAPE"
+    let neg = name == "NOT_LIKE_ESCAPE" || name == "NOT_ILIKE_ESCAPE"
+    let col0_e = unwrap_collate_expr(arena, args[0])
+    if arena.exprs[col0_e.raw.to_u64()] is .ColumnRef { table, name: cname } {
+        if scope.resolve_column(table, cname) is .Some(cidx)
+            && lookup_col_sql_type_borrow(sq_cache.settings, table, cname, scope) != "TIME_NS"
+        {
+            let col0 = chunk.columns[cidx]
+            if col0.ty is .Varchar {
+                return .Some(vec_eval_like_const_col(col0, pat, esc, ci, neg)?)
+            }
+        }
+    }
+    let col0 = eval_expr_chunk_depth(arena, col0_e, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+    if !(col0.ty is .Varchar) { return .None }
+    .Some(vec_eval_like_const_col(col0, pat, esc, ci, neg)?)
+}
+
+// ============================================================================
+// Vectorized Unboxed String Functions & Comparisons
+// ============================================================================
+
+/// Fast O(1) guard identifying plain VARCHAR strings that cannot be JSON/TIME/TIMETZ/INTERVAL/TIMESTAMPTZ.
+priv fn vec_is_plain_varchar(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() { return true }
+    let c = b[0]
+    if c == ' ' || c == '\t' || c == '\n' || c == '\r'
+        || c == '{' || c == '[' || c == '@' || c == '-' || c == '+'
+        || (c >= '0' && c <= '9')
+    {
+        return false
+    }
+    true
+}
+
+/// Fast UTF-8 character count (matches `utf8_char_bounds(s).len() - 1` without allocating).
+priv fn vec_utf8_char_len(s: str) -> i64 {
+    let b: [u8] = s
+    let n = b.len()
+    let cont: u64 = 0
+    for i in 0..n {
+        if (b[i] & 0xC0u8) == 0x80u8 { cont += 1 }
+    }
+    (n - cont).to_i64()
+}
+
+/// Fast `LENGTH`/`LEN` for a single non-NULL string (preserves JSON list/object element count semantics).
+priv fn vec_str_len_one(s: str, allow_json_len: bool) -> i64 {
+    if allow_json_len {
+        let b: [u8] = s
+        if !b.is_empty() {
+            let first = b[0]
+            if first == '[' || first == '{' || first == ' ' || first == '\t' || first == '\n' || first == '\r' {
+                let t = s.trim()
+                if t.starts_with("[") && t.ends_with("]") {
+                    if parse_json_list(t) is .Some(elems) {
+                        return elems.len().to_i64()
+                    }
+                }
+                if t.starts_with("{") && t.ends_with("}") {
+                    if parse_json_object(t) is .Some(entries) {
+                        return entries.len().to_i64()
+                    }
+                }
+            }
+        }
+    }
+    vec_utf8_char_len(s)
+}
+
+/// Vectorized unboxed `LENGTH` / `LEN` / `CHAR_LENGTH` / `CHARACTER_LENGTH`.
+pub fn vec_eval_str_length(col: columnar.ColumnVector, allow_json_len: bool) -> columnar.ColumnVector {
+    let n = col.len
+    if col.ty is .Blob {
+        if col.validity.all_valid {
+            let out: Vec<i64> = Vec.with_capacity(n)
+            for r in 0..n { out.push(col.blobs[r].len().to_i64()) }
+            return columnar.ColumnVector.from_i64(move out)
+        }
+        let out = columnar.ColumnVector.with_capacity(.Int64, n)
+        for r in 0..n {
+            if col.validity.is_valid(r) { out.push_i64(col.blobs[r].len().to_i64()) } else { out.push_null() }
+        }
+        return out
+    }
+    let ss = col.strs.view_of()
+    if col.validity.all_valid {
+        let out: Vec<i64> = Vec.with_capacity(n)
+        for r in 0..n { out.push(vec_str_len_one(ss[r], allow_json_len)) }
+        return columnar.ColumnVector.from_i64(move out)
+    }
+    let out = columnar.ColumnVector.with_capacity(.Int64, n)
+    for r in 0..n {
+        if col.validity.is_valid(r) {
+            out.push_i64(vec_str_len_one(ss[r], allow_json_len))
+        } else {
+            out.push_null()
+        }
+    }
+    out
+}
+
+/// Fast ASCII-first `lower(s)` / `upper(s)` falling back to Unicode mapping only on non-ASCII strings.
+priv fn vec_str_case_one(s: str, to_upper: bool) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let needs_change = false
+    for i in 0..n {
+        let c = b[i]
+        if c >= 128u8 {
+            return if to_upper { unicode_to_upper(s) } else { unicode_to_lower(s) }
+        }
+        if to_upper {
+            if c >= 'a' && c <= 'z' { needs_change = true }
+        } else {
+            if c >= 'A' && c <= 'Z' { needs_change = true }
+        }
+    }
+    if !needs_change {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    if to_upper {
+        for i in 0..n {
+            let c = b[i]
+            if c >= 'a' && c <= 'z' { out.push_byte(c - 32u8) } else { out.push_byte(c) }
+        }
+    } else {
+        for i in 0..n {
+            let c = b[i]
+            if c >= 'A' && c <= 'Z' { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Vectorized unboxed `LOWER` / `LCASE` / `UPPER` / `UCASE`.
+pub fn vec_eval_str_case(col: columnar.ColumnVector, to_upper: bool) -> columnar.ColumnVector {
+    let n = col.len
+    let ss = col.strs.view_of()
+    if col.validity.all_valid {
+        let out: Vec<str> = Vec.with_capacity(n)
+        for r in 0..n { out.push(vec_str_case_one(ss[r], to_upper)) }
+        return columnar.ColumnVector.from_str(move out)
+    }
+    let out = columnar.ColumnVector.with_capacity(.Varchar, n)
+    for r in 0..n {
+        if col.validity.is_valid(r) {
+            out.push_str(vec_str_case_one(ss[r], to_upper))
+        } else {
+            out.push_null()
+        }
+    }
+    out
+}
+
+/// Vectorized unboxed `STARTS_WITH`/`PREFIX` (0), `ENDS_WITH`/`SUFFIX` (1), `CONTAINS` (2).
+pub fn vec_eval_str_pred_const(col: columnar.ColumnVector, needle: str, kind: u8) -> columnar.ColumnVector {
+    let n = col.len
+    let ss = col.strs.view_of()
+    if col.validity.all_valid {
+        let bs: Vec<u8> = Vec.with_capacity(n)
+        if kind == 0u8 {
+            for r in 0..n { bs.push(if ss[r].starts_with(needle) { 1u8 } else { 0u8 }) }
+        } else if kind == 1u8 {
+            for r in 0..n { bs.push(if ss[r].ends_with(needle) { 1u8 } else { 0u8 }) }
+        } else {
+            for r in 0..n { bs.push(if ss[r].contains(needle) { 1u8 } else { 0u8 }) }
+        }
+        return columnar.ColumnVector.from_bool(move bs)
+    }
+    let out = columnar.ColumnVector.with_capacity(.Bool, n)
+    for r in 0..n {
+        if !col.validity.is_valid(r) {
+            out.push_null()
+        } else {
+            let hit = if kind == 0u8 {
+                ss[r].starts_with(needle)
+            } else if kind == 1u8 {
+                ss[r].ends_with(needle)
+            } else {
+                ss[r].contains(needle)
+            }
+            out.push_bool(hit)
+        }
+    }
+    out
+}
+
+pub fn vec_eval_str_pred_cols(lv: columnar.ColumnVector, rv: columnar.ColumnVector, kind: u8) -> columnar.ColumnVector {
+    let n = lv.len
+    let ls = lv.strs.view_of()
+    let rs = rv.strs.view_of()
+    let la_all = lv.validity.all_valid
+    let ra_all = rv.validity.all_valid
+    if la_all && ra_all {
+        let bs: Vec<u8> = Vec.with_capacity(n)
+        if kind == 0u8 {
+            for r in 0..n { bs.push(if ls[r].starts_with(rs[r]) { 1u8 } else { 0u8 }) }
+        } else if kind == 1u8 {
+            for r in 0..n { bs.push(if ls[r].ends_with(rs[r]) { 1u8 } else { 0u8 }) }
+        } else {
+            for r in 0..n { bs.push(if ls[r].contains(rs[r]) { 1u8 } else { 0u8 }) }
+        }
+        return columnar.ColumnVector.from_bool(move bs)
+    }
+    let out = columnar.ColumnVector.with_capacity(.Bool, n)
+    for r in 0..n {
+        let l_ok = la_all || lv.validity.is_valid(r)
+        let r_ok = ra_all || rv.validity.is_valid(r)
+        if !l_ok {
+            out.push_null()
+        } else if !r_ok {
+            if kind == 2u8 && parse_json_list(ls[r]) is .Some(elems) && elems.is_empty() {
+                out.push_bool(false)
+            } else {
+                out.push_null()
+            }
+        } else {
+            let hit = if kind == 0u8 {
+                ls[r].starts_with(rs[r])
+            } else if kind == 1u8 {
+                ls[r].ends_with(rs[r])
+            } else {
+                ls[r].contains(rs[r])
+            }
+            out.push_bool(hit)
+        }
+    }
+    out
+}
+
+/// Dispatch hook for vectorized string scalar functions (`LENGTH`/`LEN`/`CHAR_LENGTH`, `LOWER`/`LCASE`,
+/// `UPPER`/`UCASE`, `STARTS_WITH`/`PREFIX`, `ENDS_WITH`/`SUFFIX`, `CONTAINS`).
+pub fn try_vec_eval_string_func_chunk(
+    arena: sqlparser.AstArena,
+    name: str,
+    args: [sqlparser.ExprId],
+    named_args: [(str, sqlparser.ExprId)],
+    scope: EvalScope,
+    chunk: columnar.DataChunk,
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: SubqueryCache,
+    next_d: u32,
+    max_depth: u32,
+) -> Option<columnar.ColumnVector> fails { engine_core.Error } {
+    if chunk.row_count == 0 || !named_args.is_empty() { return .None }
+    if (name == "LENGTH" || name == "LEN" || name == "CHAR_LENGTH" || name == "CHARACTER_LENGTH") && args.len() == 1 {
+        let allow_json = name == "LENGTH" || name == "LEN"
+        if arena.exprs[args[0].raw.to_u64()] is .ColumnRef { table, name: cname } {
+            if scope.resolve_column(table, cname) is .Some(cidx)
+                && lookup_col_sql_type_borrow(sq_cache.settings, table, cname, scope) != "TIME_NS"
+            {
+                let col = chunk.columns[cidx]
+                if col.ty is .Varchar || (allow_json && col.ty is .Blob) {
+                    return .Some(vec_eval_str_length(col, allow_json))
+                }
+            }
+        }
+        let col = eval_expr_chunk_depth(arena, args[0], scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        if col.ty is .Varchar || (allow_json && col.ty is .Blob) {
+            return .Some(vec_eval_str_length(col, allow_json))
+        }
+        return .None
+    }
+    if (name == "LOWER" || name == "LCASE" || name == "UPPER" || name == "UCASE") && args.len() == 1 {
+        let to_up = name == "UPPER" || name == "UCASE"
+        if arena.exprs[args[0].raw.to_u64()] is .ColumnRef { table, name: cname } {
+            if scope.resolve_column(table, cname) is .Some(cidx)
+                && lookup_col_sql_type_borrow(sq_cache.settings, table, cname, scope) != "TIME_NS"
+            {
+                let col = chunk.columns[cidx]
+                if col.ty is .Varchar {
+                    return .Some(vec_eval_str_case(col, to_up))
+                }
+            }
+        }
+        let col = eval_expr_chunk_depth(arena, args[0], scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        if col.ty is .Varchar {
+            return .Some(vec_eval_str_case(col, to_up))
+        }
+        return .None
+    }
+    if (name == "STARTS_WITH" || name == "PREFIX" || name == "ENDS_WITH" || name == "SUFFIX" || name == "CONTAINS")
+        && args.len() == 2
+    {
+        let kind: u8 = if name == "STARTS_WITH" || name == "PREFIX" {
+            0u8
+        } else if name == "ENDS_WITH" || name == "SUFFIX" {
+            1u8
+        } else {
+            2u8
+        }
+        if arena.exprs[args[1].raw.to_u64()] is .LiteralStr(needle) {
+            if arena.exprs[args[0].raw.to_u64()] is .ColumnRef { table, name: cname } {
+                if scope.resolve_column(table, cname) is .Some(cidx)
+                    && lookup_col_sql_type_borrow(sq_cache.settings, table, cname, scope) != "TIME_NS"
+                {
+                    let col = chunk.columns[cidx]
+                    if col.ty is .Varchar {
+                        return .Some(vec_eval_str_pred_const(col, needle, kind))
+                    }
+                }
+            }
+            let col0 = eval_expr_chunk_depth(arena, args[0], scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+            if col0.ty is .Varchar {
+                return .Some(vec_eval_str_pred_const(col0, needle, kind))
+            }
+            return .None
+        }
+        let col0 = eval_expr_chunk_depth(arena, args[0], scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        let col1 = eval_expr_chunk_depth(arena, args[1], scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        if col0.ty is .Varchar && col1.ty is .Varchar {
+            return .Some(vec_eval_str_pred_cols(col0, col1, kind))
+        }
+        return .None
+    }
+    .None
+}
+
+/// Compare two non-NULL strings using direct byte comparison when plain VARCHAR, falling back otherwise.
+priv fn vec_cmp_str_op(op: sqlparser.BinaryOp, a: str, b: str) -> bool {
+    if vec_is_plain_varchar(a) && vec_is_plain_varchar(b) {
+        return match op {
+            .Eq | .IsNotDistinctFrom => a == b
+            .Ne | .IsDistinctFrom => a != b
+            .Lt => a.cmp(b) is .Less
+            .Le => !(a.cmp(b) is .Greater)
+            .Gt => a.cmp(b) is .Greater
+            _ => !(a.cmp(b) is .Less)
+        }
+    }
+    match op {
+        .Eq | .IsNotDistinctFrom => eq_value_expr(.Varchar(a.clone()), .Varchar(b.clone()))
+        .Ne | .IsDistinctFrom => !eq_value_expr(.Varchar(a.clone()), .Varchar(b.clone()))
+        .Lt => cmp_value_expr(.Varchar(a.clone()), .Varchar(b.clone())) is .Less
+        .Le => !(cmp_value_expr(.Varchar(a.clone()), .Varchar(b.clone())) is .Greater)
+        .Gt => cmp_value_expr(.Varchar(a.clone()), .Varchar(b.clone())) is .Greater
+        _ => !(cmp_value_expr(.Varchar(a.clone()), .Varchar(b.clone())) is .Less)
+    }
+}
+
+/// Vectorized unboxed comparisons for mixed `Int64`/`Float64` and `Varchar`/`Varchar` columns.
+pub fn try_vec_eval_cmp_cols(
+    op: sqlparser.BinaryOp,
+    lv: columnar.ColumnVector,
+    rv: columnar.ColumnVector,
+    n: u64,
+) -> Option<columnar.ColumnVector> {
+    let is_distinct = op is .IsDistinctFrom
+    let is_not_distinct = op is .IsNotDistinctFrom
+    let la_all = lv.validity.all_valid
+    let ra_all = rv.validity.all_valid
+    if (lv.ty is .Int64 && rv.ty is .Float64) || (lv.ty is .Float64 && rv.ty is .Int64) {
+        let l_is_i = lv.ty is .Int64
+        if la_all && ra_all {
+            let bs: Vec<u8> = Vec.with_capacity(n)
+            if l_is_i {
+                let li = lv.ints.view_of()
+                let rf = rv.floats.view_of()
+                for r in 0..n {
+                    bs.push(if cmp_f64_sql_op(op, li[r].to_f64(), rf[r]) { 1u8 } else { 0u8 })
+                }
+            } else {
+                let lf = lv.floats.view_of()
+                let ri = rv.ints.view_of()
+                for r in 0..n {
+                    bs.push(if cmp_f64_sql_op(op, lf[r], ri[r].to_f64()) { 1u8 } else { 0u8 })
+                }
+            }
+            return .Some(columnar.ColumnVector.from_bool(move bs))
+        }
+        let out = columnar.ColumnVector.with_capacity(.Bool, n)
+        for r in 0..n {
+            let l_ok = la_all || lv.validity.is_valid(r)
+            let r_ok = ra_all || rv.validity.is_valid(r)
+            if !l_ok || !r_ok {
+                if is_distinct {
+                    out.push_bool(l_ok != r_ok)
+                } else if is_not_distinct {
+                    out.push_bool(l_ok == r_ok)
+                } else {
+                    out.push_null()
+                }
+            } else {
+                let af = if l_is_i { lv.ints[r].to_f64() } else { lv.floats[r] }
+                let bf = if l_is_i { rv.floats[r] } else { rv.ints[r].to_f64() }
+                out.push_bool(cmp_f64_sql_op(op, af, bf))
+            }
+        }
+        return .Some(move out)
+    }
+    if lv.ty is .Varchar && rv.ty is .Varchar {
+        let ls = lv.strs.view_of()
+        let rs = rv.strs.view_of()
+        if la_all && ra_all {
+            let bs: Vec<u8> = Vec.with_capacity(n)
+            for r in 0..n {
+                bs.push(if vec_cmp_str_op(op, ls[r], rs[r]) { 1u8 } else { 0u8 })
+            }
+            return .Some(columnar.ColumnVector.from_bool(move bs))
+        }
+        let out = columnar.ColumnVector.with_capacity(.Bool, n)
+        for r in 0..n {
+            let l_ok = la_all || lv.validity.is_valid(r)
+            let r_ok = ra_all || rv.validity.is_valid(r)
+            if !l_ok || !r_ok {
+                if is_distinct {
+                    out.push_bool(l_ok != r_ok)
+                } else if is_not_distinct {
+                    out.push_bool(l_ok == r_ok)
+                } else {
+                    out.push_null()
+                }
+            } else {
+                out.push_bool(vec_cmp_str_op(op, ls[r], rs[r]))
+            }
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+// ============================================================================
+// Vectorized Unboxed Primitive Arithmetic, Concat, Unary & Broadcast Fast Paths
+// ============================================================================
+
+priv fn vec_f64_mod(af: f64, bf: f64) -> f64 {
+    if std.f64.is_nan(af) || std.f64.is_nan(bf) || std.f64.is_infinite(af) || bf == 0.0 {
+        std.f64.NAN
+    } else if std.f64.is_infinite(bf) {
+        af
+    } else {
+        af - std.f64.trunc(af / bf) * bf
+    }
+}
+
+priv fn vec_is_plain_num_sql_type(st: str, allow_narrow_int: bool) -> bool {
+    if st.is_empty() { return true }
+    if st == "BIGINT" || st == "INT8" || st == "INT64" || st == "LONG" || st == "DOUBLE" || st == "FLOAT8" {
+        return true
+    }
+    if allow_narrow_int
+        && (st == "INTEGER" || st == "INT" || st == "INT4" || st == "INT32" || st == "SIGNED"
+            || st == "SMALLINT" || st == "INT2" || st == "INT16" || st == "SHORT"
+            || st == "TINYINT" || st == "INT1")
+    {
+        return true
+    }
+    false
+}
+
+priv fn vec_is_plain_double_sql_type(st: str) -> bool {
+    st.is_empty() || st == "DOUBLE" || st == "FLOAT8"
+}
+
+priv fn vec_is_plain_varchar_sql_type(st: str) -> bool {
+    st.is_empty() || st == "VARCHAR" || st == "TEXT" || st == "STRING"
+}
+
+priv fn vec_parse_plain_float_lit(s: str) -> Option<f64> {
+    let t = trim_sql_ws(s)
+    if is_pure_integer_str(t) { return .None }
+    if !t.contains("e") && !t.contains("E") && t.contains(".") {
+        let tb: [u8] = t
+        let digits: u64 = 0
+        for i in 0..tb.len() {
+            if tb[i] >= '0' && tb[i] <= '9' { digits += 1 }
+        }
+        if digits > 15u64 { return .None }
+    }
+    let tu = sqlparser.to_upper_ascii(t)
+    if tu == "NAN" || tu == "+NAN" || tu == "-NAN" { return .None }
+    (try std.num.parse_f64(t)).ok()
+}
+
+/// Vectorized unboxed `Float64` / mixed `Int64`-`Float64` `Mod`, `IntDiv`, and `ieee_off` `Div` on evaluated columns.
+priv fn try_vec_eval_binary_arith_cols(
+    op: sqlparser.BinaryOp,
+    lv: columnar.ColumnVector,
+    rv: columnar.ColumnVector,
+    ieee_off: bool,
+    err_div0: bool,
+    n: u64,
+) -> Option<columnar.ColumnVector> fails { engine_core.Error } {
+    let is_f_pair = (lv.ty is .Float64 && (rv.ty is .Float64 || rv.ty is .Int64))
+        || (lv.ty is .Int64 && rv.ty is .Float64)
+    if !is_f_pair && !(lv.ty is .Int64 && rv.ty is .Int64 && op is .Div && ieee_off) {
+        return .None
+    }
+    if !(op is .Div || op is .IntDiv || op is .Mod) {
+        return .None
+    }
+    let l_is_i = lv.ty is .Int64
+    let r_is_i = rv.ty is .Int64
+    let la_all = lv.validity.all_valid
+    let ra_all = rv.validity.all_valid
+    if la_all && ra_all && !ieee_off && op is .Mod {
+        let out_f: Vec<f64> = Vec.with_capacity(n)
+        for r in 0..n {
+            let af = if l_is_i { lv.ints[r].to_f64() } else { lv.floats[r] }
+            let bf = if r_is_i { rv.ints[r].to_f64() } else { rv.floats[r] }
+            out_f.push(vec_f64_mod(af, bf))
+        }
+        return .Some(columnar.ColumnVector.from_f64(move out_f))
+    }
+    let out = columnar.ColumnVector.with_capacity(.Float64, n)
+    for r in 0..n {
+        if (!la_all && !lv.validity.is_valid(r)) || (!ra_all && !rv.validity.is_valid(r)) {
+            out.push_null()
+            continue
+        }
+        let af = if l_is_i { lv.ints[r].to_f64() } else { lv.floats[r] }
+        let bf = if r_is_i { rv.ints[r].to_f64() } else { rv.floats[r] }
+        if op is .Div {
+            if bf == 0.0 && ieee_off {
+                if err_div0 { fail .Exec { message: "Out of Range Error: Division by zero" } }
+                out.push_null()
+            } else {
+                out.push_f64(af / bf)
+            }
+        } else if op is .IntDiv {
+            if bf == 0.0 {
+                if err_div0 { fail .Exec { message: "Out of Range Error: Division by zero" } }
+                out.push_null()
+            } else {
+                out.push_f64(std.f64.trunc(af / bf))
+            }
+        } else {
+            if bf == 0.0 && ieee_off {
+                if err_div0 { fail .Exec { message: "Out of Range Error: Division by zero" } }
+                out.push_null()
+            } else {
+                out.push_f64(vec_f64_mod(af, bf))
+            }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn vec_simd_f64_scalar_rhs(a: [f64], rhs: f64, op: sqlparser.BinaryOp) -> Vec<f64> {
+    let n = a.len()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for _z in 0..n { out.push(0.0) }
+    let dst = out.slice_mut(0, n)
+    let vb = std.simd.f64x4.splat(rhs)
+    let i: u64 = 0
+    match op {
+        .Add => {
+            while i + 4 <= n {
+                std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(a, i), vb), mut dst, i)
+                i += 4
+            }
+            while i < n { dst[i] = a[i] + rhs; i += 1 }
+        }
+        .Sub => {
+            while i + 4 <= n {
+                std.simd.f64x4.store_slice(std.simd.f64x4.sub(std.simd.f64x4.load_slice(a, i), vb), mut dst, i)
+                i += 4
+            }
+            while i < n { dst[i] = a[i] - rhs; i += 1 }
+        }
+        .Mul => {
+            while i + 4 <= n {
+                std.simd.f64x4.store_slice(std.simd.f64x4.mul(std.simd.f64x4.load_slice(a, i), vb), mut dst, i)
+                i += 4
+            }
+            while i < n { dst[i] = a[i] * rhs; i += 1 }
+        }
+        _ => {
+            while i + 4 <= n {
+                std.simd.f64x4.store_slice(std.simd.f64x4.div(std.simd.f64x4.load_slice(a, i), vb), mut dst, i)
+                i += 4
+            }
+            while i < n { dst[i] = a[i] / rhs; i += 1 }
+        }
+    }
+    out
+}
+
+priv fn vec_eval_i64_col_lit_arith(
+    col: columnar.ColumnVector,
+    lit: i64,
+    op: sqlparser.BinaryOp,
+    lit_on_left: bool,
+    ieee_off: bool,
+    err_div0: bool,
+) -> columnar.ColumnVector fails { engine_core.Error } {
+    let n = col.len
+    let src = col.ints.view_of()
+    let all_v = col.validity.all_valid
+    if op is .Div {
+        let lf = lit.to_f64()
+        if !lit_on_left && lit == 0 && ieee_off {
+            if all_v && n > 0 {
+                if err_div0 { fail .Exec { message: "Out of Range Error: Division by zero" } }
+                return columnar.ColumnVector.constant(.Null, n)
+            }
+            let out = columnar.ColumnVector.with_capacity(.Float64, n)
+            for r in 0..n {
+                if !col.validity.is_valid(r) {
+                    out.push_null()
+                } else {
+                    if err_div0 { fail .Exec { message: "Out of Range Error: Division by zero" } }
+                    out.push_null()
+                }
+            }
+            return out
+        }
+        if all_v {
+            let out_f: Vec<f64> = Vec.with_capacity(n)
+            if !lit_on_left {
+                for r in 0..n { out_f.push(src[r].to_f64() / lf) }
+            } else if !ieee_off {
+                for r in 0..n { out_f.push(lf / src[r].to_f64()) }
+            } else {
+                let out = columnar.ColumnVector.with_capacity(.Float64, n)
+                for r in 0..n {
+                    if src[r] == 0 {
+                        if err_div0 { fail .Exec { message: "Out of Range Error: Division by zero" } }
+                        out.push_null()
+                    } else {
+                        out.push_f64(lf / src[r].to_f64())
+                    }
+                }
+                return out
+            }
+            return columnar.ColumnVector.from_f64(move out_f)
+        }
+        let out = columnar.ColumnVector.with_capacity(.Float64, n)
+        for r in 0..n {
+            if !col.validity.is_valid(r) {
+                out.push_null()
+            } else if !lit_on_left {
+                out.push_f64(src[r].to_f64() / lf)
+            } else if src[r] == 0 && ieee_off {
+                if err_div0 { fail .Exec { message: "Out of Range Error: Division by zero" } }
+                out.push_null()
+            } else {
+                out.push_f64(lf / src[r].to_f64())
+            }
+        }
+        return out
+    }
+    if op is .Mod && !lit_on_left {
+        if lit == 0 {
+            if all_v {
+                if n > 0 && err_div0 { fail .Exec { message: "Out of Range Error: Division by zero" } }
+                return columnar.ColumnVector.constant(.Null, n)
+            }
+            let out = columnar.ColumnVector.with_capacity(.Int64, n)
+            for r in 0..n {
+                if col.validity.is_valid(r) {
+                    if err_div0 { fail .Exec { message: "Out of Range Error: Division by zero" } }
+                }
+                out.push_null()
+            }
+            return out
+        }
+        if lit == -1 {
+            if all_v {
+                let out_i: Vec<i64> = Vec.with_capacity(n)
+                for _r in 0..n { out_i.push(0i64) }
+                return columnar.ColumnVector.from_i64(move out_i)
+            }
+            let out = columnar.ColumnVector.with_capacity(.Int64, n)
+            for r in 0..n {
+                if col.validity.is_valid(r) { out.push_i64(0i64) } else { out.push_null() }
+            }
+            return out
+        }
+        if all_v {
+            let out_i: Vec<i64> = Vec.with_capacity(n)
+            for r in 0..n { out_i.push(src[r] % lit) }
+            return columnar.ColumnVector.from_i64(move out_i)
+        }
+        let out = columnar.ColumnVector.with_capacity(.Int64, n)
+        for r in 0..n {
+            if col.validity.is_valid(r) { out.push_i64(src[r] % lit) } else { out.push_null() }
+        }
+        return out
+    }
+    if op is .IntDiv && !lit_on_left {
+        if lit == 0 {
+            if all_v {
+                if n > 0 && err_div0 { fail .Exec { message: "Out of Range Error: Division by zero" } }
+                return columnar.ColumnVector.constant(.Null, n)
+            }
+            let out = columnar.ColumnVector.with_capacity(.Int64, n)
+            for r in 0..n {
+                if col.validity.is_valid(r) && err_div0 {
+                    fail .Exec { message: "Out of Range Error: Division by zero" }
+                }
+                out.push_null()
+            }
+            return out
+        }
+        if all_v {
+            let out_i: Vec<i64> = Vec.with_capacity(n)
+            if lit == -1 {
+                for r in 0..n {
+                    if src[r] == std.i64.MIN {
+                        fail .Exec { message: "Out of Range Error: Overflow in integer arithmetic" }
+                    }
+                    out_i.push(-src[r])
+                }
+            } else {
+                for r in 0..n { out_i.push(src[r] / lit) }
+            }
+            return columnar.ColumnVector.from_i64(move out_i)
+        }
+        let out = columnar.ColumnVector.with_capacity(.Int64, n)
+        for r in 0..n {
+            if !col.validity.is_valid(r) {
+                out.push_null()
+            } else if lit == -1 && src[r] == std.i64.MIN {
+                fail .Exec { message: "Out of Range Error: Overflow in integer arithmetic" }
+            } else {
+                out.push_i64(src[r] / lit)
+            }
+        }
+        return out
+    }
+    if op is .Add || op is .Sub || op is .Mul {
+        if all_v {
+            let out_i: Vec<i64> = Vec.with_capacity(n)
+            match op {
+                .Add => { for r in 0..n { out_i.push(checked_add_i64(src[r], lit)?) } }
+                .Sub => if lit_on_left {
+                    for r in 0..n { out_i.push(checked_sub_i64(lit, src[r])?) }
+                } else {
+                    for r in 0..n { out_i.push(checked_sub_i64(src[r], lit)?) }
+                }
+                _ => { for r in 0..n { out_i.push(checked_mul_i64(src[r], lit)?) } }
+            }
+            return columnar.ColumnVector.from_i64(move out_i)
+        }
+        let out = columnar.ColumnVector.with_capacity(.Int64, n)
+        for r in 0..n {
+            if !col.validity.is_valid(r) {
+                out.push_null()
+            } else {
+                let v = match op {
+                    .Add => checked_add_i64(src[r], lit)?
+                    .Sub => if lit_on_left { checked_sub_i64(lit, src[r])? } else { checked_sub_i64(src[r], lit)? }
+                    _ => checked_mul_i64(src[r], lit)?
+                }
+                out.push_i64(v)
+            }
+        }
+        return out
+    }
+    // lit_on_left with Mod / IntDiv
+    let out = columnar.ColumnVector.with_capacity(.Int64, n)
+    for r in 0..n {
+        if !all_v && !col.validity.is_valid(r) {
+            out.push_null()
+            continue
+        }
+        let b = src[r]
+        if b == 0 {
+            if err_div0 { fail .Exec { message: "Out of Range Error: Division by zero" } }
+            out.push_null()
+        } else if op is .Mod {
+            out.push_i64(if lit == std.i64.MIN && b == -1 { 0i64 } else { lit % b })
+        } else {
+            if lit == std.i64.MIN && b == -1 {
+                fail .Exec { message: "Out of Range Error: Overflow in integer arithmetic" }
+            }
+            out.push_i64(lit / b)
+        }
+    }
+    out
+}
+
+priv fn vec_eval_num_col_lit_f64_arith(
+    col: columnar.ColumnVector,
+    lit: f64,
+    op: sqlparser.BinaryOp,
+    lit_on_left: bool,
+    ieee_off: bool,
+    err_div0: bool,
+) -> columnar.ColumnVector fails { engine_core.Error } {
+    let n = col.len
+    let all_v = col.validity.all_valid
+    let is_i = col.ty is .Int64
+    if !is_i && all_v && !lit_on_left && (op is .Add || op is .Sub || op is .Mul || (op is .Div && !ieee_off)) {
+        return columnar.ColumnVector.from_f64(vec_simd_f64_scalar_rhs(col.floats.view_of(), lit, op))
+    }
+    if all_v && (!ieee_off || !(op is .Div || op is .Mod)) && !(op is .IntDiv) {
+        let out_f: Vec<f64> = Vec.with_capacity(n)
+        if is_i {
+            let src = col.ints.view_of()
+            match op {
+                .Add => { for r in 0..n { out_f.push(src[r].to_f64() + lit) } }
+                .Sub => if lit_on_left {
+                    for r in 0..n { out_f.push(lit - src[r].to_f64()) }
+                } else {
+                    for r in 0..n { out_f.push(src[r].to_f64() - lit) }
+                }
+                .Mul => { for r in 0..n { out_f.push(src[r].to_f64() * lit) } }
+                .Div => if lit_on_left {
+                    for r in 0..n { out_f.push(lit / src[r].to_f64()) }
+                } else {
+                    for r in 0..n { out_f.push(src[r].to_f64() / lit) }
+                }
+                _ => if lit_on_left {
+                    for r in 0..n { out_f.push(vec_f64_mod(lit, src[r].to_f64())) }
+                } else {
+                    for r in 0..n { out_f.push(vec_f64_mod(src[r].to_f64(), lit)) }
+                }
+            }
+        } else {
+            let src = col.floats.view_of()
+            match op {
+                .Add => { for r in 0..n { out_f.push(src[r] + lit) } }
+                .Sub => { for r in 0..n { out_f.push(lit - src[r]) } }
+                .Mul => { for r in 0..n { out_f.push(src[r] * lit) } }
+                .Div => { for r in 0..n { out_f.push(lit / src[r]) } }
+                _ => if lit_on_left {
+                    for r in 0..n { out_f.push(vec_f64_mod(lit, src[r])) }
+                } else {
+                    for r in 0..n { out_f.push(vec_f64_mod(src[r], lit)) }
+                }
+            }
+        }
+        return columnar.ColumnVector.from_f64(move out_f)
+    }
+    let out = columnar.ColumnVector.with_capacity(.Float64, n)
+    for r in 0..n {
+        if !all_v && !col.validity.is_valid(r) {
+            out.push_null()
+            continue
+        }
+        let cv = if is_i { col.ints[r].to_f64() } else { col.floats[r] }
+        let af = if lit_on_left { lit } else { cv }
+        let bf = if lit_on_left { cv } else { lit }
+        match op {
+            .Add => out.push_f64(af + bf)
+            .Sub => out.push_f64(af - bf)
+            .Mul => out.push_f64(af * bf)
+            .Div => if bf == 0.0 && ieee_off {
+                if err_div0 { fail .Exec { message: "Out of Range Error: Division by zero" } }
+                out.push_null()
+            } else {
+                out.push_f64(af / bf)
+            }
+            .IntDiv => if bf == 0.0 {
+                if err_div0 { fail .Exec { message: "Out of Range Error: Division by zero" } }
+                out.push_null()
+            } else {
+                out.push_f64(std.f64.trunc(af / bf))
+            }
+            _ => if bf == 0.0 && ieee_off {
+                if err_div0 { fail .Exec { message: "Out of Range Error: Division by zero" } }
+                out.push_null()
+            } else {
+                out.push_f64(vec_f64_mod(af, bf))
+            }
+        }
+    }
+    out
+}
+
+priv fn vec_eval_col_lit_cmp(
+    col: columnar.ColumnVector,
+    op: sqlparser.BinaryOp,
+    lit_i: Option<i64>,
+    lit_f: Option<f64>,
+    lit_s: Option<str>,
+    lit_on_left: bool,
+) -> Option<columnar.ColumnVector> {
+    let eff_op = if lit_on_left {
+        match op {
+            .Lt => sqlparser.BinaryOp.Gt
+            .Le => sqlparser.BinaryOp.Ge
+            .Gt => sqlparser.BinaryOp.Lt
+            .Ge => sqlparser.BinaryOp.Le
+            _ => op
+        }
+    } else {
+        op
+    }
+    let is_distinct = eff_op is .IsDistinctFrom
+    let is_not_distinct = eff_op is .IsNotDistinctFrom
+    let n = col.len
+    let all_v = col.validity.all_valid
+    if col.ty is .Int64 && lit_i is .Some(rv) {
+        let src = col.ints.view_of()
+        if all_v {
+            let bs: Vec<u8> = Vec.with_capacity(n)
+            match eff_op {
+                .Eq | .IsNotDistinctFrom => { for r in 0..n { bs.push(if src[r] == rv { 1u8 } else { 0u8 }) } }
+                .Ne | .IsDistinctFrom => { for r in 0..n { bs.push(if src[r] != rv { 1u8 } else { 0u8 }) } }
+                .Lt => { for r in 0..n { bs.push(if src[r] < rv { 1u8 } else { 0u8 }) } }
+                .Le => { for r in 0..n { bs.push(if src[r] <= rv { 1u8 } else { 0u8 }) } }
+                .Gt => { for r in 0..n { bs.push(if src[r] > rv { 1u8 } else { 0u8 }) } }
+                _ => { for r in 0..n { bs.push(if src[r] >= rv { 1u8 } else { 0u8 }) } }
+            }
+            return .Some(columnar.ColumnVector.from_bool(move bs))
+        }
+        let out = columnar.ColumnVector.with_capacity(.Bool, n)
+        for r in 0..n {
+            if !col.validity.is_valid(r) {
+                if is_distinct { out.push_bool(true) }
+                else if is_not_distinct { out.push_bool(false) }
+                else { out.push_null() }
+            } else {
+                let hit = match eff_op {
+                    .Eq | .IsNotDistinctFrom => src[r] == rv
+                    .Ne | .IsDistinctFrom => src[r] != rv
+                    .Lt => src[r] < rv
+                    .Le => src[r] <= rv
+                    .Gt => src[r] > rv
+                    _ => src[r] >= rv
+                }
+                out.push_bool(hit)
+            }
+        }
+        return .Some(move out)
+    }
+    let rf_opt: Option<f64> = if lit_f is .Some(f) {
+        .Some(f)
+    } else if col.ty is .Float64 && lit_i is .Some(iv) {
+        .Some(iv.to_f64())
+    } else {
+        .None
+    }
+    if (col.ty is .Float64 || col.ty is .Int64) && rf_opt is .Some(rf) {
+        let is_i = col.ty is .Int64
+        if all_v {
+            let bs: Vec<u8> = Vec.with_capacity(n)
+            if is_i {
+                let src = col.ints.view_of()
+                for r in 0..n { bs.push(if cmp_f64_sql_op(eff_op, src[r].to_f64(), rf) { 1u8 } else { 0u8 }) }
+            } else {
+                let src = col.floats.view_of()
+                for r in 0..n { bs.push(if cmp_f64_sql_op(eff_op, src[r], rf) { 1u8 } else { 0u8 }) }
+            }
+            return .Some(columnar.ColumnVector.from_bool(move bs))
+        }
+        let out = columnar.ColumnVector.with_capacity(.Bool, n)
+        for r in 0..n {
+            if !col.validity.is_valid(r) {
+                if is_distinct { out.push_bool(true) }
+                else if is_not_distinct { out.push_bool(false) }
+                else { out.push_null() }
+            } else {
+                let lf = if is_i { col.ints[r].to_f64() } else { col.floats[r] }
+                out.push_bool(cmp_f64_sql_op(eff_op, lf, rf))
+            }
+        }
+        return .Some(move out)
+    }
+    if col.ty is .Varchar && lit_s is .Some(rs) {
+        let ss = col.strs.view_of()
+        if all_v {
+            let bs: Vec<u8> = Vec.with_capacity(n)
+            for r in 0..n { bs.push(if vec_cmp_str_op(eff_op, ss[r], rs) { 1u8 } else { 0u8 }) }
+            return .Some(columnar.ColumnVector.from_bool(move bs))
+        }
+        let out = columnar.ColumnVector.with_capacity(.Bool, n)
+        for r in 0..n {
+            if !col.validity.is_valid(r) {
+                if is_distinct { out.push_bool(true) }
+                else if is_not_distinct { out.push_bool(false) }
+                else { out.push_null() }
+            } else {
+                out.push_bool(vec_cmp_str_op(eff_op, ss[r], rs))
+            }
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+priv fn vec_concat_two_str(a: str, b: str) -> str {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if !ab.is_empty() && !bb.is_empty()
+        && (ab[0] == '[' || ab[0] == ' ' || ab[0] == '\t')
+        && (bb[0] == '[' || bb[0] == ' ' || bb[0] == '\t')
+    {
+        return eval_concat_list_or_str(.Varchar(a.clone()), .Varchar(b.clone())).to_display_str()
+    }
+    let out = std.bytes.Bytes.with_capacity(ab.len() + bb.len())
+    out.push_bytes(ab)
+    out.push_bytes(bb)
+    out.to_str() ?? ""
+}
+
+/// Fast unboxed binary expression evaluator avoiding `ColumnVector.constant` and `ColumnVector.clone`
+/// for common `LIKE`/`ILIKE`, string `||`, primitive arithmetic (`+`,`-`,`*`,`/`,`//`,`%`), and comparisons.
+pub fn try_vec_eval_binary_fast_expr(
+    arena: sqlparser.AstArena,
+    op: sqlparser.BinaryOp,
+    eval_left: sqlparser.ExprId,
+    eval_right: sqlparser.ExprId,
+    orig_left: sqlparser.ExprId,
+    orig_right: sqlparser.ExprId,
+    scope: EvalScope,
+    chunk: columnar.DataChunk,
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: SubqueryCache,
+    next_d: u32,
+    max_depth: u32,
+) -> Option<columnar.ColumnVector> fails { engine_core.Error } {
+    if chunk.row_count == 0 { return .None }
+    // 1. Constant-pattern `LIKE` / `ILIKE` (zero `ColumnVector.constant` allocation!)
+    if (op is .Like || op is .ILike) && arena.exprs[eval_right.raw.to_u64()] is .LiteralStr(pat) {
+        let lc = extract_expr_collation(arena, orig_left, scope, sq_cache)
+        let rc = extract_expr_collation(arena, orig_right, scope, sq_cache)
+        let eff_c = combine_collations_checked(lc, rc, sq_cache)?
+        if eff_c.is_empty() {
+            if arena.exprs[eval_left.raw.to_u64()] is .ColumnRef { table, name } {
+                if scope.resolve_column(table, name) is .Some(cidx)
+                    && lookup_col_sql_type_borrow(sq_cache.settings, table, name, scope) != "TIME_NS"
+                {
+                    let col = chunk.columns[cidx]
+                    if col.ty is .Varchar {
+                        return .Some(vec_eval_like_const_col(col, pat, "", op is .ILike, false)?)
+                    }
+                }
+            }
+            let lv = eval_expr_chunk_depth(arena, eval_left, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+            if lv.ty is .Varchar {
+                return .Some(vec_eval_like_const_col(lv, pat, "", op is .ILike, false)?)
+            }
+        }
+        return .None
+    }
+
+    // 2. String `||` concatenation (including `lit || expr` and `expr || lit` without constant vector!)
+    if op is .Concat {
+        let l_sql_ty = resolve_expr_sql_type(arena, orig_left, scope, sq_cache)
+        let r_sql_ty = resolve_expr_sql_type(arena, orig_right, scope, sq_cache)
+        if !l_sql_ty.ends_with("]") && !r_sql_ty.ends_with("]")
+            && !(arena.exprs[orig_left.raw.to_u64()] is .ListLit(_))
+            && !(arena.exprs[orig_right.raw.to_u64()] is .ListLit(_))
+        {
+            let l_lit_opt: Option<str> = match arena.exprs[eval_left.raw.to_u64()] {
+                .LiteralStr(s) => .Some(s.clone())
+                _ => .None
+            }
+            let r_lit_opt: Option<str> = match arena.exprs[eval_right.raw.to_u64()] {
+                .LiteralStr(s) => .Some(s.clone())
+                _ => .None
+            }
+            if l_lit_opt is .Some(ls) && r_lit_opt.is_none() {
+                let rv = eval_expr_chunk_depth(arena, eval_right, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+                if rv.ty is .Varchar {
+                    let rs = rv.strs.view_of()
+                    if rv.validity.all_valid {
+                        let out_s: Vec<str> = Vec.with_capacity(rv.len)
+                        for r in 0..rv.len { out_s.push(vec_concat_two_str(ls, rs[r])) }
+                        return .Some(columnar.ColumnVector.from_str(move out_s))
+                    }
+                    let out = columnar.ColumnVector.with_capacity(.Varchar, rv.len)
+                    for r in 0..rv.len {
+                        if rv.validity.is_valid(r) { out.push_str(vec_concat_two_str(ls, rs[r])) } else { out.push_null() }
+                    }
+                    return .Some(move out)
+                }
+            }
+            if r_lit_opt is .Some(rs) && l_lit_opt.is_none() {
+                let lv = eval_expr_chunk_depth(arena, eval_left, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+                if lv.ty is .Varchar {
+                    let ls = lv.strs.view_of()
+                    if lv.validity.all_valid {
+                        let out_s: Vec<str> = Vec.with_capacity(lv.len)
+                        for r in 0..lv.len { out_s.push(vec_concat_two_str(ls[r], rs)) }
+                        return .Some(columnar.ColumnVector.from_str(move out_s))
+                    }
+                    let out = columnar.ColumnVector.with_capacity(.Varchar, lv.len)
+                    for r in 0..lv.len {
+                        if lv.validity.is_valid(r) { out.push_str(vec_concat_two_str(ls[r], rs)) } else { out.push_null() }
+                    }
+                    return .Some(move out)
+                }
+            }
+        }
+        return .None
+    }
+
+    // 3. Primitive arithmetic with scalar literal RHS/LHS (avoids `ColumnVector.constant` and `ColumnVector.clone`)
+    if op is .Add || op is .Sub || op is .Mul || op is .Div || op is .IntDiv || op is .Mod {
+        let r_lit_i: Option<i64> = if arena.exprs[eval_right.raw.to_u64()] is .LiteralInt(iv) { .Some(iv) } else { .None }
+        let r_lit_f: Option<f64> = if arena.exprs[eval_right.raw.to_u64()] is .LiteralFloat(fs) { vec_parse_plain_float_lit(fs) } else { .None }
+        let l_lit_i: Option<i64> = if arena.exprs[eval_left.raw.to_u64()] is .LiteralInt(iv) { .Some(iv) } else { .None }
+        let l_lit_f: Option<f64> = if arena.exprs[eval_left.raw.to_u64()] is .LiteralFloat(fs) { vec_parse_plain_float_lit(fs) } else { .None }
+        let r_is_lit = r_lit_i.is_some() || r_lit_f.is_some()
+        let l_is_lit = l_lit_i.is_some() || l_lit_f.is_some()
+        if r_is_lit == l_is_lit { return .None }
+
+        let l_sql_ty = resolve_expr_sql_type(arena, orig_left, scope, sq_cache)
+        let r_sql_ty = resolve_expr_sql_type(arena, orig_right, scope, sq_cache)
+        let allow_narrow = op is .Mod || op is .Div
+        let expr_sql_ty = if r_is_lit { l_sql_ty } else { r_sql_ty }
+        let lit_i = if r_is_lit { r_lit_i } else { l_lit_i }
+        let lit_f = if r_is_lit { r_lit_f } else { l_lit_f }
+        let sql_ty_ok = if lit_i.is_some() {
+            vec_is_plain_num_sql_type(expr_sql_ty, allow_narrow)
+        } else {
+            (vec_is_plain_num_sql_type(l_sql_ty, allow_narrow) && vec_is_plain_num_sql_type(r_sql_ty, allow_narrow))
+                || expr_sql_ty == "DOUBLE"
+                || expr_sql_ty == "FLOAT8"
+        }
+        if !sql_ty_ok {
+            return .None
+        }
+        let ieee_off = match sq_cache.settings.get_view("IEEE_FLOATING_POINT_OPS") {
+            .Some(v) => {
+                let u = sqlparser.to_upper_ascii(v.trim())
+                u == "FALSE" || u == "0"
+            }
+            .None => false
+        }
+        let err_div0 = sq_cache.settings.get_view("ERROR_ON_DIVISION_BY_ZERO") != .Some("false")
+        let expr_side = if r_is_lit { eval_left } else { eval_right }
+        let lit_on_left = l_is_lit
+
+        // Direct column borrow when non-literal side is a plain ColumnRef!
+        if arena.exprs[expr_side.raw.to_u64()] is .ColumnRef { table, name } {
+            if scope.resolve_column(table, name) is .Some(cidx) {
+                let col = chunk.columns[cidx]
+                if col.ty is .Int64 && lit_i is .Some(iv) {
+                    return .Some(vec_eval_i64_col_lit_arith(col, iv, op, lit_on_left, ieee_off, err_div0)?)
+                }
+                if (col.ty is .Float64 || col.ty is .Int64) && lit_f is .Some(fv) {
+                    return .Some(vec_eval_num_col_lit_f64_arith(col, fv, op, lit_on_left, ieee_off, err_div0)?)
+                }
+                if col.ty is .Float64 && lit_i is .Some(iv) {
+                    return .Some(vec_eval_num_col_lit_f64_arith(col, iv.to_f64(), op, lit_on_left, ieee_off, err_div0)?)
+                }
+                return .None
+            }
+        }
+        let col = eval_expr_chunk_depth(arena, expr_side, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        if col.ty is .Int64 && lit_i is .Some(iv) {
+            return .Some(vec_eval_i64_col_lit_arith(col, iv, op, lit_on_left, ieee_off, err_div0)?)
+        }
+        if (col.ty is .Float64 || col.ty is .Int64) && lit_f is .Some(fv) {
+            return .Some(vec_eval_num_col_lit_f64_arith(col, fv, op, lit_on_left, ieee_off, err_div0)?)
+        }
+        if col.ty is .Float64 && lit_i is .Some(iv) {
+            return .Some(vec_eval_num_col_lit_f64_arith(col, iv.to_f64(), op, lit_on_left, ieee_off, err_div0)?)
+        }
+        return .None
+    }
+
+    // 4. Primitive comparison with scalar literal RHS/LHS (avoids `ColumnVector.constant` and `ColumnVector.clone`)
+    if op is .Eq || op is .Ne || op is .Lt || op is .Le || op is .Gt || op is .Ge
+        || op is .IsDistinctFrom || op is .IsNotDistinctFrom
+    {
+        let r_lit_i: Option<i64> = if arena.exprs[eval_right.raw.to_u64()] is .LiteralInt(iv) { .Some(iv) } else { .None }
+        let r_lit_f: Option<f64> = if arena.exprs[eval_right.raw.to_u64()] is .LiteralFloat(fs) { vec_parse_plain_float_lit(fs) } else { .None }
+        let r_lit_s: Option<str> = if arena.exprs[eval_right.raw.to_u64()] is .LiteralStr(s) { .Some(s.clone()) } else { .None }
+        let l_lit_i: Option<i64> = if arena.exprs[eval_left.raw.to_u64()] is .LiteralInt(iv) { .Some(iv) } else { .None }
+        let l_lit_f: Option<f64> = if arena.exprs[eval_left.raw.to_u64()] is .LiteralFloat(fs) { vec_parse_plain_float_lit(fs) } else { .None }
+        let l_lit_s: Option<str> = if arena.exprs[eval_left.raw.to_u64()] is .LiteralStr(s) { .Some(s.clone()) } else { .None }
+        let r_is_lit = r_lit_i.is_some() || r_lit_f.is_some() || r_lit_s.is_some()
+        let l_is_lit = l_lit_i.is_some() || l_lit_f.is_some() || l_lit_s.is_some()
+        if r_is_lit == l_is_lit { return .None }
+
+        let l_sql_ty = resolve_expr_sql_type(arena, orig_left, scope, sq_cache)
+        let r_sql_ty = resolve_expr_sql_type(arena, orig_right, scope, sq_cache)
+        let is_str_lit = r_lit_s.is_some() || l_lit_s.is_some()
+        if is_str_lit {
+            if !vec_is_plain_varchar_sql_type(l_sql_ty) || !vec_is_plain_varchar_sql_type(r_sql_ty)
+                || expr_is_json_in_scope(arena, orig_left, scope, sq_cache)
+                || expr_is_json_in_scope(arena, orig_right, scope, sq_cache)
+            {
+                return .None
+            }
+            let lc = extract_expr_collation(arena, orig_left, scope, sq_cache)
+            let rc = extract_expr_collation(arena, orig_right, scope, sq_cache)
+            let eff_c = if !lc.is_empty() || !rc.is_empty() {
+                combine_collations_checked(lc, rc, sq_cache)?
+            } else {
+                session_default_collation(sq_cache)
+            }
+            if !eff_c.is_empty() { return .None }
+        } else {
+            if !vec_is_plain_num_sql_type(l_sql_ty, true) || !vec_is_plain_num_sql_type(r_sql_ty, true) {
+                return .None
+            }
+        }
+        let expr_side = if r_is_lit { eval_left } else { eval_right }
+        let lit_on_left = l_is_lit
+        let lit_i = if r_is_lit { r_lit_i } else { l_lit_i }
+        let lit_f = if r_is_lit { r_lit_f } else { l_lit_f }
+        let lit_s = if r_is_lit { r_lit_s } else { l_lit_s }
+        if arena.exprs[expr_side.raw.to_u64()] is .ColumnRef { table, name } {
+            if scope.resolve_column(table, name) is .Some(cidx) {
+                let col = chunk.columns[cidx]
+                if vec_eval_col_lit_cmp(col, op, lit_i, lit_f, lit_s, lit_on_left) is .Some(c) {
+                    return .Some(move c)
+                }
+            }
+        }
+        let col = eval_expr_chunk_depth(arena, expr_side, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        return vec_eval_col_lit_cmp(col, op, lit_i, lit_f, lit_s, lit_on_left)
+    }
+
+    .None
+}
+
+/// Vectorized unboxed unary operations on primitive columns (`NOT`, `IS [NOT] NULL/TRUE/FALSE/UNKNOWN`, `-`, `ABS`).
+pub fn try_vec_eval_unary_prim(
+    op: sqlparser.UnaryOp,
+    inner: columnar.ColumnVector,
+    n: u64,
+) -> Option<columnar.ColumnVector> fails { engine_core.Error } {
+    let all_v = inner.validity.all_valid
+    match op {
+        .IsNull | .IsUnknown => {
+            let bs: Vec<u8> = Vec.with_capacity(n)
+            if all_v {
+                let v: u8 = if inner.ty is .Null { 1u8 } else { 0u8 }
+                for _r in 0..n { bs.push(v) }
+            } else {
+                for r in 0..n { bs.push(if !inner.validity.is_valid(r) { 1u8 } else { 0u8 }) }
+            }
+            return .Some(columnar.ColumnVector.from_bool(move bs))
+        }
+        .IsNotNull | .IsNotUnknown => {
+            let bs: Vec<u8> = Vec.with_capacity(n)
+            if all_v {
+                let v: u8 = if inner.ty is .Null { 0u8 } else { 1u8 }
+                for _r in 0..n { bs.push(v) }
+            } else {
+                for r in 0..n { bs.push(if inner.validity.is_valid(r) { 1u8 } else { 0u8 }) }
+            }
+            return .Some(columnar.ColumnVector.from_bool(move bs))
+        }
+        .Not => if inner.ty is .Bool {
+            let src = inner.bools.view_of()
+            if all_v {
+                let bs: Vec<u8> = Vec.with_capacity(n)
+                for r in 0..n { bs.push(if src[r] == 0u8 { 1u8 } else { 0u8 }) }
+                return .Some(columnar.ColumnVector.from_bool(move bs))
+            }
+            let out = columnar.ColumnVector.with_capacity(.Bool, n)
+            for r in 0..n {
+                if inner.validity.is_valid(r) { out.push_bool(src[r] == 0u8) } else { out.push_null() }
+            }
+            return .Some(move out)
+        }
+        .IsTrue | .IsNotTrue | .IsFalse | .IsNotFalse => if inner.ty is .Bool {
+            let src = inner.bools.view_of()
+            let bs: Vec<u8> = Vec.with_capacity(n)
+            for r in 0..n {
+                let v_ok = all_v || inner.validity.is_valid(r)
+                let hit = match op {
+                    .IsTrue => v_ok && src[r] != 0u8
+                    .IsNotTrue => !v_ok || src[r] == 0u8
+                    .IsFalse => v_ok && src[r] == 0u8
+                    _ => !v_ok || src[r] != 0u8
+                }
+                bs.push(if hit { 1u8 } else { 0u8 })
+            }
+            return .Some(columnar.ColumnVector.from_bool(move bs))
+        }
+        .Neg => {
+            if inner.ty is .Int64 {
+                let src = inner.ints.view_of()
+                if all_v {
+                    let out_i: Vec<i64> = Vec.with_capacity(n)
+                    for r in 0..n { out_i.push(checked_neg_i64(src[r])?) }
+                    return .Some(columnar.ColumnVector.from_i64(move out_i))
+                }
+                let out = columnar.ColumnVector.with_capacity(.Int64, n)
+                for r in 0..n {
+                    if inner.validity.is_valid(r) { out.push_i64(checked_neg_i64(src[r])?) } else { out.push_null() }
+                }
+                return .Some(move out)
+            }
+            if inner.ty is .Float64 {
+                let src = inner.floats.view_of()
+                if all_v {
+                    let out_f: Vec<f64> = Vec.with_capacity(n)
+                    for r in 0..n { out_f.push(-src[r]) }
+                    return .Some(columnar.ColumnVector.from_f64(move out_f))
+                }
+                let out = columnar.ColumnVector.with_capacity(.Float64, n)
+                for r in 0..n {
+                    if inner.validity.is_valid(r) { out.push_f64(-src[r]) } else { out.push_null() }
+                }
+                return .Some(move out)
+            }
+        }
+        .Abs => {
+            if inner.ty is .Int64 {
+                let src = inner.ints.view_of()
+                if all_v {
+                    let out_i: Vec<i64> = Vec.with_capacity(n)
+                    for r in 0..n {
+                        let x = src[r]
+                        out_i.push(if x < 0 { checked_neg_i64(x)? } else { x })
+                    }
+                    return .Some(columnar.ColumnVector.from_i64(move out_i))
+                }
+                let out = columnar.ColumnVector.with_capacity(.Int64, n)
+                for r in 0..n {
+                    if inner.validity.is_valid(r) {
+                        let x = src[r]
+                        out.push_i64(if x < 0 { checked_neg_i64(x)? } else { x })
+                    } else {
+                        out.push_null()
+                    }
+                }
+                return .Some(move out)
+            }
+            if inner.ty is .Float64 {
+                let src = inner.floats.view_of()
+                if all_v {
+                    let out_f: Vec<f64> = Vec.with_capacity(n)
+                    for r in 0..n { out_f.push(src[r].abs()) }
+                    return .Some(columnar.ColumnVector.from_f64(move out_f))
+                }
+                let out = columnar.ColumnVector.with_capacity(.Float64, n)
+                for r in 0..n {
+                    if inner.validity.is_valid(r) { out.push_f64(src[r].abs()) } else { out.push_null() }
+                }
+                return .Some(move out)
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+// ============================================================================
+// Vectorized Unboxed CASE WHEN and COALESCE Kernels
+// ============================================================================
+
+/// Mutable typed scatter buffer for unboxed `CASE` / `COALESCE` assembly.
+priv struct TypedScatterBuf {
+    ty: columnar.LogicalType
+    len: u64
+    valid: Vec<u8>
+    bools: Vec<u8>
+    ints: Vec<i64>
+    floats: Vec<f64>
+    strs: Vec<str>
+}
+
+priv fn TypedScatterBuf.new(ty: columnar.LogicalType, n: u64) -> TypedScatterBuf {
+    let valid: Vec<u8> = Vec.with_capacity(n)
+    for _r in 0..n { valid.push(0u8) }
+    match ty {
+        .Bool => {
+            let bs: Vec<u8> = Vec.with_capacity(n)
+            for _r in 0..n { bs.push(0u8) }
+            TypedScatterBuf { ty: .Bool, len: n, valid: move valid, bools: move bs, ints: [], floats: [], strs: [] }
+        }
+        .Int64 | .Date | .Timestamp => {
+            let is: Vec<i64> = Vec.with_capacity(n)
+            for _r in 0..n { is.push(0i64) }
+            TypedScatterBuf { ty, len: n, valid: move valid, bools: [], ints: move is, floats: [], strs: [] }
+        }
+        .Float64 => {
+            let fs: Vec<f64> = Vec.with_capacity(n)
+            for _r in 0..n { fs.push(0.0) }
+            TypedScatterBuf { ty: .Float64, len: n, valid: move valid, bools: [], ints: [], floats: move fs, strs: [] }
+        }
+        _ => {
+            let ss: Vec<str> = Vec.with_capacity(n)
+            for _r in 0..n { ss.push("") }
+            TypedScatterBuf { ty: .Varchar, len: n, valid: move valid, bools: [], ints: [], floats: [], strs: move ss }
+        }
+    }
+}
+
+priv fn TypedScatterBuf.is_supported_ty(ty: columnar.LogicalType) -> bool {
+    ty is .Bool || ty is .Int64 || ty is .Float64 || ty is .Varchar || ty is .Date || ty is .Timestamp
+}
+
+/// Try to widen an existing `Int64` buffer to `Float64` when a later branch yields `Float64`.
+priv fn TypedScatterBuf.try_widen_to_f64(mut buf: TypedScatterBuf) -> bool {
+    if !(buf.ty is .Int64) { return false }
+    let fs: Vec<f64> = Vec.with_capacity(buf.len)
+    for r in 0..buf.len {
+        fs.push(if buf.valid[r] != 0u8 { buf.ints[r].to_f64() } else { 0.0 })
+    }
+    buf.ty = .Float64
+    buf.ints = []
+    buf.floats = move fs
+    true
+}
+
+/// Scatter non-NULL values from `src` at indices `rows` into `buf`. Returns `false` if types are incompatible.
+priv fn TypedScatterBuf.scatter_col(
+    mut buf: TypedScatterBuf,
+    src: columnar.ColumnVector,
+    rows: [u32],
+    only_if_invalid: bool,
+) -> bool {
+    if src.ty is .Null { return true }
+    if buf.ty != src.ty {
+        if buf.ty is .Int64 && src.ty is .Float64 {
+            let _ = buf.try_widen_to_f64()
+        } else if !(buf.ty is .Float64 && src.ty is .Int64) {
+            return false
+        }
+    }
+    let all_v = src.validity.all_valid
+    match buf.ty {
+        .Bool => {
+            let sb = src.bools.view_of()
+            for i in 0..rows.len() {
+                let r = rows[i].to_u64()
+                if only_if_invalid && buf.valid[r] != 0u8 { continue }
+                if all_v || src.validity.is_valid(i) {
+                    buf.bools[r] = sb[i]
+                    buf.valid[r] = 1u8
+                }
+            }
+        }
+        .Int64 | .Date | .Timestamp => {
+            let si = src.ints.view_of()
+            for i in 0..rows.len() {
+                let r = rows[i].to_u64()
+                if only_if_invalid && buf.valid[r] != 0u8 { continue }
+                if all_v || src.validity.is_valid(i) {
+                    buf.ints[r] = si[i]
+                    buf.valid[r] = 1u8
+                }
+            }
+        }
+        .Float64 => {
+            if src.ty is .Int64 {
+                let si = src.ints.view_of()
+                for i in 0..rows.len() {
+                    let r = rows[i].to_u64()
+                    if only_if_invalid && buf.valid[r] != 0u8 { continue }
+                    if all_v || src.validity.is_valid(i) {
+                        buf.floats[r] = si[i].to_f64()
+                        buf.valid[r] = 1u8
+                    }
+                }
+            } else {
+                let sf = src.floats.view_of()
+                for i in 0..rows.len() {
+                    let r = rows[i].to_u64()
+                    if only_if_invalid && buf.valid[r] != 0u8 { continue }
+                    if all_v || src.validity.is_valid(i) {
+                        buf.floats[r] = sf[i]
+                        buf.valid[r] = 1u8
+                    }
+                }
+            }
+        }
+        _ => {
+            let ss = src.strs.view_of()
+            for i in 0..rows.len() {
+                let r = rows[i].to_u64()
+                if only_if_invalid && buf.valid[r] != 0u8 { continue }
+                if all_v || src.validity.is_valid(i) {
+                    buf.strs[r] = ss[i].clone()
+                    buf.valid[r] = 1u8
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn TypedScatterBuf.into_column(move buf: TypedScatterBuf) -> columnar.ColumnVector {
+    let n = buf.len
+    let all_v = for r in 0..n {
+        if buf.valid[r] == 0u8 {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_v {
+        return match buf.ty {
+            .Bool => columnar.ColumnVector.from_bool(move buf.bools)
+            .Int64 => columnar.ColumnVector.from_i64(move buf.ints)
+            .Date => columnar.ColumnVector.from_date(move buf.ints)
+            .Timestamp => columnar.ColumnVector.from_timestamp(move buf.ints)
+            .Float64 => columnar.ColumnVector.from_f64(move buf.floats)
+            _ => columnar.ColumnVector.from_str(move buf.strs)
+        }
+    }
+    let out = columnar.ColumnVector.with_capacity(buf.ty, n)
+    match buf.ty {
+        .Bool => {
+            for r in 0..n {
+                if buf.valid[r] != 0u8 { out.push_bool(buf.bools[r] != 0u8) } else { out.push_null() }
+            }
+        }
+        .Int64 | .Date | .Timestamp => {
+            for r in 0..n {
+                if buf.valid[r] != 0u8 { out.push_i64(buf.ints[r]) } else { out.push_null() }
+            }
+        }
+        .Float64 => {
+            for r in 0..n {
+                if buf.valid[r] != 0u8 { out.push_f64(buf.floats[r]) } else { out.push_null() }
+            }
+        }
+        _ => {
+            for r in 0..n {
+                if buf.valid[r] != 0u8 { out.push_str(buf.strs[r].clone()) } else { out.push_null() }
+            }
+        }
+    }
+    out
+}
+
+priv fn vec_try_literal_value(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> Option<columnar.Value> {
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralNull => .Some(.Null)
+        .LiteralBool(b) => .Some(.Bool(b))
+        .LiteralInt(i) => .Some(.Int64(i))
+        .LiteralFloat(s) => match vec_parse_plain_float_lit(s) {
+            .Some(f) => .Some(.Float64(f))
+            .None => .None
+        }
+        .LiteralStr(s) => .Some(.Varchar(s.clone()))
+        _ => .None
+    }
+}
+
+priv fn TypedScatterBuf.scatter_const(
+    mut buf: TypedScatterBuf,
+    val: columnar.Value,
+    rows: [u32],
+) -> bool {
+    if val is .Null { return true }
+    let vty = val.ty()
+    if buf.ty != vty {
+        if buf.ty is .Int64 && vty is .Float64 {
+            let _ = buf.try_widen_to_f64()
+        } else if !(buf.ty is .Float64 && vty is .Int64) {
+            return false
+        }
+    }
+    match buf.ty {
+        .Bool => if val is .Bool(b) {
+            let bv: u8 = if b { 1u8 } else { 0u8 }
+            for i in 0..rows.len() {
+                let r = rows[i].to_u64()
+                buf.bools[r] = bv
+                buf.valid[r] = 1u8
+            }
+            return true
+        }
+        .Int64 | .Date | .Timestamp => if val is .Int64(x) {
+            for i in 0..rows.len() {
+                let r = rows[i].to_u64()
+                buf.ints[r] = x
+                buf.valid[r] = 1u8
+            }
+            return true
+        }
+        .Float64 => {
+            let fv_opt: Option<f64> = match val {
+                .Float64(f) => .Some(f)
+                .Int64(x) => .Some(x.to_f64())
+                _ => .None
+            }
+            if fv_opt is .Some(fv) {
+                for i in 0..rows.len() {
+                    let r = rows[i].to_u64()
+                    buf.floats[r] = fv
+                    buf.valid[r] = 1u8
+                }
+                return true
+            }
+        }
+        .Varchar => if val is .Varchar(s) {
+            for i in 0..rows.len() {
+                let r = rows[i].to_u64()
+                buf.strs[r] = s.clone()
+                buf.valid[r] = 1u8
+            }
+            return true
+        }
+        _ => {}
+    }
+    false
+}
+
+/// Vectorized unboxed `CASE WHEN ... THEN ... ELSE ... END` (both searched and simple forms).
+/// Evaluates `WHEN` conditions and `THEN`/`ELSE` branches strictly over active/unresolved rows
+/// without boxing into `Vec<columnar.Value>`. Returns `.None` to fall back on incompatible types.
+priv fn vec_expr_mentions_rowid_ast(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    depth: u32,
+) -> bool {
+    if depth >= 32u32 { return false }
+    let idx = eid.raw.to_u64()
+    if idx >= arena.exprs.len() { return false }
+    let nd = depth + 1u32
+    match arena.exprs[idx] {
+        .ColumnRef { name, .. } => sqlparser.to_upper_ascii(name) == "ROWID"
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. }
+            | .Collate { expr, .. } | .DynamicInterval { amount: expr, .. } | .InSubquery { expr, .. } => {
+            vec_expr_mentions_rowid_ast(arena, expr, nd)
+        }
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+            vec_expr_mentions_rowid_ast(arena, left, nd) || vec_expr_mentions_rowid_ast(arena, right, nd)
+        }
+        .Between { expr, lo, hi, .. } => {
+            vec_expr_mentions_rowid_ast(arena, expr, nd)
+                || vec_expr_mentions_rowid_ast(arena, lo, nd)
+                || vec_expr_mentions_rowid_ast(arena, hi, nd)
+        }
+        .InList { expr, items, .. } => {
+            if vec_expr_mentions_rowid_ast(arena, expr, nd) { return true }
+            for it in items {
+                if vec_expr_mentions_rowid_ast(arena, it, nd) { return true }
+            }
+            false
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(o) && vec_expr_mentions_rowid_ast(arena, o, nd) { return true }
+            for w in whens {
+                if vec_expr_mentions_rowid_ast(arena, w.0, nd) || vec_expr_mentions_rowid_ast(arena, w.1, nd) {
+                    return true
+                }
+            }
+            if else_expr is .Some(el) && vec_expr_mentions_rowid_ast(arena, el, nd) { return true }
+            false
+        }
+        .FuncCall { args, named_args, .. } => {
+            for a in args {
+                if vec_expr_mentions_rowid_ast(arena, a, nd) { return true }
+            }
+            for na in named_args {
+                if vec_expr_mentions_rowid_ast(arena, na.1, nd) { return true }
+            }
+            false
+        }
+        .ListLit(es) | .TupleLit(es) => {
+            for e in es {
+                if vec_expr_mentions_rowid_ast(arena, e, nd) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn vec_expr_uses_virtual_rowid(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: EvalScope,
+) -> bool {
+    if scope.schema.find_column("rowid").is_some() { return false }
+    vec_expr_mentions_rowid_ast(arena, eid, 0u32)
+}
+
+pub fn try_vec_eval_case_chunk(
+    arena: sqlparser.AstArena,
+    operand: Option<sqlparser.ExprId>,
+    whens: [(sqlparser.ExprId, sqlparser.ExprId)],
+    else_expr: Option<sqlparser.ExprId>,
+    scope: EvalScope,
+    chunk: columnar.DataChunk,
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: SubqueryCache,
+    next_d: u32,
+    max_depth: u32,
+) -> Option<columnar.ColumnVector> fails { engine_core.Error } {
+    let n = chunk.row_count
+    if n == 0 {
+        return .None
+    }
+
+    // Virtual rowid depends on the original chunk row index, so avoid apply_selection slicing.
+    if operand is .Some(op_id) && vec_expr_uses_virtual_rowid(arena, op_id, scope) {
+        return .None
+    }
+    for w in whens {
+        if vec_expr_uses_virtual_rowid(arena, w.0, scope) || vec_expr_uses_virtual_rowid(arena, w.1, scope) {
+            return .None
+        }
+    }
+    if else_expr is .Some(ee) && vec_expr_uses_virtual_rowid(arena, ee, scope) {
+        return .None
+    }
+
+    // Check if any branch has a special wide/decimal SQL type that requires boxed coercion.
+    for w in whens {
+        let st = resolve_expr_sql_type(arena, w.1, scope, sq_cache)
+        if st.starts_with("DECIMAL") || st.starts_with("NUMERIC") || st == "VARIANT" || st.starts_with("UNION(") {
+            return .None
+        }
+    }
+    if else_expr is .Some(ee) {
+        let st = resolve_expr_sql_type(arena, ee, scope, sq_cache)
+        if st.starts_with("DECIMAL") || st.starts_with("NUMERIC") || st == "VARIANT" || st.starts_with("UNION(") {
+            return .None
+        }
+    }
+
+    let op_col: Option<columnar.ColumnVector> = if operand is .Some(op_id) {
+        .Some(eval_expr_chunk_depth(arena, op_id, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?)
+    } else {
+        .None
+    }
+
+    let unresolved: Vec<u32> = Vec.with_capacity(n)
+    for r in 0..n { unresolved.push(r.to_u32()) }
+    let buf_opt: Option<TypedScatterBuf> = .None
+
+    for w in whens {
+        if unresolved.is_empty() { break }
+        let matched: Vec<u32> = []
+        let next_unres: Vec<u32> = []
+
+        if op_col is .Some(oc) {
+            // Simple CASE: evaluate w.0 on unresolved rows (or use constant literal directly).
+            if vec_try_literal_value(arena, w.0) is .Some(wlit) {
+                if wlit is .Null {
+                    // SQL: `x = NULL` is never true in simple CASE.
+                    continue
+                }
+                let o_all = oc.validity.all_valid
+                if oc.ty is .Int64 && wlit is .Int64(wi) {
+                    let oi = oc.ints.view_of()
+                    for r_u32 in unresolved {
+                        let r = r_u32.to_u64()
+                        if (o_all || oc.validity.is_valid(r)) && oi[r] == wi {
+                            matched.push(r_u32)
+                        } else {
+                            next_unres.push(r_u32)
+                        }
+                    }
+                } else if oc.ty is .Varchar && wlit is .Varchar(ws) {
+                    let os = oc.strs.view_of()
+                    for r_u32 in unresolved {
+                        let r = r_u32.to_u64()
+                        if (o_all || oc.validity.is_valid(r)) && vec_cmp_str_op(.Eq, os[r], ws) {
+                            matched.push(r_u32)
+                        } else {
+                            next_unres.push(r_u32)
+                        }
+                    }
+                } else if oc.ty is .Float64 && (wlit is .Float64(_) || wlit is .Int64(_)) {
+                    let wf = match wlit {
+                        .Float64(f) => f
+                        .Int64(i) => i.to_f64()
+                        _ => 0.0
+                    }
+                    let of = oc.floats.view_of()
+                    for r_u32 in unresolved {
+                        let r = r_u32.to_u64()
+                        if (o_all || oc.validity.is_valid(r)) && cmp_f64_sql_op(.Eq, of[r], wf) {
+                            matched.push(r_u32)
+                        } else {
+                            next_unres.push(r_u32)
+                        }
+                    }
+                } else {
+                    for r_u32 in unresolved {
+                        let r = r_u32.to_u64()
+                        let ov = oc.get_value(r)
+                        if !(ov is .Null) && eq_value_expr(ov, wlit) {
+                            matched.push(r_u32)
+                        } else {
+                            next_unres.push(r_u32)
+                        }
+                    }
+                }
+            } else {
+                let cond_col = if unresolved.len() == n {
+                    eval_expr_chunk_depth(arena, w.0, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+                } else {
+                    let sub_ch = chunk.apply_selection(columnar.SelectionVector { indices: unresolved.clone() })
+                    eval_expr_chunk_depth(arena, w.0, scope, sub_ch, fts_indexes, sq_cache, next_d, max_depth)?
+                }
+                let o_all = oc.validity.all_valid
+                let c_all = cond_col.validity.all_valid
+                if oc.ty is .Int64 && cond_col.ty is .Int64 {
+                    let oi = oc.ints.view_of()
+                    let ci = cond_col.ints.view_of()
+                    for idx in 0..unresolved.len() {
+                        let r_u32 = unresolved[idx]
+                        let r = r_u32.to_u64()
+                        if (o_all || oc.validity.is_valid(r)) && (c_all || cond_col.validity.is_valid(idx)) && oi[r] == ci[idx] {
+                            matched.push(r_u32)
+                        } else {
+                            next_unres.push(r_u32)
+                        }
+                    }
+                } else {
+                    for idx in 0..unresolved.len() {
+                        let r_u32 = unresolved[idx]
+                        let r = r_u32.to_u64()
+                        let ov = oc.get_value(r)
+                        let wv = cond_col.get_value(idx)
+                        if !(ov is .Null) && !(wv is .Null) && eq_value_expr(ov, wv) {
+                            matched.push(r_u32)
+                        } else {
+                            next_unres.push(r_u32)
+                        }
+                    }
+                }
+            }
+        } else {
+            // Searched CASE: evaluate boolean condition ONLY on unresolved rows using vec_filter_active!
+            let hit_sel = if unresolved.len() == n {
+                vec_filter_active(arena, w.0, scope, chunk, fts_indexes, sq_cache, .None, next_d, max_depth)?
+            } else {
+                vec_filter_active(arena, w.0, scope, chunk, fts_indexes, sq_cache, .Some(unresolved.view_of()), next_d, max_depth)?
+            }
+            if hit_sel.is_empty() {
+                continue
+            }
+            if hit_sel.len() == unresolved.len() {
+                matched = move unresolved
+                unresolved = []
+            } else {
+                // Partition sorted `unresolved` against sorted `hit_sel.indices` in O(|unresolved|).
+                let hi: u64 = 0
+                let hlen = hit_sel.indices.len()
+                for r_u32 in unresolved {
+                    if hi < hlen && hit_sel.indices[hi] == r_u32 {
+                        matched.push(r_u32)
+                        hi += 1
+                    } else {
+                        next_unres.push(r_u32)
+                    }
+                }
+            }
+        }
+
+        if matched.is_empty() {
+            unresolved = move next_unres
+            continue
+        }
+        unresolved = move next_unres
+
+        // Fast short-circuit when ALL rows matched the very first branch!
+        if matched.len() == n && buf_opt.is_none() {
+            let rcol = eval_expr_chunk_depth(arena, w.1, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+            if !(rcol.ty is .Null) {
+                return .Some(move rcol)
+            }
+            // All rows in this chunk hit a NULL branch; fall back so CASE infers the column type from sibling branches.
+            return .None
+        }
+
+        if vec_try_literal_value(arena, w.1) is .Some(lit_v) {
+            if !(lit_v is .Null) {
+                if buf_opt.is_none() {
+                    if !TypedScatterBuf.is_supported_ty(lit_v.ty()) { return .None }
+                    buf_opt = .Some(TypedScatterBuf.new(lit_v.ty(), n))
+                }
+                buf_opt = match move buf_opt {
+                    .Some(b) => {
+                        if !b.scatter_const(lit_v, matched.view_of()) { return .None }
+                        .Some(move b)
+                    }
+                    .None => .None
+                }
+            }
+        } else {
+            let vcol = if matched.len() == n {
+                eval_expr_chunk_depth(arena, w.1, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+            } else {
+                let sub_ch = chunk.apply_selection(columnar.SelectionVector { indices: matched.clone() })
+                eval_expr_chunk_depth(arena, w.1, scope, sub_ch, fts_indexes, sq_cache, next_d, max_depth)?
+            }
+            if !(vcol.ty is .Null) {
+                if buf_opt.is_none() {
+                    if !TypedScatterBuf.is_supported_ty(vcol.ty) { return .None }
+                    buf_opt = .Some(TypedScatterBuf.new(vcol.ty, n))
+                }
+                buf_opt = match move buf_opt {
+                    .Some(b) => {
+                        if !b.scatter_col(vcol, matched.view_of(), false) { return .None }
+                        .Some(move b)
+                    }
+                    .None => .None
+                }
+            }
+        }
+    }
+
+    if !unresolved.is_empty() {
+        if else_expr is .Some(el_id) {
+            if unresolved.len() == n && buf_opt.is_none() {
+                let ecol = eval_expr_chunk_depth(arena, el_id, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+                if !(ecol.ty is .Null) {
+                    return .Some(move ecol)
+                }
+                return .None
+            }
+            if vec_try_literal_value(arena, el_id) is .Some(lit_v) {
+                if !(lit_v is .Null) {
+                    if buf_opt.is_none() {
+                        if !TypedScatterBuf.is_supported_ty(lit_v.ty()) { return .None }
+                        buf_opt = .Some(TypedScatterBuf.new(lit_v.ty(), n))
+                    }
+                    buf_opt = match move buf_opt {
+                        .Some(b) => {
+                            if !b.scatter_const(lit_v, unresolved.view_of()) { return .None }
+                            .Some(move b)
+                        }
+                        .None => .None
+                    }
+                }
+            } else {
+                let ecol = if unresolved.len() == n {
+                    eval_expr_chunk_depth(arena, el_id, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+                } else {
+                    let sub_ch = chunk.apply_selection(columnar.SelectionVector { indices: unresolved.clone() })
+                    eval_expr_chunk_depth(arena, el_id, scope, sub_ch, fts_indexes, sq_cache, next_d, max_depth)?
+                }
+                if !(ecol.ty is .Null) {
+                    if buf_opt.is_none() {
+                        if !TypedScatterBuf.is_supported_ty(ecol.ty) { return .None }
+                        buf_opt = .Some(TypedScatterBuf.new(ecol.ty, n))
+                    }
+                    buf_opt = match move buf_opt {
+                        .Some(b) => {
+                            if !b.scatter_col(ecol, unresolved.view_of(), false) { return .None }
+                            .Some(move b)
+                        }
+                        .None => .None
+                    }
+                }
+            }
+        }
+    }
+
+    match move buf_opt {
+        .Some(b) => .Some(b.into_column())
+        .None => .None
+    }
+}
+
+/// Vectorized unboxed `COALESCE` / `IFNULL` / `NVL` with batched selection short-circuiting.
+/// Returns `.None` only when incompatible mixed types require boxed `values_to_column` coercion.
+pub fn try_vec_eval_coalesce_chunk(
+    arena: sqlparser.AstArena,
+    args: [sqlparser.ExprId],
+    scope: EvalScope,
+    chunk: columnar.DataChunk,
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: SubqueryCache,
+    next_d: u32,
+    max_depth: u32,
+) -> Option<columnar.ColumnVector> fails { engine_core.Error } {
+    let n = chunk.row_count
+    if n == 0 {
+        return .None
+    }
+    for a in args {
+        if vec_expr_uses_virtual_rowid(arena, a, scope) {
+            return .None
+        }
+    }
+    let col0 = eval_expr_chunk_depth(arena, args[0], scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+    if !(col0.ty is .Null) && col0.validity.all_valid {
+        return .Some(move col0)
+    }
+    if !(col0.ty is .Null) && !TypedScatterBuf.is_supported_ty(col0.ty) {
+        return .None
+    }
+
+    let missing: Vec<u32> = []
+    let buf_opt: Option<TypedScatterBuf> = .None
+    if col0.ty is .Null {
+        for r in 0..n { missing.push(r.to_u32()) }
+    } else {
+        let buf = TypedScatterBuf.new(col0.ty, n)
+        let all_idx: Vec<u32> = Vec.with_capacity(n)
+        for r in 0..n { all_idx.push(r.to_u32()) }
+        let _ = buf.scatter_col(col0, all_idx.view_of(), false)
+        for r in 0..n {
+            if buf.valid[r] == 0u8 { missing.push(r.to_u32()) }
+        }
+        buf_opt = .Some(move buf)
+    }
+
+    for ai in 1..args.len() {
+        if missing.is_empty() { break }
+        let a = args[ai]
+        if vec_try_literal_value(arena, a) is .Some(lit_v) {
+            if lit_v is .Null { continue }
+            if buf_opt.is_none() {
+                if !TypedScatterBuf.is_supported_ty(lit_v.ty()) { return .None }
+                buf_opt = .Some(TypedScatterBuf.new(lit_v.ty(), n))
+            }
+            buf_opt = match move buf_opt {
+                .Some(b) => {
+                    if !b.scatter_const(lit_v, missing.view_of()) { return .None }
+                    missing = []
+                    .Some(move b)
+                }
+                .None => .None
+            }
+            break
+        }
+        let acol = if missing.len() == n {
+            eval_expr_chunk_depth(arena, a, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        } else {
+            let sub_ch = chunk.apply_selection(columnar.SelectionVector { indices: missing.clone() })
+            eval_expr_chunk_depth(arena, a, scope, sub_ch, fts_indexes, sq_cache, next_d, max_depth)?
+        }
+        if acol.ty is .Null { continue }
+        if missing.len() == n && acol.validity.all_valid && buf_opt.is_none() {
+            return .Some(move acol)
+        }
+        if buf_opt.is_none() {
+            if !TypedScatterBuf.is_supported_ty(acol.ty) { return .None }
+            buf_opt = .Some(TypedScatterBuf.new(acol.ty, n))
+        }
+        buf_opt = match move buf_opt {
+            .Some(b) => {
+                if !b.scatter_col(acol, missing.view_of(), true) { return .None }
+                let next_m: Vec<u32> = []
+                for r_u32 in missing {
+                    if b.valid[r_u32.to_u64()] == 0u8 { next_m.push(r_u32) }
+                }
+                missing = move next_m
+                .Some(move b)
+            }
+            .None => .None
+        }
+    }
+
+    match move buf_opt {
+        .Some(b) => .Some(b.into_column())
+        .None => .Some(columnar.ColumnVector.constant(.Null, n))
+    }
+}
+
+// ============================================================================
+// Vectorized Active-Row Filter (`eval_filter_selvec`) & 3VL Short-Circuiting
+// ============================================================================
+
+priv fn vec_cmp_i64_op(op: sqlparser.BinaryOp, a: i64, b: i64) -> bool {
+    match op {
+        .Eq | .IsNotDistinctFrom => a == b
+        .Ne | .IsDistinctFrom => a != b
+        .Lt => a < b
+        .Le => a <= b
+        .Gt => a > b
+        _ => a >= b
+    }
+}
+
+/// Evaluate a pure primitive numeric expression on a single row `r` (returns `.None` if NULL or unsupported).
+/// Supports `ColumnRef(Int64/Float64)`, `LiteralInt`, `LiteralFloat`, `Unary(.Neg/.Abs)`,
+/// `Binary(+,-,*,/,//,%)`, and `Cast(DOUBLE/BIGINT)` without intermediate column allocations.
+@derive(Copy)
+priv enum FastNumNode {
+    ColI64(u64)
+    ColF64(u64)
+    LitI64(i64)
+    LitF64(f64)
+    CastI64ToF64(u64)
+    StrLen { col_idx: u64, allow_json: bool }
+    BinI64 { op: sqlparser.BinaryOp, lhs_col: u64, rhs_col: Option<u64>, rhs_lit: i64 }
+    BinF64 { op: sqlparser.BinaryOp, lhs_col: u64, lhs_is_i64: bool, rhs_col: Option<u64>, rhs_is_i64: bool, rhs_lit: f64 }
+    AffineF64 { col_idx: u64, is_i64: bool, op1: sqlparser.BinaryOp, k1: f64, op2: sqlparser.BinaryOp, k2: f64 }
+}
+
+priv fn vec_compile_fast_num_node(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: EvalScope,
+    chunk: columnar.DataChunk,
+    sq_cache: SubqueryCache,
+    ieee_off: bool,
+) -> Option<FastNumNode> {
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralInt(iv) => .Some(.LitI64(iv))
+        .LiteralFloat(fs) => match vec_parse_plain_float_lit(fs) {
+            .Some(fv) => .Some(.LitF64(fv))
+            .None => .None
+        }
+        .ColumnRef { table, name } => {
+            let .Some(cidx) = scope.resolve_column(table, name) else { return .None }
+            let st = resolve_expr_sql_type(arena, eid, scope, sq_cache)
+            if !vec_is_plain_num_sql_type(st, true) { return .None }
+            let col = chunk.columns[cidx]
+            if col.ty is .Int64 { .Some(.ColI64(cidx)) }
+            else if col.ty is .Float64 { .Some(.ColF64(cidx)) }
+            else { .None }
+        }
+        .Cast { expr: inner, target_type, try_cast } => {
+            if try_cast { return .None }
+            let up = sqlparser.to_upper_ascii(target_type.trim())
+            if up != "DOUBLE" && up != "FLOAT8" { return .None }
+            let inner_st = resolve_expr_sql_type(arena, inner, scope, sq_cache)
+            if !vec_is_plain_num_sql_type(inner_st, true) { return .None }
+            if arena.exprs[inner.raw.to_u64()] is .ColumnRef { table, name } {
+                if scope.resolve_column(table, name) is .Some(cidx) {
+                    if chunk.columns[cidx].ty is .Int64 {
+                        return .Some(.CastI64ToF64(cidx))
+                    }
+                    if chunk.columns[cidx].ty is .Float64 {
+                        return .Some(.ColF64(cidx))
+                    }
+                }
+            }
+            .None
+        }
+        .FuncCall { name, args, named_args, .. } => {
+            if !named_args.is_empty() || args.len() != 1 { return .None }
+            if name != "LENGTH" && name != "LEN" && name != "CHAR_LENGTH" && name != "CHARACTER_LENGTH" {
+                return .None
+            }
+            if arena.exprs[args[0].raw.to_u64()] is .ColumnRef { table, name: cname } {
+                if scope.resolve_column(table, cname) is .Some(cidx) {
+                    if chunk.columns[cidx].ty is .Varchar {
+                        return .Some(.StrLen { col_idx: cidx, allow_json: name == "LENGTH" || name == "LEN" })
+                    }
+                }
+            }
+            .None
+        }
+        .Binary { op, left, right } => {
+            if !(op is .Add || op is .Sub || op is .Mul || op is .Div || op is .IntDiv || op is .Mod) {
+                return .None
+            }
+            if ieee_off && (op is .Div || op is .Mod) { return .None }
+            let l_st = resolve_expr_sql_type(arena, left, scope, sq_cache)
+            let r_st = resolve_expr_sql_type(arena, right, scope, sq_cache)
+            let allow_narrow = op is .Mod || op is .Div
+            // 2-level affine float pattern: `(col op1 k1) op2 k2`, e.g. `(b - 10.0) / 3.0`
+            // When `col` is a plain DOUBLE column, decimal float literals (`10.0`, `3.0`) promote to DOUBLE.
+            if op is .Add || op is .Sub || op is .Mul || op is .Div {
+                let k2_opt: Option<f64> = match arena.exprs[right.raw.to_u64()] {
+                    .LiteralFloat(fs) => vec_parse_plain_float_lit(fs)
+                    .LiteralInt(iv) => .Some(iv.to_f64())
+                    _ => .None
+                }
+                if k2_opt is .Some(k2) {
+                    if arena.exprs[left.raw.to_u64()] is .Binary { op: op1, left: ll, right: lr } {
+                        if (op1 is .Add || op1 is .Sub || op1 is .Mul || op1 is .Div) && !(ieee_off && op1 is .Div) {
+                            let ll_st = resolve_expr_sql_type(arena, ll, scope, sq_cache)
+                            let lr_st = resolve_expr_sql_type(arena, lr, scope, sq_cache)
+                            let k1_opt: Option<f64> = match arena.exprs[lr.raw.to_u64()] {
+                                .LiteralFloat(fs) => vec_parse_plain_float_lit(fs)
+                                .LiteralInt(iv) => .Some(iv.to_f64())
+                                _ => .None
+                            }
+                            if k1_opt is .Some(k1) && arena.exprs[ll.raw.to_u64()] is .ColumnRef { table, name } {
+                                if scope.resolve_column(table, name) is .Some(cidx) {
+                                    let cty = chunk.columns[cidx].ty
+                                    if cty is .Float64 && vec_is_plain_double_sql_type(ll_st) {
+                                        return .Some(.AffineF64 {
+                                            col_idx: cidx,
+                                            is_i64: false,
+                                            op1,
+                                            k1,
+                                            op2: op,
+                                            k2,
+                                        })
+                                    }
+                                    if cty is .Int64 && vec_is_plain_num_sql_type(ll_st, op1 is .Div)
+                                        && (op1 is .Div
+                                            || (arena.exprs[lr.raw.to_u64()] is .LiteralFloat(_)
+                                                && vec_is_plain_num_sql_type(lr_st, false)
+                                                && vec_is_plain_num_sql_type(r_st, op is .Div)))
+                                    {
+                                        return .Some(.AffineF64 {
+                                            col_idx: cidx,
+                                            is_i64: true,
+                                            op1,
+                                            k1,
+                                            op2: op,
+                                            k2,
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 1-level binary: `col op (col | lit)`
+            if arena.exprs[left.raw.to_u64()] is .ColumnRef { table: lt, name: ln } {
+                let .Some(lidx) = scope.resolve_column(lt, ln) else { return .None }
+                let lcol = chunk.columns[lidx]
+                if !(lcol.ty is .Int64 || lcol.ty is .Float64) { return .None }
+                if arena.exprs[right.raw.to_u64()] is .ColumnRef { table: rt, name: rn } {
+                    if !vec_is_plain_num_sql_type(l_st, allow_narrow) || !vec_is_plain_num_sql_type(r_st, allow_narrow) {
+                        return .None
+                    }
+                    let .Some(ridx) = scope.resolve_column(rt, rn) else { return .None }
+                    let rcol = chunk.columns[ridx]
+                    if lcol.ty is .Int64 && rcol.ty is .Int64 && !(op is .Div) {
+                        return .Some(.BinI64 { op, lhs_col: lidx, rhs_col: .Some(ridx), rhs_lit: 0 })
+                    }
+                    if (lcol.ty is .Float64 || rcol.ty is .Float64 || op is .Div)
+                        && (rcol.ty is .Int64 || rcol.ty is .Float64)
+                    {
+                        return .Some(.BinF64 {
+                            op,
+                            lhs_col: lidx,
+                            lhs_is_i64: lcol.ty is .Int64,
+                            rhs_col: .Some(ridx),
+                            rhs_is_i64: rcol.ty is .Int64,
+                            rhs_lit: 0.0,
+                        })
+                    }
+                } else if arena.exprs[right.raw.to_u64()] is .LiteralInt(iv) {
+                    if !vec_is_plain_num_sql_type(l_st, allow_narrow) { return .None }
+                    if lcol.ty is .Int64 && !(op is .Div) {
+                        return .Some(.BinI64 { op, lhs_col: lidx, rhs_col: .None, rhs_lit: iv })
+                    }
+                    return .Some(.BinF64 {
+                        op,
+                        lhs_col: lidx,
+                        lhs_is_i64: lcol.ty is .Int64,
+                        rhs_col: .None,
+                        rhs_is_i64: false,
+                        rhs_lit: iv.to_f64(),
+                    })
+                } else if arena.exprs[right.raw.to_u64()] is .LiteralFloat(fs) {
+                    if vec_parse_plain_float_lit(fs) is .Some(fv) {
+                        let f_ok = (lcol.ty is .Float64 && vec_is_plain_double_sql_type(l_st))
+                            || (vec_is_plain_num_sql_type(l_st, allow_narrow) && vec_is_plain_num_sql_type(r_st, allow_narrow))
+                        if f_ok {
+                            return .Some(.BinF64 {
+                                op,
+                                lhs_col: lidx,
+                                lhs_is_i64: lcol.ty is .Int64,
+                                rhs_col: .None,
+                                rhs_is_i64: false,
+                                rhs_lit: fv,
+                            })
+                        }
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn vec_fast_num_is_f64(node: FastNumNode) -> bool {
+    match node {
+        .ColF64(_) | .LitF64(_) | .CastI64ToF64(_) | .BinF64 { .. } | .AffineF64 { .. } => true
+        _ => false
+    }
+}
+
+priv fn vec_eval_fast_num_i64_at(
+    node: FastNumNode,
+    chunk: columnar.DataChunk,
+    r: u64,
+    err_div0: bool,
+) -> Option<i64> fails { engine_core.Error } {
+    match node {
+        .LitI64(iv) => .Some(iv)
+        .ColI64(ci) => {
+            let col = chunk.columns[ci]
+            if col.validity.all_valid || col.validity.is_valid(r) { .Some(col.ints[r]) } else { .None }
+        }
+        .StrLen { col_idx, allow_json } => {
+            let col = chunk.columns[col_idx]
+            if col.validity.all_valid || col.validity.is_valid(r) {
+                .Some(vec_str_len_one(col.strs[r], allow_json))
+            } else {
+                .None
+            }
+        }
+        .BinI64 { op, lhs_col, rhs_col, rhs_lit } => {
+            let lc = chunk.columns[lhs_col]
+            if !lc.validity.all_valid && !lc.validity.is_valid(r) { return .None }
+            let a = lc.ints[r]
+            let b: i64 = match rhs_col {
+                .Some(rci) => {
+                    let rc = chunk.columns[rci]
+                    if !rc.validity.all_valid && !rc.validity.is_valid(r) { return .None }
+                    rc.ints[r]
+                }
+                .None => rhs_lit
+            }
+            match op {
+                .Add => .Some(checked_add_i64(a, b)?)
+                .Sub => .Some(checked_sub_i64(a, b)?)
+                .Mul => .Some(checked_mul_i64(a, b)?)
+                .Mod => {
+                    if b == 0 {
+                        if err_div0 { fail .Exec { message: "Out of Range Error: Division by zero" } }
+                        return .None
+                    }
+                    .Some(if a == std.i64.MIN && b == -1 { 0i64 } else { a % b })
+                }
+                .IntDiv => {
+                    if b == 0 {
+                        if err_div0 { fail .Exec { message: "Out of Range Error: Division by zero" } }
+                        return .None
+                    }
+                    if a == std.i64.MIN && b == -1 {
+                        fail .Exec { message: "Out of Range Error: Overflow in integer arithmetic" }
+                    }
+                    .Some(a / b)
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn vec_eval_fast_num_f64_at(
+    node: FastNumNode,
+    chunk: columnar.DataChunk,
+    r: u64,
+    err_div0: bool,
+) -> Option<f64> fails { engine_core.Error } {
+    match node {
+        .LitF64(fv) => .Some(fv)
+        .LitI64(iv) => .Some(iv.to_f64())
+        .ColF64(ci) => {
+            let col = chunk.columns[ci]
+            if col.validity.all_valid || col.validity.is_valid(r) { .Some(col.floats[r]) } else { .None }
+        }
+        .ColI64(ci) | .CastI64ToF64(ci) => {
+            let col = chunk.columns[ci]
+            if col.validity.all_valid || col.validity.is_valid(r) { .Some(col.ints[r].to_f64()) } else { .None }
+        }
+        .StrLen { col_idx, allow_json } => {
+            let col = chunk.columns[col_idx]
+            if col.validity.all_valid || col.validity.is_valid(r) {
+                .Some(vec_str_len_one(col.strs[r], allow_json).to_f64())
+            } else {
+                .None
+            }
+        }
+        .AffineF64 { col_idx, is_i64, op1, k1, op2, k2 } => {
+            let col = chunk.columns[col_idx]
+            if !col.validity.all_valid && !col.validity.is_valid(r) { return .None }
+            let x = if is_i64 { col.ints[r].to_f64() } else { col.floats[r] }
+            let v1 = match op1 {
+                .Add => x + k1
+                .Sub => x - k1
+                .Mul => x * k1
+                _ => x / k1
+            }
+            let v2 = match op2 {
+                .Add => v1 + k2
+                .Sub => v1 - k2
+                .Mul => v1 * k2
+                _ => v1 / k2
+            }
+            .Some(v2)
+        }
+        .BinF64 { op, lhs_col, lhs_is_i64, rhs_col, rhs_is_i64, rhs_lit } => {
+            let lc = chunk.columns[lhs_col]
+            if !lc.validity.all_valid && !lc.validity.is_valid(r) { return .None }
+            let a = if lhs_is_i64 { lc.ints[r].to_f64() } else { lc.floats[r] }
+            let b = match rhs_col {
+                .Some(rci) => {
+                    let rc = chunk.columns[rci]
+                    if !rc.validity.all_valid && !rc.validity.is_valid(r) { return .None }
+                    if rhs_is_i64 { rc.ints[r].to_f64() } else { rc.floats[r] }
+                }
+                .None => rhs_lit
+            }
+            match op {
+                .Add => .Some(a + b)
+                .Sub => .Some(a - b)
+                .Mul => .Some(a * b)
+                .Div => .Some(a / b)
+                .IntDiv => {
+                    if b == 0.0 {
+                        if err_div0 { fail .Exec { message: "Out of Range Error: Division by zero" } }
+                        return .None
+                    }
+                    .Some(std.f64.trunc(a / b))
+                }
+                _ => .Some(vec_f64_mod(a, b))
+            }
+        }
+        .BinI64 { .. } => match vec_eval_fast_num_i64_at(node, chunk, r, err_div0)? {
+            .Some(iv) => .Some(iv.to_f64())
+            .None => .None
+        }
+    }
+}
+
+/// Try to evaluate a comparison predicate directly over `active_opt` rows with ZERO intermediate `ColumnVector`s.
+/// Produces tri-state `0=FALSE, 1=TRUE, 2=NULL` when `tri_out` is needed, or directly builds a `SelectionVector`!
+priv fn try_vec_filter_leaf_active(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: EvalScope,
+    chunk: columnar.DataChunk,
+    sq_cache: SubqueryCache,
+    active_opt: Option<[u32]>,
+) -> Option<columnar.SelectionVector> fails { engine_core.Error } {
+    let n = chunk.row_count
+    let act_len = match active_opt {
+        .Some(a) => a.len()
+        .None => n
+    }
+    if act_len == 0 {
+        return .Some(columnar.SelectionVector.with_capacity(0))
+    }
+
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralBool(b) => {
+            if !b { return .Some(columnar.SelectionVector.with_capacity(0)) }
+            let sel = columnar.SelectionVector.with_capacity(act_len)
+            match active_opt {
+                .Some(a) => { for x in a { sel.indices.push(x) } }
+                .None => { for r in 0..n { sel.indices.push(r.to_u32()) } }
+            }
+            return .Some(move sel)
+        }
+        .LiteralInt(iv) => {
+            if iv == 0 { return .Some(columnar.SelectionVector.with_capacity(0)) }
+            let sel = columnar.SelectionVector.with_capacity(act_len)
+            match active_opt {
+                .Some(a) => { for x in a { sel.indices.push(x) } }
+                .None => { for r in 0..n { sel.indices.push(r.to_u32()) } }
+            }
+            return .Some(move sel)
+        }
+        .LiteralNull => {
+            return .Some(columnar.SelectionVector.with_capacity(0))
+        }
+        .ColumnRef { table, name } => {
+            let .Some(cidx) = scope.resolve_column(table, name) else { return .None }
+            let col = chunk.columns[cidx]
+            let all_v = col.validity.all_valid
+            if col.ty is .Bool {
+                let bs = col.bools.view_of()
+                let sel = columnar.SelectionVector.with_capacity(act_len)
+                match active_opt {
+                    .Some(a) => {
+                        for r_u32 in a {
+                            let r = r_u32.to_u64()
+                            if (all_v || col.validity.is_valid(r)) && bs[r] != 0u8 { sel.indices.push(r_u32) }
+                        }
+                    }
+                    .None => {
+                        for r in 0..n {
+                            if (all_v || col.validity.is_valid(r)) && bs[r] != 0u8 { sel.indices.push(r.to_u32()) }
+                        }
+                    }
+                }
+                return .Some(move sel)
+            }
+            if col.ty is .Int64 {
+                let xs = col.ints.view_of()
+                let sel = columnar.SelectionVector.with_capacity(act_len)
+                match active_opt {
+                    .Some(a) => {
+                        for r_u32 in a {
+                            let r = r_u32.to_u64()
+                            if (all_v || col.validity.is_valid(r)) && xs[r] != 0 { sel.indices.push(r_u32) }
+                        }
+                    }
+                    .None => {
+                        for r in 0..n {
+                            if (all_v || col.validity.is_valid(r)) && xs[r] != 0 { sel.indices.push(r.to_u32()) }
+                        }
+                    }
+                }
+                return .Some(move sel)
+            }
+            if col.ty is .Float64 {
+                let fs = col.floats.view_of()
+                let sel = columnar.SelectionVector.with_capacity(act_len)
+                match active_opt {
+                    .Some(a) => {
+                        for r_u32 in a {
+                            let r = r_u32.to_u64()
+                            if (all_v || col.validity.is_valid(r)) && fs[r] != 0.0 && !std.f64.is_nan(fs[r]) {
+                                sel.indices.push(r_u32)
+                            }
+                        }
+                    }
+                    .None => {
+                        for r in 0..n {
+                            if (all_v || col.validity.is_valid(r)) && fs[r] != 0.0 && !std.f64.is_nan(fs[r]) {
+                                sel.indices.push(r.to_u32())
+                            }
+                        }
+                    }
+                }
+                return .Some(move sel)
+            }
+            return .None
+        }
+        .Unary { op, expr: inner } => {
+            if op is .IsNull || op is .IsNotNull || op is .IsUnknown || op is .IsNotUnknown
+                || op is .IsTrue || op is .IsNotTrue || op is .IsFalse || op is .IsNotFalse
+            {
+                if arena.exprs[inner.raw.to_u64()] is .ColumnRef { table, name } {
+                    if scope.resolve_column(table, name) is .Some(cidx) {
+                        let col = chunk.columns[cidx]
+                        let all_v = col.validity.all_valid
+                        let is_null_col = col.ty is .Null
+                        if (op is .IsTrue || op is .IsNotTrue || op is .IsFalse || op is .IsNotFalse) && !(col.ty is .Bool) {
+                            return .None
+                        }
+                        let sel = columnar.SelectionVector.with_capacity(act_len)
+                        match active_opt {
+                            .Some(a) => {
+                                for r_u32 in a {
+                                    let r = r_u32.to_u64()
+                                    let valid = !is_null_col && (all_v || col.validity.is_valid(r))
+                                    let keep = match op {
+                                        .IsNull | .IsUnknown => !valid
+                                        .IsNotNull | .IsNotUnknown => valid
+                                        .IsTrue => valid && col.bools[r] != 0u8
+                                        .IsNotTrue => !valid || col.bools[r] == 0u8
+                                        .IsFalse => valid && col.bools[r] == 0u8
+                                        _ => !valid || col.bools[r] != 0u8
+                                    }
+                                    if keep { sel.indices.push(r_u32) }
+                                }
+                            }
+                            .None => {
+                                for r in 0..n {
+                                    let valid = !is_null_col && (all_v || col.validity.is_valid(r))
+                                    let keep = match op {
+                                        .IsNull | .IsUnknown => !valid
+                                        .IsNotNull | .IsNotUnknown => valid
+                                        .IsTrue => valid && col.bools[r] != 0u8
+                                        .IsNotTrue => !valid || col.bools[r] == 0u8
+                                        .IsFalse => valid && col.bools[r] == 0u8
+                                        _ => !valid || col.bools[r] != 0u8
+                                    }
+                                    if keep { sel.indices.push(r.to_u32()) }
+                                }
+                            }
+                        }
+                        return .Some(move sel)
+                    }
+                }
+            }
+            return .None
+        }
+        .FuncCall { name, args, named_args, .. } => {
+            if !named_args.is_empty() || args.len() != 2 { return .None }
+            if name != "STARTS_WITH" && name != "PREFIX" && name != "ENDS_WITH" && name != "SUFFIX" && name != "CONTAINS" {
+                return .None
+            }
+            let c0 = extract_expr_collation(arena, args[0], scope, sq_cache)
+            let c1 = extract_expr_collation(arena, args[1], scope, sq_cache)
+            let eff_c = combine_collations_checked(c0, c1, sq_cache)?
+            if !eff_c.is_empty() { return .None }
+            if arena.exprs[args[0].raw.to_u64()] is .ColumnRef { table, name: cname }
+                && arena.exprs[args[1].raw.to_u64()] is .LiteralStr(needle)
+            {
+                let .Some(cidx) = scope.resolve_column(table, cname) else { return .None }
+                let col = chunk.columns[cidx]
+                if !(col.ty is .Varchar) { return .None }
+                let ss = col.strs.view_of()
+                let all_v = col.validity.all_valid
+                let kind: u8 = if name == "STARTS_WITH" || name == "PREFIX" { 0u8 } else if name == "ENDS_WITH" || name == "SUFFIX" { 1u8 } else { 2u8 }
+                let sel = columnar.SelectionVector.with_capacity(act_len)
+                match active_opt {
+                    .Some(a) => {
+                        for r_u32 in a {
+                            let r = r_u32.to_u64()
+                            if !all_v && !col.validity.is_valid(r) { continue }
+                            let hit = if kind == 0u8 { ss[r].starts_with(needle) } else if kind == 1u8 { ss[r].ends_with(needle) } else { ss[r].contains(needle) }
+                            if hit { sel.indices.push(r_u32) }
+                        }
+                    }
+                    .None => {
+                        for r in 0..n {
+                            if !all_v && !col.validity.is_valid(r) { continue }
+                            let hit = if kind == 0u8 { ss[r].starts_with(needle) } else if kind == 1u8 { ss[r].ends_with(needle) } else { ss[r].contains(needle) }
+                            if hit { sel.indices.push(r.to_u32()) }
+                        }
+                    }
+                }
+                return .Some(move sel)
+            }
+            return .None
+        }
+        .Between { expr: be, lo, hi, negated } => {
+            let c0 = extract_expr_collation(arena, be, scope, sq_cache)
+            let c1 = extract_expr_collation(arena, lo, scope, sq_cache)
+            let c2 = extract_expr_collation(arena, hi, scope, sq_cache)
+            if !c0.is_empty() || !c1.is_empty() || !c2.is_empty() { return .None }
+            if arena.exprs[be.raw.to_u64()] is .ColumnRef { table, name } {
+                let .Some(cidx) = scope.resolve_column(table, name) else { return .None }
+                let col = chunk.columns[cidx]
+                let st = resolve_expr_sql_type(arena, be, scope, sq_cache)
+                if !vec_is_plain_num_sql_type(st, true) { return .None }
+                if col.ty is .Int64 && arena.exprs[lo.raw.to_u64()] is .LiteralInt(lo_i)
+                    && arena.exprs[hi.raw.to_u64()] is .LiteralInt(hi_i)
+                {
+                    let xs = col.ints.view_of()
+                    let all_v = col.validity.all_valid
+                    let sel = columnar.SelectionVector.with_capacity(act_len)
+                    match active_opt {
+                        .Some(a) => {
+                            for r_u32 in a {
+                                let r = r_u32.to_u64()
+                                if !all_v && !col.validity.is_valid(r) { continue }
+                                let inside = xs[r] >= lo_i && xs[r] <= hi_i
+                                if if negated { !inside } else { inside } { sel.indices.push(r_u32) }
+                            }
+                        }
+                        .None => {
+                            for r in 0..n {
+                                if !all_v && !col.validity.is_valid(r) { continue }
+                                let inside = xs[r] >= lo_i && xs[r] <= hi_i
+                                if if negated { !inside } else { inside } { sel.indices.push(r.to_u32()) }
+                            }
+                        }
+                    }
+                    return .Some(move sel)
+                }
+            }
+            return .None
+        }
+        .Binary { op, left, right } => {
+            // Fast LIKE / ILIKE directly into SelectionVector!
+            if (op is .Like || op is .ILike) && arena.exprs[right.raw.to_u64()] is .LiteralStr(pat) {
+                let lc = extract_expr_collation(arena, left, scope, sq_cache)
+                let rc = extract_expr_collation(arena, right, scope, sq_cache)
+                let eff_c = combine_collations_checked(lc, rc, sq_cache)?
+                if !eff_c.is_empty() { return .None }
+                let ul = unwrap_collate_expr(arena, left)
+                if arena.exprs[ul.raw.to_u64()] is .ColumnRef { table, name } {
+                    let .Some(cidx) = scope.resolve_column(table, name) else { return .None }
+                    let col = chunk.columns[cidx]
+                    if !(col.ty is .Varchar) { return .None }
+                    let ci = op is .ILike
+                    let plan = VecLikePlan.compile(pat, "", ci)?
+                    let ss = col.strs.view_of()
+                    let all_v = col.validity.all_valid
+                    let sel = columnar.SelectionVector.with_capacity(act_len)
+                    match active_opt {
+                        .Some(a) => {
+                            for r_u32 in a {
+                                let r = r_u32.to_u64()
+                                if !all_v && !col.validity.is_valid(r) { continue }
+                                if vec_like_match_compiled(plan, pat, "", ci, ss[r])? {
+                                    sel.indices.push(r_u32)
+                                }
+                            }
+                        }
+                        .None => {
+                            for r in 0..n {
+                                if !all_v && !col.validity.is_valid(r) { continue }
+                                if vec_like_match_compiled(plan, pat, "", ci, ss[r])? {
+                                    sel.indices.push(r.to_u32())
+                                }
+                            }
+                        }
+                    }
+                    return .Some(move sel)
+                }
+                return .None
+            }
+
+            // Fast primitive comparisons directly into SelectionVector!
+            let is_cmp = op is .Eq || op is .Ne || op is .Lt || op is .Le || op is .Gt || op is .Ge
+                || op is .IsDistinctFrom || op is .IsNotDistinctFrom
+            if !is_cmp { return .None }
+
+            // Fast Varchar col <cmp> literal
+            if arena.exprs[left.raw.to_u64()] is .ColumnRef { table, name }
+                && arena.exprs[right.raw.to_u64()] is .LiteralStr(rs)
+            {
+                let l_st = resolve_expr_sql_type(arena, left, scope, sq_cache)
+                if vec_is_plain_varchar_sql_type(l_st)
+                    && !expr_is_json_in_scope(arena, left, scope, sq_cache)
+                    && lookup_col_sql_type_borrow(sq_cache.settings, table, name, scope) != "TIME_NS"
+                {
+                    let lc = extract_expr_collation(arena, left, scope, sq_cache)
+                    let rc = extract_expr_collation(arena, right, scope, sq_cache)
+                    let eff_c = if !lc.is_empty() || !rc.is_empty() {
+                        combine_collations_checked(lc, rc, sq_cache)?
+                    } else {
+                        session_default_collation(sq_cache)
+                    }
+                    if eff_c.is_empty() {
+                        if scope.resolve_column(table, name) is .Some(cidx) {
+                            let col = chunk.columns[cidx]
+                            if col.ty is .Varchar {
+                                let ss = col.strs.view_of()
+                                let all_v = col.validity.all_valid
+                                let is_dist = op is .IsDistinctFrom
+                                let sel = columnar.SelectionVector.with_capacity(act_len)
+                                match active_opt {
+                                    .Some(a) => {
+                                        for r_u32 in a {
+                                            let r = r_u32.to_u64()
+                                            if !all_v && !col.validity.is_valid(r) {
+                                                if is_dist { sel.indices.push(r_u32) }
+                                                continue
+                                            }
+                                            if vec_cmp_str_op(op, ss[r], rs) { sel.indices.push(r_u32) }
+                                        }
+                                    }
+                                    .None => {
+                                        for r in 0..n {
+                                            if !all_v && !col.validity.is_valid(r) {
+                                                if is_dist { sel.indices.push(r.to_u32()) }
+                                                continue
+                                            }
+                                            if vec_cmp_str_op(op, ss[r], rs) { sel.indices.push(r.to_u32()) }
+                                        }
+                                    }
+                                }
+                                return .Some(move sel)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fast numeric / length / affine / mod comparisons directly on active rows!
+            let ieee_off = match sq_cache.settings.get_view("IEEE_FLOATING_POINT_OPS") {
+                .Some(v) => {
+                    let u = sqlparser.to_upper_ascii(v.trim())
+                    u == "FALSE" || u == "0"
+                }
+                .None => false
+            }
+            let err_div0 = sq_cache.settings.get_view("ERROR_ON_DIVISION_BY_ZERO") != .Some("false")
+            let .Some(lnode) = vec_compile_fast_num_node(arena, left, scope, chunk, sq_cache, ieee_off) else { return .None }
+            let .Some(rnode) = vec_compile_fast_num_node(arena, right, scope, chunk, sq_cache, ieee_off) else { return .None }
+
+            // Ultra-fast SIMD kernel when full-chunk `col_i64 <cmp> lit_i64`!
+            if active_opt.is_none() && !(op is .IsDistinctFrom || op is .IsNotDistinctFrom) {
+                if lnode is .ColI64(ci) && rnode is .LitI64(lit) {
+                    if binop_to_cmp(op) is .Some(cmp) {
+                        let col = chunk.columns[ci]
+                        return .Some(columnar.filter_i64_to_sel(col.ints.view_of(), col.validity, cmp, lit))
+                    }
+                }
+            }
+
+            let is_dist = op is .IsDistinctFrom
+            let is_not_dist = op is .IsNotDistinctFrom
+            let use_f64 = vec_fast_num_is_f64(lnode) || vec_fast_num_is_f64(rnode)
+            let sel = columnar.SelectionVector.with_capacity(act_len)
+
+            if !use_f64 {
+                // Tight specialized path for `(a % c) == 0` / `(a % k) == 0`
+                if !is_dist && !is_not_dist && rnode is .LitI64(rlit) {
+                    if lnode is .BinI64 { op: .Mod, lhs_col, rhs_col: .Some(rci), .. } {
+                        let lc = chunk.columns[lhs_col]
+                        let rc = chunk.columns[rci]
+                        let li = lc.ints.view_of()
+                        let ri = rc.ints.view_of()
+                        let both_v = lc.validity.all_valid && rc.validity.all_valid
+                        match active_opt {
+                            .Some(a) => {
+                                for r_u32 in a {
+                                    let r = r_u32.to_u64()
+                                    if !both_v && (!lc.validity.is_valid(r) || !rc.validity.is_valid(r)) { continue }
+                                    let b = ri[r]
+                                    if b == 0 {
+                                        if err_div0 { fail .Exec { message: "Out of Range Error: Division by zero" } }
+                                        continue
+                                    }
+                                    let a_v = li[r]
+                                    let m = if a_v == std.i64.MIN && b == -1 { 0i64 } else { a_v % b }
+                                    if vec_cmp_i64_op(op, m, rlit) { sel.indices.push(r_u32) }
+                                }
+                            }
+                            .None => {
+                                for r in 0..n {
+                                    if !both_v && (!lc.validity.is_valid(r) || !rc.validity.is_valid(r)) { continue }
+                                    let b = ri[r]
+                                    if b == 0 {
+                                        if err_div0 { fail .Exec { message: "Out of Range Error: Division by zero" } }
+                                        continue
+                                    }
+                                    let a_v = li[r]
+                                    let m = if a_v == std.i64.MIN && b == -1 { 0i64 } else { a_v % b }
+                                    if vec_cmp_i64_op(op, m, rlit) { sel.indices.push(r.to_u32()) }
+                                }
+                            }
+                        }
+                        return .Some(move sel)
+                    }
+                    if lnode is .ColI64(ci) {
+                        let col = chunk.columns[ci]
+                        let xs = col.ints.view_of()
+                        let all_v = col.validity.all_valid
+                        match active_opt {
+                            .Some(a) => {
+                                for r_u32 in a {
+                                    let r = r_u32.to_u64()
+                                    if !all_v && !col.validity.is_valid(r) { continue }
+                                    if vec_cmp_i64_op(op, xs[r], rlit) { sel.indices.push(r_u32) }
+                                }
+                            }
+                            .None => {
+                                for r in 0..n {
+                                    if !all_v && !col.validity.is_valid(r) { continue }
+                                    if vec_cmp_i64_op(op, xs[r], rlit) { sel.indices.push(r.to_u32()) }
+                                }
+                            }
+                        }
+                        return .Some(move sel)
+                    }
+                }
+                match active_opt {
+                    .Some(a) => {
+                        for r_u32 in a {
+                            let r = r_u32.to_u64()
+                            let lv = vec_eval_fast_num_i64_at(lnode, chunk, r, err_div0)?
+                            let rv = vec_eval_fast_num_i64_at(rnode, chunk, r, err_div0)?
+                            let keep = match (lv, rv) {
+                                (.Some(x), .Some(y)) => vec_cmp_i64_op(op, x, y)
+                                (.None, .None) => is_not_dist
+                                _ => is_dist
+                            }
+                            if keep { sel.indices.push(r_u32) }
+                        }
+                    }
+                    .None => {
+                        for r in 0..n {
+                            let lv = vec_eval_fast_num_i64_at(lnode, chunk, r, err_div0)?
+                            let rv = vec_eval_fast_num_i64_at(rnode, chunk, r, err_div0)?
+                            let keep = match (lv, rv) {
+                                (.Some(x), .Some(y)) => vec_cmp_i64_op(op, x, y)
+                                (.None, .None) => is_not_dist
+                                _ => is_dist
+                            }
+                            if keep { sel.indices.push(r.to_u32()) }
+                        }
+                    }
+                }
+                return .Some(move sel)
+            }
+
+            // Tight specialized path for `(b - 10.0) / 3.0 > 100.0` (AffineF64 vs LitF64) and `CAST(a AS DOUBLE) > 1000.0`
+            if !is_dist && !is_not_dist && rnode is .LitF64(rlit) {
+                if lnode is .AffineF64 { col_idx, is_i64, op1, k1, op2, k2 } {
+                    let col = chunk.columns[col_idx]
+                    let all_v = col.validity.all_valid
+                    if !is_i64 && all_v && !std.f64.is_nan(rlit) {
+                        let xs = col.floats.view_of()
+                        match active_opt {
+                            .Some(a) => {
+                                for r_u32 in a {
+                                    let r = r_u32.to_u64()
+                                    let v1 = match op1 {
+                                        .Add => xs[r] + k1
+                                        .Sub => xs[r] - k1
+                                        .Mul => xs[r] * k1
+                                        _ => xs[r] / k1
+                                    }
+                                    let v2 = match op2 {
+                                        .Add => v1 + k2
+                                        .Sub => v1 - k2
+                                        .Mul => v1 * k2
+                                        _ => v1 / k2
+                                    }
+                                    if cmp_f64_sql_op(op, v2, rlit) { sel.indices.push(r_u32) }
+                                }
+                            }
+                            .None => {
+                                for r in 0..n {
+                                    let v1 = match op1 {
+                                        .Add => xs[r] + k1
+                                        .Sub => xs[r] - k1
+                                        .Mul => xs[r] * k1
+                                        _ => xs[r] / k1
+                                    }
+                                    let v2 = match op2 {
+                                        .Add => v1 + k2
+                                        .Sub => v1 - k2
+                                        .Mul => v1 * k2
+                                        _ => v1 / k2
+                                    }
+                                    if cmp_f64_sql_op(op, v2, rlit) { sel.indices.push(r.to_u32()) }
+                                }
+                            }
+                        }
+                        return .Some(move sel)
+                    }
+                }
+                if lnode is .CastI64ToF64(ci) && !std.f64.is_nan(rlit) {
+                    let col = chunk.columns[ci]
+                    let xs = col.ints.view_of()
+                    let all_v = col.validity.all_valid
+                    match active_opt {
+                        .Some(a) => {
+                            for r_u32 in a {
+                                let r = r_u32.to_u64()
+                                if !all_v && !col.validity.is_valid(r) { continue }
+                                if cmp_f64_sql_op(op, xs[r].to_f64(), rlit) { sel.indices.push(r_u32) }
+                            }
+                        }
+                        .None => {
+                            for r in 0..n {
+                                if !all_v && !col.validity.is_valid(r) { continue }
+                                if cmp_f64_sql_op(op, xs[r].to_f64(), rlit) { sel.indices.push(r.to_u32()) }
+                            }
+                        }
+                    }
+                    return .Some(move sel)
+                }
+            }
+
+            match active_opt {
+                .Some(a) => {
+                    for r_u32 in a {
+                        let r = r_u32.to_u64()
+                        let lv = vec_eval_fast_num_f64_at(lnode, chunk, r, err_div0)?
+                        let rv = vec_eval_fast_num_f64_at(rnode, chunk, r, err_div0)?
+                        let keep = match (lv, rv) {
+                            (.Some(x), .Some(y)) => cmp_f64_sql_op(op, x, y)
+                            (.None, .None) => is_not_dist
+                            _ => is_dist
+                        }
+                        if keep { sel.indices.push(r_u32) }
+                    }
+                }
+                .None => {
+                    for r in 0..n {
+                        let lv = vec_eval_fast_num_f64_at(lnode, chunk, r, err_div0)?
+                        let rv = vec_eval_fast_num_f64_at(rnode, chunk, r, err_div0)?
+                        let keep = match (lv, rv) {
+                            (.Some(x), .Some(y)) => cmp_f64_sql_op(op, x, y)
+                            (.None, .None) => is_not_dist
+                            _ => is_dist
+                        }
+                        if keep { sel.indices.push(r.to_u32()) }
+                    }
+                }
+            }
+            return .Some(move sel)
+        }
+        _ => .None
+    }
+}
+
+/// Evaluate a boolean expression with **exact SQL 3-valued logic** (`0=FALSE, 1=TRUE, 2=NULL`)
+/// over `active_opt` rows, preserving short-circuiting for `AND`, `OR`, and `NOT`.
+priv fn vec_eval_bool_3vl_active(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: EvalScope,
+    chunk: columnar.DataChunk,
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: SubqueryCache,
+    active_opt: Option<[u32]>,
+    depth: u32,
+    max_depth: u32,
+) -> Vec<u8> fails { engine_core.Error } {
+    if depth > max_depth {
+        fail .Exec { message: "Binder Error: Max expression depth limit exceeded" }
+    }
+    let next_d = depth + 1u32
+    let n = chunk.row_count
+    let act_len = match active_opt {
+        .Some(a) => a.len()
+        .None => n
+    }
+    if act_len == 0 { return [] }
+
+    match arena.exprs[eid.raw.to_u64()] {
+        .Unary { op: .Not, expr: inner } => {
+            let sub = vec_eval_bool_3vl_active(arena, inner, scope, chunk, fts_indexes, sq_cache, active_opt, next_d, max_depth)?
+            for i in 0..sub.len() {
+                if sub[i] == 0u8 { sub[i] = 1u8 }
+                else if sub[i] == 1u8 { sub[i] = 0u8 }
+            }
+            return sub
+        }
+        .Binary { op, left, right } if op is .And || op is .Or => {
+            let is_or = op is .Or
+            let short_val: u8 = if is_or { 1u8 } else { 0u8 }
+            let pass_val: u8 = if is_or { 0u8 } else { 1u8 }
+            let operands: Vec<sqlparser.ExprId> = []
+            let stack: Vec<sqlparser.ExprId> = [right, left]
+            while !stack.is_empty() {
+                let cur = try { stack.pop()? } catch { NotFound => break }
+                if arena.exprs[cur.raw.to_u64()] is .Binary { op: sub_op, left: sl, right: sr }
+                    && ((is_or && sub_op is .Or) || (!is_or && sub_op is .And))
+                {
+                    stack.push(sr)
+                    stack.push(sl)
+                } else {
+                    operands.push(cur)
+                }
+            }
+            // Track tri-state per active slot: 0=FALSE, 1=TRUE, 2=NULL, 3=undecided-so-far (no NULL seen).
+            let state: Vec<u8> = Vec.with_capacity(act_len)
+            for _i in 0..act_len { state.push(3u8) }
+            let undecided_slots: Vec<u64> = Vec.with_capacity(act_len)
+            for i in 0..act_len { undecided_slots.push(i) }
+
+            for op_eid in operands {
+                if undecided_slots.is_empty() { break }
+                let sub_rows: Vec<u32> = Vec.with_capacity(undecided_slots.len())
+                match active_opt {
+                    .Some(a) => { for slot in undecided_slots { sub_rows.push(a[slot]) } }
+                    .None => { for slot in undecided_slots { sub_rows.push(slot.to_u32()) } }
+                }
+                let sub_act: Option<[u32]> = if sub_rows.len() == n { .None } else { .Some(sub_rows.view_of()) }
+                let sub_tri = vec_eval_bool_3vl_active(arena, op_eid, scope, chunk, fts_indexes, sq_cache, sub_act, next_d, max_depth)?
+                let next_slots: Vec<u64> = []
+                for k in 0..undecided_slots.len() {
+                    let slot = undecided_slots[k]
+                    let v = sub_tri[k]
+                    if v == short_val {
+                        state[slot] = short_val
+                    } else {
+                        if v == 2u8 { state[slot] = 2u8 }
+                        next_slots.push(slot)
+                    }
+                }
+                undecided_slots = move next_slots
+            }
+            for i in 0..act_len {
+                if state[i] == 3u8 { state[i] = pass_val }
+            }
+            return state
+        }
+        _ => {}
+    }
+
+    // Fast 3VL leaf check for primitive comparisons / LIKE / ColumnRef without chunk slicing!
+    if try_vec_eval_leaf_3vl_active(arena, eid, scope, chunk, sq_cache, active_opt)? is .Some(tri) {
+        return tri
+    }
+
+    // General fallback: slice only active rows if subset (unless virtual rowid needs original indices).
+    let use_full_for_rowid = match active_opt {
+        .Some(a) => a.len() < n && vec_expr_uses_virtual_rowid(arena, eid, scope)
+        .None => false
+    }
+    let col = match active_opt {
+        .Some(a) => {
+            if a.len() == n || use_full_for_rowid {
+                eval_expr_chunk_depth(arena, eid, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+            } else {
+                let sel = columnar.SelectionVector.with_capacity(a.len())
+                for x in a { sel.indices.push(x) }
+                let sub_ch = chunk.apply_selection(sel)
+                eval_expr_chunk_depth(arena, eid, scope, sub_ch, fts_indexes, sq_cache, next_d, max_depth)?
+            }
+        }
+        .None => eval_expr_chunk_depth(arena, eid, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+    }
+    let col_eff = if use_full_for_rowid {
+        match active_opt {
+            .Some(a) => {
+                let sel = columnar.SelectionVector.with_capacity(a.len())
+                for x in a { sel.indices.push(x) }
+                let ch1 = columnar.DataChunk.from_columns([move col]).apply_selection(sel)
+                ch1.columns[0].clone()
+            }
+            .None => move col
+        }
+    } else {
+        move col
+    }
+    let col = move col_eff
+    let out: Vec<u8> = Vec.with_capacity(act_len)
+    if col.ty is .Bool {
+        let bs = col.bools.view_of()
+        let all_v = col.validity.all_valid
+        for i in 0..act_len {
+            if !all_v && !col.validity.is_valid(i) {
+                out.push(2u8)
+            } else if bs[i] != 0u8 {
+                out.push(1u8)
+            } else {
+                out.push(0u8)
+            }
+        }
+    } else if col.ty is .Int64 {
+        let xs = col.ints.view_of()
+        let all_v = col.validity.all_valid
+        for i in 0..act_len {
+            if !all_v && !col.validity.is_valid(i) {
+                out.push(2u8)
+            } else if xs[i] != 0 {
+                out.push(1u8)
+            } else {
+                out.push(0u8)
+            }
+        }
+    } else if col.ty is .Float64 {
+        let fs = col.floats.view_of()
+        let all_v = col.validity.all_valid
+        for i in 0..act_len {
+            if !all_v && !col.validity.is_valid(i) {
+                out.push(2u8)
+            } else if fs[i] != 0.0 && !std.f64.is_nan(fs[i]) {
+                out.push(1u8)
+            } else {
+                out.push(0u8)
+            }
+        }
+    } else {
+        for i in 0..act_len {
+            match col.get_value(i) {
+                .Bool(b) => out.push(if b { 1u8 } else { 0u8 })
+                .Int64(x) => out.push(if x != 0 { 1u8 } else { 0u8 })
+                .Float64(f) => out.push(if f != 0.0 && !std.f64.is_nan(f) { 1u8 } else { 0u8 })
+                _ => out.push(2u8)
+            }
+        }
+    }
+    out
+}
+
+/// Fast 3-valued (`0=FALSE, 1=TRUE, 2=NULL`) leaf evaluator on active rows without chunk slicing.
+priv fn try_vec_eval_leaf_3vl_active(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: EvalScope,
+    chunk: columnar.DataChunk,
+    sq_cache: SubqueryCache,
+    active_opt: Option<[u32]>,
+) -> Option<Vec<u8>> fails { engine_core.Error } {
+    let n = chunk.row_count
+    let act_len = match active_opt {
+        .Some(a) => a.len()
+        .None => n
+    }
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralBool(b) => {
+            let v: u8 = if b { 1u8 } else { 0u8 }
+            let out: Vec<u8> = Vec.with_capacity(act_len)
+            for _i in 0..act_len { out.push(v) }
+            return .Some(move out)
+        }
+        .LiteralInt(iv) => {
+            let v: u8 = if iv != 0 { 1u8 } else { 0u8 }
+            let out: Vec<u8> = Vec.with_capacity(act_len)
+            for _i in 0..act_len { out.push(v) }
+            return .Some(move out)
+        }
+        .LiteralNull => {
+            let out: Vec<u8> = Vec.with_capacity(act_len)
+            for _i in 0..act_len { out.push(2u8) }
+            return .Some(move out)
+        }
+        .ColumnRef { table, name } => {
+            let .Some(cidx) = scope.resolve_column(table, name) else { return .None }
+            let col = chunk.columns[cidx]
+            let all_v = col.validity.all_valid
+            if col.ty is .Bool {
+                let bs = col.bools.view_of()
+                let out: Vec<u8> = Vec.with_capacity(act_len)
+                match active_opt {
+                    .Some(a) => {
+                        for r_u32 in a {
+                            let r = r_u32.to_u64()
+                            if !all_v && !col.validity.is_valid(r) { out.push(2u8) }
+                            else if bs[r] != 0u8 { out.push(1u8) }
+                            else { out.push(0u8) }
+                        }
+                    }
+                    .None => {
+                        for r in 0..n {
+                            if !all_v && !col.validity.is_valid(r) { out.push(2u8) }
+                            else if bs[r] != 0u8 { out.push(1u8) }
+                            else { out.push(0u8) }
+                        }
+                    }
+                }
+                return .Some(move out)
+            }
+            if col.ty is .Int64 {
+                let xs = col.ints.view_of()
+                let out: Vec<u8> = Vec.with_capacity(act_len)
+                match active_opt {
+                    .Some(a) => {
+                        for r_u32 in a {
+                            let r = r_u32.to_u64()
+                            if !all_v && !col.validity.is_valid(r) { out.push(2u8) }
+                            else if xs[r] != 0 { out.push(1u8) }
+                            else { out.push(0u8) }
+                        }
+                    }
+                    .None => {
+                        for r in 0..n {
+                            if !all_v && !col.validity.is_valid(r) { out.push(2u8) }
+                            else if xs[r] != 0 { out.push(1u8) }
+                            else { out.push(0u8) }
+                        }
+                    }
+                }
+                return .Some(move out)
+            }
+            if col.ty is .Float64 {
+                let fs = col.floats.view_of()
+                let out: Vec<u8> = Vec.with_capacity(act_len)
+                match active_opt {
+                    .Some(a) => {
+                        for r_u32 in a {
+                            let r = r_u32.to_u64()
+                            if !all_v && !col.validity.is_valid(r) { out.push(2u8) }
+                            else if fs[r] != 0.0 && !std.f64.is_nan(fs[r]) { out.push(1u8) }
+                            else { out.push(0u8) }
+                        }
+                    }
+                    .None => {
+                        for r in 0..n {
+                            if !all_v && !col.validity.is_valid(r) { out.push(2u8) }
+                            else if fs[r] != 0.0 && !std.f64.is_nan(fs[r]) { out.push(1u8) }
+                            else { out.push(0u8) }
+                        }
+                    }
+                }
+                return .Some(move out)
+            }
+            return .None
+        }
+        .Binary { op, left, right } => {
+            if (op is .Like || op is .ILike) && arena.exprs[right.raw.to_u64()] is .LiteralStr(pat) {
+                let lc = extract_expr_collation(arena, left, scope, sq_cache)
+                let rc = extract_expr_collation(arena, right, scope, sq_cache)
+                let eff_c = combine_collations_checked(lc, rc, sq_cache)?
+                if !eff_c.is_empty() { return .None }
+                let ul = unwrap_collate_expr(arena, left)
+                if arena.exprs[ul.raw.to_u64()] is .ColumnRef { table, name } {
+                    let .Some(cidx) = scope.resolve_column(table, name) else { return .None }
+                    let col = chunk.columns[cidx]
+                    if !(col.ty is .Varchar) { return .None }
+                    let ci = op is .ILike
+                    let plan = VecLikePlan.compile(pat, "", ci)?
+                    let ss = col.strs.view_of()
+                    let all_v = col.validity.all_valid
+                    let out: Vec<u8> = Vec.with_capacity(act_len)
+                    match active_opt {
+                        .Some(a) => {
+                            for r_u32 in a {
+                                let r = r_u32.to_u64()
+                                if !all_v && !col.validity.is_valid(r) { out.push(2u8) }
+                                else { out.push(if vec_like_match_compiled(plan, pat, "", ci, ss[r])? { 1u8 } else { 0u8 }) }
+                            }
+                        }
+                        .None => {
+                            for r in 0..n {
+                                if !all_v && !col.validity.is_valid(r) { out.push(2u8) }
+                                else { out.push(if vec_like_match_compiled(plan, pat, "", ci, ss[r])? { 1u8 } else { 0u8 }) }
+                            }
+                        }
+                    }
+                    return .Some(move out)
+                }
+                return .None
+            }
+            let is_cmp = op is .Eq || op is .Ne || op is .Lt || op is .Le || op is .Gt || op is .Ge
+                || op is .IsDistinctFrom || op is .IsNotDistinctFrom
+            if !is_cmp { return .None }
+            let ieee_off = match sq_cache.settings.get_view("IEEE_FLOATING_POINT_OPS") {
+                .Some(v) => {
+                    let u = sqlparser.to_upper_ascii(v.trim())
+                    u == "FALSE" || u == "0"
+                }
+                .None => false
+            }
+            let err_div0 = sq_cache.settings.get_view("ERROR_ON_DIVISION_BY_ZERO") != .Some("false")
+            let .Some(lnode) = vec_compile_fast_num_node(arena, left, scope, chunk, sq_cache, ieee_off) else { return .None }
+            let .Some(rnode) = vec_compile_fast_num_node(arena, right, scope, chunk, sq_cache, ieee_off) else { return .None }
+            let is_dist = op is .IsDistinctFrom
+            let is_not_dist = op is .IsNotDistinctFrom
+            let use_f64 = vec_fast_num_is_f64(lnode) || vec_fast_num_is_f64(rnode)
+            let out: Vec<u8> = Vec.with_capacity(act_len)
+            if !use_f64 {
+                match active_opt {
+                    .Some(a) => {
+                        for r_u32 in a {
+                            let r = r_u32.to_u64()
+                            let lv = vec_eval_fast_num_i64_at(lnode, chunk, r, err_div0)?
+                            let rv = vec_eval_fast_num_i64_at(rnode, chunk, r, err_div0)?
+                            match (lv, rv) {
+                                (.Some(x), .Some(y)) => out.push(if vec_cmp_i64_op(op, x, y) { 1u8 } else { 0u8 })
+                                (.None, .None) => out.push(if is_not_dist { 1u8 } else if is_dist { 0u8 } else { 2u8 })
+                                _ => out.push(if is_dist { 1u8 } else if is_not_dist { 0u8 } else { 2u8 })
+                            }
+                        }
+                    }
+                    .None => {
+                        for r in 0..n {
+                            let lv = vec_eval_fast_num_i64_at(lnode, chunk, r, err_div0)?
+                            let rv = vec_eval_fast_num_i64_at(rnode, chunk, r, err_div0)?
+                            match (lv, rv) {
+                                (.Some(x), .Some(y)) => out.push(if vec_cmp_i64_op(op, x, y) { 1u8 } else { 0u8 })
+                                (.None, .None) => out.push(if is_not_dist { 1u8 } else if is_dist { 0u8 } else { 2u8 })
+                                _ => out.push(if is_dist { 1u8 } else if is_not_dist { 0u8 } else { 2u8 })
+                            }
+                        }
+                    }
+                }
+            } else {
+                match active_opt {
+                    .Some(a) => {
+                        for r_u32 in a {
+                            let r = r_u32.to_u64()
+                            let lv = vec_eval_fast_num_f64_at(lnode, chunk, r, err_div0)?
+                            let rv = vec_eval_fast_num_f64_at(rnode, chunk, r, err_div0)?
+                            match (lv, rv) {
+                                (.Some(x), .Some(y)) => out.push(if cmp_f64_sql_op(op, x, y) { 1u8 } else { 0u8 })
+                                (.None, .None) => out.push(if is_not_dist { 1u8 } else if is_dist { 0u8 } else { 2u8 })
+                                _ => out.push(if is_dist { 1u8 } else if is_not_dist { 0u8 } else { 2u8 })
+                            }
+                        }
+                    }
+                    .None => {
+                        for r in 0..n {
+                            let lv = vec_eval_fast_num_f64_at(lnode, chunk, r, err_div0)?
+                            let rv = vec_eval_fast_num_f64_at(rnode, chunk, r, err_div0)?
+                            match (lv, rv) {
+                                (.Some(x), .Some(y)) => out.push(if cmp_f64_sql_op(op, x, y) { 1u8 } else { 0u8 })
+                                (.None, .None) => out.push(if is_not_dist { 1u8 } else if is_dist { 0u8 } else { 2u8 })
+                                _ => out.push(if is_dist { 1u8 } else if is_not_dist { 0u8 } else { 2u8 })
+                            }
+                        }
+                    }
+                }
+            }
+            return .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+/// Merge two strictly ascending `u32` selection index slices into one sorted `SelectionVector`.
+priv fn vec_merge_sorted_u32(a: [u32], b: [u32]) -> columnar.SelectionVector {
+    let out = columnar.SelectionVector.with_capacity(a.len() + b.len())
+    let ia: u64 = 0
+    let ib: u64 = 0
+    while ia < a.len() && ib < b.len() {
+        if a[ia] < b[ib] {
+            out.indices.push(a[ia])
+            ia += 1
+        } else if b[ib] < a[ia] {
+            out.indices.push(b[ib])
+            ib += 1
+        } else {
+            out.indices.push(a[ia])
+            ia += 1
+            ib += 1
+        }
+    }
+    while ia < a.len() { out.indices.push(a[ia]); ia += 1 }
+    while ib < b.len() { out.indices.push(b[ib]); ib += 1 }
+    out
+}
+
+/// Convert a general evaluated predicate column (`Bool`, `Int64`, or `Float64`) into a `SelectionVector`
+/// over `active_opt` rows, coercing non-zero numerics to `TRUE` (matching DuckDB SQL filter semantics).
+priv fn vec_mask_col_to_sel(
+    mask: columnar.ColumnVector,
+    active_opt: Option<[u32]>,
+) -> columnar.SelectionVector {
+    let n = mask.len
+    let sel = columnar.SelectionVector.with_capacity(n)
+    let all_v = mask.validity.all_valid
+    match mask.ty {
+        .Bool => {
+            let bs = mask.bools.view_of()
+            match active_opt {
+                .Some(a) => {
+                    for i in 0..n {
+                        if (all_v || mask.validity.is_valid(i)) && bs[i] != 0u8 { sel.indices.push(a[i]) }
+                    }
+                }
+                .None => {
+                    for r in 0..n {
+                        if (all_v || mask.validity.is_valid(r)) && bs[r] != 0u8 { sel.indices.push(r.to_u32()) }
+                    }
+                }
+            }
+        }
+        .Int64 => {
+            let xs = mask.ints.view_of()
+            match active_opt {
+                .Some(a) => {
+                    for i in 0..n {
+                        if (all_v || mask.validity.is_valid(i)) && xs[i] != 0 { sel.indices.push(a[i]) }
+                    }
+                }
+                .None => {
+                    for r in 0..n {
+                        if (all_v || mask.validity.is_valid(r)) && xs[r] != 0 { sel.indices.push(r.to_u32()) }
+                    }
+                }
+            }
+        }
+        .Float64 => {
+            let fs = mask.floats.view_of()
+            match active_opt {
+                .Some(a) => {
+                    for i in 0..n {
+                        if (all_v || mask.validity.is_valid(i)) && fs[i] != 0.0 && !std.f64.is_nan(fs[i]) {
+                            sel.indices.push(a[i])
+                        }
+                    }
+                }
+                .None => {
+                    for r in 0..n {
+                        if (all_v || mask.validity.is_valid(r)) && fs[r] != 0.0 && !std.f64.is_nan(fs[r]) {
+                            sel.indices.push(r.to_u32())
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    sel
+}
+
+/// Core recursive active-row filter kernel returning a sorted `SelectionVector` of `TRUE` rows.
+priv fn vec_filter_active(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: EvalScope,
+    chunk: columnar.DataChunk,
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: SubqueryCache,
+    active_opt: Option<[u32]>,
+    depth: u32,
+    max_depth: u32,
+) -> columnar.SelectionVector fails { engine_core.Error } {
+    if depth > max_depth {
+        fail .Exec { message: "Binder Error: Max expression depth limit exceeded" }
+    }
+    let next_d = depth + 1u32
+    let n = chunk.row_count
+    let act_len = match active_opt {
+        .Some(a) => a.len()
+        .None => n
+    }
+    if act_len == 0 {
+        return columnar.SelectionVector.with_capacity(0)
+    }
+
+    match arena.exprs[eid.raw.to_u64()] {
+        // Short-circuiting AND chain: shrink active selection left-to-right!
+        .Binary { op: .And, left, right } => {
+            let terms: Vec<sqlparser.ExprId> = []
+            let stack: Vec<sqlparser.ExprId> = [right, left]
+            while !stack.is_empty() {
+                let cur = try { stack.pop()? } catch { NotFound => break }
+                if arena.exprs[cur.raw.to_u64()] is .Binary { op: .And, left: sl, right: sr } {
+                    stack.push(sr)
+                    stack.push(sl)
+                } else {
+                    terms.push(cur)
+                }
+            }
+            let cur_sel = vec_filter_active(arena, terms[0], scope, chunk, fts_indexes, sq_cache, active_opt, next_d, max_depth)?
+            for ti in 1..terms.len() {
+                if cur_sel.is_empty() { return cur_sel }
+                cur_sel = vec_filter_active(arena, terms[ti], scope, chunk, fts_indexes, sq_cache, .Some(cur_sel.indices.view_of()), next_d, max_depth)?
+            }
+            return cur_sel
+        }
+        // Short-circuiting OR chain: evaluate each subsequent term ONLY on still-unmatched rows!
+        .Binary { op: .Or, left, right } => {
+            let terms: Vec<sqlparser.ExprId> = []
+            let stack: Vec<sqlparser.ExprId> = [right, left]
+            while !stack.is_empty() {
+                let cur = try { stack.pop()? } catch { NotFound => break }
+                if arena.exprs[cur.raw.to_u64()] is .Binary { op: .Or, left: sl, right: sr } {
+                    stack.push(sr)
+                    stack.push(sl)
+                } else {
+                    terms.push(cur)
+                }
+            }
+            let matched: Vec<u8> = Vec.with_capacity(n)
+            for _r in 0..n { matched.push(0u8) }
+            let rem_vec: Vec<u32> = []
+            let have_rem_vec = false
+            for ti in 0..terms.len() {
+                if have_rem_vec && rem_vec.is_empty() { break }
+                let next_rem: Vec<u32> = []
+                let need_next = ti + 1 < terms.len()
+                {
+                    let cur_act: Option<[u32]> = if have_rem_vec {
+                        .Some(rem_vec.view_of())
+                    } else {
+                        active_opt
+                    }
+                    let hit = vec_filter_active(arena, terms[ti], scope, chunk, fts_indexes, sq_cache, cur_act, next_d, max_depth)?
+                    for r_u32 in hit.indices {
+                        matched[r_u32.to_u64()] = 1u8
+                    }
+                    if need_next {
+                        match cur_act {
+                            .Some(a) => {
+                                for r_u32 in a {
+                                    if matched[r_u32.to_u64()] == 0u8 { next_rem.push(r_u32) }
+                                }
+                            }
+                            .None => {
+                                for r in 0..n {
+                                    if matched[r] == 0u8 { next_rem.push(r.to_u32()) }
+                                }
+                            }
+                        }
+                    }
+                }
+                if need_next {
+                    rem_vec = move next_rem
+                    have_rem_vec = true
+                }
+            }
+            let out = columnar.SelectionVector.with_capacity(act_len)
+            match active_opt {
+                .Some(a) => {
+                    for r_u32 in a {
+                        if matched[r_u32.to_u64()] != 0u8 { out.indices.push(r_u32) }
+                    }
+                }
+                .None => {
+                    for r in 0..n {
+                        if matched[r] != 0u8 { out.indices.push(r.to_u32()) }
+                    }
+                }
+            }
+            return out
+        }
+        // Exact 3VL NOT in filter position: keeps ONLY rows where `inner == FALSE` (NOT NULL is NULL, dropped!).
+        .Unary { op: .Not, expr: inner } => {
+            let tri = vec_eval_bool_3vl_active(arena, inner, scope, chunk, fts_indexes, sq_cache, active_opt, next_d, max_depth)?
+            let out = columnar.SelectionVector.with_capacity(act_len)
+            match active_opt {
+                .Some(a) => {
+                    for i in 0..a.len() {
+                        if tri[i] == 0u8 { out.indices.push(a[i]) }
+                    }
+                }
+                .None => {
+                    for r in 0..n {
+                        if tri[r] == 0u8 { out.indices.push(r.to_u32()) }
+                    }
+                }
+            }
+            return out
+        }
+        // Searched 2-way CASE predicate in WHERE (`CASE WHEN c THEN p1 ELSE p2 END`): zero chunk copying!
+        .Case { operand: .None, whens, else_expr } if whens.len() == 1 => {
+            let w0 = whens[0]
+            let then_sel = vec_filter_active(arena, w0.0, scope, chunk, fts_indexes, sq_cache, active_opt, next_d, max_depth)?
+            let pass_then = if then_sel.is_empty() {
+                columnar.SelectionVector.with_capacity(0)
+            } else {
+                vec_filter_active(arena, w0.1, scope, chunk, fts_indexes, sq_cache, .Some(then_sel.indices.view_of()), next_d, max_depth)?
+            }
+            let .Some(el_id) = else_expr else { return pass_then }
+            // Partition active_opt \ then_sel into else_rows
+            let else_rows: Vec<u32> = Vec.with_capacity(act_len - then_sel.len())
+            let ti: u64 = 0
+            let tlen = then_sel.indices.len()
+            match active_opt {
+                .Some(a) => {
+                    for r_u32 in a {
+                        if ti < tlen && then_sel.indices[ti] == r_u32 {
+                            ti += 1
+                        } else {
+                            else_rows.push(r_u32)
+                        }
+                    }
+                }
+                .None => {
+                    for r in 0..n {
+                        let r_u32 = r.to_u32()
+                        if ti < tlen && then_sel.indices[ti] == r_u32 {
+                            ti += 1
+                        } else {
+                            else_rows.push(r_u32)
+                        }
+                    }
+                }
+            }
+            if else_rows.is_empty() { return pass_then }
+            let pass_else = vec_filter_active(arena, el_id, scope, chunk, fts_indexes, sq_cache, .Some(else_rows.view_of()), next_d, max_depth)?
+            if pass_then.is_empty() { return pass_else }
+            if pass_else.is_empty() { return pass_then }
+            return vec_merge_sorted_u32(pass_then.indices.view_of(), pass_else.indices.view_of())
+        }
+        _ => {}
+    }
+
+    // Fast leaf predicates directly on active rows (no intermediate `ColumnVector`, no `apply_selection`!)
+    if try_vec_filter_leaf_active(arena, eid, scope, chunk, sq_cache, active_opt)? is .Some(leaf_sel) {
+        return leaf_sel
+    }
+
+    // General fallback: slice only active rows if subset (unless virtual rowid needs original indices).
+    match active_opt {
+        .Some(a) => {
+            if a.len() == n {
+                let mask = eval_expr_chunk_depth(arena, eid, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+                vec_mask_col_to_sel(mask, .None)
+            } else if vec_expr_uses_virtual_rowid(arena, eid, scope) {
+                let full_mask = eval_expr_chunk_depth(arena, eid, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+                let sub_sel = columnar.SelectionVector.with_capacity(a.len())
+                for x in a { sub_sel.indices.push(x) }
+                let ch1 = columnar.DataChunk.from_columns([move full_mask]).apply_selection(sub_sel)
+                vec_mask_col_to_sel(ch1.columns[0], .Some(a))
+            } else {
+                let sub_sel = columnar.SelectionVector.with_capacity(a.len())
+                for x in a { sub_sel.indices.push(x) }
+                let sub_ch = chunk.apply_selection(sub_sel)
+                let mask = eval_expr_chunk_depth(arena, eid, scope, sub_ch, fts_indexes, sq_cache, next_d, max_depth)?
+                vec_mask_col_to_sel(mask, .Some(a))
+            }
+        }
+        .None => {
+            let mask = eval_expr_chunk_depth(arena, eid, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+            vec_mask_col_to_sel(mask, .None)
+        }
+    }
+}
+
+/// Public entry point: evaluate a `WHERE` filter expression directly into a `SelectionVector`
+/// with active-row short-circuiting and zero intermediate chunk materialization for common predicates.
+pub fn vec_eval_filter_selvec(
+    arena: sqlparser.AstArena,
+    where_id: sqlparser.ExprId,
+    scope: EvalScope,
+    chunk: columnar.DataChunk,
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: SubqueryCache,
+) -> columnar.SelectionVector fails { engine_core.Error } {
+    let max_d = effective_max_expr_depth(sq_cache.settings)
+    if chunk.row_count == 0 {
+        let _ = eval_expr_chunk_depth(arena, where_id, scope, chunk, fts_indexes, sq_cache, 0u32, max_d)?
+        return columnar.SelectionVector.with_capacity(0)
+    }
+    vec_filter_active(arena, where_id, scope, chunk, fts_indexes, sq_cache, .None, 0u32, max_d)?
+}
+
+/// Public entry point for `AND` / `OR` value chains with exact SQL 3-valued logic and active-row short-circuiting.
+pub fn vec_eval_logical_chain(
+    arena: sqlparser.AstArena,
+    is_or: bool,
+    left: sqlparser.ExprId,
+    right: sqlparser.ExprId,
+    scope: EvalScope,
+    chunk: columnar.DataChunk,
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: SubqueryCache,
+    next_d: u32,
+    max_depth: u32,
+) -> columnar.ColumnVector fails { engine_core.Error } {
+    let n = chunk.row_count
+    let short_val: u8 = if is_or { 1u8 } else { 0u8 }
+    let pass_val: u8 = if is_or { 0u8 } else { 1u8 }
+    let operands: Vec<sqlparser.ExprId> = []
+    let stack: Vec<sqlparser.ExprId> = [right, left]
+    while !stack.is_empty() {
+        let cur = try { stack.pop()? } catch { NotFound => break }
+        if arena.exprs[cur.raw.to_u64()] is .Binary { op: sub_op, left: sl, right: sr }
+            && ((is_or && sub_op is .Or) || (!is_or && sub_op is .And))
+        {
+            stack.push(sr)
+            stack.push(sl)
+        } else {
+            operands.push(cur)
+        }
+    }
+    if n == 0 {
+        for op_eid in operands {
+            let _ = eval_expr_chunk_depth(arena, op_eid, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        }
+        return columnar.ColumnVector.with_capacity(.Bool, 0)
+    }
+    let state: Vec<u8> = Vec.with_capacity(n)
+    for _r in 0..n { state.push(3u8) }
+    let undecided: Vec<u32> = Vec.with_capacity(n)
+    for r in 0..n { undecided.push(r.to_u32()) }
+
+    for op_eid in operands {
+        if undecided.is_empty() { break }
+        let tri = if undecided.len() == n {
+            vec_eval_bool_3vl_active(arena, op_eid, scope, chunk, fts_indexes, sq_cache, .None, next_d, max_depth)?
+        } else {
+            vec_eval_bool_3vl_active(arena, op_eid, scope, chunk, fts_indexes, sq_cache, .Some(undecided.view_of()), next_d, max_depth)?
+        }
+        let next_undec: Vec<u32> = []
+        for k in 0..undecided.len() {
+            let r_u32 = undecided[k]
+            let r = r_u32.to_u64()
+            let v = tri[k]
+            if v == short_val {
+                state[r] = short_val
+            } else {
+                if v == 2u8 { state[r] = 2u8 }
+                next_undec.push(r_u32)
+            }
+        }
+        undecided = move next_undec
+    }
+    let any_null = false
+    for r in 0..n {
+        if state[r] == 3u8 {
+            state[r] = pass_val
+        } else if state[r] == 2u8 {
+            any_null = true
+        }
+    }
+    if !any_null {
+        return columnar.ColumnVector.from_bool(move state)
+    }
+    let out = columnar.ColumnVector.with_capacity(.Bool, n)
+    for r in 0..n {
+        if state[r] == 2u8 {
+            out.push_null()
+        } else {
+            out.push_bool(state[r] != 0u8)
+        }
+    }
+    out
+}

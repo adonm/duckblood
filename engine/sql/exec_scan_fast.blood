@@ -1,0 +1,2370 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Fast Parallel I/O Kernels:
+// 1. Parallel multi-frame BGZF (gzip) and multi-frame ZSTD decompression
+// 2. Parallel direct-to-ColumnVector CSV scanner + dialect/escape helpers
+// 3. Parallel direct-to-ColumnVector NDJSON & JSON-array scanner
+// 4. Parallel multi-file CSV / JSON / local Parquet decoding (`std.tasks.run_workers`)
+// 5. Parquet `read_ahead_depth` + `memory_limit` budget enforcement
+// ============================================================================
+
+priv const SCAN_FAST_MAX_DECOMP_BYTES: u64 = 256 * 1024 * 1024
+priv const SCAN_FAST_PAR_MIN_BYTES: u64 = 65536
+priv const SCAN_FAST_DIRECT_MIN_BYTES: u64 = 16384
+priv const SCAN_FAST_MAX_LOCAL_PARQUET_BYTES: u64 = 64 * 1024 * 1024
+priv const SCAN_FAST_DEFAULT_MAX_LINE_SIZE: u64 = 2_000_000
+
+/// Compute effective worker count honoring both `SET threads` and `std.tasks.Tasks.width()`.
+priv fn scan_fast_worker_count(eng: Engine) -> u64 needs { std.tasks.Tasks } {
+    let hw = std.tasks.Tasks.width()
+    if hw <= 1 { return 1 }
+    let capped_hw = std.num.min(hw, 16)
+    match eng.settings.lookup("THREADS") {
+        .Some(ts) => {
+            let parsed = (try std.num.parse_u64(ts.trim())).ok() ?? capped_hw
+            if parsed <= 1 { 1 } else { std.num.min(parsed, capped_hw) }
+        }
+        .None => capped_hw
+    }
+}
+
+/// Check whether `preserve_insertion_order` is enabled (DuckDB default: `true`).
+priv fn scan_fast_preserve_order(eng: Engine) -> bool {
+    match eng.settings.lookup("PRESERVE_INSERTION_ORDER") {
+        .Some(v) => {
+            let lo = uri_lower(v.trim())
+            lo != "false" && lo != "0" && lo != "off"
+        }
+        .None => true
+    }
+}
+
+/// Infer effective compression codec from explicit option + URI extension (stripping `.tmp`).
+priv fn scan_fast_infer_compression(uri: str, compression: str) -> str {
+    let comp = uri_lower(compression.trim())
+    if comp == "none" || comp == "uncompressed" { return "none" }
+    if comp == "gzip" || comp == "gz" { return "gzip" }
+    if comp == "zstd" || comp == "zst" { return "zstd" }
+    if comp.is_empty() || comp == "auto" || comp == "infer" {
+        let u_raw = uri_lower(uri.trim())
+        let u = if u_raw.ends_with(".tmp") && u_raw.len() > 4 {
+            let uv: view str = u_raw[0..(u_raw.len() - 4)]
+            uv.to_owned()
+        } else {
+            move u_raw
+        }
+        if u.ends_with(".gz") || u.ends_with(".gzip") { return "gzip" }
+        if u.ends_with(".zst") || u.ends_with(".zstd") { return "zstd" }
+        return "auto"
+    }
+    comp
+}
+
+priv fn scan_fast_is_gzip_magic(data: [u8]) -> bool {
+    data.len() >= 2 && data[0] == 0x1Fu8 && data[1] == 0x8Bu8
+}
+
+priv fn scan_fast_is_zstd_magic(data: [u8]) -> bool {
+    data.len() >= 4
+        && ((data[0] == 0x28u8 && data[1] == 0xB5u8 && data[2] == 0x2Fu8 && data[3] == 0xFDu8)
+            || ((data[0] & 0xF0u8) == 0x50u8 && data[1] == 0x2Au8 && data[2] == 0x4Du8 && data[3] == 0x18u8))
+}
+
+priv fn scan_fast_u16_le(b: [u8], pos: u64) -> u64 {
+    b[pos].to_u64() | (b[pos + 1].to_u64() << 8)
+}
+
+priv fn scan_fast_u32_le(b: [u8], pos: u64) -> u64 {
+    b[pos].to_u64()
+        | (b[pos + 1].to_u64() << 8)
+        | (b[pos + 2].to_u64() << 16)
+        | (b[pos + 3].to_u64() << 24)
+}
+
+priv enum FastDecompWorkerRes {
+    Ok(Vec<u8>)
+    Err(str)
+}
+
+/// Scan BGZF member boundaries `(start, end, isize)`. Returns empty `Vec` if not a valid
+/// multi-member BGZF stream (caller falls back to standard single-stream gzip decompression).
+priv fn scan_bgzf_members(data: [u8]) -> Vec<(u64, u64, u64)> {
+    let members: Vec<(u64, u64, u64)> = []
+    let pos: u64 = 0
+    let n = data.len()
+    while pos < n {
+        if pos + 18 > n { return [] }
+        if data[pos] != 0x1Fu8 || data[pos + 1] != 0x8Bu8 || data[pos + 2] != 0x08u8 {
+            return []
+        }
+        let flg = data[pos + 3]
+        if (flg & 0x04u8) == 0u8 { return [] }
+        let xlen = scan_fast_u16_le(data, pos + 10)
+        let extra_end = pos + 12 + xlen
+        if extra_end > n { return [] }
+        let ep = pos + 12
+        let found_bsize = false
+        let mlen: u64 = 0
+        while ep + 4 <= extra_end {
+            let si1 = data[ep]
+            let si2 = data[ep + 1]
+            let slen = scan_fast_u16_le(data, ep + 2)
+            if ep + 4 + slen > extra_end { return [] }
+            if si1 == 0x42u8 && si2 == 0x43u8 && slen == 2 {
+                mlen = scan_fast_u16_le(data, ep + 4) + 1
+                found_bsize = true
+                break
+            }
+            ep += 4 + slen
+        }
+        if !found_bsize || mlen < 18 || pos + mlen > n { return [] }
+        let isz = scan_fast_u32_le(data, pos + mlen - 4)
+        members.push((pos, pos + mlen, isz))
+        pos += mlen
+    }
+    if members.len() < 2 { return [] }
+    members
+}
+
+/// Scan multi-frame ZSTD boundaries `(start, end, content_size_est)` skipping skippable frames.
+/// Returns empty `Vec` if < 2 data frames or if any frame is malformed/truncated.
+priv fn scan_zstd_frames_fast(data: [u8]) -> Vec<(u64, u64, u64)> {
+    let frames: Vec<(u64, u64, u64)> = []
+    let pos: u64 = 0
+    let n = data.len()
+    while pos < n {
+        if pos + 4 > n { return [] }
+        let magic = scan_fast_u32_le(data, pos)
+        if std.compress.zstd.is_skippable_magic(magic) {
+            if pos + 8 > n { return [] }
+            let sk_len = scan_fast_u32_le(data, pos + 4)
+            if pos + 8 + sk_len > n { return [] }
+            pos += 8 + sk_len
+            continue
+        }
+        let .Ok((info, flen)) = try std.compress.zstd.scan_frame(data[pos..n]) else {
+            return []
+        }
+        if flen == 0 || pos + flen > n { return [] }
+        let csz = info.content_size ?? (flen * 2)
+        frames.push((pos, pos + flen, csz))
+        pos += flen
+    }
+    if frames.len() < 2 { return [] }
+    frames
+}
+
+priv fn scan_fast_decompress_bgzf_par(
+    data: [u8],
+    members: [(u64, u64, u64)],
+    n_workers: u64,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { engine_core.Error } {
+    let nm = members.len()
+    let w = std.num.min(std.num.min(n_workers, nm), 16)
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(w)
+    let base = nm / w
+    let extra = nm % w
+    let cur: u64 = 0
+    for wi in 0..w {
+        let take = base + (if wi < extra { 1 } else { 0 })
+        ranges.push((cur, cur + take))
+        cur += take
+    }
+    let parts: Vec<FastDecompWorkerRes> = std.tasks.run_workers(
+        w,
+        { wid =>
+            let (m0, m1) = ranges[wid]
+            let est: u64 = 0
+            for mi in m0..m1 {
+                est += members[mi].2
+            }
+            let cap = std.num.min(std.num.max(est, 4096), SCAN_FAST_MAX_DECOMP_BYTES)
+            let local_out: Vec<u8> = Vec.with_capacity(cap)
+            let err_msg = ""
+            for mi in m0..m1 {
+                let (ms, me, _) = members[mi]
+                let rem = if local_out.len() < SCAN_FAST_MAX_DECOMP_BYTES {
+                    SCAN_FAST_MAX_DECOMP_BYTES - local_out.len()
+                } else {
+                    0
+                }
+                match try std.compress.gzip.decompress_into(data[ms..me], rem, mut local_out) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        err_msg = "Invalid Input Error: Unexpected end of GZIP stream (${std.text.show(e)})"
+                        break
+                    }
+                }
+            }
+            if !err_msg.is_empty() {
+                FastDecompWorkerRes.Err(move err_msg)
+            } else {
+                FastDecompWorkerRes.Ok(move local_out)
+            }
+        },
+    )
+    let total_len: u64 = 0
+    for wi in 0..parts.len() {
+        match parts[wi] {
+            .Err(msg) => fail .Format(.Csv { message: msg.clone() })
+            .Ok(buf) => {
+                total_len += buf.len()
+                if total_len > SCAN_FAST_MAX_DECOMP_BYTES {
+                    fail .Format(.Csv { message: "Invalid Input Error: GZIP decompressed output exceeded maximum limit" })
+                }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    for wi in 0..parts.len() {
+        if parts[wi] is .Ok(buf) {
+            out.push_bytes(buf.view_of())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn scan_fast_decompress_zstd_par(
+    data: [u8],
+    frames: [(u64, u64, u64)],
+    n_workers: u64,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { engine_core.Error } {
+    let nf = frames.len()
+    let w = std.num.min(std.num.min(n_workers, nf), 16)
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(w)
+    let base = nf / w
+    let extra = nf % w
+    let cur: u64 = 0
+    for wi in 0..w {
+        let take = base + (if wi < extra { 1 } else { 0 })
+        ranges.push((cur, cur + take))
+        cur += take
+    }
+    let parts: Vec<FastDecompWorkerRes> = std.tasks.run_workers(
+        w,
+        { wid =>
+            let (f0, f1) = ranges[wid]
+            let est: u64 = 0
+            for fi in f0..f1 {
+                est += frames[fi].2
+            }
+            let cap = std.num.min(std.num.max(est, 4096), SCAN_FAST_MAX_DECOMP_BYTES)
+            let local_out: Vec<u8> = Vec.with_capacity(cap)
+            let scratch = std.compress.zstd.DecompressScratch.new()
+            let err_msg = ""
+            for fi in f0..f1 {
+                let (fs, fe, _) = frames[fi]
+                let rem = if local_out.len() < SCAN_FAST_MAX_DECOMP_BYTES {
+                    SCAN_FAST_MAX_DECOMP_BYTES - local_out.len()
+                } else {
+                    0
+                }
+                match try std.compress.zstd.decompress_with_scratch_into(data[fs..fe], rem, mut scratch, mut local_out) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        err_msg = "Invalid Input Error: Unexpected end of zstd stream (${std.text.show(e)})"
+                        break
+                    }
+                }
+            }
+            if !err_msg.is_empty() {
+                FastDecompWorkerRes.Err(move err_msg)
+            } else {
+                FastDecompWorkerRes.Ok(move local_out)
+            }
+        },
+    )
+    let total_len: u64 = 0
+    for wi in 0..parts.len() {
+        match parts[wi] {
+            .Err(msg) => fail .Format(.Csv { message: msg.clone() })
+            .Ok(buf) => {
+                total_len += buf.len()
+                if total_len > SCAN_FAST_MAX_DECOMP_BYTES {
+                    fail .Format(.Csv { message: "Invalid Input Error: zstd decompressed output exceeded maximum limit" })
+                }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    for wi in 0..parts.len() {
+        if parts[wi] is .Ok(buf) {
+            out.push_bytes(buf.view_of())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Single-threaded multi-frame aware decompression (safe to invoke inside worker threads).
+priv fn scan_fast_decompress_serial(
+    data: [u8],
+    uri: str,
+    compression: str,
+) -> Vec<u8> fails { engine_core.Error } {
+    let eff = scan_fast_infer_compression(uri, compression)
+    let is_gz = scan_fast_is_gzip_magic(data)
+    let is_zst = scan_fast_is_zstd_magic(data)
+    if eff == "none" {
+        let out = std.bytes.Bytes.with_capacity(data.len())
+        out.push_bytes(data)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    if eff == "gzip" || (eff == "auto" && is_gz) {
+        if !is_gz {
+            fail .Format(.Csv { message: "Invalid Input Error: Input is not a GZIP stream" })
+        }
+        return try { std.compress.gzip.decompress(data, SCAN_FAST_MAX_DECOMP_BYTES)? } catch {
+            e => fail .Format(.Csv { message: "Invalid Input Error: Unexpected end of GZIP stream (${std.text.show(e)})" })
+        }
+    }
+    if eff == "zstd" || (eff == "auto" && is_zst) {
+        if !is_zst {
+            fail .Format(.Csv { message: "Invalid Input Error: Input is not a zstd stream" })
+        }
+        let frames = scan_zstd_frames_fast(data)
+        if frames.len() >= 2 {
+            let est: u64 = 0
+            for fr in frames { est += fr.2 }
+            let out: Vec<u8> = Vec.with_capacity(std.num.min(std.num.max(est, 4096), SCAN_FAST_MAX_DECOMP_BYTES))
+            let scratch = std.compress.zstd.DecompressScratch.new()
+            for fr in frames {
+                let rem = if out.len() < SCAN_FAST_MAX_DECOMP_BYTES {
+                    SCAN_FAST_MAX_DECOMP_BYTES - out.len()
+                } else {
+                    0
+                }
+                let _ = try {
+                    std.compress.zstd.decompress_with_scratch_into(data[fr.0..fr.1], rem, mut scratch, mut out)?
+                } catch {
+                    e => fail .Format(.Csv { message: "Invalid Input Error: Unexpected end of zstd stream (${std.text.show(e)})" })
+                }
+            }
+            return out
+        }
+        return try { std.compress.zstd.decompress(data, SCAN_FAST_MAX_DECOMP_BYTES)? } catch {
+            e => fail .Format(.Csv { message: "Invalid Input Error: Unexpected end of zstd stream (${std.text.show(e)})" })
+        }
+    }
+    try { formats.decompress_by_format_or_magic(data, eff)? } catch { e => fail .Format(e) }
+}
+
+/// Decompress `data` honoring explicit `compression` + `.gz`/`.zst` URI extensions,
+/// parallelizing multi-member BGZF and multi-frame ZSTD streams when `n_workers > 1`.
+priv fn scan_fast_decompress(
+    data: [u8],
+    uri: str,
+    compression: str,
+    n_workers: u64,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { engine_core.Error } {
+    let eff = scan_fast_infer_compression(uri, compression)
+    let is_gz = scan_fast_is_gzip_magic(data)
+    let is_zst = scan_fast_is_zstd_magic(data)
+    if eff == "gzip" || (eff == "auto" && is_gz) {
+        if !is_gz {
+            fail .Format(.Csv { message: "Invalid Input Error: Input is not a GZIP stream" })
+        }
+        if n_workers > 1 && data.len() >= 32768 {
+            let members = scan_bgzf_members(data)
+            if members.len() >= 2 {
+                return scan_fast_decompress_bgzf_par(data, members.view_of(), n_workers)?
+            }
+        }
+        return try { std.compress.gzip.decompress(data, SCAN_FAST_MAX_DECOMP_BYTES)? } catch {
+            e => fail .Format(.Csv { message: "Invalid Input Error: Unexpected end of GZIP stream (${std.text.show(e)})" })
+        }
+    }
+    if eff == "zstd" || (eff == "auto" && is_zst) {
+        if !is_zst {
+            fail .Format(.Csv { message: "Invalid Input Error: Input is not a zstd stream" })
+        }
+        if n_workers > 1 && data.len() >= 16384 {
+            let frames = scan_zstd_frames_fast(data)
+            if frames.len() >= 2 {
+                return scan_fast_decompress_zstd_par(data, frames.view_of(), n_workers)?
+            }
+        }
+        return scan_fast_decompress_serial(data, uri, compression)?
+    }
+    scan_fast_decompress_serial(data, uri, compression)?
+}
+
+/// Returns true if `data` needs decompression (either by explicit option, URI extension, or magic bytes).
+priv fn scan_fast_needs_decomp(data: [u8], uri: str, compression: str) -> bool {
+    let eff = scan_fast_infer_compression(uri, compression)
+    if eff == "none" { return false }
+    if eff == "gzip" || eff == "zstd" { return true }
+    if eff == "auto" {
+        return scan_fast_is_gzip_magic(data) || scan_fast_is_zstd_magic(data)
+    }
+    true
+}
+
+// ============================================================================
+// Primitive Byte-Slice Parsers (zero-allocation hot path)
+// ============================================================================
+
+priv fn fast_parse_i64_slice(b: [u8]) -> Option<i64> {
+    let n = b.len()
+    if n == 0 || n > 20 { return .None }
+    let i: u64 = 0
+    let neg = false
+    if b[0] == '-' {
+        neg = true
+        i = 1
+    } else if b[0] == '+' {
+        i = 1
+    }
+    if i >= n { return .None }
+    // Avoid accepting leading zeros like "000123" as integer during type sniffing / parsing?
+    // Note: DuckDB parses "000123" as INT only when explicit BIGINT; for strict match check digits.
+    let acc: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        if acc > 922337203685477580u64 { return .None }
+        let next = acc * 10 + d
+        if !neg && next > 9223372036854775807u64 { return .None }
+        if neg && next > 9223372036854775808u64 { return .None }
+        acc = next
+        i += 1
+    }
+    if neg {
+        if acc == 9223372036854775808u64 {
+            .Some(-9223372036854775807i64 - 1i64)
+        } else {
+            .Some(0i64 - acc.to_i64())
+        }
+    } else {
+        .Some(acc.to_i64())
+    }
+}
+
+priv fn fast_parse_i64_auto_sniff(b: [u8]) -> Option<i64> {
+    // Leading zeros like "00123" are kept as VARCHAR by DuckDB auto-sniffer (unless "0" or "-0")
+    let n = b.len()
+    if n >= 2 && b[0] == '0' { return .None }
+    if n >= 3 && (b[0] == '-' || b[0] == '+') && b[1] == '0' { return .None }
+    fast_parse_i64_slice(b)
+}
+
+priv fn fast_parse_f64_slice(b: [u8]) -> Option<f64> {
+    if b.is_empty() || b.len() > 64 { return .None }
+    let s = (try std.text.from_utf8_slice(b)).ok()?
+    let v = (try std.num.parse_f64(s)).ok()?
+    if v.is_nan() || v.is_infinite() { return .None }
+    .Some(v)
+}
+
+priv fn fast_parse_bool_slice(b: [u8]) -> Option<bool> {
+    let n = b.len()
+    if n == 4 {
+        let c0 = b[0]
+        let c1 = b[1]
+        let c2 = b[2]
+        let c3 = b[3]
+        if (c0 == 't' || c0 == 'T')
+            && (c1 == 'r' || c1 == 'R')
+            && (c2 == 'u' || c2 == 'U')
+            && (c3 == 'e' || c3 == 'E')
+        {
+            return .Some(true)
+        }
+    } else if n == 5 {
+        let c0 = b[0]
+        let c1 = b[1]
+        let c2 = b[2]
+        let c3 = b[3]
+        let c4 = b[4]
+        if (c0 == 'f' || c0 == 'F')
+            && (c1 == 'a' || c1 == 'A')
+            && (c2 == 'l' || c2 == 'L')
+            && (c3 == 's' || c3 == 'S')
+            && (c4 == 'e' || c4 == 'E')
+        {
+            return .Some(false)
+        }
+    }
+    .None
+}
+
+/// Detect strings that look like ISO dates/timestamps/times/UUIDs so auto-sniffing
+/// conservatively falls back to `formats` instead of mis-typing them as VARCHAR.
+priv fn fast_looks_temporal_or_special(b: [u8]) -> bool {
+    let n = b.len()
+    if n >= 8 && n <= 35 {
+        // YYYY-MM-DD or YYYY/MM/DD
+        if b[0] >= '0' && b[0] <= '9' && b[1] >= '0' && b[1] <= '9'
+            && b[2] >= '0' && b[2] <= '9' && b[3] >= '0' && b[3] <= '9'
+            && (b[4] == '-' || b[4] == '/')
+        {
+            return true
+        }
+        // HH:MM:SS
+        if b[0] >= '0' && b[0] <= '9' && b[1] >= '0' && b[1] <= '9' && b[2] == ':' {
+            return true
+        }
+    }
+    false
+}
+
+/// Map simple DuckDB SQL type names to `LogicalType` for the fast direct scanner.
+/// Returns `.None` for any complex/special type (DATE, TIMESTAMP, DECIMAL, BLOB, HUGEINT, etc.)
+/// so those always fall back to `formats`.
+priv fn fast_map_simple_sql_type(raw_ty: str) -> Option<columnar.LogicalType> {
+    let up = sqlparser.to_upper_ascii(raw_ty.trim())
+    if up == "BIGINT" || up == "INT64" || up == "INT8" || up == "LONG" || up == "SIGNED"
+        || up == "INTEGER" || up == "INT" || up == "INT32" || up == "INT4"
+        || up == "SMALLINT" || up == "INT16" || up == "INT2" || up == "SHORT"
+        || up == "TINYINT" || up == "INT8_T" || up == "INT1"
+    {
+        return .Some(.Int64)
+    }
+    if up == "DOUBLE" || up == "FLOAT8" || up == "FLOAT64" || up == "FLOAT" || up == "FLOAT4" || up == "REAL" {
+        return .Some(.Float64)
+    }
+    if up == "BOOL" || up == "BOOLEAN" {
+        return .Some(.Bool)
+    }
+    if up == "VARCHAR" || up == "TEXT" || up == "STRING" || up == "CHAR" || up == "BPCHAR" {
+        return .Some(.Varchar)
+    }
+    .None
+}
+
+/// Split byte slice `[start..end]` into `n_parts` contiguous line-aligned `(s, e)` sub-ranges.
+priv fn fast_split_newline_ranges(data: [u8], start: u64, end: u64, n_parts: u64) -> Vec<(u64, u64)> {
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(n_parts)
+    if start >= end || n_parts <= 1 {
+        if start < end { ranges.push((start, end)) }
+        return ranges
+    }
+    let total = end - start
+    let step = total / n_parts
+    let cur = start
+    for pi in 0..n_parts {
+        if cur >= end { break }
+        if pi + 1 == n_parts {
+            ranges.push((cur, end))
+            break
+        }
+        let target = cur + step
+        if target >= end {
+            ranges.push((cur, end))
+            break
+        }
+        let p = target
+        while p < end && data[p] != '\n' { p += 1 }
+        let slice_end = if p < end { p + 1 } else { end }
+        ranges.push((cur, slice_end))
+        cur = slice_end
+    }
+    ranges
+}
+
+// ============================================================================
+// CSV Dialect Helpers + Fast Parallel Direct-to-ColumnVector CSV Scanner
+// ============================================================================
+
+/// Sniff `escape = '\\'` when `escape_mode` is explicitly set (e.g. `escape_mode='anywhere'`)
+/// and default `escape == quote` produces unbalanced quotes on sampled lines while `\\` balances them.
+priv fn csv_maybe_sniff_backslash_escape(plain: [u8], mut copts: formats.CsvOptions) {
+    if !copts.auto_detect || copts.escape_specified || !copts.has_quote || !copts.has_escape {
+        return
+    }
+    if copts.escape != copts.quote || copts.escape_mode.trim().is_empty() {
+        return
+    }
+    let q = copts.quote
+    let d = copts.delimiter
+    let limit = std.num.min(plain.len(), 65536)
+    let pos: u64 = 0
+    let lines_checked: u64 = 0
+    let fixed_by_bs: u64 = 0
+    while pos < limit && lines_checked < 64 {
+        let ls = pos
+        while pos < limit && plain[pos] != '\n' { pos += 1 }
+        let le = pos
+        if pos < limit && plain[pos] == '\n' { pos += 1 }
+        if le > ls && plain[le - 1] == '\r' { le -= 1 }
+        if ls >= le { continue }
+        lines_checked += 1
+        // Simulate doubled-quote vs backslash-escape on this line
+        let has_bs_q = false
+        let dq_in_q = false
+        let dq_err = false
+        let i = ls
+        while i < le {
+            let c = plain[i]
+            if dq_in_q {
+                if c == q {
+                    if i + 1 < le && plain[i + 1] == q {
+                        i += 2
+                        continue
+                    }
+                    dq_in_q = false
+                    if i + 1 < le && plain[i + 1] != d {
+                        dq_err = true
+                    }
+                }
+            } else if c == q && (i == ls || plain[i - 1] == d) {
+                dq_in_q = true
+            }
+            i += 1
+        }
+        if dq_in_q { dq_err = true }
+
+        let bs_in_q = false
+        let bs_err = false
+        let j = ls
+        while j < le {
+            let c = plain[j]
+            if bs_in_q {
+                if c == '\\' && j + 1 < le {
+                    if plain[j + 1] == q { has_bs_q = true }
+                    j += 2
+                    continue
+                }
+                if c == q {
+                    bs_in_q = false
+                    if j + 1 < le && plain[j + 1] != d {
+                        bs_err = true
+                    }
+                }
+            } else if c == q && (j == ls || plain[j - 1] == d) {
+                bs_in_q = true
+            }
+            j += 1
+        }
+        if bs_in_q { bs_err = true }
+
+        if has_bs_q && dq_err && !bs_err {
+            fixed_by_bs += 1
+        }
+    }
+    if fixed_by_bs > 0 {
+        copts.escape = '\\'
+        copts.escape_specified = true
+    }
+}
+
+/// Extract target table column count if current SQL is `COPY tbl [(cols)] FROM ...`.
+priv fn copy_from_target_table_ncols(eng: Engine) -> Option<(u64, bool)> {
+    let cur_sql = eng.settings.lookup("__CURRENT_QUERY__") ?? ""
+    if cur_sql.is_empty() { return .None }
+    let trimmed = cur_sql.trim()
+    let up = sqlparser.to_upper_ascii(trimmed)
+    if !up.starts_with("COPY ") { return .None }
+    let parsed = (try sqlparser.parse_sql(trimmed)).ok()?
+    match parsed.stmt {
+        .CopyFrom { table, .. } => {
+            let key = resolve_table_key(eng, table)
+            let tbl = eng.tables.get_view(key)?
+            let ncols = tbl.schema.len()
+            let gen_cnt: u64 = match eng.table_generated.get_view(key) {
+                .Some(gs) => gs.len()
+                .None => 0
+            }
+            let non_gen = if ncols > gen_cnt { ncols - gen_cnt } else { ncols }
+            let target_cols = copy_from_extract_target_cols(cur_sql)
+            let expected = if target_cols.is_empty() { non_gen } else { target_cols.len() }
+            let single_blob = expected == 1 && tbl.schema.len() >= 1 && (tbl.schema.columns[0].ty is .Blob)
+            .Some((expected, single_blob))
+        }
+        _ => .None
+    }
+}
+
+/// If `COPY tbl FROM ...` scanned `expected_cols + 1` columns where the extra trailing column
+/// is 100% empty/NULL (classic TPC-H `.tbl` trailing `|` or `ontime_sample.csv` trailing `,`),
+/// drop the trailing empty column cleanly without affecting malformed CSV detection.
+priv fn csv_maybe_trim_copy_trailing_empty_col(
+    eng: Engine,
+    copts: formats.CsvOptions,
+    raw_plain_opt: Option<[u8]>,
+    move schema: columnar.Schema,
+    move chunks: Vec<columnar.DataChunk>,
+) -> (columnar.Schema, Vec<columnar.DataChunk>) {
+    if !copts.columns.is_empty() || copts.null_padding {
+        return (move schema, move chunks)
+    }
+    let .Some((expected_cols, _)) = copy_from_target_table_ncols(eng) else {
+        return (move schema, move chunks)
+    }
+    if expected_cols == 0 || schema.len() != expected_cols + 1 {
+        return (move schema, move chunks)
+    }
+    let last_ci = expected_cols
+    // Verify last column name is empty or auto-generated ("columnN")
+    let lname = schema.columns[last_ci].name.trim()
+    let ok_name = lname.is_empty() || lname.starts_with("column")
+    if !ok_name {
+        return (move schema, move chunks)
+    }
+    // Verify EVERY row in the last column is NULL or empty string
+    let all_empty = true
+    for ch in chunks {
+        if last_ci >= ch.columns.len() {
+            all_empty = false
+            break
+        }
+        let col = ch.columns[last_ci]
+        for r in 0..ch.row_count {
+            if col.validity.is_valid(r) {
+                if col.ty is .Varchar {
+                    if !col.strs[r].is_empty() {
+                        all_empty = false
+                        break
+                    }
+                } else {
+                    all_empty = false
+                    break
+                }
+            }
+        }
+        if !all_empty { break }
+    }
+    if !all_empty {
+        return (move schema, move chunks)
+    }
+    let _ = raw_plain_opt
+    let new_defs: Vec<columnar.ColumnDef> = Vec.with_capacity(expected_cols)
+    for ci in 0..expected_cols {
+        new_defs.push(schema.columns[ci].clone())
+    }
+    let new_chunks: Vec<columnar.DataChunk> = Vec.with_capacity(chunks.len())
+    for ch in move chunks {
+        let new_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(expected_cols)
+        let rc = ch.row_count
+        let old_cols = ch.columns
+        for ci in 0..expected_cols {
+            new_cols.push(old_cols[ci].clone())
+        }
+        new_chunks.push(columnar.DataChunk { columns: move new_cols, row_count: rc })
+    }
+    (columnar.Schema.new(move new_defs), move new_chunks)
+}
+
+priv enum FastCsvWorkerRes {
+    Ok(Vec<columnar.DataChunk>)
+    Bail
+}
+
+priv fn csv_fast_eligible(plain_len: u64, copts: formats.CsvOptions) -> bool {
+    if plain_len < SCAN_FAST_DIRECT_MIN_BYTES { return false }
+    if copts.store_rejects { return false }
+    if !copts.delim_str.is_empty() { return false }
+    let enc = uri_lower(copts.encoding.trim())
+    if !enc.is_empty() && enc != "utf-8" && enc != "utf8" && enc != "ascii" { return false }
+    if copts.comment != 0u8 { return false }
+    if !copts.nullstr.is_empty() || copts.nullstr_specified { return false }
+    if !copts.force_not_null.is_empty() || copts.force_not_null_all { return false }
+    if copts.null_padding { return false }
+    if !copts.dateformat.is_empty() || !copts.timestampformat.is_empty() { return false }
+    if copts.decimal_separator != '.' || copts.thousands != 0u8 { return false }
+    if !copts.auto_type_candidates.is_empty() { return false }
+    if copts.normalize_names || copts.file_row_number { return false }
+    if !copts.column_count_mismatch.is_empty()
+        || !copts.unescaped_quote.is_empty()
+        || !copts.unterminated_quote.is_empty()
+        || !copts.embedded_quotes.is_empty()
+    {
+        return false
+    }
+    let nl = copts.new_line.trim()
+    if !nl.is_empty() && nl != "\n" && nl != "\\n" && nl != "\r\n" && nl != "\\r\\n" {
+        return false
+    }
+    for nli in copts.new_line_list {
+        let t = nli.trim()
+        if t != "\n" && t != "\\n" && t != "\r\n" && t != "\\r\\n" { return false }
+    }
+    if copts.max_line_size > 0 { return false }
+    true
+}
+
+/// Parse one unquoted CSV byte range `[start..end]` directly into 2048-row `DataChunk`s.
+priv fn csv_fast_parse_slice(
+    data: [u8],
+    start: u64,
+    end: u64,
+    delim: u8,
+    has_quote: bool,
+    quote: u8,
+    escape_anywhere: bool,
+    escape: u8,
+    col_types: [columnar.LogicalType],
+    col_proj: [bool],
+    ignore_errors: bool,
+    buf_sz_limit: u64,
+    max_line_size: u64,
+) -> FastCsvWorkerRes {
+    let ncols = col_types.len()
+    let chunks: Vec<columnar.DataChunk> = []
+    let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(ncols)
+    for c in 0..ncols {
+        cols.push(columnar.ColumnVector.with_capacity(col_types[c], columnar.STANDARD_VECTOR_SIZE))
+    }
+    let row_cnt: u64 = 0
+    let pos = start
+    while pos < end {
+        let ls = pos
+        while pos < end && data[pos] != '\n' { pos += 1 }
+        let le = pos
+        if pos < end && data[pos] == '\n' { pos += 1 }
+        let raw_line_len = pos - ls
+        if max_line_size > 0 && raw_line_len >= max_line_size {
+            return .Bail
+        }
+        if buf_sz_limit > 0 && ignore_errors && raw_line_len >= buf_sz_limit {
+            return .Bail
+        }
+        if le > ls && data[le - 1] == '\r' { le -= 1 }
+        if ncols > 1 && ls == le { continue }
+
+        if delim == 0u8 {
+            // Single-column mode: verify no quote/escape hazard
+            if has_quote || escape_anywhere {
+                for i in ls..le {
+                    let b = data[i]
+                    if (has_quote && b == quote) || (escape_anywhere && b == escape) {
+                        return .Bail
+                    }
+                }
+            }
+            if !col_proj[0] {
+                cols[0].push_null()
+            } else if ls == le {
+                cols[0].push_null()
+            } else {
+                let cell = data[ls..le]
+                match col_types[0] {
+                    .Int64 => {
+                        let .Some(iv) = fast_parse_i64_slice(cell) else { return .Bail }
+                        cols[0].push_i64(iv)
+                    }
+                    .Float64 => {
+                        let .Some(fv) = fast_parse_f64_slice(cell) else { return .Bail }
+                        cols[0].push_f64(fv)
+                    }
+                    .Bool => {
+                        let .Some(bv) = fast_parse_bool_slice(cell) else { return .Bail }
+                        cols[0].push_bool(bv)
+                    }
+                    .Varchar => {
+                        let .Ok(sv) = try std.text.from_utf8_slice(cell) else { return .Bail }
+                        cols[0].push_str(move sv)
+                    }
+                    _ => return .Bail
+                }
+            }
+        } else {
+            let fi: u64 = 0
+            let fs = ls
+            let i = ls
+            loop {
+                while i < le && data[i] != delim {
+                    let b = data[i]
+                    if (has_quote && b == quote) || (escape_anywhere && b == escape) {
+                        return .Bail
+                    }
+                    i += 1
+                }
+                if fi >= ncols { return .Bail }
+                let fe = i
+                if !col_proj[fi] {
+                    cols[fi].push_null()
+                } else if fs == fe {
+                    cols[fi].push_null()
+                } else {
+                    let cell = data[fs..fe]
+                    match col_types[fi] {
+                        .Int64 => {
+                            let .Some(iv) = fast_parse_i64_slice(cell) else { return .Bail }
+                            cols[fi].push_i64(iv)
+                        }
+                        .Float64 => {
+                            let .Some(fv) = fast_parse_f64_slice(cell) else { return .Bail }
+                            cols[fi].push_f64(fv)
+                        }
+                        .Bool => {
+                            let .Some(bv) = fast_parse_bool_slice(cell) else { return .Bail }
+                            cols[fi].push_bool(bv)
+                        }
+                        .Varchar => {
+                            let .Ok(sv) = try std.text.from_utf8_slice(cell) else { return .Bail }
+                            cols[fi].push_str(move sv)
+                        }
+                        _ => return .Bail
+                    }
+                }
+                fi += 1
+                if i >= le { break }
+                i += 1
+                fs = i
+            }
+            if fi != ncols { return .Bail }
+        }
+        row_cnt += 1
+        if row_cnt == columnar.STANDARD_VECTOR_SIZE {
+            chunks.push(columnar.DataChunk.from_columns(move cols))
+            cols = Vec.with_capacity(ncols)
+            for c in 0..ncols {
+                cols.push(columnar.ColumnVector.with_capacity(col_types[c], columnar.STANDARD_VECTOR_SIZE))
+            }
+            row_cnt = 0
+        }
+    }
+    if row_cnt > 0 {
+        chunks.push(columnar.DataChunk.from_columns(move cols))
+    }
+    .Ok(move chunks)
+}
+
+/// Attempt fast direct-to-ColumnVector CSV parsing on already-decompressed `plain` bytes.
+/// Returns `.None` whenever any option or line requires full `formats.read_csv_bytes` handling.
+priv fn try_fast_parse_csv_plain(
+    plain: [u8],
+    copts: formats.CsvOptions,
+    needs_all_cols: bool,
+    needed_cols: Set<str>,
+    n_workers: u64,
+) -> Option<(columnar.Schema, Vec<columnar.DataChunk>)> needs { std.tasks.Tasks } {
+    if !csv_fast_eligible(plain.len(), copts) { return .None }
+    let start: u64 = if plain.len() >= 3 && plain[0] == 0xEFu8 && plain[1] == 0xBBu8 && plain[2] == 0xBFu8 {
+        3
+    } else {
+        0
+    }
+    // Skip `copts.skip` lines
+    let pos = start
+    let skipped: u64 = 0
+    while skipped < copts.skip && pos < plain.len() {
+        while pos < plain.len() && plain[pos] != '\n' { pos += 1 }
+        if pos < plain.len() && plain[pos] == '\n' { pos += 1 }
+        skipped += 1
+    }
+    if pos >= plain.len() { return .None }
+
+    let em = uri_lower(copts.escape_mode.trim())
+    let escape_anywhere = em == "anywhere"
+    let has_quote = copts.has_quote
+    let quote = copts.quote
+    let escape = copts.escape
+
+    let eff_max_line_size: u64 = if copts.max_line_size > 0 {
+        copts.max_line_size
+    } else {
+        SCAN_FAST_DEFAULT_MAX_LINE_SIZE
+    }
+
+    // Collect up to 64 sample line spans
+    let sample_lines: Vec<(u64, u64)> = Vec.with_capacity(64)
+    let spos = pos
+    while spos < plain.len() && sample_lines.len() < 64 {
+        let ls = spos
+        while spos < plain.len() && plain[spos] != '\n' { spos += 1 }
+        let le = spos
+        if spos < plain.len() && plain[spos] == '\n' { spos += 1 }
+        if (spos - ls) >= eff_max_line_size { return .None }
+        if le > ls && plain[le - 1] == '\r' { le -= 1 }
+        if ls == le { continue }
+        // Reject sample if any quote or escape-anywhere character appears
+        for i in ls..le {
+            let b = plain[i]
+            if (has_quote && b == quote) || (escape_anywhere && b == escape) {
+                return .None
+            }
+        }
+        sample_lines.push((ls, le))
+    }
+    if sample_lines.len() < 2 { return .None }
+
+    // Determine delimiter
+    let delim: u8 = if !copts.columns.is_empty() && copts.columns.len() == 1 && !copts.delim_specified {
+        0u8
+    } else if copts.delim_specified || !copts.auto_detect {
+        copts.delimiter
+    } else {
+        let cands: Vec<u8> = [',', '\t', '|', ';']
+        let best_d: u8 = 0u8
+        let best_cnt: u64 = 0
+        for d in cands {
+            let first_c: u64 = 0
+            let uniform = for si in 0..sample_lines.len() {
+                let (ls, le) = sample_lines[si]
+                let cnt: u64 = 1
+                for i in ls..le {
+                    if plain[i] == d { cnt += 1 }
+                }
+                if si == 0 {
+                    first_c = cnt
+                    if first_c < 2 {
+                        break false
+                    }
+                } else if cnt != first_c {
+                    break false
+                }
+            } else {
+                true
+            }
+            if uniform && first_c > best_cnt {
+                best_cnt = first_c
+                best_d = d
+            }
+        }
+        if best_d == 0u8 { return .None }
+        best_d
+    }
+
+    // Split sampled lines and verify uniform column count
+    let sample_rows: Vec<Vec<(u64, u64)>> = Vec.with_capacity(sample_lines.len())
+    let ncols: u64 = 0
+    for si in 0..sample_lines.len() {
+        let (ls, le) = sample_lines[si]
+        let row_spans: Vec<(u64, u64)> = []
+        if delim == 0u8 {
+            row_spans.push((ls, le))
+        } else {
+            let fs = ls
+            let i = ls
+            loop {
+                while i < le && plain[i] != delim { i += 1 }
+                row_spans.push((fs, i))
+                if i >= le { break }
+                i += 1
+                fs = i
+            }
+        }
+        if si == 0 {
+            ncols = row_spans.len()
+            if ncols == 0 { return .None }
+        } else if row_spans.len() != ncols {
+            return .None
+        }
+        sample_rows.push(move row_spans)
+    }
+
+    // Determine header & schema
+    let headers: Vec<str> = Vec.with_capacity(ncols)
+    let col_types: Vec<columnar.LogicalType> = Vec.with_capacity(ncols)
+    let data_start_byte = pos
+
+    if !copts.columns.is_empty() {
+        if copts.columns.len() != ncols { return .None }
+        // Only handle explicit header or !auto_detect when columns are provided
+        let eff_has_hdr = if copts.header_specified {
+            copts.has_header
+        } else if !copts.auto_detect {
+            copts.has_header
+        } else {
+            return .None
+        }
+        for c in 0..ncols {
+            let .Some(lt) = fast_map_simple_sql_type(copts.columns[c].1) else { return .None }
+            headers.push(copts.columns[c].0.clone())
+            col_types.push(lt)
+        }
+        if eff_has_hdr {
+            let first_end = sample_lines[0].1
+            let p = first_end
+            if p < plain.len() && plain[p] == '\r' { p += 1 }
+            if p < plain.len() && plain[p] == '\n' { p += 1 }
+            data_start_byte = p
+        }
+    } else {
+        // Infer header presence
+        let eff_has_hdr = if copts.header_specified {
+            copts.has_header
+        } else if !copts.auto_detect {
+            copts.has_header
+        } else {
+            // Check if row 0 is all non-empty non-numeric strings and row 1 has a numeric/bool cell
+            let r0_all_str = true
+            let any_r1_typed = false
+            for c in 0..ncols {
+                let (s0, e0) = sample_rows[0][c]
+                if s0 == e0 { r0_all_str = false; break }
+                let b0 = plain[s0..e0]
+                if fast_parse_i64_auto_sniff(b0).is_some()
+                    || fast_parse_f64_slice(b0).is_some()
+                    || fast_parse_bool_slice(b0).is_some()
+                    || fast_looks_temporal_or_special(b0)
+                {
+                    r0_all_str = false
+                    break
+                }
+                let (s1, e1) = sample_rows[1][c]
+                if s1 < e1 {
+                    let b1 = plain[s1..e1]
+                    if fast_parse_i64_auto_sniff(b1).is_some()
+                        || fast_parse_f64_slice(b1).is_some()
+                        || fast_parse_bool_slice(b1).is_some()
+                    {
+                        any_r1_typed = true
+                    }
+                }
+            }
+            if r0_all_str && any_r1_typed {
+                true
+            } else if !r0_all_str {
+                false
+            } else {
+                // Ambiguous all-string header vs data: let full formats sniffer decide
+                return .None
+            }
+        }
+
+        let sample_data_start: u64 = if eff_has_hdr { 1 } else { 0 }
+        if eff_has_hdr {
+            for c in 0..ncols {
+                let (s0, e0) = sample_rows[0][c]
+                let .Ok(hn) = try std.text.from_utf8_slice(plain[s0..e0]) else { return .None }
+                headers.push(move hn)
+            }
+            let p = sample_lines[0].1
+            if p < plain.len() && plain[p] == '\r' { p += 1 }
+            if p < plain.len() && plain[p] == '\n' { p += 1 }
+            data_start_byte = p
+        } else {
+            for c in 0..ncols {
+                if c < copts.names.len() {
+                    headers.push(copts.names[c].clone())
+                } else {
+                    headers.push("column$c")
+                }
+            }
+        }
+        // Check duplicate header names -> bail to formats for DuckDB dedup naming
+        for i in 0..ncols {
+            for j in (i + 1)..ncols {
+                if headers[i] == headers[j] { return .None }
+            }
+        }
+        // Infer column types from sampled data rows
+        for c in 0..ncols {
+            if copts.all_varchar {
+                col_types.push(.Varchar)
+                continue
+            }
+            let any_non_empty = false
+            let all_i64 = true
+            let all_f64 = true
+            let all_bool = true
+            for si in sample_data_start..sample_rows.len() {
+                let (fs, fe) = sample_rows[si][c]
+                if fs == fe { continue }
+                any_non_empty = true
+                let cell = plain[fs..fe]
+                if all_i64 && fast_parse_i64_auto_sniff(cell).is_none() { all_i64 = false }
+                if all_f64 && fast_parse_f64_slice(cell).is_none() { all_f64 = false }
+                if all_bool && fast_parse_bool_slice(cell).is_none() { all_bool = false }
+                if !all_i64 && !all_f64 && !all_bool && fast_looks_temporal_or_special(cell) {
+                    return .None
+                }
+            }
+            if !any_non_empty {
+                return .None
+            } else if all_i64 {
+                col_types.push(.Int64)
+            } else if all_f64 {
+                col_types.push(.Float64)
+            } else if all_bool {
+                col_types.push(.Bool)
+            } else {
+                col_types.push(.Varchar)
+            }
+        }
+        // Apply positional `types` and named `types_by_name` overrides
+        for i in 0..copts.types.len() {
+            if i < ncols {
+                let .Some(lt) = fast_map_simple_sql_type(copts.types[i]) else { return .None }
+                col_types[i] = lt
+            }
+        }
+        for kv in copts.types_by_name {
+            let .Some(lt) = fast_map_simple_sql_type(kv.1) else { return .None }
+            let klo = uri_lower(kv.0)
+            for c in 0..ncols {
+                if uri_lower(headers[c]) == klo {
+                    col_types[c] = lt
+                    break
+                }
+            }
+        }
+    }
+
+    // Determine column projection mask
+    let col_proj: Vec<bool> = Vec.with_capacity(ncols)
+    if !copts.projected_cols.is_empty() || copts.projected_cols_specified {
+        for c in 0..ncols {
+            let hit = for pc in copts.projected_cols {
+                if pc == c { break true }
+            } else {
+                false
+            }
+            col_proj.push(hit)
+        }
+    } else if !needs_all_cols {
+        let has_non_virtual = false
+        let ks = needed_cols.items_view()
+        for ki in 0..ks.len() {
+            let k = ks[ki]
+            if k != "FILENAME" && k != "FILE_ROW_NUMBER" && k != "FILE_ROW_GROUP_NUMBER" && k != "FILE_INDEX" {
+                has_non_virtual = true
+                break
+            }
+        }
+        if !has_non_virtual {
+            // Pure COUNT(*) scan: skip allocating any column values!
+            for _c in 0..ncols { col_proj.push(false) }
+        } else {
+            let any_hit = false
+            for c in 0..ncols {
+                let hit = needed_cols.contains(sqlparser.to_upper_ascii(headers[c]))
+                if hit { any_hit = true }
+                col_proj.push(hit)
+            }
+            if !any_hit {
+                // Unknown column reference — keep all columns so binder reports exact error
+                for c in 0..ncols { col_proj[c] = true }
+            }
+        }
+    } else {
+        for _c in 0..ncols { col_proj.push(true) }
+    }
+
+    let col_defs: Vec<columnar.ColumnDef> = Vec.with_capacity(ncols)
+    for c in 0..ncols {
+        col_defs.push(columnar.ColumnDef { name: headers[c].clone(), ty: col_types[c] })
+    }
+    let schema = columnar.Schema.new(move col_defs)
+
+    let rem_bytes = if data_start_byte < plain.len() { plain.len() - data_start_byte } else { 0 }
+    if rem_bytes == 0 {
+        return .Some((schema, []))
+    }
+
+    let eff_w = if n_workers > 1 && rem_bytes >= SCAN_FAST_PAR_MIN_BYTES {
+        std.num.min(n_workers, 16)
+    } else {
+        1
+    }
+
+    if eff_w <= 1 {
+        match csv_fast_parse_slice(
+            plain,
+            data_start_byte,
+            plain.len(),
+            delim,
+            has_quote,
+            quote,
+            escape_anywhere,
+            escape,
+            col_types.view_of(),
+            col_proj.view_of(),
+            copts.ignore_errors,
+            copts.buffer_size,
+            eff_max_line_size,
+        ) {
+            .Ok(chunks) => return .Some((schema, move chunks))
+            .Bail => return .None
+        }
+    }
+
+    let ranges = fast_split_newline_ranges(plain, data_start_byte, plain.len(), eff_w)
+    let nw = ranges.len()
+    let wres: Vec<FastCsvWorkerRes> = std.tasks.run_workers(
+        nw,
+        { wid =>
+            let (rs, re) = ranges[wid]
+            csv_fast_parse_slice(
+                plain,
+                rs,
+                re,
+                delim,
+                has_quote,
+                quote,
+                escape_anywhere,
+                escape,
+                col_types.view_of(),
+                col_proj.view_of(),
+                copts.ignore_errors,
+                copts.buffer_size,
+                eff_max_line_size,
+            )
+        },
+    )
+    let total_chunks: u64 = 0
+    for wi in 0..wres.len() {
+        match wres[wi] {
+            .Ok(wc) => { total_chunks += wc.len() }
+            .Bail => return .None
+        }
+    }
+    let all_chunks: Vec<columnar.DataChunk> = Vec.with_capacity(total_chunks)
+    for wi in 0..wres.len() {
+        if wres[wi] is .Ok(wc) {
+            for ch in wc {
+                all_chunks.push(ch.clone())
+            }
+        }
+    }
+    .Some((schema, move all_chunks))
+}
+
+/// Top-level fast CSV reader invoked from `scan_file_uri_with_opts` in `exec.blood`.
+/// Handles parallel multi-frame decompression, extension-based compression checks,
+/// `escape_mode` escape sniffing, parallel direct CSV scanning, and COPY FROM trailing-delimiter trimming.
+priv fn scan_fast_read_csv(
+    eng: Engine,
+    raw: [u8],
+    uri: str,
+    copts_in: formats.CsvOptions,
+    needs_all_cols: bool,
+    needed_cols: Set<str>,
+    n_workers: u64,
+) -> (columnar.Schema, Vec<columnar.DataChunk>) needs { std.tasks.Tasks } fails { engine_core.Error } {
+    let eff_copts = copts_in
+    let need_decomp = scan_fast_needs_decomp(raw, uri, eff_copts.compression)
+    let decomp_buf: Vec<u8> = if need_decomp {
+        scan_fast_decompress(raw, uri, eff_copts.compression, n_workers)?
+    } else {
+        []
+    }
+    let plain: [u8] = if need_decomp { decomp_buf.view_of() } else { raw }
+    // Ensure fallback never re-decompresses
+    let fallback_copts = eff_copts.clone()
+    fallback_copts.compression = "none"
+
+    // Sniff `\` escape when `escape_mode` is set and default `escape == quote` fails to balance quotes
+    csv_maybe_sniff_backslash_escape(plain, mut fallback_copts)
+
+    // COPY INTO single-column BLOB table with auto_detect & no explicit delimiter (e.g. test_sniffer_blob.test)
+    if fallback_copts.columns.is_empty() && !fallback_copts.delim_specified && fallback_copts.auto_detect {
+        if copy_from_target_table_ncols(eng) is .Some((1, true)) {
+            fallback_copts.columns = [("col0", "VARCHAR")]
+            fallback_copts.has_header = false
+            fallback_copts.header_specified = true
+        }
+    }
+
+    let (schema, chunks) = match try_fast_parse_csv_plain(plain, fallback_copts, needs_all_cols, needed_cols, n_workers) {
+        .Some(res) => res
+        .None => try {
+            formats.read_csv_bytes(plain, fallback_copts)?
+        } catch {
+            e => fail .Format(e)
+        }
+    }
+    csv_maybe_trim_copy_trailing_empty_col(eng, eff_copts, .Some(plain), move schema, move chunks)
+}
+
+/// Worker-safe (single-threaded) CSV reader used inside parallel multi-file `run_workers`.
+priv fn scan_fast_read_csv_worker(
+    raw: [u8],
+    uri: str,
+    copts_in: formats.CsvOptions,
+    needs_all_cols: bool,
+    needed_cols: Set<str>,
+) -> (columnar.Schema, Vec<columnar.DataChunk>) fails { engine_core.Error } {
+    let eff_copts = copts_in
+    let need_decomp = scan_fast_needs_decomp(raw, uri, eff_copts.compression)
+    let decomp_buf: Vec<u8> = if need_decomp {
+        scan_fast_decompress_serial(raw, uri, eff_copts.compression)?
+    } else {
+        []
+    }
+    let plain: [u8] = if need_decomp { decomp_buf.view_of() } else { raw }
+    let fallback_copts = eff_copts.clone()
+    fallback_copts.compression = "none"
+    csv_maybe_sniff_backslash_escape(plain, mut fallback_copts)
+    let fast_res = provide { std.tasks.Tasks.Deterministic } {
+        try_fast_parse_csv_plain(plain, fallback_copts, needs_all_cols, needed_cols, 1)
+    }
+    match move fast_res {
+        .Some(res) => res
+        .None => try {
+            formats.read_csv_bytes(plain, fallback_copts)?
+        } catch {
+            e => fail .Format(e)
+        }
+    }
+}
+
+// ============================================================================
+// Fast Parallel Direct-to-ColumnVector NDJSON & Flat JSON-Array Scanner
+// ============================================================================
+
+priv fn fast_json_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn fast_json_skip_ws(data: [u8], p: u64, end: u64) -> u64 {
+    let q = p
+    while q < end && fast_json_is_ws(data[q]) { q += 1 }
+    q
+}
+
+/// Parse an unescaped JSON string literal `"..."` starting at `data[p] == '"'`.
+/// Returns `(str_start, str_end, next_pos_after_quote)` or `.None` if escape `\` or invalid.
+priv fn fast_json_scan_plain_str(data: [u8], p: u64, end: u64) -> Option<(u64, u64, u64)> {
+    if p >= end || data[p] != '"' { return .None }
+    let s = p + 1
+    let i = s
+    while i < end {
+        let c = data[i]
+        if c == '"' {
+            return .Some((s, i, i + 1))
+        }
+        if c == '\\' || c < 0x20u8 {
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn fast_json_bytes_eq_str(data: [u8], s: u64, e: u64, key: str) -> bool {
+    let kb: [u8] = key
+    let klen = kb.len()
+    if e - s != klen { return false }
+    for i in 0..klen {
+        if data[s + i] != kb[i] { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv enum FastJsonSampleVal {
+    Null
+    Bool
+    Int64
+    Float64
+    Varchar
+}
+
+/// Parse one flat JSON object `{ "k": v, ... }` for schema sampling.
+/// Returns `(keys_and_types, next_pos_after_brace)` or `.None` on nested/escaped/exotic values.
+priv fn fast_json_sample_object(
+    data: [u8],
+    start: u64,
+    end: u64,
+) -> Option<(Vec<(str, FastJsonSampleVal)>, u64)> {
+    let p = fast_json_skip_ws(data, start, end)
+    if p >= end || data[p] != '{' { return .None }
+    p = fast_json_skip_ws(data, p + 1, end)
+    let fields: Vec<(str, FastJsonSampleVal)> = []
+    if p < end && data[p] == '}' {
+        return .Some((move fields, p + 1))
+    }
+    loop {
+        let .Some((ks, ke, p1)) = fast_json_scan_plain_str(data, p, end) else { return .None }
+        let .Ok(kstr) = try std.text.from_utf8_slice(data[ks..ke]) else { return .None }
+        // Reject GeoJSON keys conservatively so GeoJSON auto-detection always runs in full reader
+        if kstr == "geometry" || kstr == "features" || kstr == "coordinates" { return .None }
+        p = fast_json_skip_ws(data, p1, end)
+        if p >= end || data[p] != ':' { return .None }
+        p = fast_json_skip_ws(data, p + 1, end)
+        if p >= end { return .None }
+        let c = data[p]
+        let vt: FastJsonSampleVal = if c == '"' {
+            let .Some((vs, ve, p2)) = fast_json_scan_plain_str(data, p, end) else { return .None }
+            if fast_looks_temporal_or_special(data[vs..ve]) { return .None }
+            p = p2
+            .Varchar
+        } else if c == '{' || c == '[' {
+            return .None
+        } else if c == 'n' {
+            if p + 4 <= end && data[p + 1] == 'u' && data[p + 2] == 'l' && data[p + 3] == 'l' {
+                p += 4
+                .Null
+            } else {
+                return .None
+            }
+        } else if c == 't' {
+            if p + 4 <= end && data[p + 1] == 'r' && data[p + 2] == 'u' && data[p + 3] == 'e' {
+                p += 4
+                .Bool
+            } else {
+                return .None
+            }
+        } else if c == 'f' {
+            if p + 5 <= end && data[p + 1] == 'a' && data[p + 2] == 'l' && data[p + 3] == 's' && data[p + 4] == 'e' {
+                p += 5
+                .Bool
+            } else {
+                return .None
+            }
+        } else {
+            let ns = p
+            let is_fp = false
+            while p < end {
+                let nc = data[p]
+                if (nc >= '0' && nc <= '9') || nc == '-' || nc == '+' {
+                    p += 1
+                } else if nc == '.' || nc == 'e' || nc == 'E' {
+                    is_fp = true
+                    p += 1
+                } else {
+                    break
+                }
+            }
+            if p == ns { return .None }
+            if is_fp {
+                let .Some(_) = fast_parse_f64_slice(data[ns..p]) else { return .None }
+                .Float64
+            } else {
+                let .Some(_) = fast_parse_i64_slice(data[ns..p]) else { return .None }
+                .Int64
+            }
+        }
+        fields.push((move kstr, vt))
+        p = fast_json_skip_ws(data, p, end)
+        if p >= end { return .None }
+        if data[p] == ',' {
+            p = fast_json_skip_ws(data, p + 1, end)
+            continue
+        }
+        if data[p] == '}' {
+            return .Some((move fields, p + 1))
+        }
+        return .None
+    }
+}
+
+/// Parse one flat JSON object `{ ... }` directly into `cols` at current row.
+/// Returns `next_pos_after_brace` or `std.u64.MAX` to bail out to full JSON reader.
+priv fn fast_json_parse_obj_into_cols(
+    data: [u8],
+    start: u64,
+    end: u64,
+    col_names: [str],
+    col_types: [columnar.LogicalType],
+    col_proj: [bool],
+    mut cols: Vec<columnar.ColumnVector>,
+) -> u64 {
+    let ncols = col_names.len()
+    let p = fast_json_skip_ws(data, start, end)
+    if p >= end || data[p] != '{' { return std.u64.MAX }
+    p = fast_json_skip_ws(data, p + 1, end)
+    let seen_mask: u64 = 0
+    let field_hint: u64 = 0
+    if p < end && data[p] == '}' {
+        for c in 0..ncols { cols[c].push_null() }
+        return p + 1
+    }
+    loop {
+        let .Some((ks, ke, p1)) = fast_json_scan_plain_str(data, p, end) else { return std.u64.MAX }
+        // Fast O(1) optimistic match against expected column position, else scan
+        let ci: u64 = std.u64.MAX
+        if field_hint < ncols && fast_json_bytes_eq_str(data, ks, ke, col_names[field_hint]) {
+            ci = field_hint
+        } else {
+            for k in 0..ncols {
+                if fast_json_bytes_eq_str(data, ks, ke, col_names[k]) {
+                    ci = k
+                    break
+                }
+            }
+        }
+        if ci == std.u64.MAX { return std.u64.MAX }
+        field_hint = ci + 1
+        let bit = 1u64 << ci
+        if (seen_mask & bit) != 0u64 { return std.u64.MAX }
+        seen_mask = seen_mask | bit
+
+        p = fast_json_skip_ws(data, p1, end)
+        if p >= end || data[p] != ':' { return std.u64.MAX }
+        p = fast_json_skip_ws(data, p + 1, end)
+        if p >= end { return std.u64.MAX }
+
+        let c = data[p]
+        if c == 'n' {
+            if p + 4 <= end && data[p + 1] == 'u' && data[p + 2] == 'l' && data[p + 3] == 'l' {
+                cols[ci].push_null()
+                p += 4
+            } else {
+                return std.u64.MAX
+            }
+        } else {
+            match col_types[ci] {
+                .Int64 => {
+                    let ns = p
+                    while p < end {
+                        let nc = data[p]
+                        if (nc >= '0' && nc <= '9') || nc == '-' || nc == '+' {
+                            p += 1
+                        } else if nc == '.' || nc == 'e' || nc == 'E' {
+                            return std.u64.MAX
+                        } else {
+                            break
+                        }
+                    }
+                    let .Some(iv) = fast_parse_i64_slice(data[ns..p]) else { return std.u64.MAX }
+                    if col_proj[ci] { cols[ci].push_i64(iv) } else { cols[ci].push_null() }
+                }
+                .Float64 => {
+                    let ns = p
+                    while p < end {
+                        let nc = data[p]
+                        if (nc >= '0' && nc <= '9') || nc == '-' || nc == '+' || nc == '.' || nc == 'e' || nc == 'E' {
+                            p += 1
+                        } else {
+                            break
+                        }
+                    }
+                    let .Some(fv) = fast_parse_f64_slice(data[ns..p]) else { return std.u64.MAX }
+                    if col_proj[ci] { cols[ci].push_f64(fv) } else { cols[ci].push_null() }
+                }
+                .Bool => {
+                    if c == 't' && p + 4 <= end && data[p + 1] == 'r' && data[p + 2] == 'u' && data[p + 3] == 'e' {
+                        if col_proj[ci] { cols[ci].push_bool(true) } else { cols[ci].push_null() }
+                        p += 4
+                    } else if c == 'f' && p + 5 <= end && data[p + 1] == 'a' && data[p + 2] == 'l' && data[p + 3] == 's' && data[p + 4] == 'e' {
+                        if col_proj[ci] { cols[ci].push_bool(false) } else { cols[ci].push_null() }
+                        p += 5
+                    } else {
+                        return std.u64.MAX
+                    }
+                }
+                .Varchar => {
+                    if c != '"' { return std.u64.MAX }
+                    let .Some((vs, ve, p2)) = fast_json_scan_plain_str(data, p, end) else { return std.u64.MAX }
+                    if col_proj[ci] {
+                        let .Ok(sv) = try std.text.from_utf8_slice(data[vs..ve]) else { return std.u64.MAX }
+                        cols[ci].push_str(move sv)
+                    } else {
+                        cols[ci].push_null()
+                    }
+                    p = p2
+                }
+                _ => return std.u64.MAX
+            }
+        }
+        p = fast_json_skip_ws(data, p, end)
+        if p >= end { return std.u64.MAX }
+        if data[p] == ',' {
+            p = fast_json_skip_ws(data, p + 1, end)
+            continue
+        }
+        if data[p] == '}' {
+            p += 1
+            break
+        }
+        return std.u64.MAX
+    }
+    let full_mask = if ncols == 64 { std.u64.MAX } else { (1u64 << ncols) - 1u64 }
+    if seen_mask != full_mask {
+        for c in 0..ncols {
+            if (seen_mask & (1u64 << c)) == 0u64 {
+                cols[c].push_null()
+            }
+        }
+    }
+    p
+}
+
+priv fn json_fast_parse_ndjson_slice(
+    data: [u8],
+    start: u64,
+    end: u64,
+    col_names: [str],
+    col_types: [columnar.LogicalType],
+    col_proj: [bool],
+) -> FastCsvWorkerRes {
+    let ncols = col_names.len()
+    let chunks: Vec<columnar.DataChunk> = []
+    let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(ncols)
+    for c in 0..ncols {
+        cols.push(columnar.ColumnVector.with_capacity(col_types[c], columnar.STANDARD_VECTOR_SIZE))
+    }
+    let row_cnt: u64 = 0
+    let pos = start
+    while pos < end {
+        let ls = pos
+        while pos < end && data[pos] != '\n' { pos += 1 }
+        let le = pos
+        if pos < end && data[pos] == '\n' { pos += 1 }
+        let p0 = fast_json_skip_ws(data, ls, le)
+        if p0 >= le { continue }
+        let after = fast_json_parse_obj_into_cols(data, p0, le, col_names, col_types, col_proj, mut cols)
+        if after == std.u64.MAX { return .Bail }
+        let tail = fast_json_skip_ws(data, after, le)
+        if tail != le { return .Bail }
+        row_cnt += 1
+        if row_cnt == columnar.STANDARD_VECTOR_SIZE {
+            chunks.push(columnar.DataChunk.from_columns(move cols))
+            cols = Vec.with_capacity(ncols)
+            for c in 0..ncols {
+                cols.push(columnar.ColumnVector.with_capacity(col_types[c], columnar.STANDARD_VECTOR_SIZE))
+            }
+            row_cnt = 0
+        }
+    }
+    if row_cnt > 0 {
+        chunks.push(columnar.DataChunk.from_columns(move cols))
+    }
+    .Ok(move chunks)
+}
+
+priv fn json_fast_widen_type(a: columnar.LogicalType, b: FastJsonSampleVal) -> Option<columnar.LogicalType> {
+    match b {
+        .Null => .Some(a)
+        .Int64 => match a {
+            .Null | .Int64 => .Some(.Int64)
+            .Float64 => .Some(.Float64)
+            _ => .None
+        }
+        .Float64 => match a {
+            .Null | .Int64 | .Float64 => .Some(.Float64)
+            _ => .None
+        }
+        .Bool => match a {
+            .Null | .Bool => .Some(.Bool)
+            _ => .None
+        }
+        .Varchar => match a {
+            .Null | .Varchar => .Some(.Varchar)
+            _ => .None
+        }
+    }
+}
+
+/// Attempt fast direct-to-ColumnVector parsing for flat NDJSON or flat JSON arrays of objects.
+priv fn try_fast_parse_json_plain(
+    plain: [u8],
+    jopts: formats.JsonReadOptions,
+    needs_all_cols: bool,
+    needed_cols: Set<str>,
+    n_workers: u64,
+) -> Option<(columnar.Schema, Vec<columnar.DataChunk>)> needs { std.tasks.Tasks } {
+    if plain.len() < SCAN_FAST_DIRECT_MIN_BYTES { return .None }
+    if jopts.ignore_errors || jopts.case_insensitive_keys { return .None }
+    if !jopts.auto_detect && jopts.columns.is_empty() { return .None }
+    let rec_mode = uri_lower(jopts.records.trim())
+    if rec_mode == "false" { return .None }
+    let fmt = uri_lower(jopts.format.trim())
+    if fmt == "unstructured" { return .None }
+
+    let start: u64 = if plain.len() >= 3 && plain[0] == 0xEFu8 && plain[1] == 0xBBu8 && plain[2] == 0xBFu8 {
+        3
+    } else {
+        0
+    }
+    let t0 = fast_json_skip_ws(plain, start, plain.len())
+    if t0 >= plain.len() { return .None }
+
+    let first_ch = plain[t0]
+    let is_arr = first_ch == '['
+    let is_nd = first_ch == '{'
+    if is_arr && (fmt == "nd" || fmt == "newline_delimited") { return .None }
+    if is_nd && fmt == "array" { return .None }
+    if !is_arr && !is_nd { return .None }
+
+    let col_names: Vec<str> = []
+    let col_types: Vec<columnar.LogicalType> = []
+    let fixed_schema = !jopts.columns.is_empty()
+    if fixed_schema {
+        if jopts.columns.len() > 64 { return .None }
+        for cp in jopts.columns {
+            let .Some(lt) = fast_map_simple_sql_type(cp.1) else { return .None }
+            col_names.push(cp.0.clone())
+            col_types.push(lt)
+        }
+    } else if is_nd {
+        // Sample first 32 lines
+        let spos = t0
+        let n_sampled: u64 = 0
+        while spos < plain.len() && n_sampled < 32 {
+            let ls = spos
+            while spos < plain.len() && plain[spos] != '\n' { spos += 1 }
+            let le = spos
+            if spos < plain.len() && plain[spos] == '\n' { spos += 1 }
+            let p0 = fast_json_skip_ws(plain, ls, le)
+            if p0 >= le { continue }
+            let .Some((fields, after)) = fast_json_sample_object(plain, p0, le) else { return .None }
+            if fast_json_skip_ws(plain, after, le) != le { return .None }
+            for f in fields {
+                let found_idx: u64 = std.u64.MAX
+                for k in 0..col_names.len() {
+                    if col_names[k] == f.0 {
+                        found_idx = k
+                        break
+                    }
+                }
+                if found_idx == std.u64.MAX {
+                    if col_names.len() >= 64 { return .None }
+                    col_names.push(f.0.clone())
+                    let .Some(lt) = json_fast_widen_type(.Null, f.1) else { return .None }
+                    col_types.push(lt)
+                } else {
+                    let .Some(lt) = json_fast_widen_type(col_types[found_idx], f.1) else { return .None }
+                    col_types[found_idx] = lt
+                }
+            }
+            n_sampled += 1
+        }
+        if col_names.is_empty() { return .None }
+        for c in 0..col_types.len() {
+            if col_types[c] is .Null { return .None }
+        }
+    } else {
+        // Sample first 16 elements inside JSON array
+        let p = fast_json_skip_ws(plain, t0 + 1, plain.len())
+        let n_sampled: u64 = 0
+        while p < plain.len() && plain[p] != ']' && n_sampled < 16 {
+            let .Some((fields, after)) = fast_json_sample_object(plain, p, plain.len()) else { return .None }
+            for f in fields {
+                let found_idx: u64 = std.u64.MAX
+                for k in 0..col_names.len() {
+                    if col_names[k] == f.0 {
+                        found_idx = k
+                        break
+                    }
+                }
+                if found_idx == std.u64.MAX {
+                    if col_names.len() >= 64 { return .None }
+                    col_names.push(f.0.clone())
+                    let .Some(lt) = json_fast_widen_type(.Null, f.1) else { return .None }
+                    col_types.push(lt)
+                } else {
+                    let .Some(lt) = json_fast_widen_type(col_types[found_idx], f.1) else { return .None }
+                    col_types[found_idx] = lt
+                }
+            }
+            n_sampled += 1
+            p = fast_json_skip_ws(plain, after, plain.len())
+            if p < plain.len() && plain[p] == ',' {
+                p = fast_json_skip_ws(plain, p + 1, plain.len())
+            } else {
+                break
+            }
+        }
+        if col_names.is_empty() { return .None }
+        for c in 0..col_types.len() {
+            if col_types[c] is .Null { return .None }
+        }
+    }
+
+    let ncols = col_names.len()
+    let col_proj: Vec<bool> = Vec.with_capacity(ncols)
+    if !needs_all_cols && !needed_cols.is_empty() {
+        let any_hit = false
+        for c in 0..ncols {
+            let hit = needed_cols.contains(sqlparser.to_upper_ascii(col_names[c]))
+            if hit { any_hit = true }
+            col_proj.push(hit)
+        }
+        if !any_hit {
+            for c in 0..ncols { col_proj[c] = true }
+        }
+    } else {
+        for _c in 0..ncols { col_proj.push(true) }
+    }
+
+    let col_defs: Vec<columnar.ColumnDef> = Vec.with_capacity(ncols)
+    for c in 0..ncols {
+        col_defs.push(columnar.ColumnDef { name: col_names[c].clone(), ty: col_types[c] })
+    }
+    let schema = columnar.Schema.new(move col_defs)
+
+    if is_arr {
+        // Direct single-pass zero-allocation array parser
+        let chunks: Vec<columnar.DataChunk> = []
+        let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(ncols)
+        for c in 0..ncols {
+            cols.push(columnar.ColumnVector.with_capacity(col_types[c], columnar.STANDARD_VECTOR_SIZE))
+        }
+        let row_cnt: u64 = 0
+        let p = fast_json_skip_ws(plain, t0 + 1, plain.len())
+        if p < plain.len() && plain[p] == ']' {
+            if fast_json_skip_ws(plain, p + 1, plain.len()) != plain.len() { return .None }
+            return .Some((schema, move chunks))
+        }
+        loop {
+            let after = fast_json_parse_obj_into_cols(
+                plain,
+                p,
+                plain.len(),
+                col_names.view_of(),
+                col_types.view_of(),
+                col_proj.view_of(),
+                mut cols,
+            )
+            if after == std.u64.MAX { return .None }
+            row_cnt += 1
+            if row_cnt == columnar.STANDARD_VECTOR_SIZE {
+                chunks.push(columnar.DataChunk.from_columns(move cols))
+                cols = Vec.with_capacity(ncols)
+                for c in 0..ncols {
+                    cols.push(columnar.ColumnVector.with_capacity(col_types[c], columnar.STANDARD_VECTOR_SIZE))
+                }
+                row_cnt = 0
+            }
+            p = fast_json_skip_ws(plain, after, plain.len())
+            if p >= plain.len() { return .None }
+            if plain[p] == ',' {
+                p = fast_json_skip_ws(plain, p + 1, plain.len())
+                continue
+            }
+            if plain[p] == ']' {
+                p = fast_json_skip_ws(plain, p + 1, plain.len())
+                if p != plain.len() { return .None }
+                break
+            }
+            return .None
+        }
+        if row_cnt > 0 {
+            chunks.push(columnar.DataChunk.from_columns(move cols))
+        }
+        return .Some((schema, move chunks))
+    }
+
+    // Parallel NDJSON scan across newline-aligned byte ranges
+    let rem_bytes = plain.len() - t0
+    let eff_w = if n_workers > 1 && rem_bytes >= SCAN_FAST_PAR_MIN_BYTES {
+        std.num.min(n_workers, 16)
+    } else {
+        1
+    }
+    if eff_w <= 1 {
+        match json_fast_parse_ndjson_slice(
+            plain,
+            t0,
+            plain.len(),
+            col_names.view_of(),
+            col_types.view_of(),
+            col_proj.view_of(),
+        ) {
+            .Ok(chunks) => return .Some((schema, move chunks))
+            .Bail => return .None
+        }
+    }
+    let ranges = fast_split_newline_ranges(plain, t0, plain.len(), eff_w)
+    let nw = ranges.len()
+    let wres: Vec<FastCsvWorkerRes> = std.tasks.run_workers(
+        nw,
+        { wid =>
+            let (rs, re) = ranges[wid]
+            json_fast_parse_ndjson_slice(
+                plain,
+                rs,
+                re,
+                col_names.view_of(),
+                col_types.view_of(),
+                col_proj.view_of(),
+            )
+        },
+    )
+    let total_chunks: u64 = 0
+    for wi in 0..wres.len() {
+        match wres[wi] {
+            .Ok(wc) => { total_chunks += wc.len() }
+            .Bail => return .None
+        }
+    }
+    let all_chunks: Vec<columnar.DataChunk> = Vec.with_capacity(total_chunks)
+    for wi in 0..wres.len() {
+        if wres[wi] is .Ok(wc) {
+            for ch in wc {
+                all_chunks.push(ch.clone())
+            }
+        }
+    }
+    .Some((schema, move all_chunks))
+}
+
+/// Top-level fast JSON reader invoked from `scan_file_uri_with_opts` in `exec.blood`.
+priv fn scan_fast_read_json(
+    raw: [u8],
+    uri: str,
+    jopts_in: formats.JsonReadOptions,
+    needs_all_cols: bool,
+    needed_cols: Set<str>,
+    n_workers: u64,
+) -> (columnar.Schema, Vec<columnar.DataChunk>) needs { std.tasks.Tasks } fails { engine_core.Error } {
+    let need_decomp = scan_fast_needs_decomp(raw, uri, jopts_in.compression)
+    let decomp_buf: Vec<u8> = if need_decomp {
+        scan_fast_decompress(raw, uri, jopts_in.compression, n_workers)?
+    } else {
+        []
+    }
+    let plain: [u8] = if need_decomp { decomp_buf.view_of() } else { raw }
+    let fallback_jo = jopts_in.clone()
+    fallback_jo.compression = "none"
+    match try_fast_parse_json_plain(plain, fallback_jo, needs_all_cols, needed_cols, n_workers) {
+        .Some(res) => res
+        .None => try {
+            formats.read_json_bytes_with_options(plain, fallback_jo)?
+        } catch {
+            e => fail .Format(e)
+        }
+    }
+}
+
+/// Worker-safe (single-threaded) JSON reader used inside parallel multi-file `run_workers`.
+priv fn scan_fast_read_json_worker(
+    raw: [u8],
+    uri: str,
+    jopts_in: formats.JsonReadOptions,
+    needs_all_cols: bool,
+    needed_cols: Set<str>,
+) -> (columnar.Schema, Vec<columnar.DataChunk>) fails { engine_core.Error } {
+    let need_decomp = scan_fast_needs_decomp(raw, uri, jopts_in.compression)
+    let decomp_buf: Vec<u8> = if need_decomp {
+        scan_fast_decompress_serial(raw, uri, jopts_in.compression)?
+    } else {
+        []
+    }
+    let plain: [u8] = if need_decomp { decomp_buf.view_of() } else { raw }
+    let fallback_jo = jopts_in.clone()
+    fallback_jo.compression = "none"
+    let fast_res = provide { std.tasks.Tasks.Deterministic } {
+        try_fast_parse_json_plain(plain, fallback_jo, needs_all_cols, needed_cols, 1)
+    }
+    match move fast_res {
+        .Some(res) => res
+        .None => try {
+            formats.read_json_bytes_with_options(plain, fallback_jo)?
+        } catch {
+            e => fail .Format(e)
+        }
+    }
+}
+
+// ============================================================================
+// Parquet Read-Ahead Memory Budget & Parallel Multi-File Decoding
+// ============================================================================
+
+/// Enforce `memory_limit` when explicit `read_ahead_depth > 0` pins prefetched Parquet row groups
+/// (e.g. `readahead_io_errors.test` pinning 8x50k VARCHAR row groups under `memory_limit='4MB'`).
+priv fn scan_fast_check_parquet_readahead_budget(
+    eng: Engine,
+    uris: [str],
+    needs_all_cols: bool,
+    needed_cols: Set<str>,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let ra_s = (eng.settings.lookup("READ_AHEAD_DEPTH") ?? "").trim()
+    if ra_s.is_empty() { return }
+    let .Some(ra_depth_i) = (try std.num.parse_i64(ra_s)).ok() else { return }
+    if ra_depth_i <= 0 { return }
+    let ra_depth = ra_depth_i.to_u64()
+    let ml_s = (eng.settings.lookup("MEMORY_LIMIT") ?? "").trim()
+    let .Some(mem_lim) = parse_byte_limit_opt(ml_s) else { return }
+    if mem_lim == 0 { return }
+
+    let pinned_rgs: u64 = 0
+    let pinned_bytes: u64 = 0
+    for uri in uris {
+        if pinned_rgs >= ra_depth { break }
+        let .Ok((footer, _, _)) = try formats.read_parquet_footer(eng.cache, uri) else { continue }
+        let cols_total = footer.leaves.len()
+        let proj_mask: Vec<bool> = Vec.with_capacity(cols_total)
+        let any_proj = false
+        for ci in 0..cols_total {
+            let keep = needs_all_cols || needed_cols.contains(sqlparser.to_upper_ascii(footer.leaves[ci].name))
+            if keep { any_proj = true }
+            proj_mask.push(keep)
+        }
+        if !any_proj && cols_total > 0 { proj_mask[0] = true }
+        for rg in footer.row_groups {
+            if pinned_rgs >= ra_depth { break }
+            if rg.num_rows == 0 { continue }
+            let rg_bytes: u64 = 0
+            for ci in 0..std.num.min(cols_total, rg.columns.len()) {
+                if proj_mask[ci] {
+                    rg_bytes += std.num.max(rg.columns[ci].total_uncompressed_size, rg.columns[ci].total_compressed_size)
+                }
+            }
+            pinned_bytes += rg_bytes
+            pinned_rgs += 1
+            if pinned_bytes > mem_lim {
+                fail .Exec {
+                    message: "Out of Memory Error: failed to pin prefetched parquet row groups ($pinned_bytes > $mem_lim bytes, read_ahead_depth=$ra_depth)"
+                }
+            }
+        }
+    }
+}
+
+priv enum FastMultiFileRes {
+    Ok(columnar.Schema, Vec<columnar.DataChunk>, QueryStats)
+    Err(engine_core.Error)
+}
+
+priv fn scan_fast_is_local_uri(uri: str) -> bool {
+    !uri.contains("://") || uri.starts_with("file://")
+}
+
+/// Parallel pre-decoder for multi-file CSV, JSON, and local Parquet scans via `std.tasks.run_workers`.
+/// Returns a map from unique URI to `(Schema, Vec<DataChunk>, QueryStats)` while preserving
+/// deterministic file ordering when `preserve_insertion_order` is enabled.
+priv fn scan_fast_predecode_multi_files(
+    eng: Engine,
+    unique_uris: [str],
+    explicit_format: str,
+    delim_override: u8,
+    has_header: bool,
+    csv_opts_opt: Option<formats.CsvOptions>,
+    json_opts_opt: Option<formats.JsonReadOptions>,
+    needs_all_cols: bool,
+    needed_cols: Set<str>,
+    where_opt: Option<sqlparser.ExprId>,
+) -> Map<str, (columnar.Schema, Vec<columnar.DataChunk>, QueryStats)> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let out: Map<str, (columnar.Schema, Vec<columnar.DataChunk>, QueryStats)> = Map.new()
+    let nu = unique_uris.len()
+    if nu < 2 { return out }
+    let n_workers = scan_fast_worker_count(eng)
+    if n_workers <= 1 { return out }
+    let _preserve = scan_fast_preserve_order(eng)
+
+    // Verify all unique URIs share the same fast-supported format
+    let fmt0 = if explicit_format.is_empty() { infer_uri_format(unique_uris[0]) } else { explicit_format }
+    for ui in 1..nu {
+        let fi = if explicit_format.is_empty() { infer_uri_format(unique_uris[ui]) } else { explicit_format }
+        if fi != fmt0 { return out }
+    }
+
+    if fmt0 == "CSV" || fmt0 == "TSV" {
+        let base_copts = match csv_opts_opt {
+            .Some(co) => co.clone()
+            .None => {
+                let d = if delim_override != 0u8 {
+                    delim_override
+                } else if fmt0 == "TSV" {
+                    '\t'
+                } else {
+                    ','
+                }
+                formats.CsvOptions { delimiter: d, has_header, delim_specified: delim_override != 0u8 }
+            }
+        }
+        apply_csv_projected_cols(mut base_copts, needs_all_cols, needed_cols)
+        // Skip if types_by_name header filtering needs per-file inspection
+        if base_copts.columns.is_empty() && !base_copts.types_by_name.is_empty() {
+            return out
+        }
+        let raw_files: Vec<Vec<u8>> = Vec.with_capacity(nu)
+        for uri in unique_uris {
+            check_file_path_allowed(eng, uri)?
+            raw_files.push(resolve_uri_with_search_path(eng, uri)?)
+        }
+        let w = std.num.min(n_workers, nu)
+        let ranges: Vec<(u64, u64)> = Vec.with_capacity(w)
+        let base = nu / w
+        let extra = nu % w
+        let cur: u64 = 0
+        for wi in 0..w {
+            let take = base + (if wi < extra { 1 } else { 0 })
+            ranges.push((cur, cur + take))
+            cur += take
+        }
+        let wres: Vec<Vec<(u64, FastMultiFileRes)>> = std.tasks.run_workers(
+            w,
+            { wid =>
+                let (u0, u1) = ranges[wid]
+                let local: Vec<(u64, FastMultiFileRes)> = Vec.with_capacity(u1 - u0)
+                for ui in u0..u1 {
+                    match try scan_fast_read_csv_worker(
+                        raw_files[ui].view_of(),
+                        unique_uris[ui],
+                        base_copts.clone(),
+                        needs_all_cols,
+                        needed_cols,
+                    ) {
+                        .Ok((sc, chs)) => local.push((ui, .Ok(move sc, move chs, QueryStats {})))
+                        .Err(e) => {
+                            local.push((ui, .Err(move e)))
+                            break
+                        }
+                    }
+                }
+                local
+            },
+        )
+        for wi in 0..wres.len() {
+            for pair in wres[wi] {
+                match pair.1 {
+                    .Err(e) => fail e.clone()
+                    .Ok(sc, chs, st) => {
+                        out.insert(unique_uris[pair.0].clone(), (sc.clone(), chs.clone(), st))
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    if fmt0 == "JSON" || fmt0 == "NDJSON" {
+        let base_jo = match json_opts_opt {
+            .Some(jo) => jo.clone()
+            .None => parse_copy_from_json_opts_from_sql(eng.settings.lookup("__CURRENT_QUERY__") ?? "")?
+        }
+        let raw_files: Vec<Vec<u8>> = Vec.with_capacity(nu)
+        for uri in unique_uris {
+            check_file_path_allowed(eng, uri)?
+            raw_files.push(resolve_uri_with_search_path(eng, uri)?)
+        }
+        let w = std.num.min(n_workers, nu)
+        let ranges: Vec<(u64, u64)> = Vec.with_capacity(w)
+        let base = nu / w
+        let extra = nu % w
+        let cur: u64 = 0
+        for wi in 0..w {
+            let take = base + (if wi < extra { 1 } else { 0 })
+            ranges.push((cur, cur + take))
+            cur += take
+        }
+        let wres: Vec<Vec<(u64, FastMultiFileRes)>> = std.tasks.run_workers(
+            w,
+            { wid =>
+                let (u0, u1) = ranges[wid]
+                let local: Vec<(u64, FastMultiFileRes)> = Vec.with_capacity(u1 - u0)
+                for ui in u0..u1 {
+                    match try scan_fast_read_json_worker(
+                        raw_files[ui].view_of(),
+                        unique_uris[ui],
+                        base_jo.clone(),
+                        needs_all_cols,
+                        needed_cols,
+                    ) {
+                        .Ok((js, jc)) => {
+                            if js.columns.is_empty() {
+                                let empty_sc = columnar.Schema.new([columnar.ColumnDef { name: "json", ty: .Varchar }])
+                                local.push((ui, .Ok(move empty_sc, [], QueryStats {})))
+                            } else {
+                                local.push((ui, .Ok(move js, move jc, QueryStats {})))
+                            }
+                        }
+                        .Err(e) => {
+                            local.push((ui, .Err(move e)))
+                            break
+                        }
+                    }
+                }
+                local
+            },
+        )
+        for wi in 0..wres.len() {
+            for pair in wres[wi] {
+                match pair.1 {
+                    .Err(e) => fail e.clone()
+                    .Ok(sc, chs, st) => {
+                        out.insert(unique_uris[pair.0].clone(), (sc.clone(), chs.clone(), st))
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    if fmt0 == "PARQUET" && where_opt.is_none() && !needed_cols.contains("FILE_ROW_GROUP_NUMBER") {
+        // Parallel local Parquet decode when all files are local, modest in size, and have no INT96 columns
+        let raw_files: Vec<Vec<u8>> = Vec.with_capacity(nu)
+        let proj_per_file: Vec<Vec<u64>> = Vec.with_capacity(nu)
+        let cols_total_per_file: Vec<u64> = Vec.with_capacity(nu)
+        for uri in unique_uris {
+            if !scan_fast_is_local_uri(uri) { return out }
+            check_file_path_allowed(eng, uri)?
+            let .Ok((footer, meta, _)) = try formats.read_parquet_footer(eng.cache, uri) else { return out }
+            if meta.size > SCAN_FAST_MAX_LOCAL_PARQUET_BYTES { return out }
+            let cols_total = footer.leaves.len()
+            let proj: Vec<u64> = []
+            if !needs_all_cols && !needed_cols.is_empty() {
+                for ci in 0..cols_total {
+                    if needed_cols.contains(sqlparser.to_upper_ascii(footer.leaves[ci].name)) {
+                        proj.push(ci)
+                    }
+                }
+            }
+            if !needs_all_cols && needed_cols.is_empty() && cols_total > 0 {
+                proj.push(0)
+            }
+            let has_int96 = for ci in 0..cols_total {
+                if footer.leaves[ci].physical_type is .Int96 { break true }
+            } else {
+                false
+            }
+            if has_int96 { return out }
+            let raw = try { eng.cache.read_all(uri)? } catch { e => fail .Vfs(e) }
+            raw_files.push(move raw)
+            proj_per_file.push(move proj)
+            cols_total_per_file.push(cols_total)
+        }
+        let w = std.num.min(n_workers, nu)
+        let ranges: Vec<(u64, u64)> = Vec.with_capacity(w)
+        let base = nu / w
+        let extra = nu % w
+        let cur: u64 = 0
+        for wi in 0..w {
+            let take = base + (if wi < extra { 1 } else { 0 })
+            ranges.push((cur, cur + take))
+            cur += take
+        }
+        let wres: Vec<Vec<(u64, FastMultiFileRes)>> = std.tasks.run_workers(
+            w,
+            { wid =>
+                let (u0, u1) = ranges[wid]
+                let local: Vec<(u64, FastMultiFileRes)> = Vec.with_capacity(u1 - u0)
+                for ui in u0..u1 {
+                    let uri = unique_uris[ui]
+                    let mh = s3fifo.MemoryStoreHandle.new()
+                    let _ = mh.put(uri, raw_files[ui].view_of())
+                    let inner_sh = mh.inner.share()
+                    let local_cache = s3fifo.ObjectCache.new(s3fifo.CacheConfig.default())
+                    let pq_res = provide {
+                        s3fifo.ObjectStore.Memory(move inner_sh)
+                        std.tasks.SimClock
+                        std.tasks.Tasks.Deterministic
+                    } {
+                        try formats.read_parquet_ranged(local_cache, uri, proj_per_file[ui].view_of(), [])
+                    }
+                    local_cache.release()
+                    mh.release()
+                    match move pq_res {
+                        .Ok(res) => {
+                            let ctot = cols_total_per_file[ui]
+                            let cproj = if proj_per_file[ui].is_empty() { ctot } else { proj_per_file[ui].len() }
+                            let st = QueryStats {
+                                row_groups_total: res.row_groups_total
+                                row_groups_pruned: res.row_groups_pruned
+                                cols_total: ctot
+                                cols_projected: cproj
+                                footer_cache_hit: res.footer_cache_hit
+                            }
+                            local.push((ui, .Ok(move res.schema, move res.chunks, st)))
+                        }
+                        .Err(e) => {
+                            local.push((ui, .Err(.Format(e))))
+                            break
+                        }
+                    }
+                }
+                local
+            },
+        )
+        for wi in 0..wres.len() {
+            for pair in wres[wi] {
+                match pair.1 {
+                    .Err(e) => fail e.clone()
+                    .Ok(sc, chs, st) => {
+                        out.insert(unique_uris[pair.0].clone(), (sc.clone(), chs.clone(), st))
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    out
+}

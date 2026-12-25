@@ -37,7 +37,7 @@ Usage: scripts/ecosystem.sh <command> [args...]
 Commands:
   status                            Show git branch, latest tag, commits ahead, and dirty count
   verify                            Run blood check, blood lint, and blood test across all 9 repos
-  bump-toolchain <ver> [--dry-run]  Update BLOOD_VERSION in workflows/Dockerfile and re-lock/fetch
+  bump-toolchain <ver> [--dry-run]  Update BLOOD_VERSION in workflows/thorn and re-lock/fetch
 
 Environment:
   BLOOD_DEV_ROOT                 Parent directory of the 9 repos (default: /var/home/adonm/dev)
@@ -229,6 +229,20 @@ cmd_bump_toolchain() {
             else
                 sed -i -E "s|^(ARG BLOOD_VERSION=).*|\1${ver}|" "$df"
                 echo "  updated ${df}"
+            fi
+        fi
+
+        local tb="${dir}/thorn/blood.js"
+        if [[ -f "$tb" ]] && grep -qE '^const version = ' "$tb"; then
+            if [[ "$dry_run" -eq 1 ]]; then
+                echo "  [dry-run] update const version = \"${ver}\" in ${tb} && thorn lock"
+            else
+                sed -i -E "s|^(const version = )\"[^\"]+\"|\1\"${ver}\"|" "$tb"
+                echo "  updated ${tb}"
+                if command -v thorn >/dev/null 2>&1 && [[ -f "${dir}/project.js" ]]; then
+                    (cd "$dir" && thorn lock)
+                    echo "  updated ${dir}/thorn.lock"
+                fi
             fi
         fi
 
