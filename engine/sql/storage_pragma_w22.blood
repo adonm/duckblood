@@ -237,7 +237,20 @@ priv fn w22_seg_type_is_float(seg_ty: str) -> bool {
 }
 
 priv fn w22_seg_type_is_string(seg_ty: str) -> bool {
-    seg_ty == "VARCHAR" || seg_ty == "BLOB"
+    seg_ty == "VARCHAR" || seg_ty == "BLOB" || seg_ty == "JSON" || seg_ty == "BIT" || seg_ty == "BITSTRING"
+}
+
+priv fn w22_effective_seg_type(eng: Engine, tk: str, cd: columnar.ColumnDef) -> str {
+    let col_up = sqlparser.to_upper_ascii(cd.name)
+    let raw_decl = eng.settings.lookup("__COLTYPE__${tk}__$col_up") ?? ""
+    let up = sqlparser.to_upper_ascii(raw_decl.trim())
+    if up.starts_with("DECIMAL") || up.starts_with("NUMERIC") || up.starts_with("DEC(") || up == "DEC" {
+        return "DECIMAL"
+    }
+    if up == "JSON" || up == "BIT" || up == "BITSTRING" {
+        return up
+    }
+    storage_segment_type_display(eng, tk, cd)
 }
 
 priv fn w22_extract_struct_field_from_row_str(row_s: str, fname: str) -> Option<str> {
@@ -711,7 +724,8 @@ priv fn w22_build_storage_info_scan(
                 if eng.settings.get_view("__W22_SEG_INFO__${key}__$col_up") is .Some(si) && !si.is_empty() {
                     si.to_owned()
                 } else if data_cmp == "BitPacking" {
-                    w22_compute_bitpacking_segment_info(tbl.chunks.view_of(), c_start, c_end, ci, force_bp)
+                    let eff_bp = eng.settings.lookup("__W22_BP_MODE__${key}__$col_up") ?? force_bp
+                    w22_compute_bitpacking_segment_info(tbl.chunks.view_of(), c_start, c_end, ci, eff_bp)
                 } else if data_cmp == "DICT_FSST" {
                     w22_compute_dict_fsst_segment_info(tbl.chunks.view_of(), c_start, c_end, ci)
                 } else {
@@ -774,6 +788,27 @@ priv fn w22_build_storage_info_scan(
 // 4. Checkpoint Compression Selection, Storage Version Gating & Validation
 // ----------------------------------------------------------------------------
 
+priv fn w22_record_explicit_col_compressions_from_sql(mut eng: Engine, key: str, sql_text: str) {
+    let up_all = sqlparser.to_upper_ascii(sql_text)
+    if !up_all.contains("USING COMPRESSION") { return }
+    let items = fk_split_create_table_items(sql_text)
+    for item in items {
+        let up = sqlparser.to_upper_ascii(item)
+        let pos_opt: Option<u64> = try up.find("USING COMPRESSION")
+        let .Some(pos) = pos_opt else { continue }
+        let b: [u8] = item
+        let p0 = fk_skip_ws(b, 0)
+        let .Some((cname, _)) = fk_read_ident_or_quoted(item, b, p0) else { continue }
+        let after = fk_skip_ws(b, pos + 17)
+        let .Some((alg, _)) = fk_read_ident_or_quoted(item, b, after) else { continue }
+        let alg_up = sqlparser.to_upper_ascii(alg.trim())
+        if is_valid_compression_name(alg_up) {
+            let col_up = sqlparser.to_upper_ascii(cname)
+            persist_storage_setting(mut eng, "__W22_EXPLICIT_COMP__${key}__$col_up", "1")
+        }
+    }
+}
+
 priv fn w22_record_pending_force_compression(mut eng: Engine, tkey: str) {
     let fc = sqlparser.to_upper_ascii((eng.settings.lookup("FORCE_COMPRESSION") ?? "").trim())
     if !fc.is_empty() && fc != "AUTO" {
@@ -784,6 +819,8 @@ priv fn w22_record_pending_force_compression(mut eng: Engine, tkey: str) {
 priv fn w22_clear_table_w22_meta(mut eng: Engine, tkey: str) {
     let _ = eng.settings.remove("__ROWID_DEL_RANGES__$tkey")
     remove_storage_setting(mut eng, "__W22_PENDING_COMP__$tkey")
+    remove_storage_setting(mut eng, "__W22_DIRTY_CKPT__$tkey")
+    let _ = eng.settings.remove("__W22_TX_HAS_STATE__$tkey")
     let to_rm: Vec<str> = []
     let p1 = "__W22_SEG_INFO__${tkey}__"
     let p2 = "__W22_STRUCT_COMP__${tkey}__"
@@ -792,9 +829,12 @@ priv fn w22_clear_table_w22_meta(mut eng: Engine, tkey: str) {
     let p5 = "__W22_TX_LOCAL_DEL__${tkey}__"
     let p6 = "__W22_TX_LOCAL_DEL_DIFF__${tkey}__"
     let p7 = "__W22_TX_LOCAL_ROWS__${tkey}__"
+    let p8 = "__W22_EXPLICIT_COMP__${tkey}__"
+    let p9 = "__W22_BP_MODE__${tkey}__"
     for sk in eng.settings.keys_view() {
         if sk.starts_with(p1) || sk.starts_with(p2) || sk.starts_with(p3)
             || sk.starts_with(p4) || sk.starts_with(p5) || sk.starts_with(p6) || sk.starts_with(p7)
+            || sk.starts_with(p8) || sk.starts_with(p9)
         {
             to_rm.push(sk.clone())
         }
@@ -851,26 +891,32 @@ priv fn w22_is_comp_compatible_for_seg(alg_up: str, seg_ty: str, sv: (u64, u64, 
 
 priv fn w22_select_auto_compression_for_col(
     eng: Engine,
-    tbl: TableData,
+    chunks: [columnar.DataChunk],
+    total_rows: u64,
     ci: u64,
     seg_ty: str,
     sv: (u64, u64, u64),
     blk_sz: u64,
+    known_val_c: str,
 ) -> (str, str) {
-    let total_rows = tbl.row_count()
     if total_rows == 0 {
         return ("UNCOMPRESSED", "UNCOMPRESSED")
     }
-    // Pass 1: exact nullability & constant detection (all rows, early-exit on 2nd distinct non-null value)
+    let val_known = known_val_c == "CONSTANT" || known_val_c == "UNCOMPRESSED"
+    // Pass 1: exact nullability & constant detection (typed fast path; breaks on row 1 when val_known & non-const)
     let has_null = false
     let has_nn = false
     let has_nan = false
     let is_const = true
     let first_bits: u64 = 0
+    let first_i64: i64 = 0
+    let first_bool = false
+    let first_kind: u8 = 0u8
     let first_str = ""
     let is_float = w22_seg_type_is_float(seg_ty)
+    let is_int = w22_seg_type_is_int(seg_ty)
 
-    for ch in tbl.chunks {
+    for ch in chunks {
         if ci >= ch.columns.len() { continue }
         for r in 0..ch.row_count {
             let v = ch.columns[ci].get_value(r)
@@ -879,38 +925,61 @@ priv fn w22_select_auto_compression_for_col(
                 if has_nn { is_const = false }
             } else {
                 if has_null { is_const = false }
-                if is_float {
-                    if v is .Float64(fv) {
-                        if std.f64.is_nan(fv) {
-                            has_nan = true
-                            is_const = false
-                        } else {
-                            let bits = std.f64.to_bits(fv)
-                            if !has_nn {
-                                first_bits = bits
-                            } else if bits != first_bits {
+                if is_const {
+                    if is_float {
+                        if v is .Float64(fv) {
+                            if std.f64.is_nan(fv) {
+                                has_nan = true
                                 is_const = false
+                            } else {
+                                let bits = std.f64.to_bits(fv)
+                                if !has_nn {
+                                    first_bits = bits
+                                } else if bits != first_bits {
+                                    is_const = false
+                                }
                             }
+                        } else {
+                            is_const = false
+                        }
+                    } else if v is .Int64(iv) {
+                        if !has_nn {
+                            first_i64 = iv
+                            first_kind = 1u8
+                        } else if first_kind != 1u8 || iv != first_i64 {
+                            is_const = false
+                        }
+                    } else if v is .Bool(bv) {
+                        if !has_nn {
+                            first_bool = bv
+                            first_kind = 2u8
+                        } else if first_kind != 2u8 || bv != first_bool {
+                            is_const = false
                         }
                     } else {
-                        is_const = false
-                    }
-                } else {
-                    let s = v.to_display_str()
-                    if !has_nn {
-                        first_str = move s
-                    } else if is_const && s != first_str {
-                        is_const = false
+                        let s = v.to_display_str()
+                        if !has_nn {
+                            first_str = move s
+                            first_kind = 3u8
+                        } else if first_kind != 3u8 || s != first_str {
+                            is_const = false
+                        }
                     }
                 }
                 has_nn = true
             }
-            if !is_const && has_null && has_nn { break }
+            if !is_const && (val_known || (has_null && has_nn)) { break }
         }
-        if !is_const && has_null && has_nn { break }
+        if !is_const && (val_known || (has_null && has_nn)) { break }
     }
 
-    let val_c = if !has_null || !has_nn { "CONSTANT" } else { "UNCOMPRESSED" }
+    let val_c = if val_known {
+        known_val_c.clone()
+    } else if !has_null || !has_nn {
+        "CONSTANT"
+    } else {
+        "UNCOMPRESSED"
+    }
 
     // All-NULL or single exact non-NaN constant value -> CONSTANT (never for NaN or mixed -0.0/+0.0)
     if is_const && !has_nan && !w22_is_compression_disabled(eng, "CONSTANT") {
@@ -923,44 +992,109 @@ priv fn w22_select_auto_compression_for_col(
     let n_nn_s: u64 = 0
     let runs: u64 = 0
     let has_prev = false
+    let prev_is_null = false
+    let prev_i64: i64 = 0
+    let prev_bits: u64 = 0
     let prev_s = ""
+    let is_str = w22_seg_type_is_string(seg_ty)
     let uniq: Set<str> = Set.new()
     let too_many_uniq = false
     let str_tot_len: u64 = 0
     let alp_ok: u64 = 0
     let alp_tot: u64 = 0
 
-    for ch in tbl.chunks {
+    for ch in chunks {
         if n_tot >= max_scan || ci >= ch.columns.len() { break }
         for r in 0..ch.row_count {
             if n_tot >= max_scan { break }
             n_tot += 1
             let v = ch.columns[ci].get_value(r)
-            let vs = if v is .Null {
-                "__NULL__"
-            } else {
-                n_nn_s += 1
-                if is_float {
-                    if v is .Float64(fv) {
-                        alp_tot += 1
-                        if w22_is_alp_compressible_f64(fv) { alp_ok += 1 }
+            if is_int && !is_str {
+                if v is .Null {
+                    if !has_prev {
+                        has_prev = true
+                        prev_is_null = true
+                        runs = 1
+                    } else if !prev_is_null {
+                        prev_is_null = true
+                        runs += 1
+                    }
+                } else if v is .Int64(iv) {
+                    n_nn_s += 1
+                    if !has_prev {
+                        has_prev = true
+                        prev_is_null = false
+                        prev_i64 = iv
+                        runs = 1
+                    } else if prev_is_null || iv != prev_i64 {
+                        prev_is_null = false
+                        prev_i64 = iv
+                        runs += 1
+                    }
+                } else {
+                    n_nn_s += 1
+                    let d = v.to_display_str()
+                    if !has_prev {
+                        has_prev = true
+                        prev_is_null = false
+                        prev_s = move d
+                        runs = 1
+                    } else if prev_is_null || d != prev_s {
+                        prev_is_null = false
+                        prev_s = move d
+                        runs += 1
                     }
                 }
-                let d = v.to_display_str()
-                str_tot_len += d.len()
-                if !too_many_uniq {
-                    let _ = uniq.insert(d.clone())
-                    if uniq.len() > 128 { too_many_uniq = true }
+            } else if is_float {
+                if v is .Null {
+                    if !has_prev {
+                        has_prev = true
+                        prev_is_null = true
+                        runs = 1
+                    } else if !prev_is_null {
+                        prev_is_null = true
+                        runs += 1
+                    }
+                } else if v is .Float64(fv) {
+                    n_nn_s += 1
+                    alp_tot += 1
+                    if w22_is_alp_compressible_f64(fv) { alp_ok += 1 }
+                    let bits = std.f64.to_bits(fv)
+                    if !has_prev {
+                        has_prev = true
+                        prev_is_null = false
+                        prev_bits = bits
+                        runs = 1
+                    } else if prev_is_null || bits != prev_bits {
+                        prev_is_null = false
+                        prev_bits = bits
+                        runs += 1
+                    }
+                } else {
+                    n_nn_s += 1
+                    runs += 1
                 }
-                move d
-            }
-            if !has_prev {
-                has_prev = true
-                prev_s = move vs
-                runs = 1
-            } else if vs != prev_s {
-                prev_s = move vs
-                runs += 1
+            } else {
+                let vs = if v is .Null {
+                    "__NULL__"
+                } else {
+                    n_nn_s += 1
+                    let d = v.to_display_str()
+                    str_tot_len += d.len()
+                    if is_str && !too_many_uniq {
+                        let _ = uniq.insert(d.clone())
+                        if uniq.len() > 128 { too_many_uniq = true }
+                    }
+                    move d
+                }
+                if !has_prev {
+                    has_prev = true
+                    prev_s = move vs
+                    runs = 1
+                } else if vs != prev_s {
+                    prev_s = move vs
+                    runs += 1
+                }
             }
         }
     }
@@ -970,8 +1104,8 @@ priv fn w22_select_auto_compression_for_col(
         return ("RLE", val_c)
     }
 
-    // VARCHAR / BLOB
-    if w22_seg_type_is_string(seg_ty) && n_nn_s >= 64 {
+    // VARCHAR / BLOB / JSON
+    if is_str && n_nn_s >= 64 {
         let low_card = !too_many_uniq && !uniq.is_empty() && uniq.len() * 10 <= n_nn_s
         let avg_len = if n_nn_s > 0 { str_tot_len / n_nn_s } else { 0u64 }
         if !storage_ver_lt(sv, (1, 3, 0)) && !w22_is_compression_disabled(eng, "DICT_FSST") {
@@ -997,7 +1131,7 @@ priv fn w22_select_auto_compression_for_col(
     }
 
     // INTEGER / DECIMAL -> BitPacking when non-constant, non-RLE and block size >= 256KiB
-    if w22_seg_type_is_int(seg_ty) && total_rows >= 64 && blk_sz >= 262144
+    if is_int && total_rows >= 64 && blk_sz >= 262144
         && !w22_is_compression_disabled(eng, "BITPACKING")
     {
         return ("BITPACKING", val_c)
@@ -1030,129 +1164,151 @@ priv fn w22_select_struct_field_comp(
     "UNCOMPRESSED"
 }
 
-priv fn w22_enhance_checkpoint_compression(mut eng: Engine, _target_dbk: str) {
+priv fn w22_enhance_checkpoint_compression(mut eng: Engine, _target_dbk: str, pre_clean_ckpt: Set<str>) {
     let cur_force = sqlparser.to_upper_ascii((eng.settings.lookup("FORCE_COMPRESSION") ?? "").trim())
     let force_bp = sqlparser.to_upper_ascii((eng.settings.lookup("FORCE_BITPACKING_MODE") ?? "").trim())
     let tkeys: Vec<str> = []
     for tk in eng.tables.keys_view() { tkeys.push(tk.clone()) }
     for tk in tkeys {
-        let .Some(tbl_v) = eng.tables.get_view(tk) else { continue }
-        let tbl = tbl_v.to_owned()
-        let total_rows = tbl.row_count()
-        let (sv, blk_sz) = w22_db_storage_ver_and_block_size(eng, tk)
         let pending_fc = sqlparser.to_upper_ascii((eng.settings.lookup("__W22_PENDING_COMP__$tk") ?? "").trim())
-        let eff_force = w22_resolve_eff_force(cur_force, pending_fc)
+        // Skip tables that were already checkpointed and not modified since the last checkpoint
+        if pre_clean_ckpt.contains(tk) && pending_fc.is_empty() {
+            continue
+        }
         if !pending_fc.is_empty() {
             remove_storage_setting(mut eng, "__W22_PENDING_COMP__$tk")
         }
+        remove_storage_setting(mut eng, "__W22_DIRTY_CKPT__$tk")
 
-        for ci in 0..tbl.schema.len() {
-            let cd = tbl.schema.columns[ci]
-            let col_up = sqlparser.to_upper_ascii(cd.name)
-            let seg_ty = storage_segment_type_display(eng, tk, cd)
-            let raw_decl = eng.settings.lookup("__COLTYPE__${tk}__$col_up") ?? ""
-            let comp_key = "__COL_COMP__${tk}__$col_up"
-            let val_key = "__COL_VAL_COMP__${tk}__$col_up"
+        let (sv, blk_sz) = w22_db_storage_ver_and_block_size(eng, tk)
+        let eff_force = w22_resolve_eff_force(cur_force, pending_fc)
 
-            // Handle STRUCT child column compression metadata
-            let struct_fields = w22_parse_struct_fields_decl(raw_decl)
-            if !struct_fields.is_empty() && total_rows > 0 {
-                // Parent validity
-                let p_has_null = false
-                let p_has_nn = false
-                for ch in tbl.chunks {
-                    if ci >= ch.columns.len() { continue }
-                    for r in 0..ch.row_count {
-                        if ch.columns[ci].get_value(r) is .Null { p_has_null = true } else { p_has_nn = true }
+        // Collect all setting updates while borrowing tbl_v immutably (zero table cloning!)
+        let persist_sets: Vec<(str, str)> = []
+        let plain_sets: Vec<(str, str)> = []
+        let plain_rms: Vec<str> = []
+
+        if eng.tables.get_view(tk) is .Some(tbl_v) {
+            let total_rows = tbl_v.row_count()
+            let chunks_v = tbl_v.chunks.view_of()
+            for ci in 0..tbl_v.schema.len() {
+                let cd = tbl_v.schema.columns[ci]
+                let col_up = sqlparser.to_upper_ascii(cd.name)
+                let seg_ty = w22_effective_seg_type(eng, tk, cd)
+                let raw_decl = eng.settings.lookup("__COLTYPE__${tk}__$col_up") ?? ""
+                let comp_key = "__COL_COMP__${tk}__$col_up"
+                let val_key = "__COL_VAL_COMP__${tk}__$col_up"
+                let is_explicit = eng.settings.contains("__W22_EXPLICIT_COMP__${tk}__$col_up")
+
+                // Handle STRUCT child column compression metadata
+                let struct_fields = w22_parse_struct_fields_decl(raw_decl)
+                if !struct_fields.is_empty() && total_rows > 0 {
+                    let p_has_null = false
+                    let p_has_nn = false
+                    for ch in chunks_v {
+                        if ci >= ch.columns.len() { continue }
+                        for r in 0..ch.row_count {
+                            if ch.columns[ci].get_value(r) is .Null { p_has_null = true } else { p_has_nn = true }
+                            if p_has_null && p_has_nn { break }
+                        }
                         if p_has_null && p_has_nn { break }
                     }
-                    if p_has_null && p_has_nn { break }
-                }
-                let p_vc = if !p_has_null || !p_has_nn { "CONSTANT" } else { "UNCOMPRESSED" }
-                eng.settings.insert(val_key.clone(), p_vc)
+                    let p_vc = if !p_has_null || !p_has_nn { "CONSTANT" } else { "UNCOMPRESSED" }
+                    plain_sets.push((val_key.clone(), p_vc))
 
-                for fi in 0..struct_fields.len() {
-                    let fname = struct_fields[fi].0
-                    let f_seg_ty = w22_normalize_seg_type_name(struct_fields[fi].1)
-                    let f_has_null = false
-                    let f_has_nn = false
-                    let f_sample: u64 = 0
-                    for ch in tbl.chunks {
-                        if f_sample >= 6000 || ci >= ch.columns.len() { break }
-                        for r in 0..ch.row_count {
-                            if f_sample >= 6000 { break }
-                            f_sample += 1
-                            let rv = ch.columns[ci].get_value(r)
-                            if rv is .Null {
-                                f_has_null = true
-                            } else if w22_extract_struct_field_from_row_str(rv.to_display_str(), fname).is_some() {
-                                f_has_nn = true
-                            } else {
-                                f_has_null = true
+                    for fi in 0..struct_fields.len() {
+                        let fname = struct_fields[fi].0
+                        let f_seg_ty = w22_normalize_seg_type_name(struct_fields[fi].1)
+                        let f_has_null = false
+                        let f_has_nn = false
+                        let f_sample: u64 = 0
+                        for ch in chunks_v {
+                            if f_sample >= 6000 || ci >= ch.columns.len() { break }
+                            for r in 0..ch.row_count {
+                                if f_sample >= 6000 { break }
+                                f_sample += 1
+                                let rv = ch.columns[ci].get_value(r)
+                                if rv is .Null {
+                                    f_has_null = true
+                                } else if w22_extract_struct_field_from_row_str(rv.to_display_str(), fname).is_some() {
+                                    f_has_nn = true
+                                } else {
+                                    f_has_null = true
+                                }
+                                if f_has_null && f_has_nn { break }
                             }
                             if f_has_null && f_has_nn { break }
                         }
-                        if f_has_null && f_has_nn { break }
+                        let f_cmp = w22_select_struct_field_comp(eff_force, f_seg_ty, sv, blk_sz)
+                        let f_vcmp = if f_cmp == "DICT_FSST" {
+                            "EMPTY_VALIDITY"
+                        } else if !f_has_null || !f_has_nn {
+                            "CONSTANT"
+                        } else {
+                            "UNCOMPRESSED"
+                        }
+                        persist_sets.push(("__W22_STRUCT_COMP__${tk}__${col_up}__$fi", f_cmp))
+                        persist_sets.push(("__W22_STRUCT_VAL_COMP__${tk}__${col_up}__$fi", f_vcmp))
                     }
-                    let f_cmp = w22_select_struct_field_comp(eff_force, f_seg_ty, sv, blk_sz)
-                    let f_vcmp = if f_cmp == "DICT_FSST" {
-                        "EMPTY_VALIDITY"
-                    } else if !f_has_null || !f_has_nn {
-                        "CONSTANT"
-                    } else {
-                        "UNCOMPRESSED"
-                    }
-                    persist_storage_setting(mut eng, "__W22_STRUCT_COMP__${tk}__${col_up}__$fi", f_cmp)
-                    persist_storage_setting(mut eng, "__W22_STRUCT_VAL_COMP__${tk}__${col_up}__$fi", f_vcmp)
+                    continue
                 }
-                continue
-            }
 
-            // Re-evaluate or enforce storage version / block size / disabled_compression rules
-            let existing = sqlparser.to_upper_ascii((eng.settings.lookup(comp_key) ?? "").trim())
-            if !eff_force.is_empty() && eff_force != "AUTO" {
-                if w22_is_comp_compatible_for_seg(eff_force, seg_ty, sv, blk_sz) {
-                    persist_storage_setting(mut eng, comp_key, eff_force)
-                    if eff_force == "DICT_FSST" {
-                        persist_storage_setting(mut eng, val_key, "EMPTY_VALIDITY")
+                // Re-evaluate or enforce storage version / block size / disabled_compression rules
+                let existing = sqlparser.to_upper_ascii((eng.settings.lookup(comp_key) ?? "").trim())
+                let final_c = existing.clone()
+                if is_explicit {
+                    // Explicit `USING COMPRESSION <alg>` on column always wins over force/auto compression
+                } else if !eff_force.is_empty() && eff_force != "AUTO" {
+                    if w22_is_comp_compatible_for_seg(eff_force, seg_ty, sv, blk_sz) {
+                        persist_sets.push((comp_key.clone(), eff_force.clone()))
+                        final_c = eff_force.clone()
+                        if eff_force == "DICT_FSST" {
+                            persist_sets.push((val_key.clone(), "EMPTY_VALIDITY"))
+                        }
+                    } else {
+                        // Forced compression incompatible with storage version / block size (e.g. ALP on v1.4.0 16KiB, Roaring bool < v1.5.0)
+                        if existing == eff_force {
+                            persist_sets.push((comp_key.clone(), "UNCOMPRESSED"))
+                            final_c = "UNCOMPRESSED"
+                        }
                     }
                 } else {
-                    // Forced compression incompatible with storage version / block size (e.g. ALP on v1.4.0 16KiB, Roaring bool < v1.5.0)
-                    if existing == eff_force {
-                        persist_storage_setting(mut eng, comp_key, "UNCOMPRESSED")
+                    // Auto mode: evaluate if unset, float CONSTANT (NaN / -0.0), DICT->DICT_FSST upgrade, or disabled
+                    let need_auto = existing.is_empty()
+                        || (existing == "CONSTANT" && w22_seg_type_is_float(seg_ty))
+                        || (existing == "DICTIONARY" && !storage_ver_lt(sv, (1, 3, 0)) && !w22_is_compression_disabled(eng, "DICT_FSST"))
+                        || w22_is_compression_disabled(eng, existing)
+                    if need_auto && total_rows > 0 {
+                        let known_val = sqlparser.to_upper_ascii((eng.settings.lookup(val_key) ?? "").trim())
+                        let (auto_c, auto_v) = w22_select_auto_compression_for_col(
+                            eng, chunks_v, total_rows, ci, seg_ty, sv, blk_sz, known_val,
+                        )
+                        final_c = auto_c.clone()
+                        if auto_c == "UNCOMPRESSED" {
+                            plain_rms.push(comp_key.clone())
+                        } else {
+                            plain_sets.push((comp_key.clone(), auto_c))
+                        }
+                        if auto_v == "EMPTY_VALIDITY" || eng.settings.get_view(val_key) != .Some("ROARING") {
+                            plain_sets.push((val_key.clone(), auto_v))
+                        }
                     }
                 }
-            } else {
-                // Auto mode: check whether existing was invalid (e.g., disabled, NaN constant, or uncomputed)
-                let need_auto = existing.is_empty()
-                    || existing == "UNCOMPRESSED"
-                    || (existing == "CONSTANT" && w22_seg_type_is_float(seg_ty))
-                    || (existing == "DICTIONARY" && !storage_ver_lt(sv, (1, 3, 0)) && !w22_is_compression_disabled(eng, "DICT_FSST"))
-                    || w22_is_compression_disabled(eng, existing)
-                if need_auto && total_rows > 0 {
-                    let (auto_c, auto_v) = w22_select_auto_compression_for_col(eng, tbl, ci, seg_ty, sv, blk_sz)
-                    eng.settings.insert(comp_key.clone(), auto_c.clone())
-                    if auto_v == "EMPTY_VALIDITY" || eng.settings.get_view(val_key) != .Some("ROARING") {
-                        eng.settings.insert(val_key.clone(), auto_v)
-                    }
-                }
-            }
 
-            // Compute and persist segment_info for BitPacking & DICT_FSST
-            let final_c = sqlparser.to_upper_ascii((eng.settings.lookup(comp_key) ?? "").trim())
-            if final_c == "BITPACKING" && total_rows > 0 {
-                let si = w22_compute_bitpacking_segment_info(tbl.chunks.view_of(), 0u64, tbl.chunks.len(), ci, force_bp)
-                if !si.is_empty() {
-                    persist_storage_setting(mut eng, "__W22_SEG_INFO__${tk}__$col_up", si)
+                // Persist lightweight BitPacking mode (segment_info computed lazily on include_segment_info=true)
+                if final_c == "BITPACKING" && total_rows > 0 {
+                    if !force_bp.is_empty() {
+                        persist_sets.push(("__W22_BP_MODE__${tk}__$col_up", force_bp.clone()))
+                    }
+                } else if final_c == "DICT_FSST" && total_rows > 0 {
+                    plain_sets.push((val_key.clone(), "EMPTY_VALIDITY"))
                 }
-            } else if final_c == "DICT_FSST" && total_rows > 0 {
-                let si = w22_compute_dict_fsst_segment_info(tbl.chunks.view_of(), 0u64, tbl.chunks.len(), ci)
-                if !si.is_empty() {
-                    persist_storage_setting(mut eng, "__W22_SEG_INFO__${tk}__$col_up", si)
-                }
-                eng.settings.insert(val_key.clone(), "EMPTY_VALIDITY")
             }
         }
+
+        for rk in plain_rms { let _ = eng.settings.remove(rk) }
+        for kv in plain_sets { eng.settings.insert(kv.0.clone(), kv.1.clone()) }
+        for kv in persist_sets { persist_storage_setting(mut eng, kv.0, kv.1) }
     }
     sync_storage_settings_to_cname(mut eng)
 }
@@ -1171,7 +1327,9 @@ priv fn w22_phys_type_label(seg_ty: str) -> str {
     if seg_ty == "FLOAT" { return "FLOAT" }
     if seg_ty == "DOUBLE" { return "DOUBLE" }
     if seg_ty == "BOOLEAN" { return "BOOL" }
-    if seg_ty == "VARCHAR" || seg_ty == "BLOB" { return "VARCHAR" }
+    if seg_ty == "VARCHAR" || seg_ty == "BLOB" || seg_ty == "JSON" || seg_ty == "BIT" || seg_ty == "BITSTRING" {
+        return "VARCHAR"
+    }
     seg_ty.clone()
 }
 
@@ -1299,12 +1457,16 @@ priv fn w22_read_u64_le(data: [u8], off: u64) -> u64 {
         | (data[off + 7].to_u64() << 56u64)
 }
 
-priv fn w22_validate_attach_db_file(uri: str) needs { s3fifo.ObjectStore } fails { engine_core.Error } {
-    if uri.is_empty() || uri == ":memory:" { return }
+priv fn w22_validate_attach_db_file(uri: str, is_encrypted_attach: bool) needs { s3fifo.ObjectStore } fails { engine_core.Error } {
+    if is_encrypted_attach || uri.is_empty() || uri == ":memory:" { return }
     let .Some(data) = (try s3fifo.ObjectStore.read_all(uri)).ok() else { return }
     if data.len() < 8256 { return }
     // Check DuckDB binary file magic "DUCK" at bytes 8..12
     if !(data[8] == 68u8 && data[9] == 85u8 && data[10] == 67u8 && data[11] == 75u8) {
+        return
+    }
+    // Encrypted DuckDB files have plaintext "DUCK" magic in MainHeader but encrypted DatabaseHeaders at 4096/8192
+    if data.len() >= 124 && (data[116] != 0u8 || data[118] != 0u8) {
         return
     }
     // DatabaseHeader 1 at offset 4096, DatabaseHeader 2 at offset 8192
@@ -1430,12 +1592,11 @@ priv struct W22QueryRowidSave {
     prev_val: Option<str>
 }
 
-priv fn w22_table_fingerprint(tbl: TableData) -> str {
-    let rc = tbl.row_count()
+priv fn w22_table_fingerprint_chunks(chunks: [columnar.DataChunk], ncols: u64, rc: u64) -> str {
     let buf = std.bytes.Bytes.new()
     buf.push_u64(rc)
     buf.push_byte('|')
-    buf.push_u64(tbl.schema.len())
+    buf.push_u64(ncols)
     if rc > 0 {
         let sample_idxs: Vec<u64> = if rc <= 8 {
             let v: Vec<u64> = Vec.with_capacity(rc)
@@ -1446,7 +1607,7 @@ priv fn w22_table_fingerprint(tbl: TableData) -> str {
         }
         let seen_pos: u64 = 0
         let si: u64 = 0
-        for ch in tbl.chunks {
+        for ch in chunks {
             let ch_end = seen_pos + ch.row_count
             while si < sample_idxs.len() && sample_idxs[si] < ch_end {
                 let local_r = sample_idxs[si] - seen_pos
@@ -1464,6 +1625,111 @@ priv fn w22_table_fingerprint(tbl: TableData) -> str {
     }
     let h = columnar.hash_bytes_fnv(buf.view_of())
     "${rc}_$h"
+}
+
+priv fn w22_table_fingerprint_by_key(eng: Engine, tkey: str) -> str {
+    match eng.tables.get_view(tkey) {
+        .Some(tbl) => w22_table_fingerprint_chunks(tbl.chunks.view_of(), tbl.schema.len(), tbl.row_count())
+        .None => "0_0"
+    }
+}
+
+priv fn w22_build_mapped_rowid_expr(
+    mut arena: sqlparser.AstArena,
+    tbl_qual: str,
+    del_ranges: [(u64, u64)],
+) -> sqlparser.Expr {
+    let raw_rid = arena.add_expr(.ColumnRef { table: tbl_qual.clone(), name: "rowid" })
+    if del_ranges.len() == 1 && del_ranges[0].0 == 0u64 {
+        let off_e = arena.add_expr(.LiteralInt(del_ranges[0].1.to_i64()))
+        return .Binary { op: .Add, left: raw_rid, right: off_e }
+    }
+    let whens: Vec<(sqlparser.ExprId, sqlparser.ExprId)> = []
+    let cum_l: u64 = 0
+    for dr in del_ranges {
+        let sk = dr.0
+        let lk = dr.1
+        if sk > cum_l {
+            let live_lim = (sk - cum_l).to_i64()
+            let lim_e = arena.add_expr(.LiteralInt(live_lim))
+            let cond_e = arena.add_expr(.Binary { op: .Lt, left: raw_rid, right: lim_e })
+            let val_e = if cum_l == 0u64 {
+                raw_rid
+            } else {
+                let c_e = arena.add_expr(.LiteralInt(cum_l.to_i64()))
+                arena.add_expr(.Binary { op: .Add, left: raw_rid, right: c_e })
+            }
+            whens.push((cond_e, val_e))
+        }
+        cum_l += lk
+    }
+    let tot_e = arena.add_expr(.LiteralInt(cum_l.to_i64()))
+    let else_e = arena.add_expr(.Binary { op: .Add, left: raw_rid, right: tot_e })
+    if whens.is_empty() {
+        return .Binary { op: .Add, left: raw_rid, right: tot_e }
+    }
+    .Case { operand: .None, whens: move whens, else_expr: .Some(else_e) }
+}
+
+priv fn w22_rewrite_dml_rowid_expr(
+    mut arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    del_ranges: [(u64, u64)],
+    depth: u32,
+) {
+    if del_ranges.is_empty() || depth >= 32u32 { return }
+    let nd = depth + 1u32
+    let idx = eid.raw.to_u64()
+    match arena.exprs[idx].clone() {
+        .ColumnRef { table, name } => {
+            if sqlparser.to_upper_ascii(name) == "ROWID" {
+                arena.exprs[idx] = w22_build_mapped_rowid_expr(mut arena, table, del_ranges)
+            }
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. }
+            | .Collate { expr, .. } | .DynamicInterval { amount: expr, .. } | .InSubquery { expr, .. } => {
+            w22_rewrite_dml_rowid_expr(mut arena, expr, del_ranges, nd)
+        }
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+            w22_rewrite_dml_rowid_expr(mut arena, left, del_ranges, nd)
+            w22_rewrite_dml_rowid_expr(mut arena, right, del_ranges, nd)
+        }
+        .Between { expr, lo, hi, .. } => {
+            w22_rewrite_dml_rowid_expr(mut arena, expr, del_ranges, nd)
+            w22_rewrite_dml_rowid_expr(mut arena, lo, del_ranges, nd)
+            w22_rewrite_dml_rowid_expr(mut arena, hi, del_ranges, nd)
+        }
+        .InList { expr, items, .. } => {
+            w22_rewrite_dml_rowid_expr(mut arena, expr, del_ranges, nd)
+            for it in items { w22_rewrite_dml_rowid_expr(mut arena, it, del_ranges, nd) }
+        }
+        .QuantifiedCmp { left, right_expr, .. } => {
+            w22_rewrite_dml_rowid_expr(mut arena, left, del_ranges, nd)
+            if right_expr is .Some(re) { w22_rewrite_dml_rowid_expr(mut arena, re, del_ranges, nd) }
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(o) { w22_rewrite_dml_rowid_expr(mut arena, o, del_ranges, nd) }
+            for w in whens {
+                w22_rewrite_dml_rowid_expr(mut arena, w.0, del_ranges, nd)
+                w22_rewrite_dml_rowid_expr(mut arena, w.1, del_ranges, nd)
+            }
+            if else_expr is .Some(el) { w22_rewrite_dml_rowid_expr(mut arena, el, del_ranges, nd) }
+        }
+        .FuncCall { args, named_args, .. } => {
+            for a in args { w22_rewrite_dml_rowid_expr(mut arena, a, del_ranges, nd) }
+            for na in named_args { w22_rewrite_dml_rowid_expr(mut arena, na.1, del_ranges, nd) }
+        }
+        .ListLit(es) | .TupleLit(es) => {
+            for e in es { w22_rewrite_dml_rowid_expr(mut arena, e, del_ranges, nd) }
+        }
+        .Slice { expr, start, stop, step } => {
+            w22_rewrite_dml_rowid_expr(mut arena, expr, del_ranges, nd)
+            if start is .Some(s) { w22_rewrite_dml_rowid_expr(mut arena, s, del_ranges, nd) }
+            if stop is .Some(s) { w22_rewrite_dml_rowid_expr(mut arena, s, del_ranges, nd) }
+            if step is .Some(s) { w22_rewrite_dml_rowid_expr(mut arena, s, del_ranges, nd) }
+        }
+        _ => {}
+    }
 }
 
 priv fn w22_decode_u64_set(raw: str) -> Set<u64> {
@@ -1528,7 +1794,7 @@ priv fn w22_get_effective_del_ranges(eng: Engine, tkey: str, local_fp: str) -> V
             return decode_u64_pair_list(ld.to_owned())
         }
         if eng.tx_tables_snap.get_view(tkey) is .Some(stbl) {
-            let sfp = w22_table_fingerprint(stbl.to_owned())
+            let sfp = w22_table_fingerprint_chunks(stbl.chunks.view_of(), stbl.schema.len(), stbl.row_count())
             if eng.settings.get_view("__W22_TX_SNAP_DEL__${tkey}__$sfp") is .Some(sd) {
                 return decode_u64_pair_list(sd.to_owned())
             }
@@ -1565,6 +1831,7 @@ priv fn w22_store_tx_local_state(
     diff_ranges: [(u64, u64)],
     tx_local_rows: Set<u64>,
 ) {
+    eng.settings.insert("__W22_TX_HAS_STATE__$tkey", "1")
     eng.settings.insert("__W22_TX_LOCAL_DEL__${tkey}__$post_fp", encode_u64_pair_list(del_ranges))
     eng.settings.insert("__W22_TX_LOCAL_DEL_DIFF__${tkey}__$post_fp", encode_u64_pair_list(diff_ranges))
     eng.settings.insert("__W22_TX_LOCAL_ROWS__${tkey}__$post_fp", w22_encode_u64_set(tx_local_rows))
@@ -1645,51 +1912,58 @@ priv fn w22_update_needs_delete_insert(
 }
 
 priv fn w22_on_begin_tx(mut eng: Engine) {
-    let tkeys: Vec<str> = []
-    for tk in eng.tables.keys_view() { tkeys.push(tk.clone()) }
-    for tk in tkeys {
-        if eng.tables.get_view(tk) is .Some(tbl) {
-            let fp = w22_table_fingerprint(tbl.to_owned())
-            let cur_del = eng.settings.lookup("__ROWID_DEL_RANGES__$tk") ?? ""
-            eng.settings.insert("__W22_TX_SNAP_DEL__${tk}__$fp", cur_del)
+    let snaps: Vec<(str, str)> = []
+    for tk in eng.tables.keys_view() {
+        if eng.settings.get_view("__ROWID_DEL_RANGES__$tk") is .Some(cur_del) && !cur_del.is_empty() {
+            if eng.tables.get_view(tk) is .Some(tbl) {
+                let fp = w22_table_fingerprint_chunks(tbl.chunks.view_of(), tbl.schema.len(), tbl.row_count())
+                snaps.push(("__W22_TX_SNAP_DEL__${tk}__$fp", cur_del.to_owned()))
+            }
         }
+    }
+    for kv in snaps {
+        eng.settings.insert(kv.0.clone(), kv.1.clone())
     }
 }
 
 priv fn w22_on_commit_tx(mut eng: Engine) {
     let tkeys: Vec<str> = []
-    for tk in eng.tables.keys_view() { tkeys.push(tk.clone()) }
-    for tk in tkeys {
-        if eng.tables.get_view(tk) is .Some(tbl) {
-            let fp = w22_table_fingerprint(tbl.to_owned())
-            let diff_k = "__W22_TX_LOCAL_DEL_DIFF__${tk}__$fp"
-            if eng.settings.remove(diff_k) is .Some(diff_raw) {
-                let added = decode_u64_pair_list(diff_raw)
-                if !added.is_empty() {
-                    let prev = match eng.settings.get_view("__ROWID_DEL_RANGES__$tk") {
-                        .Some(rj) => decode_u64_pair_list(rj.to_owned())
-                        .None => []
-                    }
-                    let merged = w22_merge_del_ranges(prev.view_of(), added.view_of())
-                    eng.settings.insert("__ROWID_DEL_RANGES__$tk", encode_u64_pair_list(merged.view_of()))
-                }
-            }
-            let _ = eng.settings.remove("__W22_TX_LOCAL_DEL__${tk}__$fp")
-            let _ = eng.settings.remove("__W22_TX_LOCAL_ROWS__${tk}__$fp")
+    for tk in eng.tables.keys_view() {
+        if eng.settings.contains("__W22_TX_HAS_STATE__$tk") {
+            tkeys.push(tk.clone())
         }
+    }
+    for tk in tkeys {
+        let fp = w22_table_fingerprint_by_key(eng, tk)
+        let diff_k = "__W22_TX_LOCAL_DEL_DIFF__${tk}__$fp"
+        if eng.settings.remove(diff_k) is .Some(diff_raw) {
+            let added = decode_u64_pair_list(diff_raw)
+            if !added.is_empty() {
+                let prev = match eng.settings.get_view("__ROWID_DEL_RANGES__$tk") {
+                    .Some(rj) => decode_u64_pair_list(rj.to_owned())
+                    .None => []
+                }
+                let merged = w22_merge_del_ranges(prev.view_of(), added.view_of())
+                eng.settings.insert("__ROWID_DEL_RANGES__$tk", encode_u64_pair_list(merged.view_of()))
+            }
+        }
+        let _ = eng.settings.remove("__W22_TX_LOCAL_DEL__${tk}__$fp")
+        let _ = eng.settings.remove("__W22_TX_LOCAL_ROWS__${tk}__$fp")
     }
 }
 
 priv fn w22_on_rollback_tx(mut eng: Engine) {
     let tkeys: Vec<str> = []
-    for tk in eng.tables.keys_view() { tkeys.push(tk.clone()) }
-    for tk in tkeys {
-        if eng.tables.get_view(tk) is .Some(tbl) {
-            let fp = w22_table_fingerprint(tbl.to_owned())
-            let _ = eng.settings.remove("__W22_TX_LOCAL_DEL__${tk}__$fp")
-            let _ = eng.settings.remove("__W22_TX_LOCAL_DEL_DIFF__${tk}__$fp")
-            let _ = eng.settings.remove("__W22_TX_LOCAL_ROWS__${tk}__$fp")
+    for tk in eng.tables.keys_view() {
+        if eng.settings.contains("__W22_TX_HAS_STATE__$tk") {
+            tkeys.push(tk.clone())
         }
+    }
+    for tk in tkeys {
+        let fp = w22_table_fingerprint_by_key(eng, tk)
+        let _ = eng.settings.remove("__W22_TX_LOCAL_DEL__${tk}__$fp")
+        let _ = eng.settings.remove("__W22_TX_LOCAL_DEL_DIFF__${tk}__$fp")
+        let _ = eng.settings.remove("__W22_TX_LOCAL_ROWS__${tk}__$fp")
     }
 }
 
@@ -1697,10 +1971,13 @@ priv fn w22_tx_mount_query_rowids(mut eng: Engine) -> Vec<W22QueryRowidSave> {
     if !eng.tx_active { return [] }
     let saved: Vec<W22QueryRowidSave> = []
     let tkeys: Vec<str> = []
-    for tk in eng.tables.keys_view() { tkeys.push(tk.clone()) }
+    for tk in eng.tables.keys_view() {
+        if eng.settings.contains("__ROWID_DEL_RANGES__$tk") || eng.settings.contains("__W22_TX_HAS_STATE__$tk") {
+            tkeys.push(tk.clone())
+        }
+    }
     for tk in tkeys {
-        let .Some(tbl) = eng.tables.get_view(tk) else { continue }
-        let fp = w22_table_fingerprint(tbl.to_owned())
+        let fp = w22_table_fingerprint_by_key(eng, tk)
         let eff = w22_get_effective_del_ranges(eng, tk, fp)
         let eff_s = encode_u64_pair_list(eff.view_of())
         let prev_v = eng.settings.lookup("__ROWID_DEL_RANGES__$tk")
@@ -1733,9 +2010,8 @@ priv fn w22_rowid_pre_delete(eng: Engine, tkey: str, pre_rc: u64) -> W22RowidPre
     let .Some(tbl) = eng.tables.get_view(tkey) else {
         return W22RowidPreSnap { active: false, tkey: tkey.clone(), pre_fp: "", pre_rows: [], is_delete_insert_update: false }
     }
-    let owned = tbl.to_owned()
-    let pre_fp = w22_table_fingerprint(owned)
-    let pre_rows = chunks_to_rows(owned.schema, owned.chunks.view_of())
+    let pre_fp = w22_table_fingerprint_chunks(tbl.chunks.view_of(), tbl.schema.len(), pre_rc)
+    let pre_rows = chunks_to_rows(tbl.schema, tbl.chunks.view_of())
     W22RowidPreSnap { active: true, tkey: tkey.clone(), pre_fp, pre_rows, is_delete_insert_update: false }
 }
 
@@ -1747,10 +2023,13 @@ priv fn w22_rowid_post_delete(
     del_range_opt: Option<(u64, u64)>,
 ) {
     if target_storage_ver_prior_to_2_1(eng, tkey) { return }
-    let .Some(post_tbl_v) = eng.tables.get_view(tkey) else { return }
-    let post_tbl = post_tbl_v.to_owned()
-    let post_rc = post_tbl.row_count()
-    let post_fp = w22_table_fingerprint(post_tbl)
+    let (post_rc, post_fp) = match eng.tables.get_view(tkey) {
+        .Some(pt) => {
+            let rc = pt.row_count()
+            (rc, w22_table_fingerprint_chunks(pt.chunks.view_of(), pt.schema.len(), rc))
+        }
+        .None => return
+    }
 
     if !snap.active {
         if del_range_opt is .Some((ds, dl)) && dl > 0 && pre_rc >= post_rc && pre_rc - post_rc == dl {
@@ -1779,7 +2058,10 @@ priv fn w22_rowid_post_delete(
     }
 
     // Two-pointer subsequence diff (DELETE preserves order of surviving rows)
-    let post_rows = chunks_to_rows(post_tbl.schema, post_tbl.chunks.view_of())
+    let post_rows: Vec<Vec<columnar.Value>> = match eng.tables.get_view(tkey) {
+        .Some(pt) => chunks_to_rows(pt.schema, pt.chunks.view_of())
+        .None => return
+    }
     let added_dels: Vec<(u64, u64)> = []
     let next_local: Set<u64> = Set.new()
     let pi: u64 = 0
@@ -1820,9 +2102,8 @@ priv fn w22_rowid_pre_update(
     if (!needs_di && !eng.tx_active) || rc == 0 || rc > 10000 {
         return W22RowidPreSnap { active: false, tkey, pre_fp: "", pre_rows: [], is_delete_insert_update: false }
     }
-    let owned = tbl.to_owned()
-    let pre_fp = w22_table_fingerprint(owned)
-    let pre_rows = if needs_di { chunks_to_rows(owned.schema, owned.chunks.view_of()) } else { [] }
+    let pre_fp = w22_table_fingerprint_chunks(tbl.chunks.view_of(), tbl.schema.len(), rc)
+    let pre_rows = if needs_di { chunks_to_rows(tbl.schema, tbl.chunks.view_of()) } else { [] }
     W22RowidPreSnap { active: true, tkey, pre_fp, pre_rows, is_delete_insert_update: needs_di }
 }
 
@@ -1846,23 +2127,24 @@ priv fn w22_rowid_post_update(
 ) needs { std.sys.Clock } {
     if !snap.active { return }
     let tkey = snap.tkey.clone()
-    let .Some(post_tbl_v) = eng.tables.get_view(tkey) else { return }
-    let post_tbl = post_tbl_v.to_owned()
     let cur_del = w22_get_effective_del_ranges(eng, tkey, snap.pre_fp)
     let tx_local = w22_get_tx_local_rows(eng, tkey, snap.pre_fp)
     let prev_diff = w22_get_tx_local_diff(eng, tkey, snap.pre_fp)
 
     if !snap.is_delete_insert_update {
         if eng.tx_active {
-            let post_fp = w22_table_fingerprint(post_tbl)
-            if post_fp != snap.pre_fp {
+            let post_fp = w22_table_fingerprint_by_key(eng, tkey)
+            if post_fp != snap.pre_fp && (!cur_del.is_empty() || !prev_diff.is_empty() || !tx_local.is_empty()) {
                 w22_store_tx_local_state(mut eng, tkey, post_fp, cur_del.view_of(), prev_diff.view_of(), tx_local)
             }
         }
         return
     }
 
-    let post_rows = chunks_to_rows(post_tbl.schema, post_tbl.chunks.view_of())
+    let .Some(post_tbl_v) = eng.tables.get_view(tkey) else { return }
+    let post_schema = post_tbl_v.schema.clone()
+    let post_name = post_tbl_v.name.clone()
+    let post_rows = chunks_to_rows(post_schema, post_tbl_v.chunks.view_of())
     if post_rows.len() != snap.pre_rows.len() { return }
     let n = post_rows.len()
     let matched: Vec<bool> = Vec.with_capacity(n)
@@ -1880,8 +2162,8 @@ priv fn w22_rowid_post_update(
                 for i in 0..n { matched[i] = true }
             }
             .Some(wid) => {
-                let pre_chunks = rows_to_chunks(post_tbl.schema, snap.pre_rows.view_of())
-                let scope = engine_expr.EvalScope.from_schema(post_tbl.schema, table)
+                let pre_chunks = rows_to_chunks(post_schema, snap.pre_rows.view_of())
+                let scope = engine_expr.EvalScope.from_schema(post_schema, table)
                 let sq = init_sq_cache(mut eng)
                 let off: u64 = 0
                 for ch in pre_chunks {
@@ -1921,20 +2203,19 @@ priv fn w22_rowid_post_update(
             moved_rows.push(post_rows[i].clone())
         }
     }
-    let appended_start = reordered.len()
     for mr in moved_rows {
         if eng.tx_active {
             let _ = next_local.insert(reordered.len())
         }
         reordered.push(mr.clone())
     }
-    let _ = appended_start
+    let new_chunks = rows_to_chunks(post_schema, reordered.view_of())
+    let post_fp = w22_table_fingerprint_chunks(new_chunks.view_of(), post_schema.len(), reordered.len())
     let new_tbl = TableData {
-        name: post_tbl.name
-        schema: post_tbl.schema.clone()
-        chunks: rows_to_chunks(post_tbl.schema, reordered.view_of())
+        name: post_name
+        schema: post_schema
+        chunks: move new_chunks
     }
-    let post_fp = w22_table_fingerprint(new_tbl)
     eng.tables.insert(tkey.clone(), move new_tbl)
 
     let merged = w22_merge_del_ranges(cur_del.view_of(), added_dels.view_of())
@@ -1958,10 +2239,9 @@ priv fn w22_rowid_pre_insert(
     let .Some(tbl) = eng.tables.get_view(tkey) else {
         return W22RowidPreSnap { active: false, tkey: tkey.clone(), pre_fp: "", pre_rows: [], is_delete_insert_update: false }
     }
-    let owned = tbl.to_owned()
-    let pre_fp = w22_table_fingerprint(owned)
+    let pre_fp = w22_table_fingerprint_chunks(tbl.chunks.view_of(), tbl.schema.len(), pre_rc)
     let pre_rows = if is_upsert && pre_rc > 0 {
-        chunks_to_rows(owned.schema, owned.chunks.view_of())
+        chunks_to_rows(tbl.schema, tbl.chunks.view_of())
     } else {
         []
     }
@@ -1976,27 +2256,35 @@ priv fn w22_rowid_post_insert(
     ins_res: QueryResult,
 ) {
     if !snap.active { return }
-    let .Some(post_tbl_v) = eng.tables.get_view(tkey) else { return }
-    let post_tbl = post_tbl_v.to_owned()
-    let post_rc = post_tbl.row_count()
+    let (post_rc, post_fp_raw) = match eng.tables.get_view(tkey) {
+        .Some(pt) => {
+            let rc = pt.row_count()
+            (rc, w22_table_fingerprint_chunks(pt.chunks.view_of(), pt.schema.len(), rc))
+        }
+        .None => return
+    }
     let cur_del = w22_get_effective_del_ranges(eng, tkey, snap.pre_fp)
     let tx_local = w22_get_tx_local_rows(eng, tkey, snap.pre_fp)
     let prev_diff = w22_get_tx_local_diff(eng, tkey, snap.pre_fp)
 
-    // Plain INSERT inside an active tx: propagate tx-local del_ranges & mark newly appended rows tx-local
+    // Plain INSERT or non-indexed scalar ON CONFLICT DO UPDATE inside an active tx
     if !snap.is_delete_insert_update || pre_rc == 0 {
-        if eng.tx_active {
+        if eng.tx_active && post_rc <= 10000 {
             for idx in pre_rc..post_rc {
                 let _ = tx_local.insert(idx)
             }
-            let post_fp = w22_table_fingerprint(post_tbl)
-            w22_store_tx_local_state(mut eng, tkey, post_fp, cur_del.view_of(), prev_diff.view_of(), tx_local)
+            w22_store_tx_local_state(mut eng, tkey, post_fp_raw, cur_del.view_of(), prev_diff.view_of(), tx_local)
         }
         return
     }
 
-    // INSERT OR REPLACE / ON CONFLICT DO UPDATE: detect replaced rows in 0..pre_rc
-    let post_rows = chunks_to_rows(post_tbl.schema, post_tbl.chunks.view_of())
+    if post_rc > 10000 { return }
+
+    // INSERT OR REPLACE / indexed or nested ON CONFLICT DO UPDATE: detect replaced rows in 0..pre_rc
+    let .Some(post_tbl_v) = eng.tables.get_view(tkey) else { return }
+    let post_schema = post_tbl_v.schema.clone()
+    let post_name = post_tbl_v.name.clone()
+    let post_rows = chunks_to_rows(post_schema, post_tbl_v.chunks.view_of())
     let check_n = std.num.min(snap.pre_rows.len(), post_rows.len())
     let replaced: Vec<bool> = Vec.with_capacity(check_n)
     let rep_cnt: u64 = 0
@@ -2018,8 +2306,7 @@ priv fn w22_rowid_post_insert(
             for idx in pre_rc..post_rc {
                 let _ = tx_local.insert(idx)
             }
-            let post_fp = w22_table_fingerprint(post_tbl)
-            w22_store_tx_local_state(mut eng, tkey, post_fp, cur_del.view_of(), prev_diff.view_of(), tx_local)
+            w22_store_tx_local_state(mut eng, tkey, post_fp_raw, cur_del.view_of(), prev_diff.view_of(), tx_local)
         }
         return
     }
@@ -2056,12 +2343,13 @@ priv fn w22_rowid_post_insert(
         reordered.push(mr.clone())
     }
 
+    let new_chunks = rows_to_chunks(post_schema, reordered.view_of())
+    let post_fp = w22_table_fingerprint_chunks(new_chunks.view_of(), post_schema.len(), reordered.len())
     let new_tbl = TableData {
-        name: post_tbl.name
-        schema: post_tbl.schema.clone()
-        chunks: rows_to_chunks(post_tbl.schema, reordered.view_of())
+        name: post_name
+        schema: post_schema
+        chunks: move new_chunks
     }
-    let post_fp = w22_table_fingerprint(new_tbl)
     eng.tables.insert(tkey.clone(), move new_tbl)
 
     let merged = w22_merge_del_ranges(cur_del.view_of(), added_dels.view_of())
