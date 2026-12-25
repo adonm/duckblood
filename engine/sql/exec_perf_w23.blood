@@ -1,0 +1,1947 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave 23 Track B: High-Performance Join & Aggregation Kernels
+//   1. Exact 128-bit Integer Domain Analysis (`W23Int128`)
+//   2. Perfect Hash Join Kernels (`PerfectBitmapIndex`, `PerfectDirectIndex`)
+//      and Structured `PhysicalOperator` (`PhysicalHashJoin`) Event Logging
+//   3. Dense Direct-Array Integer Grouped Aggregation (`try_exec_dense_i64_grouped_agg`)
+//   4. Parallel Global Aggregation with `FILTER` Clause Support
+// ============================================================================
+
+priv const W23_BITMAP_MAX_SPAN: u64 = 134217728u64 // 128M bits = 16 MiB
+priv const W23_DIRECT_MAX_SPAN: u64 = 4194304u64   // 4M slots = 16 MiB (u32)
+priv const W23_DENSE_AGG_MAX_SPAN: u64 = 262144u64 // 256K dense groups
+
+// ----------------------------------------------------------------------------
+// 1. Exact 128-bit Integer Domain Helper (`W23Int128`)
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct W23Int128 {
+    neg: bool
+    hi: u64
+    lo: u64
+}
+
+@inline(always)
+priv fn w23_u128_cmp(ahi: u64, alo: u64, bhi: u64, blo: u64) -> Ordering {
+    if ahi < bhi { return .Less }
+    if ahi > bhi { return .Greater }
+    if alo < blo { return .Less }
+    if alo > blo { return .Greater }
+    .Equal
+}
+
+@inline(always)
+priv fn w23_u128_sub(ahi: u64, alo: u64, bhi: u64, blo: u64) -> (u64, u64) {
+    let borrow: u64 = if alo < blo { 1u64 } else { 0u64 }
+    let lo = alo.wrapping_sub(blo)
+    let hi = ahi.wrapping_sub(bhi).wrapping_sub(borrow)
+    (hi, lo)
+}
+
+@inline(always)
+priv fn w23_u128_add(ahi: u64, alo: u64, bhi: u64, blo: u64) -> (u64, u64, bool) {
+    let lo = alo.wrapping_add(blo)
+    let c1: u64 = if lo < alo { 1u64 } else { 0u64 }
+    let hi1 = ahi.wrapping_add(bhi)
+    let ov1 = hi1 < ahi
+    let hi = hi1.wrapping_add(c1)
+    let ov2 = hi < hi1
+    (hi, lo, ov1 || ov2)
+}
+
+@inline(always)
+priv fn w23_u128_mul10_add(hi: u64, lo: u64, d: u64) -> Option<(u64, u64)> {
+    // Multiply (hi, lo) by 10 using shifts: x*10 = x*8 + x*2
+    let hi8 = hi << 3u64
+    if (hi >> 61u64) != 0u64 { return .None }
+    let hi8_c = hi8 | (lo >> 61u64)
+    let lo8 = lo << 3u64
+    let hi2 = (hi << 1u64) | (lo >> 63u64)
+    let lo2 = lo << 1u64
+    let (sh, sl, ov1) = w23_u128_add(hi8_c, lo8, hi2, lo2)
+    if ov1 { return .None }
+    let (fh, fl, ov2) = w23_u128_add(sh, sl, 0u64, d)
+    if ov2 { return .None }
+    .Some((fh, fl))
+}
+
+priv fn W23Int128.parse(raw: str) -> Option<W23Int128> {
+    let b: [u8] = raw
+    let n = b.len()
+    let i: u64 = 0
+    while i < n && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+    if i >= n { return .None }
+    let neg = false
+    if b[i] == '-' {
+        neg = true
+        i += 1
+    } else if b[i] == '+' {
+        i += 1
+    }
+    let end = n
+    while end > i && (b[end - 1] == ' ' || b[end - 1] == '\t') { end -= 1 }
+    if i >= end { return .None }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    while i < end {
+        let c = b[i]
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        let .Some((nh, nl)) = w23_u128_mul10_add(hi, lo, d) else { return .None }
+        hi = nh
+        lo = nl
+        i += 1
+    }
+    let eff_neg = neg && (hi != 0u64 || lo != 0u64)
+    .Some(W23Int128 { neg: eff_neg, hi, lo })
+}
+
+@inline(always)
+priv fn W23Int128.cmp_val(a: W23Int128, b: W23Int128) -> Ordering {
+    if a.neg != b.neg {
+        return if a.neg { .Less } else { .Greater }
+    }
+    let mag = w23_u128_cmp(a.hi, a.lo, b.hi, b.lo)
+    if !a.neg {
+        mag
+    } else {
+        match mag {
+            .Less => .Greater
+            .Greater => .Less
+            .Equal => .Equal
+        }
+    }
+}
+
+/// Returns `Some(a - b)` when `a >= b` and the difference fits in `u64`, else `None`.
+priv fn W23Int128.diff_u64(a: W23Int128, b: W23Int128) -> Option<u64> {
+    if W23Int128.cmp_val(a, b) is .Less { return .None }
+    if !a.neg && !b.neg {
+        let (dh, dl) = w23_u128_sub(a.hi, a.lo, b.hi, b.lo)
+        return if dh == 0u64 { .Some(dl) } else { .None }
+    }
+    if a.neg && b.neg {
+        // (-|a|) - (-|b|) = |b| - |a|
+        let (dh, dl) = w23_u128_sub(b.hi, b.lo, a.hi, a.lo)
+        return if dh == 0u64 { .Some(dl) } else { .None }
+    }
+    // a >= 0, b < 0 => |a| + |b|
+    let (sh, sl, ov) = w23_u128_add(a.hi, a.lo, b.hi, b.lo)
+    if ov || sh != 0u64 { return .None }
+    .Some(sl)
+}
+
+// ----------------------------------------------------------------------------
+// 2. Perfect Hash Join Kernels & PhysicalOperator Logging
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum PerfectJoinBackend {
+    Bitmap
+    Direct
+    Membership
+    Hash
+}
+
+priv fn perfect_backend_name(b: PerfectJoinBackend) -> str {
+    match b {
+        .Bitmap => "bitmap"
+        .Direct => "direct"
+        .Membership => "membership"
+        .Hash => "hash"
+    }
+}
+
+priv fn w23_optimizer_disabled(eng: Engine, name_lower: str) -> bool {
+    let raw = eng.settings.lookup("DISABLED_OPTIMIZERS") ?? ""
+    if raw.is_empty() { return false }
+    let want = engine_expr.to_lower_ascii(name_lower.trim())
+    for tok in raw.split(",") {
+        if engine_expr.to_lower_ascii(tok.trim()) == want { return true }
+    }
+    false
+}
+
+priv fn w23_is_force_external(eng: Engine) -> bool {
+    let raw = sqlparser.to_upper_ascii((eng.settings.lookup("DEBUG_FORCE_EXTERNAL") ?? "false").trim())
+    raw == "TRUE" || raw == "1" || raw == "ON"
+}
+
+priv fn w23_is_sql_int_type(raw_up: str) -> bool {
+    let u = sqlparser.to_upper_ascii(raw_up.trim())
+    u == "TINYINT" || u == "INT1" || u == "SMALLINT" || u == "INT2" || u == "SHORT"
+        || u == "INTEGER" || u == "INT" || u == "INT4" || u == "SIGNED"
+        || u == "BIGINT" || u == "INT8" || u == "LONG"
+        || u == "HUGEINT" || u == "INT128"
+        || u == "UTINYINT" || u == "UINT1" || u == "USMALLINT" || u == "UINT2"
+        || u == "UINTEGER" || u == "UINT4" || u == "UBIGINT" || u == "UINT8"
+        || u == "UHUGEINT" || u == "UINT128"
+}
+
+priv fn w23_lookup_col_sql_type(
+    eng: Engine,
+    scope: engine_expr.EvalScope,
+    col_idx: u64,
+) -> str {
+    if col_idx >= scope.schema.len() { return "" }
+    let cname_up = sqlparser.to_upper_ascii(scope.schema.columns[col_idx].name)
+    let qual = scope.qualifiers[col_idx]
+    let cur_cat = sqlparser.to_upper_ascii((eng.settings.lookup("__CURRENT_CATALOG__") ?? "").trim())
+    if !qual.is_empty() {
+        let tk = resolve_table_key(eng, qual)
+        if eng.settings.get_view("__COLTYPE__${tk}__$cname_up") is .Some(ct) { return ct.to_owned() }
+        let raw_tk = Engine.table_key(qual)
+        if raw_tk != tk {
+            if eng.settings.get_view("__COLTYPE__${raw_tk}__$cname_up") is .Some(ct) { return ct.to_owned() }
+        }
+        if !cur_cat.is_empty() && !tk.contains(".") {
+            if eng.settings.get_view("__COLTYPE__${cur_cat}.${tk}__$cname_up") is .Some(ct) { return ct.to_owned() }
+        }
+    }
+    ""
+}
+
+priv fn w23_is_explicit_varchar_type(raw_up: str) -> bool {
+    let u = sqlparser.to_upper_ascii(raw_up.trim())
+    u.starts_with("VARCHAR") || u.starts_with("TEXT") || u.starts_with("STRING")
+        || u.starts_with("CHAR") || u.starts_with("BPCHAR") || u == "UUID"
+}
+
+/// Checks whether a build key column is a true SQL integer type (including 128-bit ints stored in Varchar).
+priv fn w23_col_is_int_key(
+    eng: Engine,
+    scope: engine_expr.EvalScope,
+    col_idx_opt: Option<u64>,
+    col: columnar.ColumnVector,
+    arena_opt: Option<sqlparser.AstArena>,
+    eid_opt: Option<sqlparser.ExprId>,
+) -> bool {
+    if col.ty is .Int64 { return true }
+    if !(col.ty is .Varchar) { return false }
+    if arena_opt is .Some(arena) && eid_opt is .Some(eid) {
+        let ety = engine_expr.infer_expr_sql_type_name(eng.settings, arena, eid, .Some(scope.clone()), "", 0u32)
+        if w23_is_sql_int_type(ety) { return true }
+        if w23_is_explicit_varchar_type(ety) { return false }
+    }
+    if col_idx_opt is .Some(ci) {
+        let cty = w23_lookup_col_sql_type(eng, scope, ci)
+        if w23_is_sql_int_type(cty) { return true }
+        if w23_is_explicit_varchar_type(cty) { return false }
+    }
+    false
+}
+
+/// Exact domain summary for a single integer build key column.
+@derive(Copy)
+priv struct W23BuildDomain {
+    is_int: bool
+    has_non_null: bool
+    span_fits_u64: bool
+    diff: u64
+    non_null_count: u64
+    unique_non_null: bool
+    has_null: bool
+}
+
+priv fn w23_analyze_i64_domain(col: columnar.ColumnVector) -> W23BuildDomain {
+    let n = col.len
+    let ints = col.ints.view_of()
+    let all_v = col.validity.all_valid
+    let min_k: i64 = 0
+    let max_k: i64 = 0
+    let nn: u64 = 0
+    let has_null = false
+    if all_v {
+        if n > 0 {
+            min_k = ints[0]
+            max_k = ints[0]
+            for r in 1..n {
+                let v = ints[r]
+                if v < min_k { min_k = v }
+                if v > max_k { max_k = v }
+            }
+            nn = n
+        }
+    } else {
+        for r in 0..n {
+            if col.validity.is_valid(r) {
+                let v = ints[r]
+                if nn == 0 {
+                    min_k = v
+                    max_k = v
+                } else {
+                    if v < min_k { min_k = v }
+                    if v > max_k { max_k = v }
+                }
+                nn += 1
+            } else {
+                has_null = true
+            }
+        }
+    }
+    if nn == 0 {
+        return W23BuildDomain {
+            is_int: true, has_non_null: false, span_fits_u64: true,
+            diff: 0u64, non_null_count: 0u64, unique_non_null: true, has_null,
+        }
+    }
+    let diff = i64_u64_diff(max_k, min_k)
+    let span_ok = diff < std.u64.MAX
+    // Check key uniqueness cheaply when span is bounded (bitset check) or small count
+    let unique = if !span_ok {
+        false
+    } else if nn <= 1 {
+        true
+    } else if diff < W23_BITMAP_MAX_SPAN && nn <= diff + 1 {
+        let bw = (diff + 64) / 64
+        let seen: Vec<u64> = Vec.with_capacity(bw)
+        for _w in 0..bw { seen.push(0u64) }
+        for r in 0..n {
+            if !all_v && !col.validity.is_valid(r) { continue }
+            let off = i64_u64_diff(ints[r], min_k)
+            let wi = off >> 6u64
+            let bit = 1u64 << (off & 63u64)
+            if (seen[wi] & bit) != 0u64 {
+                break false
+            }
+            seen[wi] = seen[wi] | bit
+        } else {
+            true
+        }
+    } else {
+        false
+    }
+    W23BuildDomain {
+        is_int: true, has_non_null: true, span_fits_u64: span_ok,
+        diff, non_null_count: nn, unique_non_null: unique, has_null,
+    }
+}
+
+priv fn w23_analyze_int128_str_domain(col: columnar.ColumnVector) -> W23BuildDomain {
+    let n = col.len
+    let all_v = col.validity.all_valid
+    let strs = col.strs.view_of()
+    let min_v = W23Int128 { neg: false, hi: 0u64, lo: 0u64 }
+    let max_v = W23Int128 { neg: false, hi: 0u64, lo: 0u64 }
+    let nn: u64 = 0
+    let has_null = false
+    for r in 0..n {
+        if !all_v && !col.validity.is_valid(r) {
+            has_null = true
+            continue
+        }
+        let .Some(v) = W23Int128.parse(strs[r]) else {
+            return W23BuildDomain {
+                is_int: false, has_non_null: false, span_fits_u64: false,
+                diff: 0u64, non_null_count: 0u64, unique_non_null: false, has_null,
+            }
+        }
+        if nn == 0 {
+            min_v = v
+            max_v = v
+        } else {
+            if W23Int128.cmp_val(v, min_v) is .Less { min_v = v }
+            if W23Int128.cmp_val(v, max_v) is .Greater { max_v = v }
+        }
+        nn += 1
+    }
+    if nn == 0 {
+        return W23BuildDomain {
+            is_int: true, has_non_null: false, span_fits_u64: true,
+            diff: 0u64, non_null_count: 0u64, unique_non_null: true, has_null,
+        }
+    }
+    match W23Int128.diff_u64(max_v, min_v) {
+        .Some(diff) if diff < std.u64.MAX => W23BuildDomain {
+            is_int: true, has_non_null: true, span_fits_u64: true,
+            diff, non_null_count: nn, unique_non_null: nn <= 1, has_null,
+        }
+        _ => W23BuildDomain {
+            is_int: true, has_non_null: true, span_fits_u64: false,
+            diff: 0u64, non_null_count: nn, unique_non_null: false, has_null,
+        }
+    }
+}
+
+/// Genuine direct-addressed bitmap index for integer SEMI / ANTI / MARK / exact-membership joins.
+priv struct PerfectBitmapIndex {
+    min_key: i64
+    max_key: i64
+    non_null_count: u64
+    has_null: bool
+    unique_non_null: bool
+    bits: Vec<u64>
+}
+
+priv fn PerfectBitmapIndex.build_i64(
+    col: columnar.ColumnVector,
+    max_span: u64,
+) -> Option<PerfectBitmapIndex> {
+    let n = col.len
+    let ints = col.ints.view_of()
+    let all_v = col.validity.all_valid
+    let min_k: i64 = 0
+    let max_k: i64 = 0
+    let nn: u64 = 0
+    let has_null = false
+    if all_v {
+        if n > 0 {
+            min_k = ints[0]
+            max_k = ints[0]
+            for r in 1..n {
+                let v = ints[r]
+                if v < min_k { min_k = v }
+                if v > max_k { max_k = v }
+            }
+            nn = n
+        }
+    } else {
+        for r in 0..n {
+            if col.validity.is_valid(r) {
+                let v = ints[r]
+                if nn == 0 {
+                    min_k = v
+                    max_k = v
+                } else {
+                    if v < min_k { min_k = v }
+                    if v > max_k { max_k = v }
+                }
+                nn += 1
+            } else {
+                has_null = true
+            }
+        }
+    }
+    if nn == 0 {
+        return .Some(PerfectBitmapIndex {
+            min_key: 0i64, max_key: 0i64, non_null_count: 0u64,
+            has_null, unique_non_null: true, bits: [],
+        })
+    }
+    let diff = i64_u64_diff(max_k, min_k)
+    if diff >= max_span { return .None }
+    let bw = (diff + 64) / 64
+    let bits: Vec<u64> = Vec.with_capacity(bw)
+    for _w in 0..bw { bits.push(0u64) }
+    let unique = true
+    if all_v {
+        for r in 0..n {
+            let off = i64_u64_diff(ints[r], min_k)
+            let wi = off >> 6u64
+            let m = 1u64 << (off & 63u64)
+            let cur = bits[wi]
+            if (cur & m) != 0u64 { unique = false }
+            bits[wi] = cur | m
+        }
+    } else {
+        for r in 0..n {
+            if !col.validity.is_valid(r) { continue }
+            let off = i64_u64_diff(ints[r], min_k)
+            let wi = off >> 6u64
+            let m = 1u64 << (off & 63u64)
+            let cur = bits[wi]
+            if (cur & m) != 0u64 { unique = false }
+            bits[wi] = cur | m
+        }
+    }
+    .Some(PerfectBitmapIndex {
+        min_key: min_k, max_key: max_k, non_null_count: nn,
+        has_null, unique_non_null: unique, bits: move bits,
+    })
+}
+
+@inline(always)
+priv fn PerfectBitmapIndex.contains(idx: PerfectBitmapIndex, k: i64) -> bool {
+    if idx.non_null_count == 0 || k < idx.min_key || k > idx.max_key {
+        return false
+    }
+    let off = i64_u64_diff(k, idx.min_key)
+    ((idx.bits[off >> 6u64] >> (off & 63u64)) & 1u64) != 0u64
+}
+
+priv fn w23_probe_bitmap_semi_anti_chunk(
+    pcol: columnar.ColumnVector,
+    bm: PerfectBitmapIndex,
+    null_safe: bool,
+    is_semi: bool,
+    mut out_rows: Vec<u32>,
+) {
+    out_rows.clear()
+    let rc = pcol.len
+    let ints = pcol.ints.view_of()
+    let all_v = pcol.validity.all_valid
+    let min_k = bm.min_key
+    let max_k = bm.max_key
+    let has_nn = bm.non_null_count > 0
+    let bits = bm.bits.view_of()
+    let null_hit = null_safe && bm.has_null
+    if all_v {
+        if !has_nn {
+            if !is_semi {
+                for r in 0..rc { out_rows.push(r.to_u32()) }
+            }
+            return
+        }
+        if is_semi {
+            for r in 0..rc {
+                let k = ints[r]
+                if k >= min_k && k <= max_k {
+                    let off = i64_u64_diff(k, min_k)
+                    if ((bits[off >> 6u64] >> (off & 63u64)) & 1u64) != 0u64 {
+                        out_rows.push(r.to_u32())
+                    }
+                }
+            }
+        } else {
+            for r in 0..rc {
+                let k = ints[r]
+                let hit = if k >= min_k && k <= max_k {
+                    let off = i64_u64_diff(k, min_k)
+                    ((bits[off >> 6u64] >> (off & 63u64)) & 1u64) != 0u64
+                } else {
+                    false
+                }
+                if !hit { out_rows.push(r.to_u32()) }
+            }
+        }
+    } else {
+        for r in 0..rc {
+            let hit = if !pcol.validity.is_valid(r) {
+                null_hit
+            } else if has_nn {
+                let k = ints[r]
+                if k >= min_k && k <= max_k {
+                    let off = i64_u64_diff(k, min_k)
+                    ((bits[off >> 6u64] >> (off & 63u64)) & 1u64) != 0u64
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if (is_semi && hit) || (!is_semi && !hit) {
+                out_rows.push(r.to_u32())
+            }
+        }
+    }
+}
+
+/// Direct bitmap probe for flipped RIGHT_SEMI / RIGHT_ANTI: records which left-side keys were matched by right probe.
+priv fn w23_probe_bitmap_mark_matched_chunk(
+    pcol: columnar.ColumnVector,
+    bm: PerfectBitmapIndex,
+    null_safe: bool,
+    mut hit_bits: Vec<u64>,
+    mut hit_null: bool,
+) {
+    let rc = pcol.len
+    let ints = pcol.ints.view_of()
+    let all_v = pcol.validity.all_valid
+    let min_k = bm.min_key
+    let max_k = bm.max_key
+    let has_nn = bm.non_null_count > 0
+    let bits = bm.bits.view_of()
+    if all_v {
+        if !has_nn { return }
+        for r in 0..rc {
+            let k = ints[r]
+            if k >= min_k && k <= max_k {
+                let off = i64_u64_diff(k, min_k)
+                let wi = off >> 6u64
+                let m = 1u64 << (off & 63u64)
+                if (bits[wi] & m) != 0u64 {
+                    hit_bits[wi] = hit_bits[wi] | m
+                }
+            }
+        }
+    } else {
+        for r in 0..rc {
+            if !pcol.validity.is_valid(r) {
+                if null_safe && bm.has_null { hit_null = true }
+                continue
+            }
+            if has_nn {
+                let k = ints[r]
+                if k >= min_k && k <= max_k {
+                    let off = i64_u64_diff(k, min_k)
+                    let wi = off >> 6u64
+                    let m = 1u64 << (off & 63u64)
+                    if (bits[wi] & m) != 0u64 {
+                        hit_bits[wi] = hit_bits[wi] | m
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn w23_format_join_type(kind: sqlparser.JoinKind, flipped_semi_anti: bool) -> str {
+    match kind {
+        .Inner => "INNER"
+        .Left => "LEFT"
+        .Right => "RIGHT"
+        .Full => "FULL"
+        .Semi => if flipped_semi_anti { "RIGHT_SEMI" } else { "SEMI" }
+        .Anti => if flipped_semi_anti { "RIGHT_ANTI" } else { "ANTI" }
+        .Cross => "CROSS"
+        _ => "INNER"
+    }
+}
+
+priv fn w23_select_perfect_backend(
+    eng: Engine,
+    kind: sqlparser.JoinKind,
+    is_mark: bool,
+    n_hk: u64,
+    has_extra: bool,
+    null_safe0: bool,
+    domain: W23BuildDomain,
+    build_rows: u64,
+    probe_rows: u64,
+    build_col_count: u64,
+    mem_limit_opt: Option<u64>,
+    force_ext: bool,
+) -> (PerfectJoinBackend, bool, bool) {
+    // Returns (backend, is_external, is_dict_lookup)
+    if force_ext {
+        return (.Hash, true, false)
+    }
+    if n_hk != 1 || !domain.is_int || !domain.span_fits_u64 {
+        return (.Hash, false, false)
+    }
+    let span = if domain.has_non_null { domain.diff + 1 } else { 0u64 }
+    let budget_bytes: u64 = match mem_limit_opt {
+        .Some(lim) => lim
+        .None => 536870912u64 // 512 MiB default budget
+    }
+    let is_semi_anti_mark = is_mark || kind is .Semi || kind is .Anti
+
+    // 1. Bitmap backend for SEMI / ANTI / RIGHT_SEMI / RIGHT_ANTI / MARK without residuals
+    if is_semi_anti_mark && !has_extra {
+        let bm_bytes = (span + 7) / 8
+        let max_bm_bytes = std.num.min(W23_BITMAP_MAX_SPAN / 8, std.num.max(budget_bytes / 2, 16777216u64))
+        if span <= W23_BITMAP_MAX_SPAN && bm_bytes <= max_bm_bytes {
+            return (.Bitmap, false, false)
+        }
+        return (.Hash, false, false)
+    }
+
+    // 2. Exact membership backend for INNER equi-join on unique integer key with no build payload
+    if !is_mark && kind is .Inner && !has_extra && !null_safe0
+        && build_col_count == 1 && domain.unique_non_null
+        && domain.has_non_null && build_rows > 1
+        && span > build_rows * 2 && span <= W23_BITMAP_MAX_SPAN
+    {
+        let bm_bytes = (span + 7) / 8
+        if bm_bytes <= budget_bytes / 2 {
+            return (.Membership, false, false)
+        }
+    }
+
+    // 3. Direct array backend for payload-bearing joins (INNER / LEFT / RIGHT / FULL / SEMI+res / MARK+res)
+    let direct_limit = std.num.min(W23_DIRECT_MAX_SPAN, std.num.max(build_rows * 16, 65536u64))
+    let dir_bytes = span * 8
+    if span <= direct_limit && dir_bytes <= budget_bytes / 2 {
+        // Optional dictionary-position lookup for INNER joins with unique build keys & payload
+        let dict_payload_est = span * (build_col_count * 16 + 8)
+        let build_row_est = build_rows * (build_col_count * 16 + 8)
+        let dict_fits = match mem_limit_opt {
+            .Some(lim) => (build_row_est + dir_bytes + dict_payload_est) * 2 <= lim
+            .None => span <= 1048576u64
+        }
+        let use_dict = !is_mark && kind is .Inner && !has_extra
+            && domain.unique_non_null && build_col_count > 1
+            && probe_rows >= build_rows && build_rows > 0 && dict_fits
+        return (.Direct, false, use_dict)
+    }
+
+    (.Hash, false, false)
+}
+
+priv fn w23_log_physical_hash_join(
+    mut eng: Engine,
+    join_type_str: str,
+    cond_str: str,
+    backend: PerfectJoinBackend,
+    is_external: bool,
+    is_dict_lookup: bool,
+    total_probe_matches: u64,
+) {
+    if !is_log_type_active(eng, "PHYSICALOPERATOR") { return }
+    let params_json = engine_expr.format_json_object_nested([
+        ("Join Type", .Varchar(join_type_str.clone())),
+        ("Conditions", .Varchar(cond_str.clone())),
+    ])
+    // 1. Finalize event
+    let ext_s = if is_external { "1" } else { "0" }
+    let fin_info = engine_expr.format_json_object_nested([
+        ("external", .Varchar(ext_s)),
+    ])
+    emit_physical_operator_log(mut eng, PhysicalOpLogRecord {
+        op_type: "HASH_JOIN", op_name: "HASH_JOIN", class_name: "PhysicalHashJoin",
+        event_name: "Finalize", info_json: fin_info, params_json: params_json.clone(),
+    })
+
+    // 2. PublishRuntimeFilter event when join_filter_pushdown is enabled and perfect backend active
+    let pushdown_ok = !w23_optimizer_disabled(eng, "join_filter_pushdown")
+    if !is_external && pushdown_ok && !(backend is .Hash) {
+        let rf_info = engine_expr.format_json_object_nested([
+            ("kind", .Varchar("PREFIX_RANGE")),
+        ])
+        emit_physical_operator_log(mut eng, PhysicalOpLogRecord {
+            op_type: "HASH_JOIN", op_name: "HASH_JOIN", class_name: "PhysicalHashJoin",
+            event_name: "PublishRuntimeFilter", info_json: rf_info, params_json: params_json.clone(),
+        })
+    }
+
+    // 3. Lookup event
+    let lk_info = engine_expr.format_json_object_nested([
+        ("backend", .Varchar(perfect_backend_name(backend))),
+    ])
+    emit_physical_operator_log(mut eng, PhysicalOpLogRecord {
+        op_type: "HASH_JOIN", op_name: "HASH_JOIN", class_name: "PhysicalHashJoin",
+        event_name: "Lookup", info_json: lk_info, params_json: params_json.clone(),
+    })
+
+    // 4. Optional DictionaryLookup event
+    if is_dict_lookup {
+        emit_physical_operator_log(mut eng, PhysicalOpLogRecord {
+            op_type: "HASH_JOIN", op_name: "HASH_JOIN", class_name: "PhysicalHashJoin",
+            event_name: "DictionaryLookup", info_json: "{}", params_json: params_json.clone(),
+        })
+    }
+
+    // 5. GetData event with total_probe_matches
+    let gd_info = engine_expr.format_json_object_nested([
+        ("total_probe_matches", .Varchar("$total_probe_matches")),
+    ])
+    emit_physical_operator_log(mut eng, PhysicalOpLogRecord {
+        op_type: "HASH_JOIN", op_name: "HASH_JOIN", class_name: "PhysicalHashJoin",
+        event_name: "GetData", info_json: gd_info, params_json,
+    })
+}
+
+priv fn w23_format_join_cond_str(
+    arena: sqlparser.AstArena,
+    on: Option<sqlparser.ExprId>,
+    using_cols: [str],
+    l_scope: engine_expr.EvalScope,
+    r_scope: engine_expr.EvalScope,
+    lkeys: [u64],
+    rkeys: [u64],
+    null_safe: [bool],
+) -> str {
+    if !using_cols.is_empty() {
+        let parts: Vec<str> = Vec.with_capacity(using_cols.len())
+        for u in using_cols { parts.push("$u = $u") }
+        return std.text.join(parts, " AND ")
+    }
+    if !lkeys.is_empty() && lkeys.len() == rkeys.len() {
+        let parts: Vec<str> = Vec.with_capacity(lkeys.len())
+        for i in 0..lkeys.len() {
+            let ln = if lkeys[i] < l_scope.schema.len() { l_scope.schema.columns[lkeys[i]].name } else { "l" }
+            let rn = if rkeys[i] < r_scope.schema.len() { r_scope.schema.columns[rkeys[i]].name } else { "r" }
+            let op = if i < null_safe.len() && null_safe[i] { "IS NOT DISTINCT FROM" } else { "=" }
+            parts.push("$ln $op $rn")
+        }
+        return std.text.join(parts, " AND ")
+    }
+    if on is .Some(oe) {
+        return render_expr_default_sql(arena, oe, 0u32)
+    }
+    ""
+}
+
+priv fn w23_log_fast_equi_join_result(
+    mut eng: Engine,
+    lscan: ScanOutput,
+    rscan: ScanOutput,
+    l_scope: engine_expr.EvalScope,
+    r_scope: engine_expr.EvalScope,
+    eff_kind: sqlparser.JoinKind,
+    lk0: u64,
+    rk0: u64,
+    ns0: bool,
+    ln: u64,
+    rn: u64,
+    out_chunks: [columnar.DataChunk],
+    cond_str: str,
+) {
+    if !is_log_type_active(eng, "PHYSICALOPERATOR") { return }
+    let can_flip = !w23_optimizer_disabled(eng, "build_side_probe_side")
+    let flipped_sa = can_flip && (eff_kind is .Semi || eff_kind is .Anti) && rn > ln && rn > 64
+    let b_rows = if flipped_sa { ln } else { rn }
+    let p_rows = if flipped_sa { rn } else { ln }
+    let b_cols = if flipped_sa { l_scope.schema.len() } else { r_scope.schema.len() }
+    let b_col = if flipped_sa {
+        let lc = fast_flatten_chunks(l_scope.schema, lscan.chunks.view_of())
+        lc.columns[lk0].clone()
+    } else {
+        let rc = fast_flatten_chunks(r_scope.schema, rscan.chunks.view_of())
+        rc.columns[rk0].clone()
+    }
+    let is_int = if flipped_sa {
+        w23_col_is_int_key(eng, l_scope, .Some(lk0), b_col, .None, .None)
+    } else {
+        w23_col_is_int_key(eng, r_scope, .Some(rk0), b_col, .None, .None)
+    }
+    let domain = if !is_int {
+        W23BuildDomain {
+            is_int: false, has_non_null: false, span_fits_u64: false,
+            diff: 0u64, non_null_count: 0u64, unique_non_null: false, has_null: false,
+        }
+    } else if b_col.ty is .Int64 {
+        w23_analyze_i64_domain(b_col)
+    } else {
+        w23_analyze_int128_str_domain(b_col)
+    }
+    let force_ext = w23_is_force_external(eng)
+    let mem_lim = agg_get_memory_limit_bytes(eng)
+    let (backend, is_ext, is_dict) = w23_select_perfect_backend(
+        eng, eff_kind, false, 1u64, false, ns0, domain,
+        b_rows, p_rows, b_cols, mem_lim, force_ext,
+    )
+    let total_matches = join_chunks_total_rows(out_chunks)
+    let jt_s = w23_format_join_type(eff_kind, flipped_sa)
+    w23_log_physical_hash_join(mut eng, jt_s, cond_str, backend, is_ext, is_dict, total_matches)
+}
+
+priv fn w23_log_general_hash_join_result(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    l_scope: engine_expr.EvalScope,
+    r_scope: engine_expr.EvalScope,
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    eff_kind: sqlparser.JoinKind,
+    lkeys: [u64],
+    rkeys: [u64],
+    expr_lkey_cols: [columnar.ColumnVector],
+    expr_rkey_cols: [columnar.ColumnVector],
+    expr_rkey_eids: [sqlparser.ExprId],
+    all_null_safe: [bool],
+    has_extra: bool,
+    ln: u64,
+    rn: u64,
+    total_matches: u64,
+    cond_str: str,
+) {
+    if !is_log_type_active(eng, "PHYSICALOPERATOR") { return }
+    let n_hk = lkeys.len() + expr_lkey_cols.len()
+    if n_hk == 0 || ln == 0 || rn == 0 { return }
+    let can_flip = !w23_optimizer_disabled(eng, "build_side_probe_side")
+    let flipped_sa = can_flip && (eff_kind is .Semi || eff_kind is .Anti) && rn > ln && rn > 64
+    let ns0 = if !all_null_safe.is_empty() { all_null_safe[0] } else { false }
+    let domain = W23BuildDomain {
+        is_int: false, has_non_null: false, span_fits_u64: false,
+        diff: 0u64, non_null_count: 0u64, unique_non_null: false, has_null: false,
+    }
+    let b_rows = if flipped_sa { ln } else { rn }
+    let p_rows = if flipped_sa { rn } else { ln }
+    let b_cols = if flipped_sa { l_scope.schema.len() } else { r_scope.schema.len() }
+    if n_hk == 1 {
+        let b_is_int = if !rkeys.is_empty() {
+            if flipped_sa {
+                w23_col_is_int_key(eng, l_scope, .Some(lkeys[0]), lchunk.columns[lkeys[0]], .None, .None)
+            } else {
+                w23_col_is_int_key(eng, r_scope, .Some(rkeys[0]), rchunk.columns[rkeys[0]], .None, .None)
+            }
+        } else {
+            let eid_opt: Option<sqlparser.ExprId> = if !expr_rkey_eids.is_empty() {
+                .Some(expr_rkey_eids[0])
+            } else {
+                .None
+            }
+            if flipped_sa {
+                w23_col_is_int_key(eng, l_scope, .None, expr_lkey_cols[0], .None, .None)
+            } else {
+                w23_col_is_int_key(eng, r_scope, .None, expr_rkey_cols[0], .Some(arena.clone()), eid_opt)
+            }
+        }
+        if b_is_int {
+            let b_col = if !rkeys.is_empty() {
+                if flipped_sa { lchunk.columns[lkeys[0]] } else { rchunk.columns[rkeys[0]] }
+            } else {
+                if flipped_sa { expr_lkey_cols[0] } else { expr_rkey_cols[0] }
+            }
+            domain = if b_col.ty is .Int64 {
+                w23_analyze_i64_domain(b_col)
+            } else {
+                w23_analyze_int128_str_domain(b_col)
+            }
+        }
+    }
+    let force_ext = w23_is_force_external(eng)
+    let mem_lim = agg_get_memory_limit_bytes(eng)
+    let (backend, is_ext, is_dict) = w23_select_perfect_backend(
+        eng, eff_kind, false, n_hk, has_extra, ns0, domain,
+        b_rows, p_rows, b_cols, mem_lim, force_ext,
+    )
+    let jt_s = w23_format_join_type(eff_kind, flipped_sa)
+    w23_log_physical_hash_join(mut eng, jt_s, cond_str, backend, is_ext, is_dict, total_matches)
+}
+
+priv fn w23_log_mark_join_result(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    r_scope: engine_expr.EvalScope,
+    r_col: columnar.ColumnVector,
+    r_ci_opt: Option<u64>,
+    r_expr_opt: Option<sqlparser.ExprId>,
+    n_eq_keys: u64,
+    has_extra: bool,
+    ln: u64,
+    rn: u64,
+    cond_str: str,
+) {
+    if !is_log_type_active(eng, "PHYSICALOPERATOR") { return }
+    if ln == 0 || rn == 0 { return }
+    let domain = if n_eq_keys == 1 && w23_col_is_int_key(eng, r_scope, r_ci_opt, r_col, .Some(arena.clone()), r_expr_opt) {
+        if r_col.ty is .Int64 {
+            w23_analyze_i64_domain(r_col)
+        } else {
+            w23_analyze_int128_str_domain(r_col)
+        }
+    } else {
+        W23BuildDomain {
+            is_int: false, has_non_null: false, span_fits_u64: false,
+            diff: 0u64, non_null_count: 0u64, unique_non_null: false, has_null: false,
+        }
+    }
+    let force_ext = w23_is_force_external(eng)
+    let mem_lim = agg_get_memory_limit_bytes(eng)
+    let (backend, is_ext, is_dict) = w23_select_perfect_backend(
+        eng, .Left, true, n_eq_keys, has_extra, false, domain,
+        rn, ln, r_scope.schema.len(), mem_lim, force_ext,
+    )
+    w23_log_physical_hash_join(mut eng, "MARK", cond_str, backend, is_ext, is_dict, ln)
+}
+
+/// Genuine Perfect Bitmap & Exact-Membership execution kernel for single-key i64 joins.
+/// Handles SEMI/ANTI (including flipped RIGHT_SEMI/RIGHT_ANTI) and INNER exact-membership.
+priv fn try_exec_perfect_bitmap_join_i64(
+    mut eng: Engine,
+    lscan: ScanOutput,
+    rscan: ScanOutput,
+    l_scope: engine_expr.EvalScope,
+    r_scope: engine_expr.EvalScope,
+    out_scope: engine_expr.EvalScope,
+    eff_kind: sqlparser.JoinKind,
+    lk0: u64,
+    rk0: u64,
+    ns0: bool,
+    skip_right_cols: Set<u64>,
+    out_using_cols: Set<str>,
+    ln: u64,
+    rn: u64,
+    cond_str: str,
+) -> Option<ScanOutput> needs { std.tasks.Tasks } {
+    if ln == 0 || rn == 0 { return .None }
+    if w23_is_force_external(eng) { return .None }
+    let l_ty = l_scope.schema.columns[lk0].ty
+    let r_ty = r_scope.schema.columns[rk0].ty
+    if l_ty != r_ty || !(l_ty is .Int64) { return .None }
+
+    let is_semi = eff_kind is .Semi
+    let is_anti = eff_kind is .Anti
+    let is_inner = eff_kind is .Inner
+    if !is_semi && !is_anti && !is_inner { return .None }
+
+    let mem_lim = agg_get_memory_limit_bytes(eng)
+    let budget_bytes: u64 = match mem_lim {
+        .Some(lim) => lim
+        .None => 536870912u64
+    }
+    let max_span = std.num.min(W23_BITMAP_MAX_SPAN, std.num.max(budget_bytes * 4, W23_BITMAP_MAX_SPAN))
+
+    // Case A: SEMI / ANTI join
+    if is_semi || is_anti {
+        let can_flip = !w23_optimizer_disabled(eng, "build_side_probe_side")
+        let flip_right_mem = can_flip && rn > ln && rn > 64
+        if flip_right_mem {
+            // Flipped RIGHT_SEMI / RIGHT_ANTI: build bitmap on smaller left side, probe right chunks!
+            if !join_chunks_key_ty_ok(rscan.chunks.view_of(), rk0, r_ty, r_scope.schema.len()) { return .None }
+            let lchunk = fast_flatten_chunks(l_scope.schema, lscan.chunks.view_of())
+            if lchunk.columns[lk0].ty != l_ty { return .None }
+            let .Some(bm) = PerfectBitmapIndex.build_i64(lchunk.columns[lk0], max_span) else { return .None }
+            let bw = bm.bits.len()
+            let r_chunks = rscan.chunks.view_of()
+            let n_chunks = r_chunks.len()
+            let n_threads = std.tasks.Tasks.width()
+            let use_par = rn >= PAR_JOIN_PROBE_ROW_THRESHOLD && n_chunks >= 2 && n_threads > 1 && bw <= 262144u64
+            let hit_bits: Vec<u64> = Vec.with_capacity(bw)
+            for _w in 0..bw { hit_bits.push(0u64) }
+            let hit_null = false
+            if use_par {
+                let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
+                let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
+                let w_res: Vec<(Vec<u64>, bool)> = std.tasks.run_workers(
+                    n_workers,
+                    { wid =>
+                        let (cs, ce) = ranges[wid]
+                        let lb: Vec<u64> = Vec.with_capacity(bw)
+                        for _w in 0..bw { lb.push(0u64) }
+                        let ln_hit = false
+                        for ci in cs..ce {
+                            let rch = r_chunks[ci]
+                            if rch.row_count == 0 { continue }
+                            w23_probe_bitmap_mark_matched_chunk(rch.columns[rk0], bm, ns0, mut lb, mut ln_hit)
+                        }
+                        (move lb, ln_hit)
+                    },
+                )
+                for wi in 0..w_res.len() {
+                    if w_res[wi].1 { hit_null = true }
+                    let wb = w_res[wi].0.view_of()
+                    for w in 0..bw { hit_bits[w] = hit_bits[w] | wb[w] }
+                }
+            } else {
+                for ci in 0..n_chunks {
+                    let rch = r_chunks[ci]
+                    if rch.row_count == 0 { continue }
+                    w23_probe_bitmap_mark_matched_chunk(rch.columns[rk0], bm, ns0, mut hit_bits, mut hit_null)
+                }
+            }
+            // Emit matched (RIGHT_SEMI) or unmatched (RIGHT_ANTI) rows from left build side
+            let l_ints = lchunk.columns[lk0].ints.view_of()
+            let l_all_v = lchunk.columns[lk0].validity.all_valid
+            let min_k = bm.min_key
+            let sel_rows: Vec<u32> = Vec.with_capacity(ln)
+            for l in 0..ln {
+                let matched = if !l_all_v && !lchunk.columns[lk0].validity.is_valid(l) {
+                    hit_null
+                } else if bm.non_null_count > 0 {
+                    let off = i64_u64_diff(l_ints[l], min_k)
+                    ((hit_bits[off >> 6u64] >> (off & 63u64)) & 1u64) != 0u64
+                } else {
+                    false
+                }
+                if (is_semi && matched) || (is_anti && !matched) {
+                    sel_rows.push(l.to_u32())
+                }
+            }
+            let total_out = sel_rows.len()
+            let out_chunks: Vec<columnar.DataChunk> = []
+            let dummy_r = columnar.DataChunk { columns: [], row_count: 0 }
+            let empty_r_rows: Vec<u32> = []
+            materialize_probe_left_chunk(lchunk, dummy_r, sel_rows.view_of(), empty_r_rows.view_of(), false, true, skip_right_cols, 0, mut out_chunks)
+            let jt_s = if is_semi { "RIGHT_SEMI" } else { "RIGHT_ANTI" }
+            w23_log_physical_hash_join(mut eng, jt_s, cond_str, .Bitmap, false, false, total_out)
+            return .Some(ScanOutput {
+                scope: out_scope.clone()
+                chunks: out_chunks
+                stats: merge_stats(lscan.stats, rscan.stats)
+                using_cols: out_using_cols.clone()
+            })
+        }
+
+        // Standard SEMI / ANTI: build bitmap on right side, probe left chunks in parallel!
+        if !join_chunks_key_ty_ok(lscan.chunks.view_of(), lk0, l_ty, l_scope.schema.len()) { return .None }
+        let rchunk = fast_flatten_chunks(r_scope.schema, rscan.chunks.view_of())
+        if rchunk.columns[rk0].ty != r_ty { return .None }
+        let .Some(bm) = PerfectBitmapIndex.build_i64(rchunk.columns[rk0], max_span) else { return .None }
+        let l_chunks = lscan.chunks.view_of()
+        let n_chunks = l_chunks.len()
+        let n_threads = std.tasks.Tasks.width()
+        let use_par = ln >= PAR_JOIN_PROBE_ROW_THRESHOLD && n_chunks >= 2 && n_threads > 1
+        let out_chunks: Vec<columnar.DataChunk> = []
+        let total_matches: u64 = 0
+        if use_par {
+            let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
+            let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
+            let w_res: Vec<(Vec<columnar.DataChunk>, u64)> = std.tasks.run_workers(
+                n_workers,
+                { wid =>
+                    let (cs, ce) = ranges[wid]
+                    let local_out: Vec<columnar.DataChunk> = []
+                    let p_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
+                    let empty_r: Vec<u32> = []
+                    let dummy_r = columnar.DataChunk { columns: [], row_count: 0 }
+                    let local_cnt: u64 = 0
+                    for ci in cs..ce {
+                        let lch = l_chunks[ci]
+                        if lch.row_count == 0 { continue }
+                        w23_probe_bitmap_semi_anti_chunk(lch.columns[lk0], bm, ns0, is_semi, mut p_rows)
+                        local_cnt += p_rows.len()
+                        if !p_rows.is_empty() {
+                            materialize_probe_left_chunk(lch, dummy_r, p_rows.view_of(), empty_r.view_of(), false, true, skip_right_cols, 0, mut local_out)
+                        }
+                    }
+                    (move local_out, local_cnt)
+                },
+            )
+            for wi in 0..w_res.len() {
+                total_matches += w_res[wi].1
+                let wlen = w_res[wi].0.len()
+                for k in 0..wlen {
+                    let ch = (try w_res[wi].0.replace(k, columnar.DataChunk { columns: [], row_count: 0 })).ok() ?? w_res[wi].0[k].clone()
+                    out_chunks.push(move ch)
+                }
+            }
+        } else {
+            let p_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
+            let empty_r: Vec<u32> = []
+            let dummy_r = columnar.DataChunk { columns: [], row_count: 0 }
+            for ci in 0..n_chunks {
+                let lch = l_chunks[ci]
+                if lch.row_count == 0 { continue }
+                w23_probe_bitmap_semi_anti_chunk(lch.columns[lk0], bm, ns0, is_semi, mut p_rows)
+                total_matches += p_rows.len()
+                if !p_rows.is_empty() {
+                    materialize_probe_left_chunk(lch, dummy_r, p_rows.view_of(), empty_r.view_of(), false, true, skip_right_cols, 0, mut out_chunks)
+                }
+            }
+        }
+        let jt_s = if is_semi { "SEMI" } else { "ANTI" }
+        w23_log_physical_hash_join(mut eng, jt_s, cond_str, .Bitmap, false, false, total_matches)
+        return .Some(ScanOutput {
+            scope: out_scope.clone()
+            chunks: out_chunks
+            stats: merge_stats(lscan.stats, rscan.stats)
+            using_cols: out_using_cols.clone()
+        })
+    }
+
+    // Case B: Exact Membership INNER equi-join (unique non-null build keys, no non-key payload, sparse domain)
+    if is_inner && !ns0 && r_scope.schema.len() == 1 && rn > 1
+        && join_chunks_key_ty_ok(lscan.chunks.view_of(), lk0, l_ty, l_scope.schema.len())
+    {
+        let rchunk = fast_flatten_chunks(r_scope.schema, rscan.chunks.view_of())
+        if rchunk.columns[rk0].ty != r_ty { return .None }
+        let .Some(bm) = PerfectBitmapIndex.build_i64(rchunk.columns[rk0], max_span) else { return .None }
+        let span = if bm.non_null_count > 0 { i64_u64_diff(bm.max_key, bm.min_key) + 1 } else { 0u64 }
+        if !bm.unique_non_null || bm.non_null_count == 0 || span <= rn * 2 {
+            return .None
+        }
+        // Probe left chunks directly against exact bitmap; emit left columns + synthesized right key == left key!
+        let emit_right_key = !skip_right_cols.contains(0u64)
+        let l_chunks = lscan.chunks.view_of()
+        let n_chunks = l_chunks.len()
+        let n_threads = std.tasks.Tasks.width()
+        let use_par = ln >= PAR_JOIN_PROBE_ROW_THRESHOLD && n_chunks >= 2 && n_threads > 1
+        let out_chunks: Vec<columnar.DataChunk> = []
+        let total_matches: u64 = 0
+        if use_par {
+            let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
+            let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
+            let w_res: Vec<(Vec<columnar.DataChunk>, u64)> = std.tasks.run_workers(
+                n_workers,
+                { wid =>
+                    let (cs, ce) = ranges[wid]
+                    let local_out: Vec<columnar.DataChunk> = []
+                    let p_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
+                    let local_cnt: u64 = 0
+                    for ci in cs..ce {
+                        let lch = l_chunks[ci]
+                        if lch.row_count == 0 { continue }
+                        w23_probe_bitmap_semi_anti_chunk(lch.columns[lk0], bm, false, true, mut p_rows)
+                        let m = p_rows.len()
+                        local_cnt += m
+                        if m > 0 {
+                            let lcols_n = lch.columns.len()
+                            let mat_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(lcols_n + (if emit_right_key { 1 } else { 0 }))
+                            for c in 0..lcols_n {
+                                mat_cols.push(gather_join_column_range(lch.columns[c], p_rows.view_of(), 0, m, false))
+                            }
+                            if emit_right_key {
+                                mat_cols.push(mat_cols[lk0].clone())
+                            }
+                            local_out.push(columnar.DataChunk.from_columns(move mat_cols))
+                        }
+                    }
+                    (move local_out, local_cnt)
+                },
+            )
+            for wi in 0..w_res.len() {
+                total_matches += w_res[wi].1
+                let wlen = w_res[wi].0.len()
+                for k in 0..wlen {
+                    let ch = (try w_res[wi].0.replace(k, columnar.DataChunk { columns: [], row_count: 0 })).ok() ?? w_res[wi].0[k].clone()
+                    out_chunks.push(move ch)
+                }
+            }
+        } else {
+            let p_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
+            for ci in 0..n_chunks {
+                let lch = l_chunks[ci]
+                if lch.row_count == 0 { continue }
+                w23_probe_bitmap_semi_anti_chunk(lch.columns[lk0], bm, false, true, mut p_rows)
+                let m = p_rows.len()
+                total_matches += m
+                if m > 0 {
+                    let lcols_n = lch.columns.len()
+                    let mat_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(lcols_n + (if emit_right_key { 1 } else { 0 }))
+                    for c in 0..lcols_n {
+                        mat_cols.push(gather_join_column_range(lch.columns[c], p_rows.view_of(), 0, m, false))
+                    }
+                    if emit_right_key {
+                        mat_cols.push(mat_cols[lk0].clone())
+                    }
+                    out_chunks.push(columnar.DataChunk.from_columns(move mat_cols))
+                }
+            }
+        }
+        w23_log_physical_hash_join(mut eng, "INNER", cond_str, .Membership, false, false, total_matches)
+        return .Some(ScanOutput {
+            scope: out_scope.clone()
+            chunks: out_chunks
+            stats: merge_stats(lscan.stats, rscan.stats)
+            using_cols: out_using_cols.clone()
+        })
+    }
+
+    .None
+}
+
+// ----------------------------------------------------------------------------
+// 3. Dense Direct-Array Integer Grouped Aggregation (`try_exec_dense_i64_grouped_agg`)
+//    Zero-hash O(1) direct indexing + fused single-pass scatter + parallel range merge!
+// ----------------------------------------------------------------------------
+
+priv struct DenseI64WorkerState {
+    present: Vec<u8>
+    aggs: Vec<FastAggState>
+}
+
+priv fn dense_agg_state_new(kind: u8, out_ty: columnar.LogicalType, n_slots: u64) -> FastAggState {
+    let st = FastAggState { kind, out_ty }
+    if kind == FAST_AGG_COUNT_STAR || kind == FAST_AGG_COUNT_COL {
+        st.cnt = Vec.with_capacity(n_slots)
+        for _i in 0..n_slots { st.cnt.push(0u64) }
+    } else if kind == FAST_AGG_SUM_I64 || kind == FAST_AGG_MIN_I64 || kind == FAST_AGG_MAX_I64 {
+        st.i64_v = Vec.with_capacity(n_slots)
+        st.has_val = Vec.with_capacity(n_slots)
+        for _i in 0..n_slots {
+            st.i64_v.push(0i64)
+            st.has_val.push(0u8)
+        }
+    } else if kind == FAST_AGG_AVG_I64 {
+        st.i64_v = Vec.with_capacity(n_slots)
+        st.cnt = Vec.with_capacity(n_slots)
+        for _i in 0..n_slots {
+            st.i64_v.push(0i64)
+            st.cnt.push(0u64)
+        }
+    } else if kind == FAST_AGG_SUM_F64 || kind == FAST_AGG_MIN_F64 || kind == FAST_AGG_MAX_F64 {
+        st.f64_v = Vec.with_capacity(n_slots)
+        st.has_val = Vec.with_capacity(n_slots)
+        for _i in 0..n_slots {
+            st.f64_v.push(0.0)
+            st.has_val.push(0u8)
+        }
+    } else if kind == FAST_AGG_AVG_F64 {
+        st.f64_v = Vec.with_capacity(n_slots)
+        st.cnt = Vec.with_capacity(n_slots)
+        for _i in 0..n_slots {
+            st.f64_v.push(0.0)
+            st.cnt.push(0u64)
+        }
+    }
+    st
+}
+
+priv fn dense_resolve_direct_col_idx(
+    arena: sqlparser.AstArena,
+    scope: engine_expr.EvalScope,
+    eid: sqlparser.ExprId,
+) -> Option<u64> {
+    if arena.exprs[eid.raw.to_u64()] is .ColumnRef { table, name } {
+        return scope.resolve_column(table, name)
+    }
+    .None
+}
+
+priv fn dense_scatter_col_direct(
+    mut acc: FastAggState,
+    gids: [u64],
+    ac: columnar.ColumnVector,
+) {
+    let n = gids.len()
+    let kind = acc.kind
+    let all_v = ac.validity.all_valid
+    if kind == FAST_AGG_COUNT_COL {
+        if all_v {
+            for r in 0..n { acc.cnt[gids[r]] += 1 }
+        } else {
+            for r in 0..n {
+                if ac.validity.is_valid(r) { acc.cnt[gids[r]] += 1 }
+            }
+        }
+        return
+    }
+    if kind == FAST_AGG_SUM_I64 {
+        let ints = ac.ints.view_of()
+        if !acc.i128_active && all_v {
+            let r: u64 = 0
+            while r < n {
+                let g = gids[r]
+                let x = ints[r]
+                let prev = acc.i64_v[g]
+                let next = prev.wrapping_add(x)
+                if ((prev ^ next) & (x ^ next)) < 0 {
+                    fast_agg_ensure_i128(mut acc)
+                    while r < n {
+                        let g2 = gids[r]
+                        let (nh, nl) = engine_expr.agg_i128_add(acc.i128_hi[g2], acc.i64_v[g2].to_u64(), ints[r])
+                        acc.i128_hi[g2] = nh
+                        acc.i64_v[g2] = nl.to_i64()
+                        acc.has_val[g2] = 1u8
+                        r += 1
+                    }
+                    return
+                }
+                acc.i64_v[g] = next
+                acc.has_val[g] = 1u8
+                r += 1
+            }
+            return
+        }
+        for r in 0..n {
+            if !all_v && !ac.validity.is_valid(r) { continue }
+            let g = gids[r]
+            let x = ints[r]
+            if !acc.i128_active {
+                let prev = acc.i64_v[g]
+                let next = prev.wrapping_add(x)
+                if ((prev ^ next) & (x ^ next)) < 0 {
+                    fast_agg_ensure_i128(mut acc)
+                    let (nh, nl) = engine_expr.agg_i128_add(acc.i128_hi[g], prev.to_u64(), x)
+                    acc.i128_hi[g] = nh
+                    acc.i64_v[g] = nl.to_i64()
+                } else {
+                    acc.i64_v[g] = next
+                }
+            } else {
+                let (nh, nl) = engine_expr.agg_i128_add(acc.i128_hi[g], acc.i64_v[g].to_u64(), x)
+                acc.i128_hi[g] = nh
+                acc.i64_v[g] = nl.to_i64()
+            }
+            acc.has_val[g] = 1u8
+        }
+        return
+    }
+    if kind == FAST_AGG_AVG_I64 {
+        let ints = ac.ints.view_of()
+        for r in 0..n {
+            if !all_v && !ac.validity.is_valid(r) { continue }
+            let g = gids[r]
+            let x = ints[r]
+            if !acc.i128_active {
+                let prev = acc.i64_v[g]
+                let next = prev.wrapping_add(x)
+                if ((prev ^ next) & (x ^ next)) < 0 {
+                    fast_agg_ensure_i128(mut acc)
+                    let (nh, nl) = engine_expr.agg_i128_add(acc.i128_hi[g], prev.to_u64(), x)
+                    acc.i128_hi[g] = nh
+                    acc.i64_v[g] = nl.to_i64()
+                } else {
+                    acc.i64_v[g] = next
+                }
+            } else {
+                let (nh, nl) = engine_expr.agg_i128_add(acc.i128_hi[g], acc.i64_v[g].to_u64(), x)
+                acc.i128_hi[g] = nh
+                acc.i64_v[g] = nl.to_i64()
+            }
+            acc.cnt[g] += 1
+        }
+        return
+    }
+    if kind == FAST_AGG_SUM_F64 {
+        let flts = ac.floats.view_of()
+        if all_v {
+            for r in 0..n {
+                let g = gids[r]
+                acc.f64_v[g] += flts[r]
+                acc.has_val[g] = 1u8
+            }
+        } else {
+            for r in 0..n {
+                if ac.validity.is_valid(r) {
+                    let g = gids[r]
+                    acc.f64_v[g] += flts[r]
+                    acc.has_val[g] = 1u8
+                }
+            }
+        }
+        return
+    }
+    if kind == FAST_AGG_AVG_F64 {
+        let flts = ac.floats.view_of()
+        if all_v {
+            for r in 0..n {
+                let g = gids[r]
+                acc.f64_v[g] += flts[r]
+                acc.cnt[g] += 1
+            }
+        } else {
+            for r in 0..n {
+                if ac.validity.is_valid(r) {
+                    let g = gids[r]
+                    acc.f64_v[g] += flts[r]
+                    acc.cnt[g] += 1
+                }
+            }
+        }
+        return
+    }
+    if kind == FAST_AGG_MIN_I64 {
+        let ints = ac.ints.view_of()
+        if all_v {
+            for r in 0..n {
+                let g = gids[r]
+                let x = ints[r]
+                if acc.has_val[g] == 0u8 || x < acc.i64_v[g] {
+                    acc.i64_v[g] = x
+                    acc.has_val[g] = 1u8
+                }
+            }
+        } else {
+            for r in 0..n {
+                if ac.validity.is_valid(r) {
+                    let g = gids[r]
+                    let x = ints[r]
+                    if acc.has_val[g] == 0u8 || x < acc.i64_v[g] {
+                        acc.i64_v[g] = x
+                        acc.has_val[g] = 1u8
+                    }
+                }
+            }
+        }
+        return
+    }
+    if kind == FAST_AGG_MAX_I64 {
+        let ints = ac.ints.view_of()
+        if all_v {
+            for r in 0..n {
+                let g = gids[r]
+                let x = ints[r]
+                if acc.has_val[g] == 0u8 || x > acc.i64_v[g] {
+                    acc.i64_v[g] = x
+                    acc.has_val[g] = 1u8
+                }
+            }
+        } else {
+            for r in 0..n {
+                if ac.validity.is_valid(r) {
+                    let g = gids[r]
+                    let x = ints[r]
+                    if acc.has_val[g] == 0u8 || x > acc.i64_v[g] {
+                        acc.i64_v[g] = x
+                        acc.has_val[g] = 1u8
+                    }
+                }
+            }
+        }
+        return
+    }
+    if kind == FAST_AGG_MIN_F64 || kind == FAST_AGG_MAX_F64 {
+        let is_min = kind == FAST_AGG_MIN_F64
+        let flts = ac.floats.view_of()
+        for r in 0..n {
+            if !all_v && !ac.validity.is_valid(r) { continue }
+            let g = gids[r]
+            let x = flts[r]
+            if acc.has_val[g] == 0u8 {
+                acc.f64_v[g] = x
+                acc.has_val[g] = 1u8
+            } else if !std.f64.is_nan(x) {
+                let cur = acc.f64_v[g]
+                if std.f64.is_nan(cur) || (if is_min { x < cur } else { x > cur }) {
+                    acc.f64_v[g] = x
+                }
+            }
+        }
+    }
+}
+
+priv fn dense_ingest_chunk_direct(
+    ch: columnar.DataChunk,
+    key_ci: u64,
+    min_k: i64,
+    null_slot: u64,
+    arg_cis: [Option<u64>],
+    mut st: DenseI64WorkerState,
+) {
+    let kcol = ch.columns[key_ci]
+    let n = kcol.len
+    let k_ints = kcol.ints.view_of()
+    let k_all_v = kcol.validity.all_valid
+    let naggs = st.aggs.len()
+
+    // Specialized fused loop for the common all-valid key case (zero ColumnVector clones, zero row_gids alloc!)
+    if k_all_v {
+        let count_star_ai: u64 = std.u64.MAX
+        let sum_i64_ai: u64 = std.u64.MAX
+        let sum_aci: u64 = 0
+        for ai in 0..naggs {
+            let ak = st.aggs[ai].kind
+            if ak == FAST_AGG_COUNT_STAR && count_star_ai == std.u64.MAX {
+                count_star_ai = ai
+            } else if ak == FAST_AGG_SUM_I64 && sum_i64_ai == std.u64.MAX && !st.aggs[ai].i128_active {
+                if arg_cis[ai] is .Some(aci) && ch.columns[aci].validity.all_valid {
+                    sum_i64_ai = ai
+                    sum_aci = aci
+                }
+            }
+        }
+        // Ultra-fast fused path for (k, sum(v), count(*)) — e.g. High-Card 50K groups!
+        if naggs == 2 && count_star_ai != std.u64.MAX && sum_i64_ai != std.u64.MAX {
+            let a_ints = ch.columns[sum_aci].ints.view_of()
+            let r: u64 = 0
+            let ovf = false
+            while r < n {
+                let g = i64_u64_diff(k_ints[r], min_k)
+                st.present[g] = 1u8
+                st.aggs[count_star_ai].cnt[g] += 1
+                let x = a_ints[r]
+                let prev = st.aggs[sum_i64_ai].i64_v[g]
+                let next = prev.wrapping_add(x)
+                if ((prev ^ next) & (x ^ next)) < 0 {
+                    ovf = true
+                    break
+                }
+                st.aggs[sum_i64_ai].i64_v[g] = next
+                st.aggs[sum_i64_ai].has_val[g] = 1u8
+                r += 1
+            }
+            if !ovf { return }
+            fast_agg_ensure_i128(mut st.aggs[sum_i64_ai])
+            while r < n {
+                let g = i64_u64_diff(k_ints[r], min_k)
+                st.present[g] = 1u8
+                st.aggs[count_star_ai].cnt[g] += 1
+                let (nh, nl) = engine_expr.agg_i128_add(st.aggs[sum_i64_ai].i128_hi[g], st.aggs[sum_i64_ai].i64_v[g].to_u64(), a_ints[r])
+                st.aggs[sum_i64_ai].i128_hi[g] = nh
+                st.aggs[sum_i64_ai].i64_v[g] = nl.to_i64()
+                st.aggs[sum_i64_ai].has_val[g] = 1u8
+                r += 1
+            }
+            return
+        }
+        let gids: Vec<u64> = Vec.with_capacity(n)
+        for r in 0..n {
+            let g = i64_u64_diff(k_ints[r], min_k)
+            st.present[g] = 1u8
+            gids.push(g)
+        }
+        for ai in 0..naggs {
+            if st.aggs[ai].kind == FAST_AGG_COUNT_STAR {
+                for r in 0..n { st.aggs[ai].cnt[gids[r]] += 1 }
+            } else if arg_cis[ai] is .Some(aci) {
+                dense_scatter_col_direct(mut st.aggs[ai], gids.view_of(), ch.columns[aci])
+            }
+        }
+        return
+    }
+
+    let gids: Vec<u64> = Vec.with_capacity(n)
+    for r in 0..n {
+        let g = if kcol.validity.is_valid(r) {
+            i64_u64_diff(k_ints[r], min_k)
+        } else {
+            null_slot
+        }
+        st.present[g] = 1u8
+        gids.push(g)
+    }
+    for ai in 0..naggs {
+        if st.aggs[ai].kind == FAST_AGG_COUNT_STAR {
+            for r in 0..n { st.aggs[ai].cnt[gids[r]] += 1 }
+        } else if arg_cis[ai] is .Some(aci) {
+            dense_scatter_col_direct(mut st.aggs[ai], gids.view_of(), ch.columns[aci])
+        }
+    }
+}
+
+priv fn dense_merge_slot_into_gt(
+    mut dst: FastGroupTable,
+    slot: u64,
+    min_k: i64,
+    null_slot: u64,
+    workers: [DenseI64WorkerState],
+) {
+    let nw = workers.len()
+    let any = for wi in 0..nw {
+        if workers[wi].present[slot] != 0u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any { return }
+    let ng = dst.n_groups
+    if slot == null_slot {
+        dst.null_gid = ng
+        dst.keys_i64.push(0i64)
+    } else {
+        dst.keys_i64.push(min_k.wrapping_add(slot.to_i64()))
+    }
+    dst.n_groups = ng + 1
+    fast_aggs_push_empty(mut dst.aggs)
+    for wi in 0..nw {
+        if workers[wi].present[slot] == 0u8 { continue }
+        for ai in 0..dst.aggs.len() {
+            fast_agg_merge_one(mut dst.aggs[ai], ng, workers[wi].aggs[ai], slot)
+        }
+    }
+}
+
+/// Attempts dense direct-array 1-key i64 grouped aggregation.
+/// Returns `Some(parts)` ready for direct emission in `try_exec_fast_grouped_agg`, or `None` to fall back.
+priv fn try_exec_dense_i64_grouped_agg(
+    arena: sqlparser.AstArena,
+    scope: engine_expr.EvalScope,
+    chunks: [columnar.DataChunk],
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: engine_expr.SubqueryCache,
+    gb_expr: sqlparser.ExprId,
+    key_ty: columnar.LogicalType,
+    agg_kinds: [u8],
+    agg_out_tys: [columnar.LogicalType],
+    arg_tys: [Option<columnar.LogicalType>],
+    arg_exprs: [Option<sqlparser.ExprId>],
+    total_rows: u64,
+) -> Option<Vec<FastGroupTable>> needs { std.tasks.Tasks } {
+    let key_col_idx_opt = dense_resolve_direct_col_idx(arena, scope, gb_expr)
+    let .Some(key_ci) = key_col_idx_opt else { return .None }
+    let naggs = agg_kinds.len()
+    let arg_cis: Vec<Option<u64>> = Vec.with_capacity(naggs)
+    for ai in 0..naggs {
+        if arg_exprs[ai] is .Some(ae) {
+            let .Some(aci) = dense_resolve_direct_col_idx(arena, scope, ae) else { return .None }
+            arg_cis.push(.Some(aci))
+        } else {
+            arg_cis.push(.None)
+        }
+    }
+    // Verify all chunks share exact expected column types and compute global min/max in parallel!
+    let n_chunks = chunks.len()
+    let n_threads = std.tasks.Tasks.width()
+    let use_par = total_rows >= PAR_HASH_AGG_ROW_THRESHOLD && n_chunks >= 2 && n_threads > 1
+    let n_workers = if use_par { std.num.min(std.num.min(n_threads, n_chunks), 16) } else { 1 }
+    let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
+
+    let min_k: i64 = 0
+    let max_k: i64 = 0
+    let has_nn = false
+    if use_par {
+        let mm_res: Vec<(bool, bool, i64, i64)> = std.tasks.run_workers(
+            n_workers,
+            { wid =>
+                let (cs, ce) = ranges[wid]
+                let ok = true
+                let l_has = false
+                let l_min: i64 = 0
+                let l_max: i64 = 0
+                for ci in cs..ce {
+                    let ch = chunks[ci]
+                    if ch.row_count == 0 { continue }
+                    if key_ci >= ch.columns.len() || ch.columns[key_ci].ty != key_ty {
+                        ok = false
+                        break
+                    }
+                    for ai in 0..naggs {
+                        if arg_cis[ai] is .Some(aci) {
+                            if aci >= ch.columns.len() { ok = false; break }
+                            if arg_tys[ai] is .Some(ety) && ch.columns[aci].ty != ety { ok = false; break }
+                        }
+                    }
+                    if !ok { break }
+                    let kc = ch.columns[key_ci]
+                    let ints = kc.ints.view_of()
+                    if kc.validity.all_valid {
+                        if !l_has {
+                            l_min = ints[0]
+                            l_max = ints[0]
+                            l_has = true
+                        }
+                        for r in 0..kc.len {
+                            let v = ints[r]
+                            if v < l_min { l_min = v }
+                            if v > l_max { l_max = v }
+                        }
+                    } else {
+                        for r in 0..kc.len {
+                            if kc.validity.is_valid(r) {
+                                let v = ints[r]
+                                if !l_has {
+                                    l_min = v
+                                    l_max = v
+                                    l_has = true
+                                } else {
+                                    if v < l_min { l_min = v }
+                                    if v > l_max { l_max = v }
+                                }
+                            }
+                        }
+                    }
+                }
+                (ok, l_has, l_min, l_max)
+            },
+        )
+        for wi in 0..mm_res.len() {
+            let (ok, lh, lmin, lmax) = mm_res[wi]
+            if !ok { return .None }
+            if lh {
+                if !has_nn {
+                    min_k = lmin
+                    max_k = lmax
+                    has_nn = true
+                } else {
+                    if lmin < min_k { min_k = lmin }
+                    if lmax > max_k { max_k = lmax }
+                }
+            }
+        }
+    } else {
+        for ci in 0..n_chunks {
+            let ch = chunks[ci]
+            if ch.row_count == 0 { continue }
+            if key_ci >= ch.columns.len() || ch.columns[key_ci].ty != key_ty { return .None }
+            for ai in 0..naggs {
+                if arg_cis[ai] is .Some(aci) {
+                    if aci >= ch.columns.len() { return .None }
+                    if arg_tys[ai] is .Some(ety) && ch.columns[aci].ty != ety { return .None }
+                }
+            }
+            let kc = ch.columns[key_ci]
+            let ints = kc.ints.view_of()
+            if kc.validity.all_valid {
+                if !has_nn { min_k = ints[0]; max_k = ints[0]; has_nn = true }
+                for r in 0..kc.len {
+                    let v = ints[r]
+                    if v < min_k { min_k = v }
+                    if v > max_k { max_k = v }
+                }
+            } else {
+                for r in 0..kc.len {
+                    if kc.validity.is_valid(r) {
+                        let v = ints[r]
+                        if !has_nn { min_k = v; max_k = v; has_nn = true }
+                        else {
+                            if v < min_k { min_k = v }
+                            if v > max_k { max_k = v }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let span: u64 = if has_nn {
+        let diff = i64_u64_diff(max_k, min_k)
+        if diff >= W23_DENSE_AGG_MAX_SPAN { return .None }
+        diff + 1
+    } else {
+        0u64
+    }
+    let null_slot = span
+    let n_slots = span + 1
+    let _ = fts_indexes
+    let _ = sq_cache
+
+    // Cap worker count when dense table is large so L2/L3 cache pressure stays low
+    let eff_workers = if !use_par {
+        1
+    } else if n_slots > 32768 {
+        std.num.min(n_workers, 8)
+    } else {
+        n_workers
+    }
+    let eff_ranges = make_worker_chunk_ranges(n_chunks, eff_workers)
+
+    let worker_states: Vec<DenseI64WorkerState> = if eff_workers <= 1 {
+        let pres: Vec<u8> = Vec.with_capacity(n_slots)
+        for _i in 0..n_slots { pres.push(0u8) }
+        let aggs: Vec<FastAggState> = Vec.with_capacity(naggs)
+        for ai in 0..naggs { aggs.push(dense_agg_state_new(agg_kinds[ai], agg_out_tys[ai], n_slots)) }
+        let st = DenseI64WorkerState { present: move pres, aggs: move aggs }
+        for ci in 0..n_chunks {
+            let ch = chunks[ci]
+            if ch.row_count == 0 { continue }
+            dense_ingest_chunk_direct(ch, key_ci, min_k, null_slot, arg_cis.view_of(), mut st)
+        }
+        [move st]
+    } else {
+        std.tasks.run_workers(
+            eff_workers,
+            { wid =>
+                let (cs, ce) = eff_ranges[wid]
+                let pres: Vec<u8> = Vec.with_capacity(n_slots)
+                for _i in 0..n_slots { pres.push(0u8) }
+                let aggs: Vec<FastAggState> = Vec.with_capacity(naggs)
+                for ai in 0..naggs { aggs.push(dense_agg_state_new(agg_kinds[ai], agg_out_tys[ai], n_slots)) }
+                let st = DenseI64WorkerState { present: move pres, aggs: move aggs }
+                for ci in cs..ce {
+                    let ch = chunks[ci]
+                    if ch.row_count == 0 { continue }
+                    dense_ingest_chunk_direct(ch, key_ci, min_k, null_slot, arg_cis.view_of(), mut st)
+                }
+                st
+            },
+        )
+    }
+
+    // Compact merged slots into FastGroupTable part(s) with ZERO hashing!
+    let key_tys_arr: Vec<columnar.LogicalType> = [key_ty]
+    if eff_workers <= 1 || n_slots < 4096 {
+        let gt = fast_gt_new(FAST_KEY_I64, key_tys_arr.view_of(), agg_kinds, agg_out_tys, 16u64)
+        gt.keys_i64.reserve(n_slots)
+        for s in 0..n_slots {
+            dense_merge_slot_into_gt(mut gt, s, min_k, null_slot, worker_states.view_of())
+        }
+        return .Some([move gt])
+    }
+
+    let n_parts = std.num.min(eff_workers, 8)
+    let slot_ranges = make_worker_chunk_ranges(n_slots, n_parts)
+    let parts: Vec<FastGroupTable> = std.tasks.run_workers(
+        n_parts,
+        { pid =>
+            let (ss, se) = slot_ranges[pid]
+            let gt = fast_gt_new(FAST_KEY_I64, key_tys_arr.view_of(), agg_kinds, agg_out_tys, 16u64)
+            gt.keys_i64.reserve(se - ss)
+            for s in ss..se {
+                dense_merge_slot_into_gt(mut gt, s, min_k, null_slot, worker_states.view_of())
+            }
+            gt
+        },
+    )
+    .Some(move parts)
+}
+
+// ----------------------------------------------------------------------------
+// 4. Parallel Global Aggregation with `FILTER` Clause Support
+//    Eliminates single-threaded bottleneck in `hash_join_dict_surviving.test`!
+// ----------------------------------------------------------------------------
+
+priv fn w23_int128_parse(raw: str) -> Option<W23Int128> { W23Int128.parse(raw) }
+priv fn w23_int128_cmp(a: W23Int128, b: W23Int128) -> Ordering { W23Int128.cmp_val(a, b) }
+priv fn w23_int128_diff_u64(a: W23Int128, b: W23Int128) -> Option<u64> { W23Int128.diff_u64(a, b) }
+priv fn w23_bitmap_build_i64(col: columnar.ColumnVector, max_span: u64) -> Option<PerfectBitmapIndex> { PerfectBitmapIndex.build_i64(col, max_span) }
+priv fn w23_bitmap_contains(idx: PerfectBitmapIndex, k: i64) -> bool { idx.contains(k) }
+
+priv fn fast_agg_spec_is_global_par_candidate(sp: engine_expr.AggSpec) -> bool {
+    if sp.distinct || !sp.order_by.is_empty()
+        || sp.export_state || sp.arg2_expr.is_some() || sp.top_n > 0 || sp.top_n_expr.is_some()
+    {
+        return false
+    }
+    if sp.name == "COUNT" {
+        return sp.star_arg || sp.arg_expr.is_some()
+    }
+    if engine_expr.parse_decimal_type_width_scale(sp.type_hint).is_some() {
+        return false
+    }
+    let th_up = sqlparser.to_upper_ascii(sp.type_hint.trim())
+    if sp.name == "SUM" {
+        return sp.arg_expr.is_some() && th_up != "UHUGEINT"
+    }
+    if sp.name == "AVG" || sp.name == "MEAN" {
+        if th_up.contains("DATE") || th_up.contains("TIME") || th_up.contains("INTERVAL") {
+            return false
+        }
+        return sp.arg_expr.is_some()
+    }
+    if sp.name == "MIN" || sp.name == "MAX" {
+        return sp.arg_expr.is_some()
+    }
+    false
+}
+
+priv fn fast_global_update_filtered(
+    mut acc: FastGlobalAcc,
+    fcol: columnar.ColumnVector,
+    arg_opt: Option<columnar.ColumnVector>,
+) {
+    let n = fcol.len
+    let f_all_v = fcol.validity.all_valid
+    let fb = fcol.bools.view_of()
+    let kind = acc.kind
+    if kind == FAST_AGG_COUNT_STAR {
+        if f_all_v {
+            let c: u64 = 0
+            for r in 0..n {
+                if fb[r] != 0u8 { c += 1 }
+            }
+            acc.cnt += c
+        } else {
+            let c: u64 = 0
+            for r in 0..n {
+                if fcol.validity.is_valid(r) && fb[r] != 0u8 { c += 1 }
+            }
+            acc.cnt += c
+        }
+        return
+    }
+    let .Some(ac) = arg_opt else { return }
+    let a_all_v = ac.validity.all_valid
+    if kind == FAST_AGG_COUNT_COL {
+        let c: u64 = 0
+        for r in 0..n {
+            if (!f_all_v && !fcol.validity.is_valid(r)) || fb[r] == 0u8 { continue }
+            if a_all_v || ac.validity.is_valid(r) { c += 1 }
+        }
+        acc.cnt += c
+        return
+    }
+    if kind == FAST_AGG_SUM_I64 {
+        let ints = ac.ints.view_of()
+        for r in 0..n {
+            if (!f_all_v && !fcol.validity.is_valid(r)) || fb[r] == 0u8 { continue }
+            if !a_all_v && !ac.validity.is_valid(r) { continue }
+            fast_global_add_i64_val(mut acc, ints[r])
+            acc.has_val = true
+        }
+        return
+    }
+    if kind == FAST_AGG_AVG_I64 {
+        let ints = ac.ints.view_of()
+        for r in 0..n {
+            if (!f_all_v && !fcol.validity.is_valid(r)) || fb[r] == 0u8 { continue }
+            if !a_all_v && !ac.validity.is_valid(r) { continue }
+            fast_global_add_i64_val(mut acc, ints[r])
+            acc.cnt += 1
+        }
+        return
+    }
+    if kind == FAST_AGG_SUM_F64 || kind == FAST_AGG_AVG_F64 {
+        let flts = ac.floats.view_of()
+        for r in 0..n {
+            if (!f_all_v && !fcol.validity.is_valid(r)) || fb[r] == 0u8 { continue }
+            if !a_all_v && !ac.validity.is_valid(r) { continue }
+            acc.f64_v += flts[r]
+            acc.cnt += 1
+            acc.has_val = true
+        }
+        return
+    }
+    if kind == FAST_AGG_MIN_I64 || kind == FAST_AGG_MAX_I64 {
+        let ints = ac.ints.view_of()
+        for r in 0..n {
+            if (!f_all_v && !fcol.validity.is_valid(r)) || fb[r] == 0u8 { continue }
+            if !a_all_v && !ac.validity.is_valid(r) { continue }
+            let x = ints[r]
+            if !acc.has_val || (if kind == FAST_AGG_MIN_I64 { x < acc.i64_v } else { x > acc.i64_v }) {
+                acc.i64_v = x
+                acc.has_val = true
+            }
+        }
+        return
+    }
+    if kind == FAST_AGG_MIN_F64 || kind == FAST_AGG_MAX_F64 {
+        let flts = ac.floats.view_of()
+        for r in 0..n {
+            if (!f_all_v && !fcol.validity.is_valid(r)) || fb[r] == 0u8 { continue }
+            if !a_all_v && !ac.validity.is_valid(r) { continue }
+            let x = flts[r]
+            if !acc.has_val || (if kind == FAST_AGG_MIN_F64 { x < acc.f64_v } else { x > acc.f64_v }) {
+                acc.f64_v = x
+                acc.has_val = true
+            }
+        }
+    }
+}
