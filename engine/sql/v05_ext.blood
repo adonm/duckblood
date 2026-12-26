@@ -61,6 +61,74 @@ priv fn scan_delta_uri(
     }
 }
 
+priv fn v05_strip_trailing_slash(p: str) -> str {
+    let s = p.trim()
+    while s.len() > 1 && s.ends_with("/") {
+        let v: view str = s[0..(s.len() - 1)]
+        s = v.to_owned()
+    }
+    s
+}
+
+priv fn scan_copy_dir_tvf(
+    eng: Engine,
+    src_in: str,
+    dst_in: str,
+    alias: str,
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let src = v05_strip_trailing_slash(src_in)
+    let dst = v05_strip_trailing_slash(dst_in)
+    if src.is_empty() || dst.is_empty() {
+        fail .Bind { message: "Binder Error: copy_dir(src, dst) requires non-empty source and destination paths" }
+    }
+    let copied: u64 = 0
+    let eff_prefix = "$src/"
+    let entries = (try eng.cache.list_prefix(eff_prefix)).ok() ?? []
+    if entries.is_empty() {
+        if eng.settings.lookup("FILE_SEARCH_PATH") is .Some(sp_raw) {
+            for seg in sp_raw.split(",") {
+                let base = v05_strip_trailing_slash(seg)
+                if base.is_empty() { continue }
+                let cand_pfx = "$base/$src/"
+                let cand_entries = (try eng.cache.list_prefix(cand_pfx)).ok() ?? []
+                if !cand_entries.is_empty() {
+                    eff_prefix = move cand_pfx
+                    entries = move cand_entries
+                    break
+                }
+            }
+        }
+    }
+    for ent in entries {
+        let rel: str = if ent.uri.starts_with(eff_prefix) {
+            let rv: view str = ent.uri[eff_prefix.len()..ent.uri.len()]
+            rv.to_owned()
+        } else if (try ent.uri.find(eff_prefix)).ok() is .Some(pos) {
+            let rv: view str = ent.uri[(pos + eff_prefix.len())..ent.uri.len()]
+            rv.to_owned()
+        } else {
+            continue
+        }
+        if rel.is_empty() { continue }
+        let raw = try { eng.cache.read_all(ent.uri)? } catch { e => fail .Vfs(e) }
+        let dst_uri = "$dst/$rel"
+        let _ = try { eng.cache.put(dst_uri, raw.view_of())? } catch { e => fail .Vfs(e) }
+        copied += 1
+    }
+    let schema = columnar.Schema.new([columnar.ColumnDef { name: "files_copied", ty: .Int64 }])
+    let c0 = columnar.ColumnVector.from_i64([copied.to_i64()])
+    let qual = if alias.is_empty() { "copy_dir" } else { alias.clone() }
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(schema, qual)
+        chunks: [columnar.DataChunk.from_columns([move c0])]
+        stats: QueryStats {}
+    }
+}
+
 priv fn scan_delta_history_tvf(
     eng: Engine,
     uri: str,
@@ -137,50 +205,247 @@ priv fn widen_xlsx_type(a: columnar.LogicalType, b: columnar.LogicalType) -> col
     .Varchar
 }
 
-priv fn xlsx_sheet_to_chunks(
+priv struct XlsxReadOptions {
+    sheet_opt: Option<str> = .None
+    header_opt: Option<bool> = .None
+    range_opt: Option<str> = .None
+    all_varchar: bool = false
+    empty_as_varchar: bool = false
+    stop_at_empty_opt: Option<bool> = .None
+    normalize_names: bool = false
+}
+
+priv fn parse_xlsx_col_letters(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 3 { return .None }
+    let acc: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        let d: u64 = if c >= 'A' && c <= 'Z' {
+            (c - 'A').to_u64() + 1
+        } else if c >= 'a' && c <= 'z' {
+            (c - 'a').to_u64() + 1
+        } else {
+            return .None
+        }
+        acc = acc * 26 + d
+    }
+    // Excel max column XFD = 16384
+    if acc == 0 || acc > 16384 { return .None }
+    .Some(acc - 1)
+}
+
+priv fn parse_xlsx_cell_ref(tok: str) -> Option<(Option<u64>, Option<u64>)> {
+    let t = tok.trim()
+    if t.is_empty() { return .None }
+    let b: [u8] = t
+    let i: u64 = 0
+    while i < b.len() && ((b[i] >= 'A' && b[i] <= 'Z') || (b[i] >= 'a' && b[i] <= 'z')) {
+        i += 1
+    }
+    let col_part: view str = t[0..i]
+    let row_part: view str = t[i..t.len()]
+    let col_opt: Option<u64> = if !col_part.is_empty() {
+        let .Some(c) = parse_xlsx_col_letters(col_part.to_owned()) else { return .None }
+        .Some(c)
+    } else {
+        .None
+    }
+    let row_opt: Option<u64> = if !row_part.is_empty() {
+        let .Some(r) = (try std.num.parse_u64(row_part.to_owned())).ok() else { return .None }
+        if r == 0 || r > 1048576 { return .None }
+        .Some(r - 1)
+    } else {
+        .None
+    }
+    if col_opt.is_none() && row_opt.is_none() { return .None }
+    .Some((col_opt, row_opt))
+}
+
+priv fn parse_xlsx_range_bounds(
+    rng_raw: str,
+    max_rows: u64,
+    max_cols: u64,
+) -> (u64, u64, u64, u64) fails { engine_core.Error } {
+    let parts = rng_raw.trim().split(":")
+    if parts.len() != 2 {
+        fail .Bind { message: "Binder Error: Invalid range '$rng_raw' specified" }
+    }
+    let .Some((sc_opt, sr_opt)) = parse_xlsx_cell_ref(parts[0]) else {
+        fail .Bind { message: "Binder Error: Invalid range '$rng_raw' specified" }
+    }
+    let .Some((ec_opt, er_opt)) = parse_xlsx_cell_ref(parts[1]) else {
+        fail .Bind { message: "Binder Error: Invalid range '$rng_raw' specified" }
+    }
+    let start_col: u64 = sc_opt ?? 0
+    let end_col: u64 = ec_opt ?? (if max_cols > 0 { max_cols - 1 } else { 0 })
+    let start_row: u64 = sr_opt ?? 0
+    let end_row: u64 = er_opt ?? (if max_rows > 0 { max_rows - 1 } else { 0 })
+    if start_col > end_col || start_row > end_row {
+        fail .Bind { message: "Binder Error: Invalid range '$rng_raw' specified" }
+    }
+    (start_row, end_row, start_col, end_col)
+}
+
+priv fn normalize_xlsx_col_name(raw: str) -> str {
+    let b: [u8] = raw.trim()
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let prev_us = false
+    for i in 0..b.len() {
+        let c = b[i]
+        let is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if is_alnum {
+            let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+            out.push_byte(lc)
+            prev_us = false
+        } else if !prev_us && out.len() > 0 {
+            out.push_byte('_')
+            prev_us = true
+        }
+    }
+    let s = out.to_str() ?? raw.clone()
+    while s.ends_with("_") && s.len() > 1 {
+        let v: view str = s[0..(s.len() - 1)]
+        s = v.to_owned()
+    }
+    if s.is_empty() { "_" } else { s }
+}
+
+priv fn xlsx_row_is_all_empty(row: [xlsx.Cell], c_start: u64, c_end_excl: u64) -> bool {
+    let hi = std.num.min(row.len(), c_end_excl)
+    for c in c_start..hi {
+        if !row[c].is_empty() { return false }
+    }
+    true
+}
+
+priv fn xlsx_sheet_to_chunks_opts(
     sheet: xlsx.Sheet,
-    has_header: bool,
-) -> (columnar.Schema, Vec<columnar.DataChunk>) {
-    let ncols = sheet.col_count()
-    if sheet.rows.is_empty() || ncols == 0 {
+    opts: XlsxReadOptions,
+) -> (columnar.Schema, Vec<columnar.DataChunk>) fails { engine_core.Error } {
+    let raw_nrows = sheet.rows.len()
+    let raw_ncols = sheet.col_count()
+    let start_row: u64 = 0
+    let end_row_incl: u64 = if raw_nrows > 0 { raw_nrows - 1 } else { 0 }
+    let start_col: u64 = 0
+    let end_col_incl: u64 = if raw_ncols > 0 { raw_ncols - 1 } else { 0 }
+    let has_explicit_range = opts.range_opt.is_some()
+    if opts.range_opt is .Some(rng_s) {
+        let (sr, er, sc, ec) = parse_xlsx_range_bounds(rng_s, raw_nrows, raw_ncols)?
+        start_row = sr
+        end_row_incl = er
+        start_col = sc
+        end_col_incl = ec
+    }
+    if raw_nrows == 0 || (raw_ncols == 0 && !has_explicit_range) {
         return (columnar.Schema.new([]), [])
+    }
+    let ncols = end_col_incl - start_col + 1
+    if ncols == 0 {
+        return (columnar.Schema.new([]), [])
+    }
+    let actual_end_excl = std.num.min(end_row_incl + 1, raw_nrows)
+    let stop_at_empty = opts.stop_at_empty_opt ?? !has_explicit_range
+    if start_row >= actual_end_excl {
+        // Explicit range beyond sheet data: return empty schema with range column letters
+        let defs: Vec<columnar.ColumnDef> = Vec.with_capacity(ncols)
+        let dty: columnar.LogicalType = if opts.all_varchar || opts.empty_as_varchar { .Varchar } else { .Float64 }
+        for c in 0..ncols {
+            defs.push(columnar.ColumnDef { name: xlsx_col_letters(start_col + c), ty: dty })
+        }
+        return (columnar.Schema.new(move defs), [])
+    }
+
+    // Auto-detect header when not explicitly specified: row 0 has at least one non-empty cell and all non-empty cells are text
+    let row0 = sheet.rows[start_row]
+    let row0_all_text = true
+    let row0_any_non_empty = false
+    for c in 0..ncols {
+        let ci = start_col + c
+        if ci < row0.len() && !row0[ci].is_empty() {
+            row0_any_non_empty = true
+            if !(row0[ci] is .Text(_)) {
+                row0_all_text = false
+            }
+        }
+    }
+    let has_header = match opts.header_opt {
+        .Some(h) => h
+        .None => row0_any_non_empty && row0_all_text
     }
 
     let col_names: Vec<str> = Vec.with_capacity(ncols)
+    let use_row1_suffix = opts.header_opt.is_none() && !has_header && !has_explicit_range
     for c in 0..ncols {
-        col_names.push(xlsx_col_letters(c))
+        let letters = xlsx_col_letters(start_col + c)
+        if use_row1_suffix {
+            col_names.push("${letters}${start_row + 1}")
+        } else {
+            col_names.push(move letters)
+        }
     }
-    let data_start: u64 = 0
+    let data_start = start_row
     if has_header {
-        let hdr_row = sheet.rows[0]
-        for ci in 0..std.num.min(hdr_row.len(), ncols) {
-            if !hdr_row[ci].is_empty() {
+        let hdr_row = sheet.rows[start_row]
+        let seen_names: Map<str, u64> = Map.new()
+        for c in 0..ncols {
+            let ci = start_col + c
+            if ci < hdr_row.len() && !hdr_row[ci].is_empty() {
                 let label = hdr_row[ci].to_str().trim()
                 if !label.is_empty() {
-                    col_names[ci] = move label
+                    let norm = if opts.normalize_names { normalize_xlsx_col_name(label) } else { move label }
+                    let lkey = sqlparser.to_upper_ascii(norm)
+                    let prev_cnt = seen_names.lookup(lkey) ?? 0
+                    seen_names.insert(move lkey, prev_cnt + 1)
+                    if prev_cnt > 0 {
+                        col_names[c] = "${norm}_${prev_cnt}"
+                    } else {
+                        col_names[c] = move norm
+                    }
                 }
             }
         }
-        data_start = 1
+        data_start = start_row + 1
+    }
+
+    // Collect effective data row indices respecting stop_at_empty
+    let data_end_excl = actual_end_excl
+    if stop_at_empty {
+        let r = data_start
+        while r < actual_end_excl {
+            if xlsx_row_is_all_empty(sheet.rows[r].view_of(), start_col, start_col + ncols) {
+                data_end_excl = r
+                break
+            }
+            r += 1
+        }
     }
 
     let col_types: Vec<columnar.LogicalType> = Vec.with_capacity(ncols)
-    for _c in 0..ncols { col_types.push(.Null) }
-    for r in data_start..sheet.rows.len() {
-        let row = sheet.rows[r]
-        for ci in 0..std.num.min(row.len(), ncols) {
-            let ct: columnar.LogicalType = match row[ci] {
-                .Empty => .Null
-                .Bool(_) => .Bool
-                .Integer(_) => .Int64
-                .Number(_) => .Float64
-                .Text(_) => .Varchar
+    if opts.all_varchar {
+        for _c in 0..ncols { col_types.push(.Varchar) }
+    } else {
+        for _c in 0..ncols { col_types.push(.Null) }
+        for r in data_start..data_end_excl {
+            let row = sheet.rows[r]
+            for c in 0..ncols {
+                let ci = start_col + c
+                if ci < row.len() {
+                    let ct: columnar.LogicalType = match row[ci] {
+                        .Empty => .Null
+                        .Bool(_) => .Bool
+                        .Integer(_) => .Int64
+                        .Number(_) => .Float64
+                        .Text(_) => .Varchar
+                    }
+                    col_types[c] = widen_xlsx_type(col_types[c], ct)
+                }
             }
-            col_types[ci] = widen_xlsx_type(col_types[ci], ct)
         }
-    }
-    for c in 0..ncols {
-        if col_types[c] is .Null { col_types[c] = .Varchar }
+        let empty_ty: columnar.LogicalType = if opts.empty_as_varchar { .Varchar } else { .Float64 }
+        for c in 0..ncols {
+            if col_types[c] is .Null { col_types[c] = empty_ty }
+        }
     }
 
     let defs: Vec<columnar.ColumnDef> = Vec.with_capacity(ncols)
@@ -189,7 +454,7 @@ priv fn xlsx_sheet_to_chunks(
     }
     let schema = columnar.Schema.new(move defs)
 
-    let data_rows = sheet.rows.len() - data_start
+    let data_rows = if data_end_excl > data_start { data_end_excl - data_start } else { 0 }
     let chunks: Vec<columnar.DataChunk> = []
     let off: u64 = 0
     while off < data_rows {
@@ -201,7 +466,16 @@ priv fn xlsx_sheet_to_chunks(
         for k in 0..take {
             let row = sheet.rows[data_start + off + k]
             for c in 0..ncols {
-                let cv: columnar.Value = if c < row.len() { xlsx_cell_to_val(row[c]) } else { .Null }
+                let ci = start_col + c
+                let cv: columnar.Value = if ci < row.len() {
+                    if opts.all_varchar {
+                        if row[ci].is_empty() { .Null } else { .Varchar(row[ci].to_str()) }
+                    } else {
+                        xlsx_cell_to_val(row[ci])
+                    }
+                } else {
+                    .Null
+                }
                 cols[c].push_value(cv)
             }
         }
@@ -211,21 +485,24 @@ priv fn xlsx_sheet_to_chunks(
     (schema, chunks)
 }
 
-priv fn write_xlsx_chunks(
+priv fn build_xlsx_sheet(
     schema: columnar.Schema,
     chunks: [columnar.DataChunk],
     sheet_name: str,
-) -> Vec<u8> fails { xlsx.Error } {
+    has_header: bool,
+) -> xlsx.Sheet fails { xlsx.Error } {
     if schema.len() == 0 {
         fail .InvalidInput("XLSX schema must contain at least one column")
     }
     let sname = if sheet_name.trim().is_empty() { "Sheet1" } else { sheet_name.trim() }
     let rows: Vec<Vec<xlsx.Cell>> = []
-    let hdr: Vec<xlsx.Cell> = Vec.with_capacity(schema.len())
-    for c in schema.columns {
-        hdr.push(.Text(c.name.clone()))
+    if has_header {
+        let hdr: Vec<xlsx.Cell> = Vec.with_capacity(schema.len())
+        for c in schema.columns {
+            hdr.push(.Text(c.name.clone()))
+        }
+        rows.push(move hdr)
     }
-    rows.push(move hdr)
     for ch in chunks {
         for r in 0..ch.row_count {
             let row: Vec<xlsx.Cell> = Vec.with_capacity(schema.len())
@@ -246,7 +523,130 @@ priv fn write_xlsx_chunks(
             rows.push(move row)
         }
     }
-    xlsx.write_sheet(xlsx.Sheet.new(sname, move rows))?
+    xlsx.Sheet.new(sname, move rows)
+}
+
+priv fn write_xlsx_chunks(
+    schema: columnar.Schema,
+    chunks: [columnar.DataChunk],
+    sheet_name: str,
+) -> Vec<u8> fails { xlsx.Error } {
+    let sh = build_xlsx_sheet(schema, chunks, sheet_name, true)?
+    xlsx.write_sheet(sh)?
+}
+
+priv fn exec_copy_to_xlsx(
+    eng: Engine,
+    qres: QueryResult,
+    target: str,
+    options: [(str, str)],
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let sheet_name = "Sheet1"
+    let has_header = true
+    let mode = "overwrite"
+    for opt in options {
+        let k = sqlparser.to_upper_ascii(opt.0.trim())
+        let v = opt.1
+        let vu = sqlparser.to_upper_ascii(v.trim())
+        if k == "SHEET" {
+            sheet_name = v.clone()
+        } else if k == "HEADER" {
+            has_header = vu != "FALSE" && vu != "0"
+        } else if k == "MODE" {
+            mode = engine_expr.to_lower_ascii(v.trim())
+        }
+    }
+    if mode != "overwrite" && mode != "append" && mode != "replace" {
+        fail .Bind { message: "Binder Error: Invalid MODE '$mode' for COPY (FORMAT XLSX); expected 'overwrite', 'append', or 'replace'" }
+    }
+    let is_remote = target.starts_with("s3://") || target.starts_with("http://") || target.starts_with("https://")
+        || target.starts_with("gs://") || target.starts_with("hf://") || target.starts_with("az://")
+    if (mode == "append" || mode == "replace") && is_remote {
+        fail .Bind { message: "Invalid Input Error: MODE '$mode' is only supported for local files" }
+    }
+    let new_sheet = try {
+        build_xlsx_sheet(qres.schema, qres.chunks.view_of(), sheet_name, has_header)?
+    } catch {
+        e => fail .Excel(e)
+    }
+    let eff_name = new_sheet.name.clone()
+    let xbytes: Vec<u8> = if mode == "overwrite" {
+        try { xlsx.write_sheet(new_sheet)? } catch { e => fail .Excel(e) }
+    } else {
+        let existing_opt = (try eng.cache.read_all(target)).ok()
+        match move existing_opt {
+            .None => {
+                try { xlsx.write_sheet(new_sheet)? } catch { e => fail .Excel(e) }
+            }
+            .Some(prev_bytes) => {
+                let wb = try { xlsx.read_workbook(prev_bytes.view_of())? } catch { e => fail .Excel(e) }
+                let existing_names = wb.sheet_names()
+                let found_idx: Option<u64> = .None
+                for si in 0..existing_names.len() {
+                    if existing_names[si] == eff_name {
+                        found_idx = .Some(si)
+                        break
+                    }
+                }
+                if mode == "append" {
+                    if found_idx.is_some() {
+                        fail .Exec { message: "Invalid Input Error: Sheet '$eff_name' already exists in '$target'" }
+                    }
+                    wb.push_sheet(move new_sheet)
+                    try { xlsx.write_workbook(wb)? } catch { e => fail .Excel(e) }
+                } else {
+                    let .Some(ridx) = found_idx else {
+                        fail .Exec { message: "Invalid Input Error: Sheet '$eff_name' not found in '$target'" }
+                    }
+                    let rebuilt: Vec<xlsx.Sheet> = Vec.with_capacity(wb.sheets.len())
+                    for si in 0..wb.sheets.len() {
+                        if si == ridx {
+                            rebuilt.push(new_sheet.clone())
+                        } else {
+                            rebuilt.push(wb.sheets[si].clone())
+                        }
+                    }
+                    try { xlsx.write_workbook(xlsx.Workbook.new(move rebuilt))? } catch { e => fail .Excel(e) }
+                }
+            }
+        }
+    }
+    let _ = try { eng.cache.put(target, xbytes.view_of())? } catch { e => fail .Vfs(e) }
+    make_status_result("Count", "${qres.row_count()}")
+}
+
+priv fn scan_xlsx_tvf_opts(
+    eng: Engine,
+    uri: str,
+    opts: XlsxReadOptions,
+    alias: str,
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let raw = resolve_uri_with_search_path(eng, uri)?
+    let sheet_opt_res: Option<xlsx.Sheet> = try {
+        match opts.sheet_opt {
+            .Some(name) => .Some(xlsx.read_sheet(raw.view_of(), name)?)
+            .None => {
+                let names = xlsx.list_sheets(raw.view_of())?
+                if names.is_empty() { .None } else { .Some(xlsx.read_sheet(raw.view_of(), names[0])?) }
+            }
+        }
+    } catch {
+        e => fail .Excel(e)
+    }
+    let (schema, chunks): (columnar.Schema, Vec<columnar.DataChunk>) = match move sheet_opt_res {
+        .Some(sh) => xlsx_sheet_to_chunks_opts(sh, opts)?
+        .None => (columnar.Schema.new([]), [])
+    }
+    let qual = if alias.is_empty() { "read_xlsx" } else { alias.clone() }
+    ScanOutput { scope: engine_expr.EvalScope.from_schema(schema, qual), chunks: move chunks, stats: QueryStats {} }
 }
 
 priv fn scan_xlsx_tvf(
@@ -260,24 +660,8 @@ priv fn scan_xlsx_tvf(
     std.sys.Clock,
     std.tasks.Tasks,
 } fails { engine_core.Error } {
-    let raw = try { eng.cache.read_all(uri)? } catch { e => fail .Vfs(e) }
-    let sheet_opt_res: Option<xlsx.Sheet> = try {
-        match sheet_opt {
-            .Some(name) => .Some(xlsx.read_sheet(raw.view_of(), name)?)
-            .None => {
-                let names = xlsx.list_sheets(raw.view_of())?
-                if names.is_empty() { .None } else { .Some(xlsx.read_sheet(raw.view_of(), names[0])?) }
-            }
-        }
-    } catch {
-        e => fail .Excel(e)
-    }
-    let (schema, chunks): (columnar.Schema, Vec<columnar.DataChunk>) = match move sheet_opt_res {
-        .Some(sh) => xlsx_sheet_to_chunks(sh, has_header)
-        .None => (columnar.Schema.new([]), [])
-    }
-    let qual = if alias.is_empty() { "read_xlsx" } else { alias.clone() }
-    ScanOutput { scope: engine_expr.EvalScope.from_schema(schema, qual), chunks: move chunks, stats: QueryStats {} }
+    let opts = XlsxReadOptions { sheet_opt: sheet_opt.clone(), header_opt: .Some(has_header) }
+    scan_xlsx_tvf_opts(eng, uri, opts, alias)?
 }
 
 priv fn scan_xlsx_sheets_tvf(
@@ -302,9 +686,126 @@ priv fn scan_xlsx_sheets_tvf(
     }
 }
 
+priv fn is_sqlite_write_stmt(sql: str) -> bool {
+    let up = sqlparser.to_upper_ascii(sql.trim())
+    up.starts_with("CREATE ") || up.starts_with("INSERT ") || up.starts_with("UPDATE ")
+        || up.starts_with("DELETE ") || up.starts_with("DROP ") || up.starts_with("ALTER ")
+        || up.starts_with("REPLACE ") || up.starts_with("BEGIN") || up.starts_with("COMMIT")
+        || up.starts_with("ROLLBACK") || up.starts_with("VACUUM") || up.starts_with("REINDEX")
+        || up.starts_with("ATTACH ") || up.starts_with("DETACH ")
+        || (up.starts_with("PRAGMA ") && up.contains("="))
+}
+
+priv fn resolve_sqlite_target_uri(eng: Engine, raw_target: str) -> str {
+    let t = raw_target.trim()
+    let key = Engine.table_key(t)
+    if eng.sqlite_catalogs.get_view(key) is .Some(u) {
+        return u.to_owned()
+    }
+    t
+}
+
+priv fn sqlite_sql_escape_literal(s: str) -> str {
+    s.replace("'", "''")
+}
+
+priv fn sqlite_format_param_val(v: columnar.Value) -> str {
+    match v {
+        .Null => "NULL"
+        .Bool(b) => if b { "1" } else { "0" }
+        .Int64(n) => "$n"
+        .Float64(f) => columnar.format_f64_clean(f)
+        .Varchar(s) => "'${sqlite_sql_escape_literal(s)}'"
+        .Date(d) => "'${columnar.format_date_days(d)}'"
+        .Timestamp(t) => "'${columnar.format_timestamp_us(t)}'"
+        .Blob(_) => "'${sqlite_sql_escape_literal(v.to_display_str())}'"
+    }
+}
+
+priv fn substitute_sqlite_params(sql: str, params: [columnar.Value]) -> str {
+    if params.is_empty() { return sql.clone() }
+    let b: [u8] = sql
+    let out = std.bytes.Bytes.with_capacity(b.len() + params.len() * 16)
+    let pi: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\'' && !in_dq {
+            out.push_byte(c)
+            if in_sq && i + 1 < b.len() && b[i + 1] == '\'' {
+                out.push_byte('\'')
+                i += 2
+                continue
+            }
+            in_sq = !in_sq
+            i += 1
+            continue
+        }
+        if c == '"' && !in_sq {
+            in_dq = !in_dq
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == '?' && !in_sq && !in_dq && pi < params.len() {
+            out.push_str(sqlite_format_param_val(params[pi]))
+            pi += 1
+            i += 1
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? sql.clone()
+}
+
+priv fn sqlite_exec_memfs_bytes(
+    existing_opt: Option<[u8]>,
+    sql: str,
+) -> Vec<u8> fails { engine_core.Error } {
+    provide { std.sys.MemFs } {
+        let db_path = "/duckblood_exec.sqlite"
+        if existing_opt is .Some(prev) && !prev.is_empty() {
+            let copy: Vec<u8> = Vec.with_capacity(prev.len())
+            for b in prev { copy.push(b) }
+            try { std.sys.Fs.write(db_path, copy)? } catch {
+                e => fail .Exec { message: "sqlite write MemFs seed failed: ${e}" }
+            }
+        }
+        let _ = try {
+            duckblood.sqlite_ext.sqlite_execute_file(db_path, sql)?
+        } catch {
+            e => fail .Sqlite(e)
+        }
+        try { std.sys.Fs.read(db_path)? } catch {
+            e => fail .Exec { message: "sqlite read MemFs output failed: ${e}" }
+        }
+    }
+}
+
+priv fn sqlite_query_empty_memfs(
+    sql: str,
+) -> (columnar.Schema, Vec<columnar.DataChunk>) fails { engine_core.Error } {
+    provide { std.sys.MemFs } {
+        let db_path = "/duckblood_empty.sqlite"
+        let _ = try {
+            duckblood.sqlite_ext.sqlite_execute_file(db_path, "PRAGMA user_version = 0")?
+        } catch {
+            e => fail .Sqlite(e)
+        }
+        try {
+            duckblood.sqlite_ext.sqlite_query_file(db_path, sql)?
+        } catch {
+            e => fail .Sqlite(e)
+        }
+    }
+}
+
 priv fn scan_sqlite_table_tvf(
     eng: Engine,
-    uri: str,
+    uri_or_alias: str,
     table_name: str,
     alias: str,
 ) -> ScanOutput needs {
@@ -312,7 +813,8 @@ priv fn scan_sqlite_table_tvf(
     std.sys.Clock,
     std.tasks.Tasks,
 } fails { engine_core.Error } {
-    let raw = try { eng.cache.read_all(uri)? } catch { e => fail .Vfs(e) }
+    let uri = resolve_sqlite_target_uri(eng, uri_or_alias)
+    let raw = resolve_uri_with_search_path(eng, uri)?
     let (schema, chunks) = try {
         duckblood.sqlite_ext.read_sqlite_table_bytes(raw.view_of(), table_name)?
     } catch {
@@ -324,14 +826,15 @@ priv fn scan_sqlite_table_tvf(
 
 priv fn scan_sqlite_tables_tvf(
     eng: Engine,
-    uri: str,
+    uri_or_alias: str,
     alias: str,
 ) -> ScanOutput needs {
     s3fifo.ObjectStore,
     std.sys.Clock,
     std.tasks.Tasks,
 } fails { engine_core.Error } {
-    let raw = try { eng.cache.read_all(uri)? } catch { e => fail .Vfs(e) }
+    let uri = resolve_sqlite_target_uri(eng, uri_or_alias)
+    let raw = resolve_uri_with_search_path(eng, uri)?
     let tbls = try { duckblood.sqlite_ext.list_sqlite_tables_bytes(raw.view_of())? } catch { e => fail .Sqlite(e) }
     let schema = columnar.Schema.new([
         columnar.ColumnDef { name: "name", ty: .Varchar },
@@ -356,7 +859,7 @@ priv fn scan_sqlite_tables_tvf(
 
 priv fn scan_sqlite_query_tvf(
     eng: Engine,
-    uri: str,
+    uri_or_alias: str,
     sql_query: str,
     alias: str,
 ) -> ScanOutput needs {
@@ -364,14 +867,126 @@ priv fn scan_sqlite_query_tvf(
     std.sys.Clock,
     std.tasks.Tasks,
 } fails { engine_core.Error } {
-    let raw = try { eng.cache.read_all(uri)? } catch { e => fail .Vfs(e) }
-    let (schema, chunks) = try {
-        duckblood.sqlite_ext.query_sqlite_bytes(raw.view_of(), sql_query)?
-    } catch {
-        e => fail .Sqlite(e)
-    }
+    scan_sqlite_query_with_params_tvf(eng, uri_or_alias, sql_query, [], alias)?
+}
+
+priv fn scan_sqlite_query_with_params_tvf(
+    eng: Engine,
+    uri_or_alias: str,
+    sql_query: str,
+    params: [columnar.Value],
+    alias: str,
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let uri = resolve_sqlite_target_uri(eng, uri_or_alias)
+    let eff_sql = substitute_sqlite_params(sql_query, params)
     let qual = if alias.is_empty() { "sqlite_query" } else { alias.clone() }
+    if is_sqlite_write_stmt(eff_sql) {
+        let prev_opt = (try eng.cache.read_all(uri)).ok()
+        let updated = match prev_opt {
+            .Some(prev) => sqlite_exec_memfs_bytes(.Some(prev.view_of()), eff_sql)?
+            .None => sqlite_exec_memfs_bytes(.None, eff_sql)?
+        }
+        let _ = try { eng.cache.put(uri, updated.view_of())? } catch { e => fail .Vfs(e) }
+        let schema = columnar.Schema.new([columnar.ColumnDef { name: "Success", ty: .Bool }])
+        return ScanOutput {
+            scope: engine_expr.EvalScope.from_schema(schema, qual)
+            chunks: []
+            stats: QueryStats {}
+        }
+    }
+    let raw_res = try resolve_uri_with_search_path(eng, uri)
+    let (schema, chunks) = match move raw_res {
+        .Ok(raw) => {
+            try {
+                duckblood.sqlite_ext.query_sqlite_bytes(raw.view_of(), eff_sql)?
+            } catch {
+                e => fail .Sqlite(e)
+            }
+        }
+        .Err(ve) => {
+            // Fresh attached SQLite DB that hasn't been materialized on disk yet
+            if eng.sqlite_catalogs.contains(Engine.table_key(uri_or_alias.trim())) {
+                sqlite_query_empty_memfs(eff_sql)?
+            } else {
+                fail ve
+            }
+        }
+    }
     ScanOutput { scope: engine_expr.EvalScope.from_schema(schema, qual), chunks: move chunks, stats: QueryStats {} }
+}
+
+priv fn scan_sqlite_attach_tvf(
+    mut eng: Engine,
+    uri: str,
+    overwrite: bool,
+    alias: str,
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let raw = resolve_uri_with_search_path(eng, uri)?
+    let tbls = try { duckblood.sqlite_ext.list_sqlite_tables_bytes(raw.view_of())? } catch { e => fail .Sqlite(e) }
+
+    // Collect user tables/views (skip internal sqlite_% system tables)
+    let target_names: Vec<str> = []
+    for t in tbls {
+        let lo = uri_lower(t.name)
+        if lo.starts_with("sqlite_") { continue }
+        let tty = uri_lower(t.table_type)
+        if tty == "table" || tty == "view" {
+            target_names.push(t.name.clone())
+        }
+    }
+
+    // Atomic pre-check when overwrite is false: preserve existing views if any conflict exists
+    if !overwrite {
+        for tn in target_names {
+            let vkey = Engine.table_key(tn)
+            if eng.views.contains(vkey) {
+                fail .Exec { message: "Catalog Error: Failed to create view '$tn': View with name \"$tn\" already exists!" }
+            }
+        }
+    }
+
+    let esc_uri = sqlite_sql_escape_literal(uri)
+    for tn in target_names {
+        let esc_tn = sqlite_sql_escape_literal(tn)
+        let view_sql = "SELECT * FROM sqlite_scan('$esc_uri', '$esc_tn')"
+        let ps = try { sqlparser.parse_sql(view_sql)? } catch { e => fail .Sql(e) }
+        let qid_opt: Option<sqlparser.QueryId> = match ps.stmt {
+            .Query(q) => .Some(q)
+            _ => .None
+        }
+        if qid_opt is .Some(qid) {
+            let vkey = Engine.table_key(tn)
+            let vkey_lo = engine_expr.to_lower_ascii(vkey)
+            eng.views.insert(vkey.clone(), ViewDef {
+                name: tn.clone()
+                arena: ps.arena
+                query: qid
+            })
+            let _ = eng.settings.remove("__VIEW_SQL__$vkey")
+            let _ = eng.comments.remove("VIEW:$vkey")
+            let _ = eng.comments.remove("VIEW:$vkey_lo")
+            let _ = eng.comments.remove("VIEW:MAIN.$vkey")
+            let _ = eng.comments.remove("VIEW:main.$vkey_lo")
+            let _ = eng.comments.remove("VIEW:MEMORY.MAIN.$vkey")
+            let _ = eng.comments.remove("VIEW:memory.main.$vkey_lo")
+        }
+    }
+
+    let schema = columnar.Schema.new([columnar.ColumnDef { name: "Success", ty: .Bool }])
+    let qual = if alias.is_empty() { "sqlite_attach" } else { alias.clone() }
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(schema, qual)
+        chunks: []
+        stats: QueryStats {}
+    }
 }
 
 priv fn scan_pg_query_tvf(
@@ -566,6 +1181,186 @@ priv fn scan_json_each_tvf(doc: str, alias: str) -> ScanOutput {
     ScanOutput {
         scope: engine_expr.EvalScope.from_schema(schema, qual)
         chunks: if entries.is_empty() { [] } else { [columnar.DataChunk.from_columns([move c0, move c1, move c2])] }
+        stats: QueryStats {}
+    }
+}
+
+priv fn vss_vec_distance(a: [f32], b: [f32], metric: str) -> f64 {
+    let n = std.num.min(a.len(), b.len())
+    if n == 0 { return 1.0e30 }
+    if metric == "COSINE" {
+        let dot: f64 = 0.0
+        let na: f64 = 0.0
+        let nb: f64 = 0.0
+        for i in 0..n {
+            let x = a[i].to_f64()
+            let y = b[i].to_f64()
+            dot += x * y
+            na += x * x
+            nb += y * y
+        }
+        let denom = std.f64.sqrt(na) * std.f64.sqrt(nb)
+        if denom == 0.0 { return 1.0 }
+        return 1.0 - (dot / denom)
+    }
+    if metric == "IP" || metric == "INNER_PRODUCT" {
+        let dot: f64 = 0.0
+        for i in 0..n {
+            dot += a[i].to_f64() * b[i].to_f64()
+        }
+        return -dot
+    }
+    // Default: L2 (Euclidean distance)
+    let sum_sq: f64 = 0.0
+    for i in 0..n {
+        let d = a[i].to_f64() - b[i].to_f64()
+        sum_sq += d * d
+    }
+    if metric == "L2SQ" { sum_sq } else { std.f64.sqrt(sum_sq) }
+}
+
+priv struct VssJoinSpec {
+    left_table: str
+    right_table: str
+    left_col: str
+    right_col: str
+    k: u64
+    metric: str
+}
+
+priv fn scan_vss_join_tvf(
+    eng: Engine,
+    spec: VssJoinSpec,
+    alias: str,
+) -> ScanOutput fails { engine_core.Error } {
+    let left_tbl_name = spec.left_table
+    let right_tbl_name = spec.right_table
+    let left_col_name = spec.left_col
+    let right_col_name = spec.right_col
+    let k = spec.k
+    let metric = spec.metric
+    let lkey = resolve_table_key(eng, left_tbl_name)
+    let .Some(ltd) = eng.tables.get_view(lkey) else {
+        fail .Bind { message: "Binder Error: table '$left_tbl_name' not found in vss_join" }
+    }
+    let rkey = resolve_table_key(eng, right_tbl_name)
+    let .Some(rtd) = eng.tables.get_view(rkey) else {
+        fail .Bind { message: "Binder Error: table '$right_tbl_name' not found in vss_join" }
+    }
+    let .Some(lci) = ltd.schema.find_column(left_col_name) else {
+        fail .Bind { message: "Binder Error: column '$left_col_name' not found in '$left_tbl_name'" }
+    }
+    let .Some(rci) = rtd.schema.find_column(right_col_name) else {
+        fail .Bind { message: "Binder Error: column '$right_col_name' not found in '$right_tbl_name'" }
+    }
+    let lflat = flatten_chunks(ltd.schema, ltd.chunks.view_of())
+    let rflat = flatten_chunks(rtd.schema, rtd.chunks.view_of())
+    let rvecs: Vec<Option<Vec<f32>>> = Vec.with_capacity(rflat.row_count)
+    for rr in 0..rflat.row_count {
+        rvecs.push(engine_expr.v05_val_to_f32_vec(rflat.columns[rci].get_value(rr)))
+    }
+    let lncols = ltd.schema.len()
+    let rncols = rtd.schema.len()
+    let defs: Vec<columnar.ColumnDef> = Vec.with_capacity(lncols + rncols + 1)
+    for c in ltd.schema.columns { defs.push(c.clone()) }
+    for c in rtd.schema.columns { defs.push(c.clone()) }
+    defs.push(columnar.ColumnDef { name: "score", ty: .Float64 })
+    let out_schema = columnar.Schema.new(move defs)
+    let eff_k = std.num.max(k, 1)
+    let out_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(out_schema.len())
+    for c in out_schema.columns {
+        out_cols.push(columnar.ColumnVector.with_capacity(c.ty, lflat.row_count * eff_k))
+    }
+    for lr in 0..lflat.row_count {
+        let .Some(lv) = engine_expr.v05_val_to_f32_vec(lflat.columns[lci].get_value(lr)) else { continue }
+        let scored: Vec<(f64, u64)> = []
+        for rr in 0..rflat.row_count {
+            if rvecs[rr] is .Some(rv) {
+                let dist = vss_vec_distance(lv.view_of(), rv.view_of(), metric)
+                scored.push((dist, rr))
+            }
+        }
+        scored.sort_by { a, b =>
+            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal }
+        }
+        let take = std.num.min(eff_k, scored.len())
+        for ti in 0..take {
+            let (sc, rr) = scored[ti]
+            for c in 0..lncols {
+                out_cols[c].push_value(lflat.columns[c].get_value(lr))
+            }
+            for c in 0..rncols {
+                out_cols[lncols + c].push_value(rflat.columns[c].get_value(rr))
+            }
+            out_cols[lncols + rncols].push_f64(sc)
+        }
+    }
+    let ch = columnar.DataChunk.from_columns(move out_cols)
+    let qual = if alias.is_empty() { "vss_join" } else { alias.clone() }
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(out_schema, qual)
+        chunks: chunkify(ch)
+        stats: QueryStats {}
+    }
+}
+
+priv fn scan_vss_match_tvf(
+    eng: Engine,
+    right_tbl_name: str,
+    query_val: columnar.Value,
+    right_col_name: str,
+    k: u64,
+    metric: str,
+    alias: str,
+) -> ScanOutput fails { engine_core.Error } {
+    let rkey = resolve_table_key(eng, right_tbl_name)
+    let .Some(rtd) = eng.tables.get_view(rkey) else {
+        fail .Bind { message: "Binder Error: table '$right_tbl_name' not found in vss_match" }
+    }
+    let .Some(rci) = rtd.schema.find_column(right_col_name) else {
+        fail .Bind { message: "Binder Error: column '$right_col_name' not found in '$right_tbl_name'" }
+    }
+    let rflat = flatten_chunks(rtd.schema, rtd.chunks.view_of())
+    let scored: Vec<(f64, u64)> = []
+    if engine_expr.v05_val_to_f32_vec(query_val) is .Some(qv) {
+        for rr in 0..rflat.row_count {
+            if engine_expr.v05_val_to_f32_vec(rflat.columns[rci].get_value(rr)) is .Some(rv) {
+                scored.push((vss_vec_distance(qv.view_of(), rv.view_of(), metric), rr))
+            }
+        }
+    }
+    scored.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal }
+    }
+    let take = std.num.min(std.num.max(k, 1), scored.len())
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('[')
+    for ti in 0..take {
+        if ti > 0 { buf.push_byte(',') }
+        let (sc, rr) = scored[ti]
+        buf.push_str("{\"score\":${columnar.format_f64_clean(sc)},\"row\":{")
+        for ci in 0..rtd.schema.len() {
+            if ci > 0 { buf.push_byte(',') }
+            push_json_escaped_str(mut buf, rtd.schema.columns[ci].name)
+            buf.push_byte(':')
+            let v = rflat.columns[ci].get_value(rr)
+            match v {
+                .Null => buf.push_str("null")
+                .Bool(b) => buf.push_str(if b { "true" } else { "false" })
+                .Int64(n) => buf.push_i64(n)
+                .Float64(f) => buf.push_str(columnar.format_f64_clean(f))
+                other => push_json_escaped_str(mut buf, other.to_display_str())
+            }
+        }
+        buf.push_str("}}")
+    }
+    buf.push_byte(']')
+    let schema = columnar.Schema.new([columnar.ColumnDef { name: "matches", ty: .Varchar }])
+    let c0 = columnar.ColumnVector.from_str([buf.to_str() ?? "[]"])
+    let qual = if alias.is_empty() { "vss_match" } else { alias.clone() }
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(schema, qual)
+        chunks: [columnar.DataChunk.from_columns([move c0])]
         stats: QueryStats {}
     }
 }
