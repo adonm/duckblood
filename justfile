@@ -102,8 +102,28 @@ slt-cat cats baseline=".tmp/w23-baseline.json": xtask-build
     .tmp/xtask slt-sweep --cat "{{cats}}" --baseline "{{baseline}}"
 
 # Run full 6,156-file upstream DuckDB SLT sweep
-slt-sweep out=".tmp/slt-sweep.json" baseline=".tmp/w23-baseline.json": xtask-build
+slt-sweep out=".tmp/slt-sweep.json" baseline=".tmp/w245-final.json": xtask-build
     .tmp/xtask slt-sweep --out "{{out}}" --baseline "{{baseline}}"
+
+# Fetch official DuckDB extension test suites & GDAL conformance fixtures
+fetch-upstreams *args: xtask-build
+    .tmp/xtask fetch-upstreams {{args}}
+
+# Run DuckDB extension & extra core SLT suites (e.g. just ext-sweep spatial,iceberg,ducklake or all)
+ext-sweep suites="extensions" *args: xtask-build
+    .tmp/xtask ext-sweep --suite "{{suites}}" {{args}}
+
+# Run native Blood GDAL CLI, raster/vector & frozen EPSG conformance tests (zero-regression gate)
+test-gdal *args:
+    scripts/blood-slot.sh blood test app/gdal_conformance_support_tests.blood app/gdal_vector_conformance_tests.blood app/gdal_raster_conformance_tests.blood app/gdal_unified_crs_conformance_tests.blood --skip-tag gdal-oracle --skip-tag xfail {{args}}
+
+# Run known-open GDAL conformance gaps (@tag("xfail")) to track swarm fixes
+test-gdal-xfail *args:
+    scripts/blood-slot.sh blood test app/gdal_vector_conformance_tests.blood app/gdal_raster_conformance_tests.blood app/gdal_unified_crs_conformance_tests.blood --tag xfail {{args}}
+
+# Run GDAL conformance side-by-side against containerized GDAL 3.14 (ghcr.io/osgeo/gdal)
+test-gdal-oracle *args:
+    scripts/blood-slot.sh blood test app/gdal_vector_conformance_tests.blood app/gdal_raster_conformance_tests.blood --tag gdal-oracle {{args}}
 
 # Run paired OLAP microbenchmarks against baseline binary (optionally pinned via cores="0-3")
 perf-bench base=".tmp/duckblood-w23-base" cand=".tmp/duckblood-slt" filter="" cores="": xtask-build
