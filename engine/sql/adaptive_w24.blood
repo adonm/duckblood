@@ -457,13 +457,92 @@ pub fn w24_can_drop_unique_dim_join(
 }
 
 /// Adaptive build/probe side selection based on actual post-filter row counts.
+/// Preserves natural probe order for tiny tables (matching pre-Wave-24 join thresholds).
 pub fn w24_choose_adaptive_build_side(
     kind: sqlparser.JoinKind,
     left_actual_rows: u64,
     right_actual_rows: u64,
 ) -> W24BuildSide {
     if kind is .Cross { return .BuildRight }
-    if left_actual_rows < right_actual_rows { .BuildLeft } else { .BuildRight }
+    let min_flip: u64 = if kind is .Semi || kind is .Anti { 64u64 } else { 1024u64 }
+    if left_actual_rows < right_actual_rows && right_actual_rows > min_flip {
+        .BuildLeft
+    } else {
+        .BuildRight
+    }
+}
+
+/// Move-aware chunk runtime-key filter returning `(filtered_chunk, pruned_row_count)` with zero
+/// cloning when 100% of rows survive.
+priv fn w24_filter_chunk_by_runtime_keys_move(
+    rf: W24RuntimeKeyFilter,
+    move chunk: columnar.DataChunk,
+    key_col: u64,
+    null_safe: bool,
+) -> (columnar.DataChunk, u64) {
+    let rc = chunk.row_count
+    if rc == 0u64 || key_col >= chunk.columns.len() {
+        return (chunk, 0u64)
+    }
+    let keep_null = null_safe && rf.has_null
+    if rf.kind is .Empty && !keep_null {
+        let emp = w24_empty_chunk_like(chunk)
+        return (emp, rc)
+    }
+
+    let surv: Vec<u64> = Vec.with_capacity(rc)
+    let matched_ty = match chunk.columns[key_col].ty {
+        .Int64 | .Date | .Timestamp => {
+            let kcol = chunk.columns[key_col]
+            let all_v = kcol.validity.all_valid
+            let ints = kcol.ints.view_of()
+            if all_v {
+                for r in 0..rc {
+                    if w24_rf_might_contain_i64(rf, ints[r]) { surv.push(r) }
+                }
+            } else {
+                for r in 0..rc {
+                    if kcol.validity.is_valid(r) {
+                        if w24_rf_might_contain_i64(rf, ints[r]) { surv.push(r) }
+                    } else if keep_null {
+                        surv.push(r)
+                    }
+                }
+            }
+            true
+        }
+        .Varchar => {
+            let kcol = chunk.columns[key_col]
+            let all_v = kcol.validity.all_valid
+            let strs = kcol.strs.view_of()
+            if all_v {
+                for r in 0..rc {
+                    if w24_rf_might_contain_str(rf, strs[r]) { surv.push(r) }
+                }
+            } else {
+                for r in 0..rc {
+                    if kcol.validity.is_valid(r) {
+                        if w24_rf_might_contain_str(rf, strs[r]) { surv.push(r) }
+                    } else if keep_null {
+                        surv.push(r)
+                    }
+                }
+            }
+            true
+        }
+        _ => false
+    }
+    if !matched_ty { return (chunk, 0u64) }
+
+    let kept = surv.len()
+    if kept == rc { return (chunk, 0u64) }
+    let pruned = rc - kept
+    if kept == 0u64 {
+        let emp = w24_empty_chunk_like(chunk)
+        return (emp, pruned)
+    }
+    let out = w24_gather_chunk_rows_u64(chunk, surv.view_of())
+    (out, pruned)
 }
 
 /// Pure worker-safe chunk runtime-key filter returning `(filtered_chunk, pruned_row_count)`.
@@ -710,8 +789,35 @@ pub fn w24_top_key_filter_eligible(
 // 3. Late Materialization + Dictionary-Code Predicate Evaluator
 // ----------------------------------------------------------------------------
 
-/// Evaluates predicate/filter column(s) first on a narrow filter-only chunk to produce a compact
-/// surviving row index `Vec<u64>`, then gathers only surviving rows from deferred payload columns.
+/// Evaluates predicate directly on `chunk` (zero predicate-column cloning) to produce a compact
+/// surviving `SelectionVector`, then gathers only surviving rows from payload columns via `u32` indices.
+priv fn w24_late_materialize_chunk_only(
+    arena: sqlparser.AstArena,
+    pred_eid: sqlparser.ExprId,
+    scope: engine_expr.EvalScope,
+    chunk: columnar.DataChunk,
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: engine_expr.SubqueryCache,
+) -> columnar.DataChunk fails { engine_core.Error } {
+    let rc = chunk.row_count
+    if rc == 0u64 { return chunk.clone() }
+    let sel = eval_filter_sel_chain(arena, pred_eid, scope, chunk, fts_indexes, sq_cache, 0u32)?
+    let kept = sel.indices.len()
+    if kept == 0u64 { return w24_empty_chunk_like(chunk) }
+    if kept == rc {
+        let idxs = sel.indices.view_of()
+        let is_id = for i in 0..kept {
+            if idxs[i].to_u64() != i { break false }
+        } else {
+            true
+        }
+        if is_id { return chunk.clone() }
+    }
+    w24_gather_chunk_rows_u32(chunk, sel.indices.view_of())
+}
+
+/// Evaluates predicate/filter column(s) directly on `chunk` without deep-cloning predicate columns,
+/// returning the gathered chunk and surviving `Vec<u64>` row indices.
 pub fn w24_late_materialize_chunk(
     arena: sqlparser.AstArena,
     pred_eid: sqlparser.ExprId,
@@ -723,41 +829,20 @@ pub fn w24_late_materialize_chunk(
     let rc = chunk.row_count
     if rc == 0u64 { return (chunk.clone(), []) }
 
-    let sel = if chunk.columns.len() > 2u64
-        && w24_collect_pred_col_indices(arena, pred_eid, scope) is .Some(pred_cols)
-        && pred_cols.len() < chunk.columns.len()
-    {
-        let p_defs: Vec<columnar.ColumnDef> = Vec.with_capacity(pred_cols.len())
-        let p_quals: Vec<str> = Vec.with_capacity(pred_cols.len())
-        let p_vecs: Vec<columnar.ColumnVector> = Vec.with_capacity(pred_cols.len())
-        for ci in pred_cols {
-            p_defs.push(scope.schema.columns[ci].clone())
-            p_quals.push(scope.qualifiers[ci].clone())
-            p_vecs.push(chunk.columns[ci].clone())
-        }
-        let p_scope = engine_expr.EvalScope {
-            schema: columnar.Schema.new(move p_defs)
-            qualifiers: move p_quals
-        }
-        let p_chunk = columnar.DataChunk.from_columns(move p_vecs)
-        eval_filter_sel_chain(arena, pred_eid, p_scope, p_chunk, fts_indexes, sq_cache, 0u32)?
-    } else {
-        eval_filter_sel_chain(arena, pred_eid, scope, chunk, fts_indexes, sq_cache, 0u32)?
-    }
-
+    let sel = eval_filter_sel_chain(arena, pred_eid, scope, chunk, fts_indexes, sq_cache, 0u32)?
     let kept = sel.indices.len()
-    let surv: Vec<u64> = Vec.with_capacity(kept)
-    for idx_u32 in sel.indices { surv.push(idx_u32.to_u64()) }
-    if kept == rc {
-        let is_id = for i in 0..kept {
-            if surv[i] != i { break false }
-        } else {
-            true
-        }
-        if is_id { return (chunk.clone(), move surv) }
+    let surv = Vec.filled(kept, 0u64)
+    let sm = surv.view_of_mut()
+    let idxs = sel.indices.view_of()
+    let is_id = kept == rc
+    for i in 0..kept {
+        let r = idxs[i].to_u64()
+        sm[i] = r
+        if is_id && r != i { is_id = false }
     }
     if kept == 0u64 { return (w24_empty_chunk_like(chunk), move surv) }
-    (w24_gather_chunk_rows_u64(chunk, surv.view_of()), move surv)
+    if is_id { return (chunk.clone(), move surv) }
+    (w24_gather_chunk_rows_u32(chunk, idxs), move surv)
 }
 
 /// Supported dictionary-code predicates evaluated once per dictionary entry.
