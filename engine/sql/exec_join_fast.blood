@@ -790,10 +790,54 @@ priv fn make_worker_chunk_ranges(n_chunks: u64, n_workers: u64) -> Vec<(u64, u64
     ranges
 }
 
+/// Pack multi-column fixed-width build-side payload into row-major `W24PackedJoinRows` when large
+/// enough that single-cacheline row gather beats K independent random columnar gathers.
+priv fn maybe_pack_build_payload(
+    rchunk: columnar.DataChunk,
+    skip_right_cols: Set<u64>,
+    probe_rows: u64,
+    is_semi_anti: bool,
+    enabled: bool,
+) -> Option<W24PackedJoinRows> {
+    if !enabled || is_semi_anti { return .None }
+    let rn = rchunk.row_count
+    if rn < 16384 || probe_rows < rn * 2 { return .None }
+    let kept: Vec<columnar.ColumnVector> = []
+    for ci in 0..rchunk.columns.len() {
+        if skip_right_cols.contains(ci) { continue }
+        let col = rchunk.columns[ci]
+        let ok = match col.ty {
+            .Int64 | .Date | .Timestamp | .Float64 | .Bool => true
+            _ => false
+        }
+        if !ok { return .None }
+        kept.push(col.clone())
+    }
+    if kept.len() < 4 || !w24_packed_can_pack(kept.view_of()) { return .None }
+    .Some(w24_packed_join_rows_pack(kept.view_of(), rn))
+}
+
 /// Materialize matched `(l_local, r_build)` rows for one left probe chunk into `out_chunks`.
 priv fn materialize_probe_left_chunk(
     lch: columnar.DataChunk,
     rchunk: columnar.DataChunk,
+    l_rows: [u32],
+    r_rows: [u32],
+    r_has_nulls: bool,
+    is_semi_anti: bool,
+    skip_right_cols: Set<u64>,
+    r_present_cnt: u64,
+    mut out_chunks: Vec<columnar.DataChunk>,
+) {
+    materialize_probe_left_chunk_packed(
+        lch, rchunk, .None, l_rows, r_rows, r_has_nulls, is_semi_anti, skip_right_cols, r_present_cnt, mut out_chunks,
+    )
+}
+
+priv fn materialize_probe_left_chunk_packed(
+    lch: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    packed_r: Option<W24PackedJoinRows>,
     l_rows: [u32],
     r_rows: [u32],
     r_has_nulls: bool,
@@ -826,9 +870,14 @@ priv fn materialize_probe_left_chunk(
             mat_cols.push(gather_join_column_range(lch.columns[ci], l_rows, off, take, false))
         }
         if !is_semi_anti {
-            for ci in 0..rcols_n {
-                if skip_right_cols.contains(ci) { continue }
-                mat_cols.push(gather_join_column_range(rchunk.columns[ci], r_rows, off, take, r_has_nulls))
+            if packed_r is .Some(pb) {
+                let pcols = w24_packed_gather_columns(pb, r_rows[off..(off + take)])
+                for pc in move pcols { mat_cols.push(move pc) }
+            } else {
+                for ci in 0..rcols_n {
+                    if skip_right_cols.contains(ci) { continue }
+                    mat_cols.push(gather_join_column_range(rchunk.columns[ci], r_rows, off, take, r_has_nulls))
+                }
             }
             for _p in 0..r_present_cnt {
                 mat_cols.push(build_present_col_range(r_rows, off, take, r_has_nulls))
@@ -917,48 +966,115 @@ priv fn probe_chunk_i64_right_ht(
 
     if eff_kind is .Inner && l_all_v {
         if !has_nn { return false }
-        if ht.use_direct {
-            let dhead = ht.direct_head.view_of()
-            if ht.rf.use_exact_bitset {
-                let ebits = ht.rf.exact_bits.view_of()
-                if !ht.has_dups {
+        if !ht.has_dups {
+            let p_buf = Vec.filled(rc, 0u32)
+            let b_buf = Vec.filled(rc, 0u32)
+            let pm = p_buf.view_of_mut()
+            let bm = b_buf.view_of_mut()
+            let out_n: u64 = 0
+            if ht.use_direct {
+                let dhead = ht.direct_head.view_of()
+                if ht.rf.use_exact_bitset {
+                    let ebits = ht.rf.exact_bits.view_of()
                     for l in 0..rc {
                         let k = l_ints[l]
                         if k < min_k || k > max_k { continue }
                         let off = i64_u64_diff(k, min_k)
                         if ((ebits[off >> 6] >> (off & 63)) & 1u64) == 0u64 { continue }
                         let r = dhead[off]
-                        p_rows.push(l.to_u32())
-                        b_rows.push(r)
+                        pm[out_n] = l.to_u32()
+                        bm[out_n] = r
+                        out_n += 1
                     }
                 } else {
-                    let cnext = ht.chain_next.view_of()
+                    for l in 0..rc {
+                        let k = l_ints[l]
+                        if k < min_k || k > max_k { continue }
+                        let r = dhead[i64_u64_diff(k, min_k)]
+                        if r != JOIN_HT_EMPTY {
+                            pm[out_n] = l.to_u32()
+                            bm[out_n] = r
+                            out_n += 1
+                        }
+                    }
+                }
+            } else {
+                let slots = ht.slots.view_of()
+                let mask = ht.mask
+                let weak_h = ht.weak_hash
+                let use_rf = ht.use_rf
+                if ht.rf.use_exact_bitset {
+                    let ebits = ht.rf.exact_bits.view_of()
                     for l in 0..rc {
                         let k = l_ints[l]
                         if k < min_k || k > max_k { continue }
                         let off = i64_u64_diff(k, min_k)
                         if ((ebits[off >> 6] >> (off & 63)) & 1u64) == 0u64 { continue }
-                        let cur = dhead[off]
-                        let lu = l.to_u32()
-                        while cur != JOIN_HT_EMPTY {
-                            p_rows.push(lu)
-                            b_rows.push(cur)
-                            cur = cnext[cur.to_u64()]
+                        let s = engine_core.weak_hash_tag(weak_h, join_hash_i64_fast(k)) & mask
+                        while true {
+                            let sl = slots[s]
+                            if sl.head == JOIN_HT_EMPTY { break }
+                            if sl.key == k {
+                                pm[out_n] = l.to_u32()
+                                bm[out_n] = sl.head
+                                out_n += 1
+                                break
+                            }
+                            s = (s + 1) & mask
+                        }
+                    }
+                } else {
+                    let bwords = ht.rf.bloom.words.view_of()
+                    let bmask = ht.rf.bloom.word_mask
+                    let ben = ht.rf.bloom.enabled
+                    for l in 0..rc {
+                        let k = l_ints[l]
+                        if use_rf && (k < min_k || k > max_k) { continue }
+                        let h = engine_core.weak_hash_tag(weak_h, join_hash_i64_fast(k))
+                        if ben {
+                            let bm_bits = join_bloom_bit_mask(h)
+                            if (bwords[join_bloom_word_idx(h, bmask)] & bm_bits) != bm_bits { continue }
+                        }
+                        let s = h & mask
+                        while true {
+                            let sl = slots[s]
+                            if sl.head == JOIN_HT_EMPTY { break }
+                            if sl.key == k {
+                                pm[out_n] = l.to_u32()
+                                bm[out_n] = sl.head
+                                out_n += 1
+                                break
+                            }
+                            s = (s + 1) & mask
                         }
                     }
                 }
-            } else if !ht.has_dups {
+            }
+            p_buf.truncate(out_n)
+            b_buf.truncate(out_n)
+            p_rows = move p_buf
+            b_rows = move b_buf
+            return false
+        }
+        let cnext = ht.chain_next.view_of()
+        if ht.use_direct {
+            let dhead = ht.direct_head.view_of()
+            if ht.rf.use_exact_bitset {
+                let ebits = ht.rf.exact_bits.view_of()
                 for l in 0..rc {
                     let k = l_ints[l]
                     if k < min_k || k > max_k { continue }
-                    let r = dhead[i64_u64_diff(k, min_k)]
-                    if r != JOIN_HT_EMPTY {
-                        p_rows.push(l.to_u32())
-                        b_rows.push(r)
+                    let off = i64_u64_diff(k, min_k)
+                    if ((ebits[off >> 6] >> (off & 63)) & 1u64) == 0u64 { continue }
+                    let cur = dhead[off]
+                    let lu = l.to_u32()
+                    while cur != JOIN_HT_EMPTY {
+                        p_rows.push(lu)
+                        b_rows.push(cur)
+                        cur = cnext[cur.to_u64()]
                     }
                 }
             } else {
-                let cnext = ht.chain_next.view_of()
                 for l in 0..rc {
                     let k = l_ints[l]
                     if k < min_k || k > max_k { continue }
@@ -980,104 +1096,59 @@ priv fn probe_chunk_i64_right_ht(
             let use_rf = ht.use_rf
             if ht.rf.use_exact_bitset {
                 let ebits = ht.rf.exact_bits.view_of()
-                if !ht.has_dups {
-                    for l in 0..rc {
-                        let k = l_ints[l]
-                        if k < min_k || k > max_k { continue }
-                        let off = i64_u64_diff(k, min_k)
-                        if ((ebits[off >> 6] >> (off & 63)) & 1u64) == 0u64 { continue }
-                        let s = engine_core.weak_hash_tag(weak_h, join_hash_i64_fast(k)) & mask
-                        while true {
-                            let sl = slots[s]
-                            if sl.head == JOIN_HT_EMPTY { break }
-                            if sl.key == k {
-                                p_rows.push(l.to_u32())
-                                b_rows.push(sl.head)
-                                break
-                            }
-                            s = (s + 1) & mask
-                        }
-                    }
-                } else {
-                    let cnext = ht.chain_next.view_of()
-                    for l in 0..rc {
-                        let k = l_ints[l]
-                        if k < min_k || k > max_k { continue }
-                        let off = i64_u64_diff(k, min_k)
-                        if ((ebits[off >> 6] >> (off & 63)) & 1u64) == 0u64 { continue }
-                        let s = engine_core.weak_hash_tag(weak_h, join_hash_i64_fast(k)) & mask
-                        while true {
-                            let sl = slots[s]
-                            if sl.head == JOIN_HT_EMPTY { break }
-                            if sl.key == k {
-                                let lu = l.to_u32()
+                for l in 0..rc {
+                    let k = l_ints[l]
+                    if k < min_k || k > max_k { continue }
+                    let off = i64_u64_diff(k, min_k)
+                    if ((ebits[off >> 6] >> (off & 63)) & 1u64) == 0u64 { continue }
+                    let s = engine_core.weak_hash_tag(weak_h, join_hash_i64_fast(k)) & mask
+                    while true {
+                        let sl = slots[s]
+                        if sl.head == JOIN_HT_EMPTY { break }
+                        if sl.key == k {
+                            let lu = l.to_u32()
+                            p_rows.push(lu)
+                            b_rows.push(sl.head)
+                            let cur = sl.next
+                            while cur != JOIN_HT_EMPTY {
                                 p_rows.push(lu)
-                                b_rows.push(sl.head)
-                                let cur = sl.next
-                                while cur != JOIN_HT_EMPTY {
-                                    p_rows.push(lu)
-                                    b_rows.push(cur)
-                                    cur = cnext[cur.to_u64()]
-                                }
-                                break
+                                b_rows.push(cur)
+                                cur = cnext[cur.to_u64()]
                             }
-                            s = (s + 1) & mask
+                            break
                         }
+                        s = (s + 1) & mask
                     }
                 }
             } else {
                 let bwords = ht.rf.bloom.words.view_of()
                 let bmask = ht.rf.bloom.word_mask
                 let ben = ht.rf.bloom.enabled
-                if !ht.has_dups {
-                    for l in 0..rc {
-                        let k = l_ints[l]
-                        if use_rf && (k < min_k || k > max_k) { continue }
-                        let h = engine_core.weak_hash_tag(weak_h, join_hash_i64_fast(k))
-                        if ben {
-                            let bm = join_bloom_bit_mask(h)
-                            if (bwords[join_bloom_word_idx(h, bmask)] & bm) != bm { continue }
-                        }
-                        let s = h & mask
-                        while true {
-                            let sl = slots[s]
-                            if sl.head == JOIN_HT_EMPTY { break }
-                            if sl.key == k {
-                                p_rows.push(l.to_u32())
-                                b_rows.push(sl.head)
-                                break
-                            }
-                            s = (s + 1) & mask
-                        }
+                for l in 0..rc {
+                    let k = l_ints[l]
+                    if use_rf && (k < min_k || k > max_k) { continue }
+                    let h = engine_core.weak_hash_tag(weak_h, join_hash_i64_fast(k))
+                    if ben {
+                        let bm_bits = join_bloom_bit_mask(h)
+                        if (bwords[join_bloom_word_idx(h, bmask)] & bm_bits) != bm_bits { continue }
                     }
-                } else {
-                    let cnext = ht.chain_next.view_of()
-                    for l in 0..rc {
-                        let k = l_ints[l]
-                        if use_rf && (k < min_k || k > max_k) { continue }
-                        let h = engine_core.weak_hash_tag(weak_h, join_hash_i64_fast(k))
-                        if ben {
-                            let bm = join_bloom_bit_mask(h)
-                            if (bwords[join_bloom_word_idx(h, bmask)] & bm) != bm { continue }
-                        }
-                        let s = h & mask
-                        while true {
-                            let sl = slots[s]
-                            if sl.head == JOIN_HT_EMPTY { break }
-                            if sl.key == k {
-                                let lu = l.to_u32()
+                    let s = h & mask
+                    while true {
+                        let sl = slots[s]
+                        if sl.head == JOIN_HT_EMPTY { break }
+                        if sl.key == k {
+                            let lu = l.to_u32()
+                            p_rows.push(lu)
+                            b_rows.push(sl.head)
+                            let cur = sl.next
+                            while cur != JOIN_HT_EMPTY {
                                 p_rows.push(lu)
-                                b_rows.push(sl.head)
-                                let cur = sl.next
-                                while cur != JOIN_HT_EMPTY {
-                                    p_rows.push(lu)
-                                    b_rows.push(cur)
-                                    cur = cnext[cur.to_u64()]
-                                }
-                                break
+                                b_rows.push(cur)
+                                cur = cnext[cur.to_u64()]
                             }
-                            s = (s + 1) & mask
+                            break
                         }
+                        s = (s + 1) & mask
                     }
                 }
             }
@@ -1089,10 +1160,16 @@ priv fn probe_chunk_i64_right_ht(
         let is_semi = eff_kind is .Semi
         if !has_nn {
             if !is_semi {
-                for l in 0..rc { p_rows.push(l.to_u32()) }
+                let p_buf = Vec.filled(rc, 0u32)
+                let pm = p_buf.view_of_mut()
+                for l in 0..rc { pm[l] = l.to_u32() }
+                p_rows = move p_buf
             }
             return false
         }
+        let p_buf = Vec.filled(rc, 0u32)
+        let pm = p_buf.view_of_mut()
+        let out_n: u64 = 0
         if ht.rf.use_exact_bitset {
             let ebits = ht.rf.exact_bits.view_of()
             for l in 0..rc {
@@ -1101,15 +1178,17 @@ priv fn probe_chunk_i64_right_ht(
                     let off = i64_u64_diff(k, min_k)
                     ((ebits[off >> 6] >> (off & 63)) & 1u64) != 0u64
                 }
-                if hit == is_semi { p_rows.push(l.to_u32()) }
+                if hit == is_semi { pm[out_n] = l.to_u32(); out_n += 1 }
             }
         } else {
             for l in 0..rc {
                 let (h0, _) = ht.lookup_head_next(l_ints[l])
                 let hit = h0 != JOIN_HT_EMPTY
-                if hit == is_semi { p_rows.push(l.to_u32()) }
+                if hit == is_semi { pm[out_n] = l.to_u32(); out_n += 1 }
             }
         }
+        p_buf.truncate(out_n)
+        p_rows = move p_buf
         return false
     }
 
@@ -1889,6 +1968,9 @@ priv fn try_exec_fast_equi_join(
                 return .Some(ScanOutput { scope: out_scope, chunks: left_out, stats: merge_stats(lscan.stats, rscan.stats), using_cols: out_using_cols.clone() })
             }
         }
+        let packed_r = maybe_pack_build_payload(
+            rchunk, skip_right_cols, ln, is_semi_anti, engine_core.shortcut_enabled(settings, "perfect_hash_join"),
+        )
         if use_par {
             let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
             let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
@@ -1904,8 +1986,8 @@ priv fn try_exec_fast_equi_join(
                         if lch.row_count == 0 { continue }
                         let rh_n = probe_chunk_i64_right_ht(lch.columns[lk0], ht, ns0, eff_kind, mut p_rows, mut b_rows)
                         if !p_rows.is_empty() {
-                            materialize_probe_left_chunk(
-                                lch, rchunk, p_rows.view_of(), b_rows.view_of(),
+                            materialize_probe_left_chunk_packed(
+                                lch, rchunk, packed_r, p_rows.view_of(), b_rows.view_of(),
                                 rh_n, is_semi_anti, skip_right_cols, r_present_cnt, mut local_out,
                             )
                         }
@@ -1928,8 +2010,8 @@ priv fn try_exec_fast_equi_join(
                 if lch.row_count == 0 { continue }
                 let rh_n = probe_chunk_i64_right_ht(lch.columns[lk0], ht, ns0, eff_kind, mut p_rows, mut b_rows)
                 if !p_rows.is_empty() {
-                    materialize_probe_left_chunk(
-                        lch, rchunk, p_rows.view_of(), b_rows.view_of(),
+                    materialize_probe_left_chunk_packed(
+                        lch, rchunk, packed_r, p_rows.view_of(), b_rows.view_of(),
                         rh_n, is_semi_anti, skip_right_cols, r_present_cnt, mut out_chunks,
                     )
                 }
