@@ -53,6 +53,12 @@ build-slt:
     blood build duckblood.slt.main -o .tmp/duckblood-slt
     ls -lh .tmp/duckblood-slt
 
+# Build fast dev SQLLogicTest runner binary (--opt 1 --lto off) into .tmp/duckblood-slt-fast
+build-slt-fast:
+    mkdir -p .tmp
+    blood build --opt 1 --lto off duckblood.slt.main -o .tmp/duckblood-slt-fast
+    ls -lh .tmp/duckblood-slt-fast
+
 # Build C-ABI shared library and emit .tmp/duckblood.h
 build-capi:
     mkdir -p .tmp
@@ -101,9 +107,26 @@ worktree *args: xtask-build
 slt-cat cats baseline=".tmp/w23-baseline.json": xtask-build
     .tmp/xtask slt-sweep --cat "{{cats}}" --baseline "{{baseline}}"
 
-# Run full 6,156-file upstream DuckDB SLT sweep
-slt-sweep out=".tmp/slt-sweep.json" baseline=".tmp/w245-final.json": xtask-build
-    .tmp/xtask slt-sweep --out "{{out}}" --baseline "{{baseline}}"
+# Run full 6,156-file upstream DuckDB SLT sweep (batched workers)
+slt-sweep out=".tmp/slt-sweep.json" baseline=".tmp/w25-final.json" *args: xtask-build
+    .tmp/xtask slt-sweep --out "{{out}}" --baseline "{{baseline}}" {{args}}
+
+# Run fast dev SLT sweep using --opt 1 --lto off binary and batched workers
+slt-sweep-fast out=".tmp/slt-sweep-fast.json" baseline=".tmp/w25-final.json" *args: xtask-build build-slt-fast
+    .tmp/xtask slt-sweep --bin .tmp/duckblood-slt-fast --batch 16 --timeout 8 --out "{{out}}" --baseline "{{baseline}}" {{args}}
+
+# Re-run ONLY files that failed/timed-out/crashed in the given baseline JSON
+slt-failed baseline=".tmp/w25-final.json" *args: xtask-build build-slt-fast
+    .tmp/xtask slt-sweep --bin .tmp/duckblood-slt-fast --batch 16 --failed-only --baseline "{{baseline}}" {{args}}
+
+# Run native Blood property-based test suites (VM lane for pure expr/geo PBTs + native SQL metamorphic PBTs)
+test-pbt *args:
+    scripts/blood-slot.sh blood test engine/expr/pbt_types_geo_tests.blood --engine vm {{args}}
+    scripts/blood-slot.sh blood test engine/sql/pbt_metamorphic_tests.blood {{args}}
+
+# Fuzz pure Blood std.Tape property tests in the VM with automatic shrinking
+fuzz-pbt dur="15s" *args:
+    scripts/blood-slot.sh blood test engine/expr/pbt_types_geo_tests.blood --fuzz {{dur}} {{args}}
 
 # Fetch official DuckDB extension test suites & GDAL conformance fixtures
 fetch-upstreams *args: xtask-build
