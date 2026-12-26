@@ -697,6 +697,25 @@ pub fn vec_eval_str_pred_cols(lv: columnar.ColumnVector, rv: columnar.ColumnVect
     out
 }
 
+priv fn vec_expr_is_inet(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: EvalScope,
+    sq_cache: SubqueryCache,
+) -> bool {
+    let st = sqlparser.to_upper_ascii(resolve_expr_sql_type(arena, eid, scope, sq_cache).trim())
+    if st == "INET" { return true }
+    match arena.exprs[eid.raw.to_u64()] {
+        .Cast { target_type, .. } => sqlparser.to_upper_ascii(target_type.trim()) == "INET"
+        .FuncCall { name, .. } => {
+            let un = sqlparser.to_upper_ascii(name)
+            un == "NETWORK" || un == "BROADCAST" || un == "NETMASK"
+        }
+        .Binary { op, left, .. } => (op is .Add || op is .Sub) && vec_expr_is_inet(arena, left, scope, sq_cache)
+        _ => false
+    }
+}
+
 /// Dispatch hook for vectorized string scalar functions (`LENGTH`/`LEN`/`CHAR_LENGTH`, `LOWER`/`LCASE`,
 /// `UPPER`/`UCASE`, `STARTS_WITH`/`PREFIX`, `ENDS_WITH`/`SUFFIX`, `CONTAINS`).
 pub fn try_vec_eval_string_func_chunk(
@@ -712,6 +731,77 @@ pub fn try_vec_eval_string_func_chunk(
     max_depth: u32,
 ) -> Option<columnar.ColumnVector> fails { engine_core.Error } {
     if chunk.row_count == 0 || !named_args.is_empty() { return .None }
+    // Strict INET argument check: reject non-INET VARCHAR columns (DuckDB auto-casts string literals only).
+    if (name == "HOST" || name == "FAMILY" || name == "NETMASK" || name == "BROADCAST" || name == "NETWORK" || name == "MASKLEN")
+        && args.len() == 1
+    {
+        let a0 = args[0]
+        let is_lit_or_null = match arena.exprs[a0.raw.to_u64()] {
+            .LiteralStr(_) | .LiteralNull => true
+            _ => false
+        }
+        if !is_lit_or_null && !vec_expr_is_inet(arena, a0, scope, sq_cache) {
+            fail .Bind {
+                message: "Binder Error: No function matches the given name and argument types '${to_lower_ascii(name)}(VARCHAR)'"
+            }
+        }
+    }
+    // Direct AST ListLit handling for spatial list-taking functions so WKB Blobs are not mangled by JSON encoding.
+    if (name == "ST_MAKELINE" || name == "ST_POLYGONIZE" || name == "ST_COVERAGEUNION" || name == "ST_COVERAGECLEAN")
+        && args.len() == 1
+        && arena.exprs[args[0].raw.to_u64()] is .ListLit(elems)
+    {
+        let n = chunk.row_count
+        let elem_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(elems.len())
+        for el in elems {
+            elem_cols.push(eval_expr_chunk_depth(arena, el, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?)
+        }
+        let out = columnar.ColumnVector.with_capacity(.Blob, n)
+        for r in 0..n {
+            if name == "ST_MAKELINE" {
+                let pts: Vec<geo.Point> = []
+                for ec in elem_cols {
+                    let ev = ec.get_value(r)
+                    if ev is .Null { continue }
+                    if value_to_geom(ev)? is .Some(g) {
+                        match g {
+                            .Point(p) => if !st_pt_is_empty(p) { pts.push(p) }
+                            .LineString(lpts) => for p in lpts { pts.push(p) }
+                            _ => if geo.st_centroid(g) is .Some(cp) { pts.push(cp) }
+                        }
+                    }
+                }
+                out.push_value(.Blob(geo.encode_wkb(geo.st_make_line(pts.view_of()))))
+            } else if name == "ST_POLYGONIZE" {
+                let polys: Vec<geo.Geometry> = []
+                for ec in elem_cols {
+                    let ev = ec.get_value(r)
+                    if ev is .Null { continue }
+                    if value_to_geom(ev)? is .Some(.LineString(lpts)) && lpts.len() >= 4 && st_line_is_closed(lpts.view_of()) {
+                        polys.push(.Polygon(geo.PolygonData { exterior: lpts.clone(), holes: [] }))
+                    }
+                }
+                out.push_value(.Blob(geo.encode_wkb(.GeometryCollection(move polys))))
+            } else {
+                let acc: Option<geo.Geometry> = .None
+                for ec in elem_cols {
+                    let ev = ec.get_value(r)
+                    if ev is .Null { continue }
+                    if value_to_geom(ev)? is .Some(g) {
+                        acc = match acc {
+                            .Some(prev) => .Some(geo.st_union(prev, g))
+                            .None => .Some(g)
+                        }
+                    }
+                }
+                match acc {
+                    .Some(ug) => out.push_value(.Blob(geo.encode_wkb(ug)))
+                    .None => out.push_value(.Blob(geo.encode_wkb(.GeometryCollection([]))))
+                }
+            }
+        }
+        return .Some(move out)
+    }
     if (name == "LENGTH" || name == "LEN" || name == "CHAR_LENGTH" || name == "CHARACTER_LENGTH") && args.len() == 1 {
         let allow_json = name == "LENGTH" || name == "LEN"
         if arena.exprs[args[0].raw.to_u64()] is .ColumnRef { table, name: cname } {
@@ -1956,6 +2046,77 @@ pub fn try_vec_eval_binary_fast_expr(
     max_depth: u32,
 ) -> Option<columnar.ColumnVector> fails { engine_core.Error } {
     if chunk.row_count == 0 { return .None }
+    // 0. INET +/- integer arithmetic and INET canonical comparisons
+    if (op is .Add || op is .Sub) && vec_expr_is_inet(arena, orig_left, scope, sq_cache) {
+        let lv = eval_expr_chunk_depth(arena, eval_left, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        let rv = eval_expr_chunk_depth(arena, eval_right, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        let n = chunk.row_count
+        let out = columnar.ColumnVector.with_capacity(.Varchar, n)
+        for r in 0..n {
+            let a = lv.get_value(r)
+            let b = rv.get_value(r)
+            if a is .Null || b is .Null {
+                out.push_null()
+            } else {
+                let .Some(ip) = duck_inet_parse(a.to_display_str()) else {
+                    fail .Exec { message: "Conversion Error: Could not convert string '${a.to_display_str()}' to INET" }
+                }
+                let .Some(delta) = val_to_i64_opt(b) else {
+                    fail .Exec { message: "Conversion Error: Could not convert '${b.to_display_str()}' to BIGINT for INET arithmetic" }
+                }
+                let res = duck_inet_add_i64(ip, delta, op is .Sub)?
+                out.push_str(duck_inet_format(res, true))
+            }
+        }
+        return .Some(move out)
+    }
+    if (op is .Eq || op is .Ne || op is .Lt || op is .Le || op is .Gt || op is .Ge
+        || op is .IsDistinctFrom || op is .IsNotDistinctFrom)
+        && (vec_expr_is_inet(arena, orig_left, scope, sq_cache) || vec_expr_is_inet(arena, orig_right, scope, sq_cache))
+    {
+        let lv = eval_expr_chunk_depth(arena, eval_left, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        let rv = eval_expr_chunk_depth(arena, eval_right, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        let n = chunk.row_count
+        let out = columnar.ColumnVector.with_capacity(.Bool, n)
+        for r in 0..n {
+            let a = lv.get_value(r)
+            let b = rv.get_value(r)
+            if a is .Null || b is .Null {
+                if op is .IsDistinctFrom {
+                    out.push_bool(!(a is .Null && b is .Null))
+                } else if op is .IsNotDistinctFrom {
+                    out.push_bool(a is .Null && b is .Null)
+                } else {
+                    out.push_null()
+                }
+            } else if duck_inet_parse(a.to_display_str()) is .Some(ia)
+                && duck_inet_parse(b.to_display_str()) is .Some(ib)
+            {
+                let ord = duck_inet_cmp(ia, ib)
+                let res = match op {
+                    .Eq | .IsNotDistinctFrom => ord is .Equal
+                    .Ne | .IsDistinctFrom => !(ord is .Equal)
+                    .Lt => ord is .Less
+                    .Le => !(ord is .Greater)
+                    .Gt => ord is .Greater
+                    _ => !(ord is .Less)
+                }
+                out.push_bool(res)
+            } else {
+                let ord = a.cmp_sql(b)
+                let res = match op {
+                    .Eq | .IsNotDistinctFrom => ord is .Equal
+                    .Ne | .IsDistinctFrom => !(ord is .Equal)
+                    .Lt => ord is .Less
+                    .Le => !(ord is .Greater)
+                    .Gt => ord is .Greater
+                    _ => !(ord is .Less)
+                }
+                out.push_bool(res)
+            }
+        }
+        return .Some(move out)
+    }
     // 1. Constant-pattern `LIKE` / `ILIKE` (zero `ColumnVector.constant` allocation!)
     if (op is .Like || op is .ILike) && arena.exprs[eval_right.raw.to_u64()] is .LiteralStr(pat) {
         let lc = extract_expr_collation(arena, orig_left, scope, sq_cache)
