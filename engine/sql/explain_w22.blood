@@ -334,6 +334,414 @@ priv fn w22_try_top_n_chunked_fast(
     .Some(chunkify(columnar.DataChunk.from_columns(move out_cols)))
 }
 
+priv struct W245TopNWorkerOut {
+    keys: Vec<u64>
+    locs: Vec<u64>
+    nulls: Vec<u64>
+}
+
+priv fn w22_try_top_n_chunked_fast_par(
+    arena: sqlparser.AstArena,
+    resolved_ob: [sqlparser.OrderItem],
+    settings: Map<str, str>,
+    schema: columnar.Schema,
+    chunks: [columnar.DataChunk],
+    fallback_scope: Option<engine_expr.EvalScope>,
+    fallback_chunks: [columnar.DataChunk],
+    limit_opt: Option<u64>,
+    offset_opt: Option<u64>,
+) -> Option<Vec<columnar.DataChunk>> needs { std.tasks.Tasks } {
+    if chunks.is_empty() || resolved_ob.len() != 1 { return .None }
+    let total_rows: u64 = 0
+    for ch in chunks { total_rows += ch.row_count }
+    if total_rows <= 4096 { return .None }
+    let off = offset_opt ?? 0u64
+    let take_end: u64 = match limit_opt {
+        .Some(lim) => {
+            if lim == 0 || off >= total_rows { return .Some([]) }
+            std.num.min(total_rows, off.saturating_add(lim))
+        }
+        .None => return .None
+    }
+    if !(take_end < total_rows && (take_end == 1 || (take_end <= 65536u64 && take_end * 4u64 < total_rows))) {
+        return .None
+    }
+    let n_threads = std.tasks.Tasks.width()
+    let par_enabled = engine_core.shortcut_enabled(settings, "parallel_scan") && n_threads > 1
+    let use_par_chunks = par_enabled && chunks.len() >= 4
+    let use_par_single = par_enabled && chunks.len() == 1 && total_rows >= 16384
+    if !use_par_chunks && !use_par_single {
+        if chunks.len() <= 1 { return .None }
+        return w22_try_top_n_chunked_fast(
+            arena, resolved_ob, schema, chunks, fallback_scope, fallback_chunks, limit_opt, offset_opt,
+        )
+    }
+
+    // Resolve single ORDER BY expression to a direct column on `chunks` or aligned `fallback_chunks`
+    let oe = resolved_ob[0].expr
+    let use_fb = false
+    let ord_ci: u64 = 0
+    let found_col = false
+    match arena.exprs[oe.raw.to_u64()] {
+        .LiteralInt(pos1) => {
+            if pos1 >= 1 && pos1.to_u64() <= schema.len() {
+                ord_ci = (pos1 - 1).to_u64()
+                found_col = true
+            }
+        }
+        .PositionalCol(pos1) => {
+            if pos1 >= 1 && pos1 <= schema.len() {
+                ord_ci = pos1 - 1
+                found_col = true
+            }
+        }
+        .ColumnRef { table, name } => {
+            let sc = engine_expr.EvalScope.from_schema(schema, "")
+            if sc.resolve_column(table, name) is .Some(ci) {
+                ord_ci = ci
+                found_col = true
+            } else if fallback_scope is .Some(fs) && fallback_chunks.len() == chunks.len() {
+                let aligned = for i in 0..chunks.len() {
+                    if chunks[i].row_count != fallback_chunks[i].row_count { break false }
+                } else {
+                    true
+                }
+                if aligned {
+                    if fs.resolve_column(table, name) is .Some(fci) {
+                        ord_ci = fci
+                        use_fb = true
+                        found_col = true
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if !found_col { return .None }
+
+    let first_col = if use_fb { fallback_chunks[0].columns[ord_ci] } else { chunks[0].columns[ord_ci] }
+    if !col_is_num_sort_key(first_col) { return .None }
+    let ord_ty = first_col.ty
+    for ci in 1..chunks.len() {
+        let ch = if use_fb { fallback_chunks[ci] } else { chunks[ci] }
+        if ch.row_count > 0 {
+            let cty = ch.columns[ord_ci].ty
+            if !(cty is .Null) && cty != ord_ty { return .None }
+        }
+    }
+
+    let desc = resolved_ob[0].desc
+    let nf = resolved_ob[0].nulls_first
+
+    let w_outs: Vec<W245TopNWorkerOut> = if use_par_chunks {
+        let n_chunks = chunks.len()
+        let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
+        let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
+        std.tasks.run_workers(
+            n_workers,
+            { wid =>
+                let (cs, ce) = ranges[wid]
+                let heap_k: Vec<u64> = Vec.with_capacity(take_end)
+                let heap_l: Vec<u64> = Vec.with_capacity(take_end)
+                let null_locs: Vec<u64> = []
+                let built = false
+                let root_k: u64 = 0
+                for ci in cs..ce {
+                    let ch = if use_fb { fallback_chunks[ci] } else { chunks[ci] }
+                    let col = ch.columns[ord_ci]
+                    let nr = ch.row_count
+                    if nr == 0 { continue }
+                    let base = ci << 32u64
+                    if col.ty is .Null || (!col.validity.all_valid && w22_validity_all_null(col.validity, nr)) {
+                        if nf {
+                            if null_locs.len() < take_end {
+                                let want = std.num.min(nr, take_end - null_locs.len())
+                                for r in 0..want { null_locs.push(base | r) }
+                            }
+                            if null_locs.len() >= take_end { break }
+                        } else if !built && null_locs.len() < take_end {
+                            let want = std.num.min(nr, take_end - null_locs.len())
+                            for r in 0..want { null_locs.push(base | r) }
+                        }
+                        continue
+                    }
+                    let all_v = col.validity.all_valid
+                    let is_i64 = col.ty is .Int64 || col.ty is .Date || col.ty is .Timestamp
+                    if all_v && is_i64 {
+                        let ints = col.ints.view_of()
+                        for r in 0..nr {
+                            let k = sort_i64_to_u64(ints[r], desc)
+                            if !built {
+                                heap_k.push(k)
+                                heap_l.push(base | r)
+                                if heap_k.len() == take_end {
+                                    let bi = take_end / 2
+                                    while bi > 0 {
+                                        bi -= 1
+                                        top_n_sift_down_u64(mut heap_k, mut heap_l, bi)
+                                    }
+                                    root_k = heap_k[0]
+                                    built = true
+                                }
+                            } else if k < root_k {
+                                heap_k[0] = k
+                                heap_l[0] = base | r
+                                top_n_sift_down_u64(mut heap_k, mut heap_l, 0)
+                                root_k = heap_k[0]
+                            }
+                        }
+                    } else {
+                        for r in 0..nr {
+                            if !all_v && !col.validity.is_valid(r) {
+                                if nf {
+                                    if null_locs.len() < take_end { null_locs.push(base | r) }
+                                    if null_locs.len() >= take_end { break }
+                                } else if !built && null_locs.len() < take_end {
+                                    null_locs.push(base | r)
+                                }
+                                continue
+                            }
+                            let k = if is_i64 { sort_i64_to_u64(col.ints[r], desc) } else { col_num_sort_key(col, r, desc) }
+                            if !built {
+                                heap_k.push(k)
+                                heap_l.push(base | r)
+                                if heap_k.len() == take_end {
+                                    let bi = take_end / 2
+                                    while bi > 0 {
+                                        bi -= 1
+                                        top_n_sift_down_u64(mut heap_k, mut heap_l, bi)
+                                    }
+                                    root_k = heap_k[0]
+                                    built = true
+                                }
+                            } else if k < root_k {
+                                heap_k[0] = k
+                                heap_l[0] = base | r
+                                top_n_sift_down_u64(mut heap_k, mut heap_l, 0)
+                                root_k = heap_k[0]
+                            }
+                        }
+                        if nf && null_locs.len() >= take_end { break }
+                    }
+                }
+                W245TopNWorkerOut { keys: move heap_k, locs: move heap_l, nulls: move null_locs }
+            },
+        )
+    } else {
+        // Single large chunk: split rows `0..nr` across workers
+        let ch0 = if use_fb { fallback_chunks[0] } else { chunks[0] }
+        let col = ch0.columns[ord_ci]
+        let nr = ch0.row_count
+        let n_workers = std.num.min(n_threads, 16)
+        let row_ranges = make_worker_chunk_ranges(nr, n_workers)
+        let all_v = col.validity.all_valid
+        let is_i64 = col.ty is .Int64 || col.ty is .Date || col.ty is .Timestamp
+        std.tasks.run_workers(
+            n_workers,
+            { wid =>
+                let (rs, re) = row_ranges[wid]
+                let heap_k: Vec<u64> = Vec.with_capacity(take_end)
+                let heap_l: Vec<u64> = Vec.with_capacity(take_end)
+                let null_locs: Vec<u64> = []
+                let built = false
+                let root_k: u64 = 0
+                if all_v && is_i64 {
+                    let ints = col.ints.view_of()
+                    for r in rs..re {
+                        let k = sort_i64_to_u64(ints[r], desc)
+                        if !built {
+                            heap_k.push(k)
+                            heap_l.push(r)
+                            if heap_k.len() == take_end {
+                                let bi = take_end / 2
+                                while bi > 0 {
+                                    bi -= 1
+                                    top_n_sift_down_u64(mut heap_k, mut heap_l, bi)
+                                }
+                                root_k = heap_k[0]
+                                built = true
+                            }
+                        } else if k < root_k {
+                            heap_k[0] = k
+                            heap_l[0] = r
+                            top_n_sift_down_u64(mut heap_k, mut heap_l, 0)
+                            root_k = heap_k[0]
+                        }
+                    }
+                } else {
+                    for r in rs..re {
+                        if !all_v && !col.validity.is_valid(r) {
+                            if nf {
+                                if null_locs.len() < take_end { null_locs.push(r) }
+                                if null_locs.len() >= take_end { break }
+                            } else if !built && null_locs.len() < take_end {
+                                null_locs.push(r)
+                            }
+                            continue
+                        }
+                        let k = if is_i64 { sort_i64_to_u64(col.ints[r], desc) } else { col_num_sort_key(col, r, desc) }
+                        if !built {
+                            heap_k.push(k)
+                            heap_l.push(r)
+                            if heap_k.len() == take_end {
+                                let bi = take_end / 2
+                                while bi > 0 {
+                                    bi -= 1
+                                    top_n_sift_down_u64(mut heap_k, mut heap_l, bi)
+                                }
+                                root_k = heap_k[0]
+                                built = true
+                            }
+                        } else if k < root_k {
+                            heap_k[0] = k
+                            heap_l[0] = r
+                            top_n_sift_down_u64(mut heap_k, mut heap_l, 0)
+                            root_k = heap_k[0]
+                        }
+                    }
+                }
+                W245TopNWorkerOut { keys: move heap_k, locs: move heap_l, nulls: move null_locs }
+            },
+        )
+    }
+
+    // Merge worker winners preserving exact `(key ASC, loc ASC)` tie-breaking and NULLS FIRST/LAST semantics
+    let locs: Vec<u64> = Vec.with_capacity(take_end)
+    if nf {
+        for wo in w_outs {
+            for nl in wo.nulls {
+                if locs.len() >= take_end { break }
+                locs.push(nl)
+            }
+            if locs.len() >= take_end { break }
+        }
+        if locs.len() < take_end {
+            let total_cand: u64 = 0
+            for wo in w_outs { total_cand += wo.keys.len() }
+            let pairs: Vec<(u64, u64)> = Vec.with_capacity(total_cand)
+            for wo in w_outs {
+                for i in 0..wo.keys.len() { pairs.push((wo.keys[i], wo.locs[i])) }
+            }
+            pairs.sort_by { a, b =>
+                let c = a.0.cmp(b.0)
+                if c is .Equal { a.1.cmp(b.1) } else { c }
+            }
+            let need = std.num.min(take_end - locs.len(), pairs.len())
+            for i in 0..need { locs.push(pairs[i].1) }
+        }
+    } else {
+        let total_cand: u64 = 0
+        for wo in w_outs { total_cand += wo.keys.len() }
+        let pairs: Vec<(u64, u64)> = Vec.with_capacity(total_cand)
+        for wo in w_outs {
+            for i in 0..wo.keys.len() { pairs.push((wo.keys[i], wo.locs[i])) }
+        }
+        pairs.sort_by { a, b =>
+            let c = a.0.cmp(b.0)
+            if c is .Equal { a.1.cmp(b.1) } else { c }
+        }
+        let take_nn = std.num.min(take_end, pairs.len())
+        for i in 0..take_nn { locs.push(pairs[i].1) }
+        if locs.len() < take_end {
+            for wo in w_outs {
+                for nl in wo.nulls {
+                    if locs.len() >= take_end { break }
+                    locs.push(nl)
+                }
+                if locs.len() >= take_end { break }
+            }
+        }
+    }
+
+    // Gather only `off..take_end` rows from `chunks`
+    let out_cnt = if take_end > off { take_end - off } else { 0 }
+    if out_cnt == 0 { return .Some([]) }
+    let ncols = schema.len()
+    let out_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(ncols)
+    for col_i in 0..ncols {
+        let out_ty = schema.columns[col_i].ty
+        if out_ty is .Null {
+            for ch in chunks {
+                if ch.row_count > 0 && col_i < ch.columns.len() && !(ch.columns[col_i].ty is .Null) {
+                    out_ty = ch.columns[col_i].ty
+                    break
+                }
+            }
+        }
+        let cv = columnar.ColumnVector.with_capacity(out_ty, out_cnt)
+        for li in off..take_end {
+            let loc = locs[li]
+            let c_idx = loc >> 32u64
+            let r_idx = loc & 0xFFFFFFFFu64
+            cv.push_value(chunks[c_idx].columns[col_i].get_value(r_idx))
+        }
+        out_cols.push(move cv)
+    }
+    .Some(chunkify(columnar.DataChunk.from_columns(move out_cols)))
+}
+
+priv fn w245_try_preproj_top_n_par(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    stmt: sqlparser.SelectStmt,
+    mut scan: ScanOutput,
+    outer_vals: Map<str, columnar.Value>,
+) -> bool needs { std.tasks.Tasks } {
+    if !engine_core.shortcut_enabled(eng.settings, "topn_stream") { return false }
+    if stmt.where_expr.is_some() || !stmt.group_by.is_empty() || stmt.group_by_all || !stmt.grouping_sets.is_empty()
+        || stmt.having.is_some() || stmt.qualify.is_some() || stmt.distinct || !stmt.distinct_on.is_empty()
+        || stmt.sample.is_some() || stmt.limit_percent || stmt.order_by_all || stmt.order_by.len() != 1
+        || stmt.limit.is_none() || stmt.limit_expr.is_some() || stmt.offset_expr.is_some()
+        || !outer_vals.is_empty()
+    {
+        return false
+    }
+    let .Some(ftr) = stmt.from else { return false }
+    if !(arena.table_refs[ftr.raw.to_u64()] is .Table { .. }) { return false }
+    if scan.chunks.is_empty() { return false }
+    let tot: u64 = 0
+    for ch in scan.chunks { tot += ch.row_count }
+    if tot <= 4096 { return false }
+    let .Some(lim) = stmt.limit else { return false }
+    let off = stmt.offset ?? 0u64
+    let take_end = lim.saturating_add(off)
+    if take_end == 0 || take_end >= tot || take_end > 16384u64 || take_end * 4u64 >= tot { return false }
+    for it in stmt.items {
+        if engine_expr.expr_has_window(arena, it.expr)
+            || engine_expr.exec_expr_has_aggregate(arena, it.expr)
+            || w22_expr_has_unnest(arena, it.expr, 0u32)
+            || w22_expr_has_subquery_or_volatile(arena, it.expr, 0u32)
+        {
+            return false
+        }
+    }
+    let ob0 = stmt.order_by[0]
+    let .ColumnRef { table, name } = arena.exprs[ob0.expr.raw.to_u64()] else { return false }
+    if scan.scope.resolve_column(table, name).is_none() { return false }
+    let def_nf = sqlparser.to_upper_ascii((eng.settings.lookup("DEFAULT_NULL_ORDER") ?? "NULLS_LAST").trim()) == "NULLS_FIRST"
+    let eff_ob = ob0
+    if !eff_ob.nulls_specified {
+        eff_ob.nulls_first = def_nf
+        eff_ob.nulls_specified = true
+    }
+    let ob_list: Vec<sqlparser.OrderItem> = [move eff_ob]
+    if w22_try_top_n_chunked_fast_par(
+        arena,
+        ob_list.view_of(),
+        eng.settings,
+        scan.scope.schema,
+        scan.chunks.view_of(),
+        .None,
+        [],
+        .Some(take_end),
+        .Some(0u64),
+    ) is .Some(pruned) {
+        scan.chunks = move pruned
+        return true
+    }
+    false
+}
+
 // ----------------------------------------------------------------------------
 // 2. Fast & Exact Top-N Row-Group Pruning (exec_explain hook)
 // ----------------------------------------------------------------------------
