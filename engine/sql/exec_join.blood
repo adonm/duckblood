@@ -1193,6 +1193,78 @@ priv fn validate_join_on_expr_depth(
     }
 }
 
+priv fn check_expr_inner_col_shadow_rec(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    tkey: str,
+    tbl: TableData,
+    inner_qual: str,
+    depth: u32,
+) fails { engine_core.Error } {
+    if depth >= 48u32 { return }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { table, name } => {
+            if !table.is_empty() {
+                let up_t = sqlparser.to_upper_ascii(table)
+                if up_t != inner_qual && tbl.schema.find_column(table) is .Some(ci) {
+                    let decl = sqlparser.to_upper_ascii((eng.settings.lookup("__COLTYPE__${tkey}__$up_t") ?? "").trim())
+                    let is_struct = decl.starts_with("STRUCT") || decl.starts_with("UNION") || decl.starts_with("MAP")
+                    if !is_struct && !(tbl.schema.columns[ci].ty is .Varchar) {
+                        fail .Bind { message: "Binder Error: Cannot extract field '$name' from expression \"$table\"" }
+                    }
+                }
+            }
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. }
+            | .Collate { expr, .. } | .Paren(expr) => {
+            check_expr_inner_col_shadow_rec(eng, arena, expr, tkey, tbl, inner_qual, nd)?
+        }
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+            check_expr_inner_col_shadow_rec(eng, arena, left, tkey, tbl, inner_qual, nd)?
+            check_expr_inner_col_shadow_rec(eng, arena, right, tkey, tbl, inner_qual, nd)?
+        }
+        .FuncCall { args, named_args, .. } => {
+            for a in args { check_expr_inner_col_shadow_rec(eng, arena, a, tkey, tbl, inner_qual, nd)? }
+            for na in named_args { check_expr_inner_col_shadow_rec(eng, arena, na.1, tkey, tbl, inner_qual, nd)? }
+        }
+        _ => {}
+    }
+}
+
+priv fn validate_join_on_subq_inner_col_shadow(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    on_id: sqlparser.ExprId,
+) fails { engine_core.Error } {
+    let refs = collect_expr_subquery_refs(arena, on_id)
+    let all_qs: Vec<sqlparser.QueryId> = []
+    for q in refs.scalars { all_qs.push(q) }
+    for q in refs.lists { all_qs.push(q) }
+    for q in refs.exists { all_qs.push(q) }
+    for qid in all_qs {
+        if arena.queries[qid.raw.to_u64()] is .Select(st) && st.from is .Some(fr) {
+            if arena.table_refs[fr.raw.to_u64()] is .Table { name: tname, alias: talias } {
+                let tkey = resolve_table_key(eng, tname)
+                if eng.tables.get_view(tkey) is .Some(itbl) {
+                    let iq = if !talias.is_empty() {
+                        sqlparser.to_upper_ascii(talias)
+                    } else {
+                        sqlparser.to_upper_ascii(last_ident_part_raw(tname))
+                    }
+                    for it in st.items {
+                        check_expr_inner_col_shadow_rec(eng, arena, it.expr, tkey, itbl, iq, 0u32)?
+                    }
+                    if st.where_expr is .Some(we) {
+                        check_expr_inner_col_shadow_rec(eng, arena, we, tkey, itbl, iq, 0u32)?
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn validate_join_on_subquery_depth(
     arena: sqlparser.AstArena,
     qid: sqlparser.QueryId,
@@ -3543,6 +3615,16 @@ priv fn eval_join_residuals_batch_unc(
     pass
 }
 
+priv fn join_val_is_truthy(v: columnar.Value) -> bool {
+    match v {
+        .Bool(b) => b
+        .Int64(n) => n != 0
+        .Float64(f) => f != 0.0 && !std.f64.is_nan(f)
+        .Null => false
+        _ => false
+    }
+}
+
 priv fn eval_join_residuals_pair_ext(
     mut eng: Engine,
     arena: sqlparser.AstArena,
@@ -3612,7 +3694,7 @@ priv fn eval_join_residuals_pair_ext(
         } else {
             eval_expr_chunk_seq_safe(mut eng, arena, rid, full_scope, pair_chunk, base_sq)?
         }
-        if !(res.get_value(0) is .Bool(true)) {
+        if !join_val_is_truthy(res.get_value(0)) {
             return false
         }
     }
@@ -4408,11 +4490,104 @@ priv fn exec_lateral_nearest_join(
     }
 }
 
+priv struct DisjunctEqBranch {
+    lcol: columnar.ColumnVector
+    rcol: columnar.ColumnVector
+    null_safe: bool
+}
+
+priv fn collect_or_disjunct_exprs(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    mut out: Vec<sqlparser.ExprId>,
+    depth: u32,
+) {
+    if depth > 64 {
+        out.push(eid)
+        return
+    }
+    match arena.exprs[eid.raw.to_u64()] {
+        .Paren(inner) => collect_or_disjunct_exprs(arena, inner, mut out, depth + 1)
+        .Binary { op: .Or, left, right } => {
+            collect_or_disjunct_exprs(arena, left, mut out, depth + 1)
+            collect_or_disjunct_exprs(arena, right, mut out, depth + 1)
+        }
+        _ => out.push(eid)
+    }
+}
+
+priv fn try_extract_disjunct_eq_branches(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    rid: sqlparser.ExprId,
+    l_scope: engine_expr.EvalScope,
+    r_scope: engine_expr.EvalScope,
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    join_sq: engine_expr.SubqueryCache,
+) -> Option<Vec<DisjunctEqBranch>> {
+    let disj: Vec<sqlparser.ExprId> = []
+    collect_or_disjunct_exprs(arena, rid, mut disj, 0u32)
+    if disj.len() < 2 || disj.len() > 16 { return .None }
+    let branches: Vec<DisjunctEqBranch> = Vec.with_capacity(disj.len())
+    for did in disj {
+        let cur = did
+        while arena.exprs[cur.raw.to_u64()] is .Paren(inner) { cur = inner }
+        let .Binary { op, left: el, right: er } = arena.exprs[cur.raw.to_u64()] else { return .None }
+        if !(op is .Eq || op is .IsNotDistinctFrom) { return .None }
+        if expr_has_collate(arena, cur) { return .None }
+        let r_refs = collect_expr_subquery_refs(arena, cur)
+        if !r_refs.scalars.is_empty() || !r_refs.lists.is_empty() || !r_refs.exists.is_empty() { return .None }
+        if engine_expr.expr_has_volatile_call(arena, cur, 0u32) { return .None }
+        let el_ref_l = join_expr_refs_scope_excl(arena, el, l_scope, r_scope)
+        let el_ref_r = join_expr_refs_scope_excl(arena, el, r_scope, l_scope)
+        let er_ref_l = join_expr_refs_scope_excl(arena, er, l_scope, r_scope)
+        let er_ref_r = join_expr_refs_scope_excl(arena, er, r_scope, l_scope)
+        let l_on_l = el_ref_l && !el_ref_r && join_expr_belongs_strictly_to_scope(arena, el, l_scope, r_scope, 0u32)
+        let r_on_r = er_ref_r && !er_ref_l && join_expr_belongs_strictly_to_scope(arena, er, r_scope, l_scope, 0u32)
+        let l_on_r = !l_on_l && el_ref_r && !el_ref_l && join_expr_belongs_strictly_to_scope(arena, el, r_scope, l_scope, 0u32)
+        let r_on_l = !r_on_r && er_ref_l && !er_ref_r && join_expr_belongs_strictly_to_scope(arena, er, l_scope, r_scope, 0u32)
+        if !((l_on_l && r_on_r) || (l_on_r && r_on_l)) { return .None }
+        let (le_side, re_side) = if l_on_l && r_on_r { (el, er) } else { (er, el) }
+        let .Some(lc) = (try engine_expr.eval_expr_chunk_full(arena, le_side, l_scope, lchunk, eng.fts_indexes, join_sq)).ok() else {
+            return .None
+        }
+        let .Some(rc) = (try engine_expr.eval_expr_chunk_full(arena, re_side, r_scope, rchunk, eng.fts_indexes, join_sq)).ok() else {
+            return .None
+        }
+        if !types_hash_compat(lc.ty, rc.ty) { return .None }
+        branches.push(DisjunctEqBranch {
+            lcol: move lc
+            rcol: move rc
+            null_safe: op is .IsNotDistinctFrom
+        })
+    }
+    .Some(move branches)
+}
+
+priv fn try_find_disjunct_eq_residual(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    residuals: [sqlparser.ExprId],
+    l_scope: engine_expr.EvalScope,
+    r_scope: engine_expr.EvalScope,
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    join_sq: engine_expr.SubqueryCache,
+) -> Option<(u64, Vec<DisjunctEqBranch>)> {
+    for ri in 0..residuals.len() {
+        if try_extract_disjunct_eq_branches(eng, arena, residuals[ri], l_scope, r_scope, lchunk, rchunk, join_sq) is .Some(brs) {
+            return .Some((ri, move brs))
+        }
+    }
+    .None
+}
+
 priv fn exec_hash_join(
     mut eng: Engine,
     arena: sqlparser.AstArena,
-    lscan: ScanOutput,
-    rscan: ScanOutput,
+    lscan_in: ScanOutput,
+    rscan_in: ScanOutput,
     kind: sqlparser.JoinKind,
     on: Option<sqlparser.ExprId>,
     using_cols: Vec<str>,
@@ -4424,6 +4599,8 @@ priv fn exec_hash_join(
     std.tasks.Tasks,
     HostExt,
 } fails { engine_core.Error } {
+    let lscan = lscan_in
+    let rscan = rscan_in
     let ln = join_chunks_total_rows(lscan.chunks.view_of())
     let rn = join_chunks_total_rows(rscan.chunks.view_of())
 
@@ -4614,7 +4791,13 @@ priv fn exec_hash_join(
     }
     let is_asof_kind = eff_kind is .AsofInner || eff_kind is .AsofLeft
     let is_semi_anti = eff_kind is .Semi || eff_kind is .Anti || asof_mode == "__ASOF_SEMI__" || asof_mode == "__ASOF_ANTI__"
-    if is_natural || !(eff_kind is .Cross) {
+    if eff_kind is .Cross && on.is_none() && eff_using_cols.is_empty()
+        && (eng.settings.get_view("DEBUG_FORCE_NO_CROSS_PRODUCT") == .Some("true")
+            || eng.settings.get_view("FORCE_NO_CROSS_PRODUCT") == .Some("true"))
+    {
+        fail .Exec { message: "Invalid Input Error: Query requires a cross-product, but 'force_no_cross_product' PRAGMA is enabled" }
+    }
+    if is_natural || !(eff_kind is .Cross) || (!lscan.using_cols.is_empty() && !rscan.using_cols.is_empty()) {
         let l_quals: Set<str> = Set.new()
         for q in lscan.scope.qualifiers {
             let qu = sqlparser.to_upper_ascii(q)
@@ -4688,6 +4871,46 @@ priv fn exec_hash_join(
             let ls = std.text.join(lcands, ", ")
             let rs = std.text.join(rcands, ", ")
             fail .Bind { message: "Binder Error: No columns found to join on in NATURAL JOIN.\nLeft candidates: $ls\nRight candidates: $rs" }
+        }
+        // Preserve per-table qualified join key columns for NATURAL LEFT / RIGHT / FULL OUTER JOIN
+        // (matching `USING` outer-join semantics so `SELECT i, a.i, b.i` returns NULL for the unmatched side).
+        if eff_kind is .Left || eff_kind is .Full {
+            for ki in 0..rkeys.len() {
+                let ri = rkeys[ki]
+                let rq = rscan.scope.qualifiers[ri]
+                if !rq.is_empty() {
+                    let u = rscan.scope.schema.columns[ri].name
+                    let vname = "__virt_using_${sqlparser.to_upper_ascii(rq)}__${sqlparser.to_upper_ascii(u)}"
+                    if rscan.scope.schema.find_column(vname).is_none() {
+                        let cty = rscan.scope.schema.columns[ri].ty
+                        rscan.scope.schema.columns.push(columnar.ColumnDef { name: move vname, ty: cty })
+                        rscan.scope.qualifiers.push("")
+                        for chunk in mut rscan.chunks {
+                            let dup = chunk.columns[ri].clone()
+                            chunk.columns.push(move dup)
+                        }
+                    }
+                }
+            }
+        }
+        if eff_kind is .Right || eff_kind is .Full {
+            for ki in 0..lkeys.len() {
+                let li = lkeys[ki]
+                let lq = lscan.scope.qualifiers[li]
+                if !lq.is_empty() {
+                    let u = lscan.scope.schema.columns[li].name
+                    let vname = "__virt_using_${sqlparser.to_upper_ascii(lq)}__${sqlparser.to_upper_ascii(u)}"
+                    if lscan.scope.schema.find_column(vname).is_none() {
+                        let cty = lscan.scope.schema.columns[li].ty
+                        lscan.scope.schema.columns.push(columnar.ColumnDef { name: move vname, ty: cty })
+                        lscan.scope.qualifiers.push("")
+                        for chunk in mut lscan.chunks {
+                            let dup = chunk.columns[li].clone()
+                            chunk.columns.push(move dup)
+                        }
+                    }
+                }
+            }
         }
     } else {
         for ui in 0..eff_using_cols.len() {
@@ -4774,6 +4997,7 @@ priv fn exec_hash_join(
     let work_arena = arena.clone()
     if on is .Some(on_id) {
         validate_join_on_binding(work_arena, on_id, lscan, rscan, full_scope, outer_vals, eng.settings)?
+        validate_join_on_subq_inner_col_shadow(eng, work_arena, on_id)?
         rewrite_struct_field_refs(mut work_arena, on_id, full_scope)
         rewrite_join_on_virt_rowid_for_scope(mut work_arena, on_id, l_scope)
         rewrite_join_on_virt_rowid_for_scope(mut work_arena, on_id, r_scope)
@@ -4978,7 +5202,7 @@ priv fn exec_hash_join(
                     qualifiers: [""]
                 }
                 if (try engine_expr.eval_expr_chunk_full(work_arena, rid, dummy_scope, dummy, eng.fts_indexes, join_sq)).ok() is .Some(cv) {
-                    if cv.get_value(0) is .Bool(true) {
+                    if join_val_is_truthy(cv.get_value(0)) {
                         continue
                     } else {
                         always_false = true
@@ -4993,10 +5217,10 @@ priv fn exec_hash_join(
                     if !has_l_mask {
                         has_l_mask = true
                         l_mask = Vec.with_capacity(ln)
-                        for i in 0..ln { l_mask.push(lv.get_value(i) is .Bool(true)) }
+                        for i in 0..ln { l_mask.push(join_val_is_truthy(lv.get_value(i))) }
                     } else {
                         for i in 0..ln {
-                            if l_mask[i] && !(lv.get_value(i) is .Bool(true)) { l_mask[i] = false }
+                            if l_mask[i] && !join_val_is_truthy(lv.get_value(i)) { l_mask[i] = false }
                         }
                     }
                     continue
@@ -5007,10 +5231,10 @@ priv fn exec_hash_join(
                     if !has_r_mask {
                         has_r_mask = true
                         r_mask = Vec.with_capacity(rn)
-                        for i in 0..rn { r_mask.push(rv.get_value(i) is .Bool(true)) }
+                        for i in 0..rn { r_mask.push(join_val_is_truthy(rv.get_value(i))) }
                     } else {
                         for i in 0..rn {
-                            if r_mask[i] && !(rv.get_value(i) is .Bool(true)) { r_mask[i] = false }
+                            if r_mask[i] && !join_val_is_truthy(rv.get_value(i)) { r_mask[i] = false }
                         }
                     }
                     continue
@@ -5845,6 +6069,119 @@ priv fn exec_hash_join(
                         r_match_rows.push(r.to_u32())
                         l_has_nulls = true
                     }
+                }
+            }
+        }
+    } else if join_corr.is_empty() && !residuals.is_empty() && rn <= 2_000_000
+        && try_find_disjunct_eq_residual(eng, work_arena, residuals.view_of(), l_scope, r_scope, lchunk, rchunk, join_sq) is .Some((or_res_idx, disj_branches))
+    {
+        // Fast Disjunctive OR-Equality Hash Join: build one FlatHashTable per OR branch on right side,
+        // probe each left row across all branches with O(1) generation-stamped dedup!
+        let k = disj_branches.len()
+        let hts: Vec<FlatHashTable> = Vec.with_capacity(k)
+        let all_lhashes: Vec<Vec<u64>> = Vec.with_capacity(k)
+        for d in 0..k {
+            let l_as_f64 = disj_branches[d].rcol.ty is .Float64 && disj_branches[d].lcol.ty is .Int64
+            let r_as_f64 = disj_branches[d].lcol.ty is .Float64 && disj_branches[d].rcol.ty is .Int64
+            let lhd: Vec<u64> = []
+            let rhd: Vec<u64> = []
+            hash_join_col_into(disj_branches[d].lcol, l_as_f64, mut lhd, false)
+            hash_join_col_into(disj_branches[d].rcol, r_as_f64, mut rhd, false)
+            let htd = FlatHashTable.new_empty(rn, move rhd)
+            let r_i = rn
+            while r_i > 0 {
+                r_i -= 1
+                if has_r_mask && !r_mask[r_i] { continue }
+                if !disj_branches[d].null_safe
+                    && !disj_branches[d].rcol.validity.all_valid
+                    && !disj_branches[d].rcol.validity.is_valid(r_i)
+                {
+                    continue
+                }
+                htd.insert_row(r_i)
+            }
+            hts.push(move htd)
+            all_lhashes.push(move lhd)
+        }
+        let other_res: Vec<sqlparser.ExprId> = []
+        for ri in 0..residuals.len() {
+            if ri != or_res_idx { other_res.push(residuals[ri]) }
+        }
+        let track_right = eff_kind is .Right || eff_kind is .Full
+        let right_matched: Vec<bool> = Vec.with_capacity(if track_right { rn } else { 0 })
+        if track_right {
+            for _i in 0..rn { right_matched.push(false) }
+        }
+        let seen_r: Vec<u32> = Vec.with_capacity(rn)
+        for _i in 0..rn { seen_r.push(0u32) }
+        let gen: u32 = 0u32
+        for l in 0..ln {
+            let lu = l.to_u32()
+            let matched = false
+            if !has_l_mask || l_mask[l] {
+                gen += 1
+                if gen == 0u32 {
+                    for si in 0..rn { seen_r[si] = 0u32 }
+                    gen = 1u32
+                }
+                let stop_l = false
+                for d in 0..k {
+                    if stop_l { break }
+                    if !disj_branches[d].null_safe
+                        && !disj_branches[d].lcol.validity.all_valid
+                        && !disj_branches[d].lcol.validity.is_valid(l)
+                    {
+                        continue
+                    }
+                    let lh = all_lhashes[d][l]
+                    let cur = hts[d].head[hts[d].slot(lh)]
+                    while cur != JOIN_HT_EMPTY {
+                        let r = cur.to_u64()
+                        if seen_r[r] != gen && hts[d].hashes[r] == lh
+                            && col_rows_key_eq(disj_branches[d].lcol, l, disj_branches[d].rcol, r)
+                        {
+                            seen_r[r] = gen
+                            let pass_extra = (fast_cmps.is_empty() || eval_all_fast_cmps(fast_cmps.view_of(), l, r))
+                                && (other_res.is_empty()
+                                    || eval_join_residuals_pair_ext(
+                                        mut eng, work_arena, other_res.view_of(), full_scope, lchunk, rchunk, l, r, ctes, outer_vals, join_sq, join_corr,
+                                    )?)
+                            if pass_extra {
+                                matched = true
+                                if track_right { right_matched[r] = true }
+                                if eff_kind is .Semi {
+                                    l_match_rows.push(lu)
+                                    stop_l = true
+                                    break
+                                }
+                                if eff_kind is .Anti {
+                                    stop_l = true
+                                    break
+                                }
+                                l_match_rows.push(lu)
+                                r_match_rows.push(cur)
+                            }
+                        }
+                        cur = hts[d].next[r]
+                    }
+                }
+            }
+            if !matched {
+                if eff_kind is .Anti {
+                    l_match_rows.push(lu)
+                } else if eff_kind is .Left || eff_kind is .Full {
+                    l_match_rows.push(lu)
+                    r_match_rows.push(JOIN_NO_ROW)
+                    r_has_nulls = true
+                }
+            }
+        }
+        if track_right {
+            for r in 0..rn {
+                if !right_matched[r] {
+                    l_match_rows.push(JOIN_NO_ROW)
+                    r_match_rows.push(r.to_u32())
+                    l_has_nulls = true
                 }
             }
         }
