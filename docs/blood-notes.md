@@ -6,7 +6,7 @@ Practical engineering standards and Blood `0.0.23` notes synthesized from DuckBl
 
 1. **Keep new files under ~1,500 lines** (ideally 200–800 lines). Put one subsystem (its types, kernels, and unit tests in a sibling `*_tests.blood` file) together with minimal hook lines into `exec.blood` / `expr_eval.blood` so parallel workstreams never conflict and incremental `blood test` stays fast.
 2. **Avoid deep recursive type cycles.** Prefer flat arena/ID handles (like `ExprId`, `PlanId`) instead of nesting large enums inside each other; this prevents type-checker blowups and `view_escapes` errors.
-3. **Always run file-targeted tests** via `just test` (`scripts/unit-tests.sh`) or `scripts/blood-slot.sh blood test <file>_tests.blood`. Bare workspace-wide `blood test` in Blood `0.0.23` evaluates all 36 test files at once and can OOM on large workspaces.
+3. **Always run file-targeted tests** via `just test` (`.tmp/xtask unit-tests`) or `scripts/blood-slot.sh blood test <file>_tests.blood`. Bare workspace-wide `blood test` in Blood `0.0.23` evaluates all 36+ test files at once and can OOM on large workspaces.
 
 ## Performance Habits
 
