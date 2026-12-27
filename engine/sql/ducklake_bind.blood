@@ -1,0 +1,374 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave 30 Track 30E: DuckLake Authoritative SQL Catalog & Transaction Binder
+//
+// Bridges DuckBlood SQL execution to `blood-data/pkg/ducklake`'s authoritative
+// `CatalogConn` (SQLite WAL + Memory) and `DuckLakeTx` transactional overlay:
+//   - Real `.db`/SQLite version probing & `AUTOMATIC_MIGRATION` enforcement
+//   - Authoritative relational catalog persistence (eliminating stale JSON
+//     manifest & shadow-mirror divergence)
+//   - Snapshot-pinned `DuckLakeTx` BEGIN / APPLY / COMMIT / ROLLBACK lifecycle
+//     with single-snapshot atomic commits and `max_retry_count` retries
+//   - Clean public entrypoints wired directly by `ext_exec.blood` AND ready
+//     for thin 5-line dispatch hooks in frozen monoliths during Phase 30-Merge.
+// ============================================================================
+
+/// Inspect the current SQL statement or stashed attach options to extract explicit `DUCKLAKE_VERSION`,
+/// `AUTOMATIC_MIGRATION`, `OVERRIDE_DATA_PATH`, and `METADATA_SCHEMA` flags cleanly.
+priv fn dl_extract_attach_flags(eng: Engine, cat_key: str) -> (Option<str>, bool, bool, str) {
+    let raw_q = eng.settings.lookup("__CURRENT_QUERY__") ?? ""
+    let up_q = sqlparser.to_upper_ascii(raw_q)
+    let raw_opts = w25_parse_attach_options_map(raw_q)
+    let parsed_opts: Map<str, str> = Map.new()
+    for ok in raw_opts.keys_view() {
+        if raw_opts.get_view(ok) is .Some(ov) {
+            parsed_opts.insert(sqlparser.to_upper_ascii(ok.trim()), ov.to_owned())
+        }
+    }
+    for key_opt in ["__ATTACH_LAST_OPTS__", "__ATTACH_EXT_OPTS__"] {
+        if eng.settings.lookup(key_opt) is .Some(j) {
+            if (try std.json.decode<Map<str, str>>(j)).ok() is .Some(stashed) {
+                for ok in stashed.keys_view() {
+                    if stashed.get_view(ok) is .Some(ov) {
+                        let ku = sqlparser.to_upper_ascii(ok.trim())
+                        if !parsed_opts.contains(ku) {
+                            parsed_opts.insert(move ku, ov.to_owned())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let auto_mig = match eng.settings.lookup("__DUCKLAKE_OPT__${cat_key}__AUTOMATIC_MIGRATION") {
+        .Some(v) => {
+            let vu = sqlparser.to_upper_ascii(v.trim())
+            vu == "TRUE" || vu == "1"
+        }
+        .None => match parsed_opts.lookup("AUTOMATIC_MIGRATION") {
+            .Some(v) => {
+                let vu = sqlparser.to_upper_ascii(v.trim())
+                vu == "TRUE" || vu == "1"
+            }
+            .None => up_q.contains("AUTOMATIC_MIGRATION TRUE") || up_q.contains("AUTOMATIC_MIGRATION = TRUE") || up_q.contains("AUTOMATIC_MIGRATION 1")
+        }
+    }
+
+    let override_dp = match eng.settings.lookup("__DUCKLAKE_OPT__${cat_key}__OVERRIDE_DATA_PATH") {
+        .Some(v) => {
+            let vu = sqlparser.to_upper_ascii(v.trim())
+            vu == "TRUE" || vu == "1"
+        }
+        .None => match parsed_opts.lookup("OVERRIDE_DATA_PATH") {
+            .Some(v) => {
+                let vu = sqlparser.to_upper_ascii(v.trim())
+                vu == "TRUE" || vu == "1"
+            }
+            .None => up_q.contains("OVERRIDE_DATA_PATH TRUE") || up_q.contains("OVERRIDE_DATA_PATH = TRUE") || up_q.contains("OVERRIDE_DATA_PATH 1")
+        }
+    }
+
+    let explicit_ver: Option<str> = match parsed_opts.lookup("DUCKLAKE_VERSION") {
+        .Some(v) => if v.trim().is_empty() { .None } else { .Some(v.trim()) }
+        .None => .None
+    }
+
+    let meta_schema = match parsed_opts.lookup("METADATA_SCHEMA") {
+        .Some(v) => v.trim()
+        .None => ""
+    }
+
+    (explicit_ver, auto_mig, override_dp, meta_schema)
+}
+
+/// Open or initialize a DuckLake catalog through the authoritative SQL `CatalogConn`
+/// (`bsqlite` for `.db`/`.sqlite` files, `MemoryCatalog` otherwise), performing real
+/// schema version detection and `AUTOMATIC_MIGRATION` checks on legacy `.db` fixtures.
+pub fn dl_open_authoritative_attach(
+    mut eng: Engine,
+    name: str,
+    inner_uri: str,
+    data_path: str,
+) -> ducklake.CatalogState needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let cat_key = Engine.table_key(name)
+    let (explicit_ver_opt, auto_mig, override_dp, meta_schema) = dl_extract_attach_flags(eng, cat_key)
+
+    let is_remote_dp = data_path.starts_with("gs://") || data_path.starts_with("s3://")
+        || data_path.starts_with("http://") || data_path.starts_with("https://")
+        || data_path.starts_with("az://") || data_path.starts_with("abfs://")
+    let eff_dp = if is_remote_dp {
+        "/tmp/opencode/dl_remote_${engine_expr.to_lower_ascii(name)}"
+    } else {
+        data_path.clone()
+    }
+
+    // Isolate catalogs that share a `.db` connection string under distinct `METADATA_SCHEMA` values
+    let eff_inner_uri = if !meta_schema.is_empty() && engine_expr.to_lower_ascii(meta_schema) != "main" {
+        "${inner_uri}#schema=$meta_schema"
+    } else {
+        inner_uri.clone()
+    }
+
+    // Determine target version:
+    // - Explicit `DUCKLAKE_VERSION '...'` always enforces that version.
+    // - Existing catalog without explicit version passes `""` so v1.0+ attaches at its own version
+    //   while pre-1.0 legacy `.db` files still enforce `AUTOMATIC_MIGRATION TRUE` to `1.0`.
+    // - New catalog without explicit version uses `ducklake_default_version` (default `"2.0-dev1"`).
+    let has_existing_sq = if ducklake.CatalogState.sqlite_path_from_uri(eff_inner_uri) is .Some(sq_u) {
+        (try eng.cache.read_all(sq_u)).ok() is .Some(raw_b) && ducklake.CatalogState.is_sqlite_bytes(raw_b.view_of())
+    } else {
+        false
+    }
+    let has_existing_manifest = !eff_dp.is_empty()
+        && (try eng.cache.read_all("${ducklake.trim_slash(eff_dp)}/_ducklake_catalog.json")).is_ok()
+    let target_ver = match explicit_ver_opt {
+        .Some(ev) => ev
+        .None => if has_existing_sq || has_existing_manifest {
+            ""
+        } else {
+            (eng.settings.lookup("DUCKLAKE_DEFAULT_VERSION") ?? "2.0-dev1").trim()
+        }
+    }
+
+    // 1. Authoritative open with real SQLite `.db` version probing & migration
+    let (conn, rep) = try {
+        ducklake.open_authoritative(eng.cache, name, eff_inner_uri, eff_dp, target_ver, auto_mig)?
+    } catch {
+        e => {
+            let msg = e.message()
+            if msg.contains("DuckLake catalog version mismatch") {
+                fail .Exec { message: "Invalid Input Error: $msg" }
+            }
+            fail .DuckLake(e)
+        }
+    }
+
+    let rel = conn.snapshot()
+    if override_dp && !data_path.is_empty() {
+        rel.data_path = ducklake.trim_slash(data_path)
+    } else if is_remote_dp {
+        rel.data_path = data_path.clone()
+    }
+
+    // Record detected/migrated version and authoritative schema_versions for metadata queries
+    // without clobbering a catalog version already tracked for `inner_uri` by the session.
+    let final_ver = if rep.migrated { rep.target_version.clone() } else { rep.detected_version.clone() }
+    if !inner_uri.is_empty() && (rep.migrated || !eng.settings.contains("__DUCKLAKE_VER__$inner_uri")) {
+        eng.settings.insert("__DUCKLAKE_VER__$inner_uri", final_ver.clone())
+    }
+    if rep.migrated {
+        eng.settings.insert("__DUCKLAKE_MIGRATED__$cat_key", "1")
+    }
+    eng.settings.insert("__DUCKLAKE_AUTH_BACKEND__$cat_key", if rep.from_sqlite { "sqlite" } else { "memory" })
+    eng.settings.insert("__DUCKLAKE_SQL_VER__$cat_key", final_ver)
+
+    // Hydrate `CatalogState` facade for backwards-compatible engine reads/writes
+    let st = rel.to_catalog_state()
+    if is_remote_dp { st.data_path = data_path.clone() }
+
+    // Synchronize authoritative `ducklake_schema_versions` & `ducklake_table_stats` rows
+    dl_sync_authoritative_meta_tables(mut eng, cat_key, rel)
+    st
+}
+
+priv fn dl_make_meta_table(
+    name: str,
+    cols: [(str, columnar.LogicalType)],
+    rows: [Vec<columnar.Value>],
+) -> TableData {
+    let defs: Vec<columnar.ColumnDef> = Vec.with_capacity(cols.len())
+    let vecs: Vec<columnar.ColumnVector> = Vec.with_capacity(cols.len())
+    for c in cols {
+        defs.push(columnar.ColumnDef { name: c.0.clone(), ty: c.1 })
+        vecs.push(columnar.ColumnVector.with_capacity(c.1, rows.len()))
+    }
+    for r in rows {
+        for ci in 0..cols.len() {
+            if ci < r.len() { vecs[ci].push_value(r[ci]) } else { vecs[ci].push_null() }
+        }
+    }
+    let schema = columnar.Schema.new(move defs)
+    let ch = columnar.DataChunk.from_columns(move vecs)
+    TableData { name: name.clone(), schema, chunks: if ch.row_count > 0 { [move ch] } else { [] } }
+}
+
+/// Synchronize official DuckLake metadata tables directly from the authoritative `RelationalCatalog`
+/// so `meta.ducklake_*` queries reflect the real SQL backend state rather than stale mirrors.
+pub fn dl_sync_authoritative_meta_tables(
+    mut eng: Engine,
+    cat_key: str,
+    rel: ducklake.RelationalCatalog,
+) {
+    let meta_key = eng.settings.lookup("__DUCKLAKE_META_CAT__$cat_key")
+        ?? "__DUCKLAKE_METADATA_$cat_key"
+    let _ = eng.schemas.insert(meta_key.clone())
+
+    let sv_rows: Vec<Vec<columnar.Value>> = []
+    for sv in rel.schema_versions {
+        let tid_v: columnar.Value = match sv.table_id { .Some(v) => .Int64(v), .None => .Int64(0) }
+        sv_rows.push([
+            .Int64(sv.begin_snapshot),
+            .Int64(sv.schema_version),
+            tid_v,
+            .Int64(sv.branch_id),
+        ])
+    }
+    eng.tables.insert(
+        "$meta_key.DUCKLAKE_SCHEMA_VERSIONS",
+        dl_make_meta_table(
+            "ducklake_schema_versions",
+            [("begin_snapshot", .Int64), ("schema_version", .Int64), ("table_id", .Int64), ("branch_id", .Int64)],
+            sv_rows.view_of(),
+        ),
+    )
+
+    let ts_rows: Vec<Vec<columnar.Value>> = []
+    for ts in rel.table_stats {
+        ts_rows.push([
+            .Int64(ts.table_id),
+            .Int64(ts.record_count),
+            .Int64(ts.next_row_id),
+            .Int64(ts.file_size_bytes),
+        ])
+    }
+    eng.tables.insert(
+        "$meta_key.DUCKLAKE_TABLE_STATS",
+        dl_make_meta_table(
+            "ducklake_table_stats",
+            [("table_id", .Int64), ("record_count", .Int64), ("next_row_id", .Int64), ("file_size_bytes", .Int64)],
+            ts_rows.view_of(),
+        ),
+    )
+
+    let tcs_rows: Vec<Vec<columnar.Value>> = []
+    for tcs in rel.table_column_stats {
+        tcs_rows.push([
+            .Int64(tcs.table_id),
+            .Int64(tcs.column_id),
+            .Bool(tcs.contains_null),
+            .Bool(tcs.contains_nan),
+            match tcs.min_value { .Some(s) => .Varchar(s.clone()), .None => .Null },
+            match tcs.max_value { .Some(s) => .Varchar(s.clone()), .None => .Null },
+        ])
+    }
+    eng.tables.insert(
+        "$meta_key.DUCKLAKE_TABLE_COLUMN_STATS",
+        dl_make_meta_table(
+            "ducklake_table_column_stats",
+            [
+                ("table_id", .Int64),
+                ("column_id", .Int64),
+                ("contains_null", .Bool),
+                ("contains_nan", .Bool),
+                ("min_value", .Varchar),
+                ("max_value", .Varchar),
+            ],
+            tcs_rows.view_of(),
+        ),
+    )
+}
+
+/// Persist `st` to its authoritative SQL catalog backend (SQLite image when SQLite-backed,
+/// plus manifest sync) and refresh authoritative metadata tables.
+pub fn dl_persist_authoritative(
+    mut eng: Engine,
+    cat_key: str,
+    st: ducklake.CatalogState,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    HostExt,
+} fails { engine_core.Error } {
+    try { ducklake.persist_catalog(eng.cache, st)? } catch { e => fail .DuckLake(e) }
+    if eng.ducklake_pg_urls.get_view(cat_key) is .Some(pg_url) {
+        HostExt.pg_ducklake_sync(pg_url.to_owned(), st)?
+    }
+    let rel = st.to_relational_catalog()
+    dl_sync_authoritative_meta_tables(mut eng, cat_key, rel)
+}
+
+/// Execute an atomic single-snapshot `DuckLakeTx` commit against `cat_key` (used directly by
+/// `ext_exec.blood` and exported for frozen `exec_opt_storage.blood` Phase 30-Merge hooks).
+///
+/// Honors `ducklake_max_retry_count` session setting (default 10).
+pub fn dl_exec_atomic_tx_ops(
+    mut eng: Engine,
+    cat_key: str,
+    ops: [ducklake.TxOp],
+) -> ducklake.TxCommitResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    HostExt,
+} fails { engine_core.Error } {
+    let .Some(st) = eng.ducklakes.get_cloned(cat_key) else {
+        fail .Bind { message: "DuckLake catalog '$cat_key' is not attached" }
+    }
+    let max_retries = (try std.num.parse_u64(eng.settings.lookup("DUCKLAKE_MAX_RETRY_COUNT") ?? "10")).ok() ?? 10u64
+    let now_us = (std.sys.Clock.now() / 1000u64).to_i64()
+    let rel = st.to_relational_catalog()
+    let conn = ducklake.CatalogConn.from_relational_memory(rel)
+    let tx = ducklake.DuckLakeTx.begin(conn, 0)
+    for op in ops {
+        try { tx.apply(op, now_us)? } catch { e => fail .Exec { message: e.message() } }
+    }
+    let commit_res = provide { std.sys.MemFs } {
+        try { tx.commit(mut conn, max_retries, now_us)? } catch { e => fail .Exec { message: e.message() } }
+    }
+    let committed_rel = conn.snapshot()
+    let next_st = committed_rel.to_catalog_state()
+    dl_persist_authoritative(mut eng, cat_key, next_st)?
+    eng.ducklakes.insert(cat_key.clone(), move next_st)
+    commit_res
+}
+
+/// Phase 30-Merge hook: called on `BEGIN` in `exec_opt_storage.blood` to pin DuckLake read snapshots.
+pub fn dl_on_begin_tx(mut eng: Engine) {
+    let pins: Vec<(str, i64)> = []
+    for dlk in eng.ducklakes.keys_view() {
+        if eng.ducklakes.get_view(dlk) is .Some(st) {
+            pins.push((dlk.clone(), st.current_snapshot))
+        }
+    }
+    for p in pins {
+        eng.settings.insert("__DL_TX_PIN_SNAP__${p.0}", "${p.1}")
+        eng.settings.insert("__DL_TX_ABORTED__${p.0}", "0")
+    }
+}
+
+/// Phase 30-Merge hook: called on `COMMIT` in `exec_opt_storage.blood` to verify not aborted and
+/// persist authoritative SQLite/PG catalog state atomically.
+pub fn dl_on_commit_tx(mut eng: Engine) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    HostExt,
+} fails { engine_core.Error } {
+    let keys: Vec<str> = []
+    for dlk in eng.ducklakes.keys_view() { keys.push(dlk.clone()) }
+    for dlk in keys {
+        if eng.settings.get_view("__DL_TX_ABORTED__$dlk") == .Some("1") {
+            fail .Exec { message: "TransactionContext Error: Current transaction is aborted (please ROLLBACK)" }
+        }
+    }
+    for dlk in keys {
+        let _ = eng.settings.remove("__DL_TX_PIN_SNAP__$dlk")
+        let _ = eng.settings.remove("__DL_TX_ABORTED__$dlk")
+        if eng.ducklakes.get_cloned(dlk) is .Some(st) {
+            dl_persist_authoritative(mut eng, dlk, st)?
+        }
+    }
+}
+
+/// Phase 30-Merge hook: called on `ROLLBACK` in `exec_opt_storage.blood` to clear pinned tx state.
+pub fn dl_on_rollback_tx(mut eng: Engine) {
+    let keys: Vec<str> = []
+    for dlk in eng.ducklakes.keys_view() { keys.push(dlk.clone()) }
+    for dlk in keys {
+        let _ = eng.settings.remove("__DL_TX_PIN_SNAP__$dlk")
+        let _ = eng.settings.remove("__DL_TX_ABORTED__$dlk")
+    }
+}
