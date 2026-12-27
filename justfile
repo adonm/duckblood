@@ -69,6 +69,22 @@ build:
     blood build duckblood.main -o .tmp/duckblood
     ls -lh .tmp/duckblood
 
+# Build optimized native Blood CLI binary (--opt 3 --lto thin) into .tmp/duckblood
+build-opt:
+    mkdir -p .tmp
+    blood build duckblood.main -o .tmp/duckblood --opt 3 --lto thin
+    ls -lh .tmp/duckblood
+
+# Build PGO-optimized native Blood CLI binary (instrument -> --bench -> llvm-profdata merge -> use)
+build-pgo:
+    mkdir -p .tmp/pgo
+    rm -rf .tmp/pgo && mkdir -p .tmp/pgo
+    blood build duckblood.main -o .tmp/duckblood-pgo-gen --opt 3 --lto thin --pgo generate=.tmp/pgo
+    LLVM_PROFILE_FILE=".tmp/pgo/duckblood.%p.profraw" .tmp/duckblood-pgo-gen --bench
+    llvm-profdata merge -o .tmp/pgo/duckblood.profdata .tmp/pgo/*.profraw
+    blood build duckblood.main -o .tmp/duckblood --opt 3 --lto thin --pgo use=.tmp/pgo/duckblood.profdata
+    ls -lh .tmp/duckblood
+
 # Build SQLLogicTest runner binary into .tmp/duckblood-slt
 build-slt:
     mkdir -p .tmp
