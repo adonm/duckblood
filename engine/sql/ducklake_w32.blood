@@ -1,0 +1,1434 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave 32 DuckLake Subsystem Module (`ducklake_w32.blood`)
+//
+// Modular implementation of:
+//   1. `ducklake_add_data_files` (schema-qualified targets, path canonicalization
+//      & dedup, partition/epoch validation & metadata, column/name mappings,
+//      per-file stats, type compatibility, read-only guard)
+//   2. Shared-path cleanup protection in `ducklake_cleanup_old_files`
+//   3. Virtual row lineage columns (`rowid`, `snapshot_id`, `filename`,
+//      `file_row_number`) + Hive partition value injection + `AT (VERSION => ...)`
+//      variable/tag/branch resolution in `dl_w32_scan_table`
+//   4. v2.0 visibility metadata tables (`ducklake_{column,table,schema,view,
+//      partition,macro}_visibility`) + partition & mapping metadata sync
+//   5. DuckLake DDL no-ops (`SET/DROP NOT NULL`), `CREATE TABLE` validation
+//      (reserved `_ducklake_*` names, nested defaults), `ALTER TABLE` guards &
+//      `SET/RESET PARTITIONED BY`
+//   6. Branch change-feed TVFs (`table_{changes,insertions,deletions,net_changes}_since`)
+// ============================================================================
+
+@derive(std.Json)
+priv struct DlW32PartSpecItem {
+    pub key_index: i64
+    pub col_name: str
+    pub col_id: i64
+    pub transform: str
+    pub hive_key: str
+}
+
+@derive(std.Json)
+priv struct DlW32PartInfoRec {
+    pub partition_id: i64
+    pub table_id: i64
+    pub begin_snapshot: i64
+    pub end_snapshot: i64
+    pub branch_id: i64
+    pub items: Vec<DlW32PartSpecItem>
+}
+
+@derive(std.Json)
+priv struct DlW32FilePartVal {
+    pub data_file_id: i64
+    pub table_id: i64
+    pub partition_key_index: i64
+    pub partition_value: str
+}
+
+@derive(std.Json)
+priv struct DlW32NameMapEntry {
+    pub column_id: i64
+    pub source_name: str
+    pub target_field_id: i64
+    pub is_partition: bool
+}
+
+@derive(std.Json)
+priv struct DlW32ColMappingRec {
+    pub mapping_id: i64
+    pub table_id: i64
+    pub mapping_type: str
+    pub signature: str
+    pub entries: Vec<DlW32NameMapEntry>
+}
+
+// --- 1. Path Canonicalization, Hive Parsing & Partition Spec Helpers ---
+
+pub fn dl_w32_canon_path(raw: str) -> str {
+    let tr = raw.trim()
+    if tr.is_empty() || tr.contains("://") { return tr }
+    let is_abs = tr.starts_with("/")
+    let parts = tr.split("/")
+    let stack: Vec<str> = []
+    for p in parts {
+        if p.is_empty() || p == "." { continue }
+        if p == ".." {
+            if !stack.is_empty() && stack[stack.len() - 1] != ".." {
+                let _ = try stack.pop()
+            } else if !is_abs {
+                stack.push("..")
+            }
+            continue
+        }
+        stack.push(p.clone())
+    }
+    let joined = std.text.join(stack, "/")
+    if is_abs { "/$joined" } else { joined }
+}
+
+priv fn dl_w32_extract_hive_kv(path: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let segs = path.split("/")
+    if segs.len() <= 1 { return out }
+    for si in 0..(segs.len() - 1) {
+        let seg = segs[si]
+        if (try seg.find("=")).ok() is .Some(eqp) && eqp > 0 {
+            let kv: view str = seg[0..eqp]
+            let vv: view str = seg[(eqp + 1)..seg.len()]
+            let k = uri_lower(kv.to_owned().trim())
+            if !k.is_empty() {
+                out.insert(move k, vv.to_owned().trim())
+            }
+        }
+    }
+    out
+}
+
+priv fn dl_w32_split_top_commas(raw: str) -> Vec<str> {
+    let res: Vec<str> = []
+    let b: [u8] = raw
+    let depth: i64 = 0
+    let start: u64 = 0
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch == '(' { depth += 1 }
+        else if ch == ')' && depth > 0 { depth -= 1 }
+        else if ch == ',' && depth == 0 {
+            let sv: view str = raw[start..i]
+            let s = sv.to_owned().trim()
+            if !s.is_empty() { res.push(move s) }
+            start = i + 1
+        }
+    }
+    if start < raw.len() {
+        let sv: view str = raw[start..raw.len()]
+        let s = sv.to_owned().trim()
+        if !s.is_empty() { res.push(move s) }
+    }
+    res
+}
+
+priv fn dl_w32_parse_part_expr_item(
+    expr_raw: str,
+    idx: i64,
+    cols: [ducklake.LakeColumn],
+) -> DlW32PartSpecItem {
+    let tr = expr_raw.trim()
+    let transform = "identity"
+    let col_raw = tr.clone()
+    let hive_key = uri_lower(engine_expr.strip_ident_quotes(tr))
+    if (try tr.find("(")).ok() is .Some(lp) && tr.ends_with(")") {
+        let fv: view str = tr[0..lp]
+        let fn_lo = uri_lower(fv.to_owned().trim())
+        let inner_v: view str = tr[(lp + 1)..(tr.len() - 1)]
+        let inner_s = inner_v.to_owned().trim()
+        let args = dl_w32_split_top_commas(inner_s)
+        if fn_lo == "bucket" && args.len() >= 2 {
+            transform = "bucket(${args[0].trim()})"
+            col_raw = engine_expr.strip_ident_quotes(args[1].trim())
+            hive_key = "bucket"
+        } else if fn_lo == "truncate" && args.len() >= 2 {
+            transform = "truncate(${args[0].trim()})"
+            col_raw = engine_expr.strip_ident_quotes(args[1].trim())
+            hive_key = "truncate"
+        } else if !args.is_empty() {
+            transform = fn_lo.clone()
+            col_raw = engine_expr.strip_ident_quotes(args[0].trim())
+            hive_key = fn_lo
+        }
+    } else {
+        col_raw = engine_expr.strip_ident_quotes(tr)
+    }
+    let col_lo = uri_lower(col_raw)
+    let cid: i64 = 0
+    for c in cols {
+        if uri_lower(c.name) == col_lo {
+            cid = c.column_id
+            break
+        }
+    }
+    DlW32PartSpecItem {
+        key_index: idx
+        col_name: col_raw
+        col_id: cid
+        transform
+        hive_key
+    }
+}
+
+priv fn dl_w32_load_part_infos(eng: Engine, cat_key: str) -> Vec<DlW32PartInfoRec> {
+    match eng.settings.lookup("__DL_W32_PART_INFOS__$cat_key") {
+        .Some(j) => (try std.json.decode<Vec<DlW32PartInfoRec>>(j)).ok() ?? []
+        .None => []
+    }
+}
+
+priv fn dl_w32_save_part_infos(mut eng: Engine, cat_key: str, infos: [DlW32PartInfoRec]) {
+    let v: Vec<DlW32PartInfoRec> = []
+    for it in infos { v.push(it.clone()) }
+    eng.settings.insert("__DL_W32_PART_INFOS__$cat_key", std.json.encode(v))
+}
+
+priv fn dl_w32_load_file_part_vals(eng: Engine, cat_key: str) -> Vec<DlW32FilePartVal> {
+    match eng.settings.lookup("__DL_W32_FILE_PART_VALS__$cat_key") {
+        .Some(j) => (try std.json.decode<Vec<DlW32FilePartVal>>(j)).ok() ?? []
+        .None => []
+    }
+}
+
+priv fn dl_w32_save_file_part_vals(mut eng: Engine, cat_key: str, vals: [DlW32FilePartVal]) {
+    let v: Vec<DlW32FilePartVal> = []
+    for it in vals { v.push(it.clone()) }
+    eng.settings.insert("__DL_W32_FILE_PART_VALS__$cat_key", std.json.encode(v))
+}
+
+priv fn dl_w32_load_col_mappings(eng: Engine, cat_key: str) -> Vec<DlW32ColMappingRec> {
+    match eng.settings.lookup("__DL_W32_COL_MAPS__$cat_key") {
+        .Some(j) => (try std.json.decode<Vec<DlW32ColMappingRec>>(j)).ok() ?? []
+        .None => []
+    }
+}
+
+priv fn dl_w32_save_col_mappings(mut eng: Engine, cat_key: str, maps: [DlW32ColMappingRec]) {
+    let v: Vec<DlW32ColMappingRec> = []
+    for it in maps { v.push(it.clone()) }
+    eng.settings.insert("__DL_W32_COL_MAPS__$cat_key", std.json.encode(v))
+}
+
+priv fn dl_w32_active_part_spec(eng: Engine, cat_key: str, table_id: i64) -> Option<DlW32PartInfoRec> {
+    let infos = dl_w32_load_part_infos(eng, cat_key)
+    let found: Option<DlW32PartInfoRec> = .None
+    for pi in infos {
+        if pi.table_id == table_id && pi.end_snapshot < 0 {
+            found = .Some(pi.clone())
+        }
+    }
+    found
+}
+
+// --- 2. Schema-Qualified Target Resolution ---
+
+pub fn dl_w32_resolve_target(eng: Engine, raw_name: str) -> Option<(str, str, str)> {
+    if split_three_part(raw_name) is .Some((cat, sc, tbl)) {
+        let ckey = Engine.table_key(engine_expr.strip_ident_quotes(cat))
+        if eng.ducklakes.contains(ckey) {
+            return .Some((ckey, engine_expr.strip_ident_quotes(sc), engine_expr.strip_ident_quotes(tbl)))
+        }
+    }
+    if split_two_part(raw_name) is .Some((p0, p1)) {
+        let k0 = Engine.table_key(engine_expr.strip_ident_quotes(p0))
+        if eng.ducklakes.contains(k0) {
+            return .Some((k0, "main", engine_expr.strip_ident_quotes(p1)))
+        }
+        // `USE <ducklake>; CREATE TABLE schema_test.test(...)` -> resolve `schema_test` as schema in active DuckLake!
+        let cur = eng.current_schema.trim()
+        let cur_cat = match split_two_part(cur) {
+            .Some((c, _)) => Engine.table_key(engine_expr.strip_ident_quotes(c))
+            .None => Engine.table_key(engine_expr.strip_ident_quotes(cur))
+        }
+        if !cur_cat.is_empty() && eng.ducklakes.contains(cur_cat) {
+            return .Some((cur_cat, engine_expr.strip_ident_quotes(p0), engine_expr.strip_ident_quotes(p1)))
+        }
+    }
+    if !raw_name.contains(".") {
+        let cur = eng.current_schema.trim()
+        if split_two_part(cur) is .Some((c, s)) {
+            let ckey = Engine.table_key(engine_expr.strip_ident_quotes(c))
+            if eng.ducklakes.contains(ckey) {
+                return .Some((ckey, engine_expr.strip_ident_quotes(s), engine_expr.strip_ident_quotes(raw_name)))
+            }
+        } else {
+            let ckey = Engine.table_key(engine_expr.strip_ident_quotes(cur))
+            if eng.ducklakes.contains(ckey) {
+                return .Some((ckey, "main", engine_expr.strip_ident_quotes(raw_name)))
+            }
+        }
+    }
+    .None
+}
+
+// --- 3. Virtual Column Rewrite Helper (for `exec_select.blood`) ---
+
+pub fn dl_w32_try_rewrite_virt_col(
+    mut arena: sqlparser.AstArena,
+    idx: u64,
+    table: str,
+    up_n: str,
+    scope: engine_expr.EvalScope,
+) -> bool {
+    let virt_name = if up_n == "ROWID" {
+        "__virt_rowid"
+    } else if up_n == "FILENAME" {
+        "__virt_filename"
+    } else if up_n == "SNAPSHOT_ID" {
+        "__virt_snapshot_id"
+    } else if up_n == "FILE_ROW_NUMBER" {
+        "__virt_file_row_number"
+    } else {
+        return false
+    }
+    let bare_lo = uri_lower(up_n)
+    if table.is_empty() {
+        if scope.schema.find_column(bare_lo).is_none() && scope.schema.find_column(virt_name).is_some() {
+            arena.exprs[idx] = .ColumnRef { table: "", name: virt_name }
+            return true
+        }
+        return false
+    }
+    if scope_resolve_strict(scope, table, bare_lo).is_none()
+        && scope_resolve_strict(scope, table, virt_name).is_some()
+    {
+        arena.exprs[idx] = .ColumnRef { table: table.clone(), name: virt_name }
+        return true
+    }
+    false
+}
+
+// --- 4. Parquet Type Compatibility & Stats Extraction for `add_data_files` ---
+
+priv fn dl_w32_is_reserved_col_name(raw: str) -> bool {
+    let lo = uri_lower(engine_expr.strip_ident_quotes(raw.trim()))
+    lo.starts_with("_ducklake_")
+}
+
+priv fn dl_w32_types_compatible(file_ty: columnar.LogicalType, tbl_ty: columnar.LogicalType, leaf: formats.ParquetLeaf) -> bool {
+    if file_ty == tbl_ty { return true }
+    match (file_ty, tbl_ty) {
+        (.Int64, .Float64) => true
+        (.Date, .Timestamp) => true
+        (.Varchar, .Blob) => !leaf.is_decimal
+        (.Blob, .Varchar) => false
+        (.Int64, .Bool) => false
+        (.Bool, .Int64) => false
+        (.Varchar, .Int64) => false
+        (.Varchar, .Float64) => false
+        (.Varchar, .Bool) => false
+        (.Int64, .Varchar) => false
+        (.Float64, .Varchar) => false
+        (.Float64, .Int64) => false
+        (.Bool, .Varchar) => false
+        _ => true
+    }
+}
+
+priv fn dl_w32_check_file_col_types(
+    footer: formats.ParquetFooter,
+    tbl: ducklake.LakeTable,
+    fp: str,
+) fails { engine_core.Error } {
+    for lf in footer.leaves {
+        if lf.name.contains(".") { continue }
+        let llo = uri_lower(lf.name)
+        for tc in tbl.columns {
+            if uri_lower(tc.name) == llo {
+                if !dl_w32_types_compatible(lf.logical_type, tc.ty, lf) {
+                    fail .Bind {
+                        message: "Invalid Input Error: Column \"${tc.name}\" in file '$fp' has incompatible type"
+                    }
+                }
+                break
+            }
+        }
+    }
+}
+
+priv fn dl_w32_extract_file_stats(
+    footer: formats.ParquetFooter,
+    tbl: ducklake.LakeTable,
+    hive_kv: Map<str, str>,
+) -> Vec<ducklake.FileColStat> {
+    let stats: Vec<ducklake.FileColStat> = []
+    let covered: Set<i64> = Set.new()
+    for li in 0..footer.leaves.len() {
+        let lf = footer.leaves[li]
+        if lf.name.contains(".") { continue }
+        let llo = uri_lower(lf.name)
+        let tc_opt: Option<ducklake.LakeColumn> = .None
+        for tc in tbl.columns {
+            if uri_lower(tc.name) == llo {
+                tc_opt = .Some(tc.clone())
+                break
+            }
+        }
+        let .Some(tc) = tc_opt else { continue }
+        let null_cnt: u64 = 0
+        let has_mm = false
+        let min_s = ""
+        let max_s = ""
+        for rg in footer.row_groups {
+            if li < rg.columns.len() {
+                let cc = rg.columns[li]
+                null_cnt += cc.stats.null_count
+                let smin = if !cc.stats_min.is_empty() { cc.stats_min.clone() } else { cc.stats.stats_min.clone() }
+                let smax = if !cc.stats_max.is_empty() { cc.stats_max.clone() } else { cc.stats.stats_max.clone() }
+                if !smin.is_empty() || !smax.is_empty() {
+                    if !has_mm {
+                        min_s = smin
+                        max_s = smax
+                        has_mm = true
+                    } else {
+                        if !smin.is_empty() && smin < min_s { min_s = smin }
+                        if !smax.is_empty() && smax > max_s { max_s = smax }
+                    }
+                }
+            }
+        }
+        let _ = covered.insert(tc.column_id)
+        stats.push(ducklake.FileColStat {
+            column_id: tc.column_id
+            col_name: tc.name.clone()
+            null_count: null_cnt
+            min_val: min_s
+            max_val: max_s
+            has_min_max: has_mm
+        })
+    }
+    // Synthesize stats for Hive partition columns omitted from the Parquet file
+    for tc in tbl.columns {
+        if covered.contains(tc.column_id) { continue }
+        let clo = uri_lower(tc.name)
+        if hive_kv.lookup(clo) is .Some(hv) {
+            let is_null_hv = hv.is_empty() || uri_lower(hv) == "null" || hv == "__HIVE_DEFAULT_PARTITION__"
+            stats.push(ducklake.FileColStat {
+                column_id: tc.column_id
+                col_name: tc.name.clone()
+                null_count: if is_null_hv { footer.num_rows } else { 0u64 }
+                min_val: if is_null_hv { "" } else { hv.clone() }
+                max_val: if is_null_hv { "" } else { hv }
+                has_min_max: !is_null_hv
+            })
+        }
+    }
+    stats
+}
+
+priv fn dl_w32_validate_file_partitions(
+    spec: DlW32PartInfoRec,
+    hive_kv: Map<str, str>,
+    fp: str,
+) -> Vec<(i64, str)> fails { engine_core.Error } {
+    let out: Vec<(i64, str)> = []
+    for item in spec.items {
+        let val_opt: Option<str> = match hive_kv.lookup(item.hive_key) {
+            .Some(v) => .Some(v)
+            .None => hive_kv.lookup(uri_lower(item.col_name))
+        }
+        let .Some(pv) = val_opt else {
+            fail .Bind {
+                message: "Invalid Input Error: File '$fp' contains an invalid partition value for the table configuration"
+            }
+        }
+        out.push((item.key_index, pv))
+    }
+    out
+}
+
+priv fn dl_w32_record_col_mapping(
+    mut eng: Engine,
+    cat_key: str,
+    tbl: ducklake.LakeTable,
+    file_cols: [str],
+    hive_kv: Map<str, str>,
+) -> i64 {
+    let entries: Vec<DlW32NameMapEntry> = []
+    let sig_parts: Vec<str> = ["${tbl.table_id}"]
+    let fset: Set<str> = Set.new()
+    for fc in file_cols { let _ = fset.insert(uri_lower(fc)) }
+    for tc in tbl.columns {
+        let clo = uri_lower(tc.name)
+        let in_file = fset.contains(clo)
+        let in_hive = !in_file && hive_kv.contains(clo)
+        if in_file || in_hive {
+            entries.push(DlW32NameMapEntry {
+                column_id: tc.column_id
+                source_name: tc.name.clone()
+                target_field_id: tc.column_id
+                is_partition: in_hive
+            })
+            sig_parts.push("${tc.column_id}=${tc.name}:${if in_hive { "1" } else { "0" }}")
+        }
+    }
+    let sig = std.text.join(sig_parts, "|")
+    let maps = dl_w32_load_col_mappings(eng, cat_key)
+    for m in maps {
+        if m.table_id == tbl.table_id && m.signature == sig {
+            return m.mapping_id
+        }
+    }
+    let next_mid: i64 = 1
+    for m in maps {
+        if m.mapping_id >= next_mid { next_mid = m.mapping_id + 1 }
+    }
+    maps.push(DlW32ColMappingRec {
+        mapping_id: next_mid
+        table_id: tbl.table_id
+        mapping_type: "map_by_name"
+        signature: sig
+        entries
+    })
+    dl_w32_save_col_mappings(mut eng, cat_key, maps.view_of())
+    next_mid
+}
+
+priv fn dl_w32_find_table_for_add(
+    st: ducklake.CatalogState,
+    tbl_name: str,
+    cat_name: str,
+) -> ducklake.LakeTable fails { engine_core.Error } {
+    if (try tbl_name.find(".")).ok() is .Some(dp) {
+        let sc_want = uri_lower(engine_expr.strip_ident_quotes(tbl_name[0..dp].trim()))
+        let tb_want = uri_lower(engine_expr.strip_ident_quotes(tbl_name[(dp + 1)..tbl_name.len()].trim()))
+        let full_want = uri_lower(tbl_name.trim())
+        for t in st.tables {
+            if t.begin_snapshot <= st.current_snapshot && (t.end_snapshot < 0 || st.current_snapshot < t.end_snapshot) {
+                let match_sc_tb = uri_lower(t.schema_name) == sc_want && uri_lower(t.table_name) == tb_want
+                let match_full = uri_lower(t.table_name) == full_want
+                if match_sc_tb || match_full {
+                    return t.clone()
+                }
+            }
+        }
+        fail .Bind { message: "DuckLake table '$tbl_name' not found in catalog '$cat_name'" }
+    }
+    // Unqualified table name: match `main` schema first; if only in another schema, fail with `Did you mean "schema.tbl"?`
+    let want_lo = uri_lower(engine_expr.strip_ident_quotes(tbl_name.trim()))
+    let other_hint: Option<str> = .None
+    for t in st.tables {
+        if t.begin_snapshot <= st.current_snapshot && (t.end_snapshot < 0 || st.current_snapshot < t.end_snapshot)
+            && uri_lower(t.table_name) == want_lo
+        {
+            if uri_lower(t.schema_name) == "main" {
+                return t.clone()
+            }
+            if other_hint.is_none() {
+                other_hint = .Some("${t.schema_name}.${t.table_name}")
+            }
+        }
+    }
+    if other_hint is .Some(h) {
+        fail .Bind { message: "Catalog Error: Table with name $tbl_name does not exist! Did you mean \"$h\"?" }
+    }
+    fail .Bind { message: "DuckLake table '$tbl_name' not found in catalog '$cat_name'" }
+}
+
+priv fn dl_w32_expand_and_dedup_paths(
+    eng: Engine,
+    paths: [str],
+) -> Vec<str> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let resolved: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for p in paths {
+        if has_glob_chars(p) {
+            let entries = glob_list_with_search_path(eng, p)?
+            for e in entries {
+                let cp = dl_w32_canon_path(e.uri)
+                if seen.insert(cp.clone()) { resolved.push(move cp) }
+            }
+        } else {
+            let cp = dl_w32_canon_path(p)
+            if seen.insert(cp.clone()) { resolved.push(move cp) }
+        }
+    }
+    resolved
+}
+
+priv fn dl_w32_validate_file_cols(
+    footer: formats.ParquetFooter,
+    tbl: ducklake.LakeTable,
+    hive_kv: Map<str, str>,
+    fp: str,
+    allow_missing: bool,
+    ignore_extra: bool,
+) -> Vec<str> fails { engine_core.Error } {
+    let file_top_cols: Set<str> = Set.new()
+    let file_top_orig: Vec<str> = []
+    for lf in footer.leaves {
+        let top_nm = if (try lf.name.find(".")).ok() is .Some(dp) && dp > 0 {
+            let tv: view str = lf.name[0..dp]
+            tv.to_owned()
+        } else {
+            lf.name.clone()
+        }
+        let top_lo = uri_lower(top_nm)
+        if top_lo.starts_with("_ducklake_internal_") {
+            fail .Bind { message: "Invalid Input Error: Column \"$top_nm\" in file '$fp' starts with reserved prefix \"_ducklake_internal_\"" }
+        }
+        if file_top_cols.insert(top_lo) {
+            file_top_orig.push(move top_nm)
+        }
+    }
+    for hk in hive_kv.keys_view() {
+        let _ = file_top_cols.insert(hk.clone())
+    }
+    let tbl_schema = tbl.schema()
+    if !allow_missing && tbl_schema.len() > 0 {
+        for col in tbl_schema.columns {
+            if !file_top_cols.contains(uri_lower(col.name)) {
+                fail .Bind {
+                    message: "Invalid Input Error: Column \"${col.name}\" is missing in file '$fp' - set allow_missing => true to allow missing columns"
+                }
+            }
+        }
+    }
+    if !ignore_extra && tbl_schema.len() > 0 {
+        let tbl_col_set: Set<str> = Set.new()
+        for col in tbl_schema.columns { let _ = tbl_col_set.insert(uri_lower(col.name)) }
+        for fcn in file_top_orig {
+            if !tbl_col_set.contains(uri_lower(fcn)) {
+                fail .Bind {
+                    message: "Invalid Input Error: Column \"$fcn\" in file '$fp' does not exist in table '${tbl.table_name}' - set ignore_extra_columns => true to ignore extra columns"
+                }
+            }
+        }
+    }
+    dl_w32_check_file_col_types(footer, tbl, fp)?
+    // Validate Hive partition values are castable to target column logical types
+    let pq_col_set: Set<str> = Set.new()
+    for fcn in file_top_orig { let _ = pq_col_set.insert(uri_lower(fcn)) }
+    for col in tbl_schema.columns {
+        let clo = uri_lower(col.name)
+        if pq_col_set.contains(clo) { continue }
+        if hive_kv.lookup(clo) is .Some(hv) {
+            let htr = hv.trim()
+            let is_null_hv = htr.is_empty() || uri_lower(htr) == "null" || htr == "__HIVE_DEFAULT_PARTITION__"
+            if !is_null_hv {
+                let bad_cast = match col.ty {
+                    .Int64 => {
+                        let pi: Option<i64> = try std.num.parse_i64(htr)
+                        pi.is_none()
+                    }
+                    .Float64 => {
+                        let pf: Option<f64> = try std.num.parse_f64(htr)
+                        pf.is_none()
+                    }
+                    .Bool => {
+                        let u = sqlparser.to_upper_ascii(htr)
+                        u != "TRUE" && u != "FALSE" && u != "1" && u != "0" && u != "T" && u != "F"
+                    }
+                    .Date => columnar.parse_date_days(htr).is_none()
+                    .Timestamp => engine_expr.parse_timestamp_us_str(htr).is_none() && columnar.parse_date_days(htr).is_none()
+                    _ => false
+                }
+                if bad_cast {
+                    let ty_disp = match col.ty {
+                        .Int64 => "INTEGER"
+                        .Float64 => "DOUBLE"
+                        .Bool => "BOOLEAN"
+                        .Date => "DATE"
+                        .Timestamp => "TIMESTAMP"
+                        _ => "VARCHAR"
+                    }
+                    fail .Bind {
+                        message: "Invalid Input Error: Unable to cast '$htr' (from hive partition column '${sqlparser.to_upper_ascii(col.name)}') to: '$ty_disp'"
+                    }
+                }
+            }
+        }
+    }
+    file_top_orig
+}
+
+pub fn dl_w32_add_data_files_tvf(
+    mut eng: Engine,
+    cat_name: str,
+    tbl_name: str,
+    paths: [str],
+    allow_missing: bool,
+    ignore_extra: bool,
+    alias: str,
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let key = dl_require_catalog_key(eng, cat_name)?
+    check_db_not_read_only(eng, key, false)?
+    let .Some(st) = eng.ducklakes.remove(key) else {
+        fail .Bind { message: "DuckLake catalog '$cat_name' is not attached" }
+    }
+    let tbl = try {
+        dl_w32_find_table_for_add(st, tbl_name, cat_name)?
+    } catch {
+        e => {
+            eng.ducklakes.insert(key, move st)
+            fail e
+        }
+    }
+    let resolved_paths = try {
+        dl_w32_expand_and_dedup_paths(eng, paths)?
+    } catch {
+        e => {
+            eng.ducklakes.insert(key, move st)
+            fail e
+        }
+    }
+    let part_spec_opt = dl_w32_active_part_spec(eng, key, tbl.table_id)
+    let file_part_vals = dl_w32_load_file_part_vals(eng, key)
+    let c_fn = columnar.ColumnVector.with_capacity(.Varchar, resolved_paths.len())
+    let added_any = false
+    let new_snap = st.current_snapshot + 1
+    let pending_maps: Vec<(i64, Vec<str>, Map<str, str>)> = []
+    for fp in resolved_paths {
+        let footer_res = try {
+            formats.read_parquet_footer(eng.cache, fp)?
+        } catch {
+            e => {
+                eng.ducklakes.insert(key, move st)
+                fail .Format(e)
+            }
+        }
+        let footer = footer_res.0
+        let meta = footer_res.1
+        let hive_kv = dl_w32_extract_hive_kv(fp)
+        let file_top_orig = try {
+            dl_w32_validate_file_cols(footer, tbl, hive_kv, fp, allow_missing, ignore_extra)?
+        } catch {
+            e => {
+                eng.ducklakes.insert(key, move st)
+                fail e
+            }
+        }
+        let part_vals_for_file: Vec<(i64, str)> = if part_spec_opt is .Some(pspec) {
+            try {
+                dl_w32_validate_file_partitions(pspec, hive_kv, fp)?
+            } catch {
+                e => {
+                    eng.ducklakes.insert(key, move st)
+                    fail e
+                }
+            }
+        } else {
+            []
+        }
+        let fsz = dl_resolve_footer_size(eng, fp, 0, meta.size)
+        let fid = st.next_file_id
+        st.next_file_id += 1
+        let fstats = dl_w32_extract_file_stats(footer, tbl, hive_kv)
+        st.data_files.push(ducklake.DataFile {
+            file_id: fid
+            table_id: tbl.table_id
+            begin_snapshot: new_snap
+            end_snapshot: -1
+            path: fp.clone()
+            path_is_relative: false
+            record_count: footer.num_rows
+            file_size_bytes: meta.size
+            footer_size: fsz
+            stats: move fstats
+        })
+        for pv in part_vals_for_file {
+            file_part_vals.push(DlW32FilePartVal {
+                data_file_id: fid
+                table_id: tbl.table_id
+                partition_key_index: pv.0
+                partition_value: pv.1.clone()
+            })
+        }
+        pending_maps.push((fid, move file_top_orig, move hive_kv))
+        c_fn.push_str(fp.clone())
+        added_any = true
+    }
+    if added_any {
+        st.current_snapshot = new_snap
+        st.snapshots.push(ducklake.Snapshot {
+            snapshot_id: new_snap
+            timestamp_ns: std.sys.Clock.now()
+            schema_version: st.schema_version
+            changes: "inserted_into_table:${tbl.table_id}"
+        })
+        dl_consume_pending_commit(mut eng, key, new_snap)
+        let pers_r = try dl_persist_and_sync(eng, key, st)
+        eng.ducklakes.insert(key.clone(), move st)
+        match pers_r {
+            .Ok(_) => {}
+            .Err(e) => fail e
+        }
+        dl_w32_save_file_part_vals(mut eng, key, file_part_vals.view_of())
+        for pm in pending_maps {
+            let mid = dl_w32_record_col_mapping(mut eng, key, tbl, pm.1.view_of(), pm.2)
+            eng.settings.insert("__DL_W32_FILE_MAP__${key}__${pm.0}", "$mid")
+            if part_spec_opt is .Some(pspec) {
+                eng.settings.insert("__DL_W32_FILE_PART_ID__${key}__${pm.0}", "${pspec.partition_id}")
+            }
+            if eng.tx_active {
+                eng.settings.insert("__DL_W32_TX_FILE__${key}__${pm.0}", "1")
+            }
+        }
+        w26_sync_ducklake_metadata_tables(mut eng, key)
+    } else {
+        eng.ducklakes.insert(key, move st)
+    }
+    let schema = columnar.Schema.new([
+        columnar.ColumnDef { name: "filename", ty: .Varchar },
+    ])
+    let qual = if alias.is_empty() { "ducklake_add_data_files" } else { alias.clone() }
+    let ch = columnar.DataChunk.from_columns([move c_fn])
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(schema, qual)
+        chunks: chunkify(ch)
+        stats: QueryStats {}
+    }
+}
+
+// --- 5. Shared-Path Cleanup Protection (`ducklake_cleanup_old_files`) ---
+
+priv fn dl_w32_collect_live_paths(st: ducklake.CatalogState, dropped_tids: Set<i64>, del_totals: Map<i64, u64>) -> Set<str> {
+    let live: Set<str> = Set.new()
+    for df in st.data_files {
+        if df.end_snapshot < 0 && !dropped_tids.contains(df.table_id) {
+            let fully_del = df.record_count > 0 && (del_totals.lookup(df.file_id) ?? 0) >= df.record_count
+            if !fully_del {
+                let _ = live.insert(dl_w32_canon_path(st.resolve_data_uri(df.path, df.path_is_relative)))
+            }
+        }
+    }
+    for dlf in st.delete_files {
+        if dlf.end_snapshot < 0 && !dropped_tids.contains(dlf.table_id) {
+            let _ = live.insert(dl_w32_canon_path(st.resolve_data_uri(dlf.path, dlf.path_is_relative)))
+        }
+    }
+    live
+}
+
+priv fn dl_w32_snap_ts_us(st: ducklake.CatalogState, snap_id: i64) -> i64 {
+    for sn in st.snapshots {
+        if sn.snapshot_id == snap_id {
+            return (sn.timestamp_ns / 1000).to_i64()
+        }
+    }
+    0i64
+}
+
+pub fn dl_w32_cleanup_files_tvf(
+    eng: Engine,
+    cat_name: str,
+    is_orphaned: bool,
+    cleanup_all: bool,
+    older_than_us: Option<i64>,
+    dry_run: bool,
+    alias: str,
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let key = dl_require_catalog_key(eng, cat_name)?
+    let .Some(st) = eng.ducklakes.get_view(key) else {
+        fail .Bind { message: "DuckLake catalog '$cat_name' is not attached" }
+    }
+    if is_orphaned {
+        let inner_u = eng.settings.lookup("__DUCKLAKE_INNER_URI__$key") ?? ""
+        if inner_u == ":memory:" || inner_u.is_empty() {
+            fail .Exec { message: "Invalid Input Error: ducklake_delete_orphaned_files is not supported for in-memory metadata catalogs" }
+        }
+    }
+    let to_del: Vec<str> = []
+    if is_orphaned {
+        let referenced: Set<str> = Set.new()
+        for df in st.data_files {
+            let _ = referenced.insert(dl_w32_canon_path(st.resolve_data_uri(df.path, df.path_is_relative)))
+        }
+        for dlf in st.delete_files {
+            let _ = referenced.insert(dl_w32_canon_path(st.resolve_data_uri(dlf.path, dlf.path_is_relative)))
+        }
+        if !st.data_path.is_empty() {
+            let pfx = if st.data_path.ends_with("/") { st.data_path.clone() } else { "${st.data_path}/" }
+            if (try eng.cache.list_prefix(pfx)).ok() is .Some(entries) {
+                for e in entries {
+                    if !referenced.contains(dl_w32_canon_path(e.uri)) && uri_lower(e.uri).ends_with(".parquet") {
+                        to_del.push(e.uri.clone())
+                    }
+                }
+            }
+        }
+    } else {
+        let exp_opt = eng.ducklake_expired_snaps.get_view(key)
+        let dropped_tids: Set<i64> = Set.new()
+        let dropped_ts: Map<i64, i64> = Map.new()
+        for t in st.tables {
+            if t.end_snapshot >= 0 {
+                let is_t_exp = cleanup_all || match exp_opt {
+                    .Some(es) => es.contains(t.end_snapshot)
+                    .None => false
+                }
+                if is_t_exp {
+                    let _ = dropped_tids.insert(t.table_id)
+                    dropped_ts.insert(t.table_id, dl_w32_snap_ts_us(st, t.end_snapshot))
+                }
+            }
+        }
+        let del_totals: Map<i64, u64> = Map.new()
+        for dlf in st.delete_files {
+            if dlf.end_snapshot < 0 {
+                del_totals.insert(dlf.data_file_id, (del_totals.lookup(dlf.data_file_id) ?? 0) + dlf.delete_count)
+            }
+        }
+        // Protect ANY path still referenced by a live data file or delete file across all active tables!
+        let live_paths = dl_w32_collect_live_paths(st, dropped_tids, del_totals)
+        for df in st.data_files {
+            let sched_ts_opt: Option<i64> = if df.end_snapshot >= 0 {
+                let is_exp = cleanup_all || match exp_opt { .Some(es) => es.contains(df.end_snapshot), .None => false }
+                if is_exp { .Some(dl_w32_snap_ts_us(st, df.end_snapshot)) } else { .None }
+            } else if dropped_tids.contains(df.table_id) {
+                .Some(dropped_ts.lookup(df.table_id) ?? 0i64)
+            } else if df.record_count > 0 && (del_totals.lookup(df.file_id) ?? 0) >= df.record_count {
+                let begin_exp = match exp_opt { .Some(es) => es.contains(df.begin_snapshot), .None => false }
+                if cleanup_all || begin_exp { .Some(dl_w32_snap_ts_us(st, df.begin_snapshot)) } else { .None }
+            } else {
+                .None
+            }
+            if sched_ts_opt is .Some(sts) {
+                if older_than_us is .Some(cut) && sts >= cut { continue }
+                let resolved = st.resolve_data_uri(df.path, df.path_is_relative)
+                if !live_paths.contains(dl_w32_canon_path(resolved)) {
+                    to_del.push(move resolved)
+                }
+            }
+        }
+        for dlf in st.delete_files {
+            let is_drop_del = dropped_tids.contains(dlf.table_id)
+            if dlf.end_snapshot < 0 && !is_drop_del { continue }
+            let is_exp = is_drop_del || cleanup_all || match exp_opt { .Some(es) => es.contains(dlf.end_snapshot), .None => false }
+            if is_exp {
+                let sts = if is_drop_del { dropped_ts.lookup(dlf.table_id) ?? 0i64 } else { dl_w32_snap_ts_us(st, dlf.end_snapshot) }
+                if older_than_us is .Some(cut) && sts >= cut { continue }
+                let resolved = st.resolve_data_uri(dlf.path, dlf.path_is_relative)
+                if !live_paths.contains(dl_w32_canon_path(resolved)) {
+                    to_del.push(move resolved)
+                }
+            }
+        }
+    }
+    let c0 = columnar.ColumnVector.with_capacity(.Varchar, to_del.len())
+    let seen_del: Set<str> = Set.new()
+    for p in to_del {
+        let cp = dl_w32_canon_path(p)
+        if !seen_del.insert(cp) { continue }
+        if (try eng.cache.head(p)).is_err() { continue }
+        if !dry_run {
+            if (try s3fifo.ObjectStore.delete(p)).is_err() {}
+        }
+        c0.push_str(p.clone())
+    }
+    let schema = columnar.Schema.new([
+        columnar.ColumnDef { name: "path", ty: .Varchar },
+    ])
+    let def_q = if is_orphaned { "ducklake_delete_orphaned_files" } else { "ducklake_cleanup_old_files" }
+    let qual = if alias.is_empty() { def_q } else { alias.clone() }
+    let ch = columnar.DataChunk.from_columns([move c0])
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(schema, qual)
+        chunks: chunkify(ch)
+        stats: QueryStats {}
+    }
+}
+
+// --- 6. Time-Travel Resolution + Virtual Row Lineage Scan ---
+
+priv fn dl_w32_lookup_tag_or_branch_snap(
+    eng: Engine,
+    cat_key: str,
+    dl_meta_k: str,
+    name: str,
+) -> Option<i64> {
+    let nlo = uri_lower(name)
+    if eng.tables.get_view("$dl_meta_k.DUCKLAKE_SNAPSHOT_TAG") is .Some(sttbl) {
+        for r in chunks_to_rows(sttbl.schema, sttbl.chunks.view_of()) {
+            if r.len() >= 6 && uri_lower(r[0].to_display_str()) == nlo && (r[3] is .Null) {
+                if r[5] is .Int64(tsid) { return .Some(tsid) }
+            }
+        }
+    }
+    if eng.ducklake_tags.get_view(cat_key) is .Some(tlist) {
+        for tg in tlist.view_of() {
+            if uri_lower(tg.tag_name) == nlo {
+                return .Some(tg.snapshot_id)
+            }
+        }
+    }
+    if eng.ducklake_branches.get_view(cat_key) is .Some(blist) {
+        for br in blist.view_of() {
+            if uri_lower(br.branch_name) == nlo {
+                return .Some(br.head_snapshot)
+            }
+        }
+    }
+    .None
+}
+
+pub fn dl_w32_resolve_snapshot_ver(
+    eng: Engine,
+    cat_key: str,
+    dl_meta_k: str,
+    raw_snap: i64,
+) -> i64 fails { engine_core.Error } {
+    if raw_snap >= 0 { return raw_snap }
+    let cur_q = eng.settings.lookup("__CURRENT_QUERY__") ?? ""
+    let cur_up = sqlparser.to_upper_ascii(cur_q)
+    // Support `AT (TIMESTAMP => now() | getvariable('...') | '...')`
+    if (try cur_up.find("TIMESTAMP")).ok() is .Some(tp) && (try cur_up.find("AT")).ok().is_some() {
+        let trest: view str = cur_q[tp..cur_q.len()]
+        let tup = sqlparser.to_upper_ascii(trest.to_owned())
+        if eng.ducklakes.get_view(cat_key) is .Some(st) {
+            if tup.contains("NOW()") || tup.contains("CURRENT_TIMESTAMP") {
+                return st.current_snapshot
+            }
+            if (try tup.find("GETVARIABLE")).ok() is .Some(gv_pos) {
+                let gv_rest: view str = trest[gv_pos..trest.len()]
+                if (try gv_rest.find("'")).ok() is .Some(q1) {
+                    if (try gv_rest.find_from("'", q1 + 1)).ok() is .Some(q2) {
+                        let vn: view str = gv_rest[(q1 + 1)..q2]
+                        let vkey = "__VAR__${Engine.table_key(vn.to_owned().trim())}"
+                        if eng.settings.get_view(vkey) is .Some(enc) {
+                            match engine_expr.decode_session_value(enc.to_owned()) {
+                                .Timestamp(us) => return dl_ts_us_to_snap_id(st, us, true)
+                                .Date(days) => return dl_ts_us_to_snap_id(st, days * 86400000000, true)
+                                .Varchar(s) => {
+                                    if engine_expr.parse_timestamp_us_str(s.trim()) is .Some((us, _)) {
+                                        return dl_ts_us_to_snap_id(st, us, true)
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            if (try trest.find("'")).ok() is .Some(q1) {
+                if (try trest.find_from("'", q1 + 1)).ok() is .Some(q2) {
+                    let tv: view str = trest[(q1 + 1)..q2]
+                    if engine_expr.parse_timestamp_us_str(tv.to_owned().trim()) is .Some((us, _)) {
+                        return dl_ts_us_to_snap_id(st, us, true)
+                    }
+                    if columnar.parse_date_days(tv.to_owned().trim()) is .Some(days) {
+                        return dl_ts_us_to_snap_id(st, days * 86400000000, true)
+                    }
+                }
+            }
+        }
+    }
+    let vp_opt = (try cur_up.find("VERSION")).ok()
+    let .Some(vp) = vp_opt else { return raw_snap }
+    let rest: view str = cur_q[vp..cur_q.len()]
+    let rest_up = sqlparser.to_upper_ascii(rest.to_owned())
+    // Check `VERSION => getvariable('var_name')` first!
+    if (try rest_up.find("GETVARIABLE")).ok() is .Some(gv_pos) {
+        let gv_rest: view str = rest[gv_pos..rest.len()]
+        if (try gv_rest.find("'")).ok() is .Some(q1) {
+            if (try gv_rest.find_from("'", q1 + 1)).ok() is .Some(q2) {
+                let vn: view str = gv_rest[(q1 + 1)..q2]
+                let vkey = "__VAR__${Engine.table_key(vn.to_owned().trim())}"
+                if eng.settings.get_view(vkey) is .Some(enc) {
+                    let v = engine_expr.decode_session_value(enc.to_owned())
+                    match v {
+                        .Int64(n) if n >= 0 => return n
+                        .Varchar(s) => {
+                            if (try std.num.parse_i64(s.trim())).ok() is .Some(pn) && pn >= 0 {
+                                return pn
+                            }
+                            if dl_w32_lookup_tag_or_branch_snap(eng, cat_key, dl_meta_k, s.trim()) is .Some(ts) {
+                                return ts
+                            }
+                            fail .Bind { message: "Binder Error: No snapshot found at version ${s.trim()}" }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    if (try rest.find("'")).ok() is .Some(q1) {
+        if (try rest.find_from("'", q1 + 1)).ok() is .Some(q2) {
+            let sv: view str = rest[(q1 + 1)..q2]
+            let sv_s = sv.to_owned().trim()
+            if (try std.num.parse_i64(sv_s)).ok() is .Some(parsed_v) && parsed_v >= 0 {
+                return parsed_v
+            }
+            if dl_w32_lookup_tag_or_branch_snap(eng, cat_key, dl_meta_k, sv_s) is .Some(ts) {
+                return ts
+            }
+            fail .Bind { message: "Binder Error: No snapshot found at version $sv_s" }
+        }
+    }
+    raw_snap
+}
+
+priv fn dl_w32_build_file_row_id_starts(st: ducklake.CatalogState, table_id: i64) -> Map<i64, i64> {
+    let starts: Map<i64, i64> = Map.new()
+    let cur: i64 = 0
+    for df in st.data_files {
+        if df.table_id != table_id { continue }
+        starts.insert(df.file_id, cur)
+        cur += df.record_count.to_i64()
+    }
+    starts
+}
+
+priv fn dl_w32_parse_hive_val(raw: str, ty: columnar.LogicalType) -> columnar.Value {
+    let tr = raw.trim()
+    if tr.is_empty() || uri_lower(tr) == "null" || tr == "__HIVE_DEFAULT_PARTITION__" {
+        return .Null
+    }
+    dl_parse_default_literal(tr, ty)
+}
+
+priv fn dl_w32_append_virt_cols(
+    mut cols: Vec<columnar.ColumnVector>,
+    rc: u64,
+    row_id_base: i64,
+    file_row_off: i64,
+    snap_id: i64,
+    uri: str,
+    vflags: (bool, bool, bool, bool),
+) {
+    if vflags.0 {
+        let cv = columnar.ColumnVector.with_capacity(.Int64, rc)
+        for r in 0..rc { cv.push_i64(row_id_base + file_row_off + r.to_i64()) }
+        cols.push(move cv)
+    }
+    if vflags.1 {
+        let cv = columnar.ColumnVector.with_capacity(.Int64, rc)
+        for _ in 0..rc { cv.push_i64(snap_id) }
+        cols.push(move cv)
+    }
+    if vflags.2 {
+        let cv = columnar.ColumnVector.with_capacity(.Varchar, rc)
+        for _ in 0..rc { cv.push_str(uri.clone()) }
+        cols.push(move cv)
+    }
+    if vflags.3 {
+        let cv = columnar.ColumnVector.with_capacity(.Int64, rc)
+        for r in 0..rc { cv.push_i64(file_row_off + r.to_i64()) }
+        cols.push(move cv)
+    }
+}
+
+priv fn dl_w32_cast_col_vec(sc: columnar.ColumnVector, tgt_ty: columnar.LogicalType, rc: u64) -> columnar.ColumnVector {
+    if sc.ty == tgt_ty { return sc.clone() }
+    let cv = columnar.ColumnVector.with_capacity(tgt_ty, rc)
+    for r in 0..rc {
+        let v = sc.get_value(r)
+        if v is .Null {
+            cv.push_null()
+        } else {
+            match tgt_ty {
+                .Float64 => match v {
+                    .Int64(iv) => cv.push_f64(iv.to_f64())
+                    .Float64(fv) => cv.push_f64(fv)
+                    _ => cv.push_null()
+                }
+                .Int64 => match v {
+                    .Int64(iv) => cv.push_i64(iv)
+                    .Bool(bv) => cv.push_i64(if bv { 1 } else { 0 })
+                    _ => cv.push_null()
+                }
+                .Timestamp => match v {
+                    .Date(days) => cv.push_value(.Timestamp(days * 86400000000))
+                    .Timestamp(us) => cv.push_value(.Timestamp(us))
+                    _ => cv.push_null()
+                }
+                _ => cv.push_value(v)
+            }
+        }
+    }
+    cv
+}
+
+pub fn dl_w32_scan_table_evolved_with_virt(
+    eng: Engine,
+    st: ducklake.CatalogState,
+    cat_key: str,
+    tbl: ducklake.LakeTable,
+    snap: i64,
+    full_schema: columnar.Schema,
+    proj_indices: [u64],
+    alias: str,
+    vflags: (bool, bool, bool, bool),
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let target_cols: Vec<columnar.ColumnDef> = []
+    if proj_indices.is_empty() {
+        for c in full_schema.columns { target_cols.push(c.clone()) }
+    } else {
+        for pi in proj_indices {
+            if pi < full_schema.columns.len() { target_cols.push(full_schema.columns[pi].clone()) }
+        }
+    }
+    let data_col_count = target_cols.len()
+    if vflags.0 { target_cols.push(columnar.ColumnDef { name: "__virt_rowid", ty: .Int64 }) }
+    if vflags.1 { target_cols.push(columnar.ColumnDef { name: "__virt_snapshot_id", ty: .Int64 }) }
+    if vflags.2 { target_cols.push(columnar.ColumnDef { name: "__virt_filename", ty: .Varchar }) }
+    if vflags.3 { target_cols.push(columnar.ColumnDef { name: "__virt_file_row_number", ty: .Int64 }) }
+    let out_schema = columnar.Schema.new(move target_cols)
+    let row_id_starts = dl_w32_build_file_row_id_starts(st, tbl.table_id)
+    let out_chunks: Vec<columnar.DataChunk> = []
+    let tx_local_off: i64 = 0
+    for df in st.data_files {
+        if df.table_id != tbl.table_id { continue }
+        if !(df.begin_snapshot <= snap && (df.end_snapshot < 0 || snap < df.end_snapshot)) { continue }
+        let uri = st.resolve_data_uri(df.path, df.path_is_relative)
+        let pq = try { formats.read_parquet_ranged(eng.cache, uri, [], [])? } catch { e => fail .Format(e) }
+        let dels = dl_read_delete_positions(eng, st, df.file_id, snap)
+        let hive_kv = dl_w32_extract_hive_kv(uri)
+        let is_tx_file = eng.tx_active && eng.settings.contains("__DL_W32_TX_FILE__${cat_key}__${df.file_id}")
+        let rid_base = if is_tx_file {
+            let b = 1000000000000000000i64 + tx_local_off
+            tx_local_off += df.record_count.to_i64()
+            b
+        } else {
+            row_id_starts.lookup(df.file_id) ?? 0i64
+        }
+        let col_map: Vec<Option<u64>> = Vec.with_capacity(data_col_count)
+        for ti in 0..data_col_count {
+            let tcol = out_schema.columns[ti]
+            let tlo = uri_lower(tcol.name)
+            let found: Option<u64> = .None
+            for li in 0..pq.schema.len() {
+                if uri_lower(pq.schema.columns[li].name) == tlo {
+                    let src_ty = pq.schema.columns[li].ty
+                    let compat = src_ty == tcol.ty
+                        || (tcol.ty is .Float64 && src_ty is .Int64)
+                        || (tcol.ty is .Int64 && src_ty is .Bool)
+                        || (tcol.ty is .Timestamp && src_ty is .Date)
+                    if compat { found = .Some(li) }
+                    break
+                }
+            }
+            let orig_ci = if proj_indices.is_empty() { ti } else if ti < proj_indices.len() { proj_indices[ti] } else { ti }
+            if found.is_none() && pq.schema.len() == full_schema.len() && orig_ci < pq.schema.len() {
+                let src_ty = pq.schema.columns[orig_ci].ty
+                let compat = src_ty == tcol.ty
+                    || (tcol.ty is .Float64 && src_ty is .Int64)
+                    || (tcol.ty is .Int64 && src_ty is .Bool)
+                    || (tcol.ty is .Timestamp && src_ty is .Date)
+                let src_lo = uri_lower(pq.schema.columns[orig_ci].name)
+                let claimed_elsewhere = for oi in 0..full_schema.len() {
+                    if oi != orig_ci && uri_lower(full_schema.columns[oi].name) == src_lo { break true }
+                } else { false }
+                if compat && !claimed_elsewhere { found = .Some(orig_ci) }
+            }
+            col_map.push(found)
+        }
+        let row_offset: i64 = 0
+        for ch in pq.chunks {
+            let rc = ch.row_count
+            let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(out_schema.len())
+            for ti in 0..data_col_count {
+                let tgt = out_schema.columns[ti]
+                match col_map[ti] {
+                    .Some(pci) if pci < ch.columns.len() => cols.push(dl_w32_cast_col_vec(ch.columns[pci], tgt.ty, rc))
+                    _ => {
+                        let fill_v = match hive_kv.lookup(uri_lower(tgt.name)) {
+                            .Some(hv) => dl_w32_parse_hive_val(hv, tgt.ty)
+                            .None => dl_lookup_col_default(eng, cat_key, tbl.table_name, tgt.name, tgt.ty)
+                        }
+                        let cv = columnar.ColumnVector.with_capacity(tgt.ty, rc)
+                        if fill_v is .Null {
+                            for _ in 0..rc { cv.push_null() }
+                        } else {
+                            for _ in 0..rc { cv.push_value(fill_v) }
+                        }
+                        cols.push(move cv)
+                    }
+                }
+            }
+            dl_w32_append_virt_cols(mut cols, rc, rid_base, row_offset, df.begin_snapshot, uri, vflags)
+            let aligned = columnar.DataChunk.from_columns(move cols)
+            if dels.is_empty() {
+                out_chunks.push(move aligned)
+            } else {
+                let sel = columnar.SelectionVector.with_capacity(rc)
+                for r in 0..rc {
+                    if !dels.contains(row_offset + r.to_i64()) { sel.indices.push(r.to_u32()) }
+                }
+                if !sel.is_empty() { out_chunks.push(aligned.apply_selection(sel)) }
+            }
+            row_offset += rc.to_i64()
+        }
+    }
+    let qual = if alias.is_empty() { tbl.table_name.clone() } else { alias.clone() }
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(out_schema, qual)
+        chunks: move out_chunks
+        stats: QueryStats {
+            cols_total: full_schema.len()
+            cols_projected: out_schema.len()
+        }
+    }
+}
+
+// --- 7. Extra Metadata Tables & v2.0 Visibility Tables Sync ---
+
+pub fn dl_w32_sync_extra_meta_tables(mut eng: Engine, dl_key: str) {
+    let .Some(st) = eng.ducklakes.get_cloned(dl_key) else { return }
+    let meta_key = eng.settings.lookup("__DUCKLAKE_META_CAT__$dl_key")
+        ?? "__DUCKLAKE_METADATA_$dl_key"
+    let active_bid: i64 = (try std.num.parse_i64((eng.settings.lookup("__DUCKLAKE_ACTIVE_BRANCH_ID__$dl_key") ?? "0").trim())).ok() ?? 0i64
+    let _ = eng.schemas.insert(meta_key.clone())
+
+    // A. Ensure v2.0 visibility tables exist (preserving user INSERT/UPDATE/DELETE modifications)
+    w26_dl_ensure_empty_meta_table(mut eng, W26MetaTblRef { meta_key: meta_key.clone(), tname: "ducklake_schema_visibility" }, [
+        ("branch_id", .Int64), ("schema_id", .Int64), ("row_branch_id", .Int64), ("row_snapshot", .Int64), ("end_snapshot", .Int64),
+    ])
+    w26_dl_ensure_empty_meta_table(mut eng, W26MetaTblRef { meta_key: meta_key.clone(), tname: "ducklake_table_visibility" }, [
+        ("branch_id", .Int64), ("table_id", .Int64), ("row_branch_id", .Int64), ("row_snapshot", .Int64), ("end_snapshot", .Int64),
+    ])
+    w26_dl_ensure_empty_meta_table(mut eng, W26MetaTblRef { meta_key: meta_key.clone(), tname: "ducklake_view_visibility" }, [
+        ("branch_id", .Int64), ("view_id", .Int64), ("row_branch_id", .Int64), ("row_snapshot", .Int64), ("end_snapshot", .Int64),
+    ])
+    w26_dl_ensure_empty_meta_table(mut eng, W26MetaTblRef { meta_key: meta_key.clone(), tname: "ducklake_column_visibility" }, [
+        ("branch_id", .Int64), ("table_id", .Int64), ("column_id", .Int64), ("row_branch_id", .Int64), ("row_snapshot", .Int64), ("end_snapshot", .Int64),
+    ])
+    w26_dl_ensure_empty_meta_table(mut eng, W26MetaTblRef { meta_key: meta_key.clone(), tname: "ducklake_partition_visibility" }, [
+        ("branch_id", .Int64), ("partition_id", .Int64), ("row_branch_id", .Int64), ("row_snapshot", .Int64), ("end_snapshot", .Int64),
+    ])
+    w26_dl_ensure_empty_meta_table(mut eng, W26MetaTblRef { meta_key: meta_key.clone(), tname: "ducklake_macro_visibility" }, [
+        ("branch_id", .Int64), ("macro_id", .Int64), ("row_branch_id", .Int64), ("row_snapshot", .Int64), ("end_snapshot", .Int64),
+    ])
+
+    // Populate dropped table & column end_snapshot visibility rows (non-destructively)
+    let tv_k = "$meta_key.DUCKLAKE_TABLE_VISIBILITY"
+    let tv_rows: Vec<Vec<columnar.Value>> = match eng.tables.get_view(tv_k) {
+        .Some(t) => chunks_to_rows(t.schema, t.chunks.view_of())
+        .None => []
+    }
+    let tv_seen: Set<str> = Set.new()
+    for r in tv_rows {
+        if r.len() >= 5 { let _ = tv_seen.insert("${r[0].to_display_str()}:${r[1].to_display_str()}:${r[4].to_display_str()}") }
+    }
+    let tv_changed = false
+    for tbl in st.tables {
+        if tbl.end_snapshot >= 0 {
+            let k = "$active_bid:${tbl.table_id}:${tbl.end_snapshot}"
+            if tv_seen.insert(move k) {
+                tv_rows.push([.Int64(active_bid), .Int64(tbl.table_id), .Int64(active_bid), .Int64(tbl.begin_snapshot), .Int64(tbl.end_snapshot)])
+                tv_changed = true
+            }
+        }
+    }
+    if tv_changed {
+        eng.tables.insert(tv_k, w26_dl_make_table("ducklake_table_visibility", [
+            ("branch_id", .Int64), ("table_id", .Int64), ("row_branch_id", .Int64), ("row_snapshot", .Int64), ("end_snapshot", .Int64),
+        ], tv_rows.view_of()))
+    }
+
+    // B. Sync partition_info, partition_column, file_partition_value from persisted W32 records
+    let part_infos = dl_w32_load_part_infos(eng, dl_key)
+    if !part_infos.is_empty() {
+        let pi_rows: Vec<Vec<columnar.Value>> = []
+        let pc_rows: Vec<Vec<columnar.Value>> = []
+        for pi in part_infos {
+            let es_v: columnar.Value = if pi.end_snapshot < 0 { .Null } else { .Int64(pi.end_snapshot) }
+            pi_rows.push([.Int64(pi.partition_id), .Int64(pi.table_id), .Int64(pi.begin_snapshot), es_v, .Int64(pi.branch_id)])
+            for it in pi.items {
+                pc_rows.push([.Int64(pi.partition_id), .Int64(pi.table_id), .Int64(it.key_index), .Int64(it.col_id), .Varchar(it.transform.clone())])
+            }
+        }
+        eng.tables.insert("$meta_key.DUCKLAKE_PARTITION_INFO", w26_dl_make_table("ducklake_partition_info", [
+            ("partition_id", .Int64), ("table_id", .Int64), ("begin_snapshot", .Int64), ("end_snapshot", .Int64), ("branch_id", .Int64),
+        ], pi_rows.view_of()))
+        eng.tables.insert("$meta_key.DUCKLAKE_PARTITION_COLUMN", w26_dl_make_table("ducklake_partition_column", [
+            ("partition_id", .Int64), ("table_id", .Int64), ("partition_key_index", .Int64), ("column_id", .Int64), ("transform", .Varchar),
+        ], pc_rows.view_of()))
+    }
+
+    let fp_vals = dl_w32_load_file_part_vals(eng, dl_key)
+    if !fp_vals.is_empty() {
+        let fpv_rows: Vec<Vec<columnar.Value>> = []
+        for pv in fp_vals {
+            fpv_rows.push([.Int64(pv.data_file_id), .Int64(pv.table_id), .Int64(pv.partition_key_index), .Varchar(pv.partition_value.clone())])
+        }
+        eng.tables.insert("$meta_key.DUCKLAKE_FILE_PARTITION_VALUE", w26_dl_make_table("ducklake_file_partition_value", [
+            ("data_file_id", .Int64), ("table_id", .Int64), ("partition_key_index", .Int64), ("partition_value", .Varchar),
+        ], fpv_rows.view_of()))
+    }
+
+    // C. Sync ducklake_column_mapping & ducklake_name_mapping
+    let col_maps = dl_w32_load_col_mappings(eng, dl_key)
+    if !col_maps.is_empty() {
+        let cm_rows: Vec<Vec<columnar.Value>> = []
+        let nm_rows: Vec<Vec<columnar.Value>> = []
+        for cm in col_maps {
+            cm_rows.push([.Int64(cm.mapping_id), .Int64(cm.table_id), .Varchar(cm.mapping_type.clone())])
+            for e in cm.entries {
+                nm_rows.push([
+                    .Int64(cm.mapping_id), .Int64(e.column_id), .Varchar(e.source_name.clone()),
+                    .Int64(e.target_field_id), .Null, .Bool(e.is_partition),
+                ])
+            }
+        }
+        eng.tables.insert("$meta_key.DUCKLAKE_COLUMN_MAPPING", w26_dl_make_table("ducklake_column_mapping", [
+            ("mapping_id", .Int64), ("table_id", .Int64), ("type", .Varchar),
+        ], cm_rows.view_of()))
+        eng.tables.insert("$meta_key.DUCKLAKE_NAME_MAPPING", w26_dl_make_table("ducklake_name_mapping", [
+            ("mapping_id", .Int64), ("column_id", .Int64), ("source_name", .Varchar),
+            ("target_field_id", .Int64), ("parent_column", .Int64), ("is_partition", .Bool),
+        ], nm_rows.view_of()))
+    } else {
+        eng.tables.insert("$meta_key.DUCKLAKE_COLUMN_MAPPING", w26_dl_make_table("ducklake_column_mapping", [
+            ("mapping_id", .Int64), ("table_id", .Int64), ("type", .Varchar),
+        ], []))
+        eng.tables.insert("$meta_key.DUCKLAKE_NAME_MAPPING", w26_dl_make_table("ducklake_name_mapping", [
+            ("mapping_id", .Int64), ("column_id", .Int64), ("source_name", .Varchar),
+            ("target_field_id", .Int64), ("parent_column", .Int64), ("is_partition", .Bool),
+        ], []))
+    }
+
+    // D. Patch partition_id (col 12) & mapping_id (col 14) on meta.ducklake_data_file
+    let df_k = "$meta_key.DUCKLAKE_DATA_FILE"
+    if eng.tables.get_view(df_k) is .Some(dft) {
+        let df_rows = chunks_to_rows(dft.schema, dft.chunks.view_of())
+        let patched = false
+        for ri in 0..df_rows.len() {
+            if df_rows[ri].len() >= 15 && df_rows[ri][0] is .Int64(fid) {
+                if eng.settings.lookup("__DL_W32_FILE_PART_ID__${dl_key}__$fid") is .Some(ps) {
+                    if (try std.num.parse_i64(ps)).ok() is .Some(pid) {
+                        df_rows[ri][12] = .Int64(pid)
+                        patched = true
+                    }
+                }
+                if eng.settings.lookup("__DL_W32_FILE_MAP__${dl_key}__$fid") is .Some(ms) {
+                    if (try std.num.parse_i64(ms)).ok() is .Some(mid) {
+                        df_rows[ri][14] = .Int64(mid)
+                        patched = true
+                    }
+                }
+            }
+        }
+        if patched {
+            let cols_def: Vec<(str, columnar.LogicalType)> = []
+            for c in dft.schema.columns { cols_def.push((c.name.clone(), c.ty)) }
+            eng.tables.insert(df_k, w26_dl_make_table("ducklake_data_file", cols_def.view_of(), df_rows.view_of()))
+        }
+    }
+}
+
