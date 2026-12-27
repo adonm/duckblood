@@ -23,6 +23,18 @@ lint:
 lint-fix:
     blood lint --fix engine adapters app bindings/capi tools/xtask
 
+# Run bandage static analysis (dead code, architecture layers, duplication, complexity) against baseline
+bandage *args:
+    bandage --baseline bandage-baseline.json {{args}}
+
+# Audit only findings introduced or worsened relative to a git base ref
+bandage-audit base="origin/main" *args:
+    bandage audit --base "{{base}}" {{args}}
+
+# Refresh bandage-baseline.json after burning down legacy findings
+bandage-baseline:
+    bandage --save-baseline bandage-baseline.json
+
 # Build pure-Blood developer tooling CLI into .tmp/xtask
 xtask-build:
     mkdir -p .tmp
