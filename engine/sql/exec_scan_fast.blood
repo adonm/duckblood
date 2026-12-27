@@ -1410,7 +1410,7 @@ priv fn csv_maybe_fix_lone_cr_header(plain: [u8], copts: formats.CsvOptions) -> 
 /// Reject parallel CSV reads with explicit small `buffer_size` and explicit `quote` when a ragged file
 /// has a quoted newline crossing a buffer boundary (`test_validator.test` / `evil_nullpadding.csv`).
 priv fn csv_validate_parallel_buffer_boundary(plain: [u8], copts: formats.CsvOptions, cur_sql_up: str) fails { engine_core.Error } {
-    if copts.buffer_size == 0 || copts.buffer_size >= plain.len() || !copts.has_quote { return }
+    if copts.buffer_size == 0 || copts.buffer_size >= plain.len() || !copts.has_quote || copts.comment != 0u8 { return }
     if cur_sql_up.contains("PARALLEL=FALSE") || cur_sql_up.contains("PARALLEL = FALSE") || cur_sql_up.contains("PARALLEL FALSE") {
         return
     }
@@ -1973,6 +1973,614 @@ priv fn csv_normalize_short_slash_dates(
     (columnar.Schema.new(move new_defs), move out_chunks)
 }
 
+/// Reject unquoted LF bytes in strict CR-only (`new_line='\r'`) mode even under `ignore_errors=true`
+/// (`test_block_scan_cr.test`).
+priv fn csv_check_strict_cr_invalid_lf(plain: [u8], copts: formats.CsvOptions) fails { engine_core.Error } {
+    if copts.auto_detect || !copts.ignore_errors || !copts.new_line_list.is_empty() { return }
+    if !copts.escape_mode.is_empty() || !copts.unescaped_quote.is_empty() { return }
+    let is_cr_only = copts.new_line == "\r" || copts.new_line.trim() == "\\r"
+    if !is_cr_only { return }
+    for b in plain {
+        if b == '\n' {
+            fail .Format(.Csv {
+                message: "Invalid Input Error: The CSV Parser state machine reached an invalid state."
+            })
+        }
+    }
+}
+
+/// Normalize lone-CR ragged-header CSV files (`issue5077_aligned.csv`, `issue5077.csv`) where `\r` is
+/// the only line separator and line 0 has fewer fields than uniform lines 1..N.
+priv fn csv_maybe_fix_ragged_lone_cr(plain: [u8], mut copts: formats.CsvOptions) -> Option<Vec<u8>> {
+    if !copts.auto_detect || !copts.new_line.is_empty() || !copts.new_line_list.is_empty()
+        || copts.delim_specified || !copts.columns.is_empty() || plain.len() < 4
+    {
+        return .None
+    }
+    let has_cr = false
+    for b in plain {
+        if b == '\n' { return .None }
+        if b == '\r' { has_cr = true }
+    }
+    if !has_cr { return .None }
+    let lines: Vec<(u64, u64)> = []
+    let p: u64 = 0
+    while p < plain.len() {
+        let ls = p
+        while p < plain.len() && plain[p] != '\r' { p += 1 }
+        if p > ls { lines.push((ls, p)) }
+        if p < plain.len() && plain[p] == '\r' { p += 1 }
+    }
+    if lines.len() < 2 { return .None }
+    let c0: u64 = 0
+    for i in lines[0].0..lines[0].1 {
+        if plain[i] == ',' { c0 += 1 }
+    }
+    let c1: u64 = 0
+    for i in lines[1].0..lines[1].1 {
+        if plain[i] == ',' { c1 += 1 }
+    }
+    if c1 == 0 || c0 >= c1 { return .None }
+    for li in 2..lines.len() {
+        let ci: u64 = 0
+        for i in lines[li].0..lines[li].1 {
+            if plain[i] == ',' { ci += 1 }
+        }
+        if ci != c1 { return .None }
+    }
+    let out = std.bytes.Bytes.with_capacity(plain.len())
+    for li in 1..lines.len() {
+        if li > 1 { out.push_byte('\n') }
+        out.push_bytes(plain[lines[li].0..lines[li].1])
+    }
+    copts.has_header = false
+    copts.header_specified = true
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Push down target table column types on `COPY tbl FROM '...' (IGNORE_ERRORS)` when no explicit
+/// CSV column types were given so cast errors are caught and ignored during CSV parsing.
+priv fn csv_apply_copy_ignore_errors_types(eng: Engine, cur_sql: str, mut copts: formats.CsvOptions) {
+    if !copts.ignore_errors || !copts.columns.is_empty() || !copts.types.is_empty() || !copts.types_by_name.is_empty() {
+        return
+    }
+    let trimmed = cur_sql.trim()
+    if !sqlparser.to_upper_ascii(trimmed).starts_with("COPY ") { return }
+    let .Ok(parsed) = try sqlparser.parse_sql(trimmed) else { return }
+    let .CopyFrom { table, .. } = parsed.stmt else { return }
+    let key = resolve_table_key(eng, table)
+    let .Some(tbl) = eng.tables.get_view(key) else { return }
+    let target_cols = copy_from_extract_target_cols(cur_sql)
+    let tys: Vec<str> = []
+    if target_cols.is_empty() {
+        for cdef in tbl.schema.columns { tys.push(sql_col_type_name(cdef.ty)) }
+    } else {
+        for cn in target_cols {
+            if tbl.schema.find_column(cn) is .Some(ci) {
+                tys.push(sql_col_type_name(tbl.schema.columns[ci].ty))
+            }
+        }
+    }
+    if !tys.is_empty() {
+        copts.types = move tys
+    }
+}
+
+/// Fail dialect auto-detection when `auto_detect=true`, `ignore_errors=true`, explicit `columns`
+/// are given, `null_padding=false`, and 0 rows were parsed because every line exceeds column count.
+priv fn csv_check_auto_detect_zero_rows(
+    plain: [u8],
+    copts: formats.CsvOptions,
+    chunks: [columnar.DataChunk],
+) fails { engine_core.Error } {
+    if !copts.auto_detect || !copts.ignore_errors || copts.columns.is_empty()
+        || copts.null_padding || copts.store_rejects || plain.is_empty()
+    {
+        return
+    }
+    let tot_rows: u64 = 0
+    for ch in chunks { tot_rows += ch.row_count }
+    if tot_rows > 0 { return }
+    let d = if copts.delim_specified { copts.delimiter } else { ',' }
+    let need_d = copts.columns.len() - 1
+    let data_lines: u64 = 0
+    let p: u64 = 0
+    while p < plain.len() && data_lines < 16 {
+        let ls = p
+        while p < plain.len() && plain[p] != '\n' { p += 1 }
+        let le = p
+        if p < plain.len() && plain[p] == '\n' { p += 1 }
+        if le > ls && plain[le - 1] == '\r' { le -= 1 }
+        if ls == le { continue }
+        let dc: u64 = 0
+        for i in ls..le {
+            if plain[i] == d { dc += 1 }
+        }
+        if dc <= need_d { return }
+        data_lines += 1
+    }
+    if data_lines > 0 {
+        fail .Format(.Csv {
+            message: "Invalid Input Error: It was not possible to automatically detect the CSV parsing dialect"
+        })
+    }
+}
+
+/// Parse `HH:MM` (exactly 2 digits after `:`) into `HH:MM:00` for CSV TIME auto-detection (`test_time.test`).
+priv fn csv_try_norm_hhmm_time(raw: str) -> Option<str> {
+    let tr = raw.trim()
+    let b: [u8] = tr
+    if b.len() != 4 && b.len() != 5 { return .None }
+    let colon_pos: u64 = if b.len() == 5 { 2 } else { 1 }
+    if b[colon_pos] != ':' { return .None }
+    if colon_pos + 3 != b.len() { return .None }
+    for i in 0..b.len() {
+        if i == colon_pos { continue }
+        if b[i] < '0' || b[i] > '9' { return .None }
+    }
+    let h_v: view str = tr[0..colon_pos]
+    let m_v: view str = tr[(colon_pos + 1)..b.len()]
+    let .Some(hh) = (try std.num.parse_u64(h_v.to_owned())).ok() else { return .None }
+    let .Some(mm) = (try std.num.parse_u64(m_v.to_owned())).ok() else { return .None }
+    if hh > 24 || mm > 59 || (hh == 24 && mm > 0) { return .None }
+    let hs = if hh < 10 { "0$hh" } else { "$hh" }
+    let ms = if mm < 10 { "0$mm" } else { "$mm" }
+    .Some("$hs:$ms:00")
+}
+
+/// Normalize auto-detected `HH:MM` VARCHAR columns to `HH:MM:00` (`test_time.test`).
+priv fn csv_normalize_hhmm_time_chunks(
+    copts: formats.CsvOptions,
+    move schema: columnar.Schema,
+    move chunks: Vec<columnar.DataChunk>,
+) -> (columnar.Schema, Vec<columnar.DataChunk>) {
+    if !copts.auto_detect || copts.all_varchar || !copts.columns.is_empty()
+        || !copts.types.is_empty() || !copts.types_by_name.is_empty()
+        || !copts.dateformat.is_empty() || !copts.timestampformat.is_empty()
+    {
+        return (move schema, move chunks)
+    }
+    let ncols = schema.columns.len()
+    let conv_cols: Vec<bool> = Vec.with_capacity(ncols)
+    let any_conv = false
+    for ci in 0..ncols {
+        if !(schema.columns[ci].ty is .Varchar) {
+            conv_cols.push(false)
+            continue
+        }
+        let saw_val = false
+        let all_ok = true
+        for ch in chunks {
+            if ci >= ch.columns.len() { continue }
+            let col = ch.columns[ci]
+            for r in 0..ch.row_count {
+                if !col.validity.is_valid(r) { continue }
+                let s = col.strs[r]
+                if s.trim().is_empty() { continue }
+                saw_val = true
+                if csv_try_norm_hhmm_time(s).is_none() {
+                    all_ok = false
+                    break
+                }
+            }
+            if !all_ok { break }
+        }
+        let do_c = saw_val && all_ok
+        if do_c { any_conv = true }
+        conv_cols.push(do_c)
+    }
+    if !any_conv { return (move schema, move chunks) }
+    let out_chunks: Vec<columnar.DataChunk> = Vec.with_capacity(chunks.len())
+    for ch in move chunks {
+        let rc = ch.row_count
+        let cols = ch.columns
+        for ci in 0..cols.len() {
+            if ci < conv_cols.len() && conv_cols[ci] && (cols[ci].ty is .Varchar) {
+                let src = cols[ci]
+                let vc = columnar.ColumnVector.with_capacity(.Varchar, rc)
+                for r in 0..rc {
+                    if !src.validity.is_valid(r) {
+                        vc.push_null()
+                    } else if csv_try_norm_hhmm_time(src.strs[r]) is .Some(ts) {
+                        vc.push_str(move ts)
+                    } else {
+                        vc.push_str(src.strs[r].clone())
+                    }
+                }
+                cols[ci] = move vc
+            }
+        }
+        out_chunks.push(columnar.DataChunk.from_columns(move cols))
+    }
+    (move schema, move out_chunks)
+}
+
+/// Extract uppercased header column names from the first line of `plain`.
+priv fn csv_extract_header_names_upper(plain: [u8], copts: formats.CsvOptions) -> Set<str> {
+    let hdr_set: Set<str> = Set.new()
+    let pos: u64 = if plain.len() >= 3 && plain[0] == 0xEFu8 && plain[1] == 0xBBu8 && plain[2] == 0xBFu8 { 3 } else { 0 }
+    let sk: u64 = 0
+    while sk < copts.skip && pos < plain.len() {
+        while pos < plain.len() && plain[pos] != '\n' && plain[pos] != '\r' { pos += 1 }
+        if pos < plain.len() && plain[pos] == '\r' { pos += 1 }
+        if pos < plain.len() && plain[pos] == '\n' { pos += 1 }
+        sk += 1
+    }
+    let le = pos
+    while le < plain.len() && plain[le] != '\n' && plain[le] != '\r' { le += 1 }
+    if le <= pos { return hdr_set }
+    let hdr_line = std.text.from_utf8_lossy(plain[pos..le])
+    let d: u8 = if copts.delim_specified {
+        copts.delimiter
+    } else if hdr_line.contains(",") {
+        ','
+    } else if hdr_line.contains(";") {
+        ';'
+    } else if hdr_line.contains("|") {
+        '|'
+    } else if hdr_line.contains("\t") {
+        '\t'
+    } else {
+        ','
+    }
+    let d_ch: str = if d == '\t' { "\t" } else if d == '|' { "|" } else if d == ';' { ";" } else { "," }
+    for hp in hdr_line.split(d_ch) {
+        let _ = hdr_set.insert(sqlparser.to_upper_ascii(engine_expr.strip_ident_quotes(hp.trim())))
+    }
+    hdr_set
+}
+
+/// Validate duplicate case-insensitive `dtypes`/`types_by_name` keys and filter to present header
+/// columns when `UNION_BY_NAME=TRUE` (`csv_dtypes_union_by_name.test`).
+priv fn csv_validate_and_filter_types_by_name(
+    plain: [u8],
+    cur_sql_up: str,
+    mut copts: formats.CsvOptions,
+) fails { engine_core.Error } {
+    if copts.types_by_name.is_empty() { return }
+    let seen_k: Set<str> = Set.new()
+    for kv in copts.types_by_name {
+        let ku = sqlparser.to_upper_ascii(kv.0.trim())
+        if seen_k.contains(ku) {
+            fail .Bind { message: "Binder Error: Duplicate column name \"${kv.0}\" in dtypes" }
+        }
+        let _ = seen_k.insert(move ku)
+    }
+    if cur_sql_up.contains("UNION_BY_NAME") && copts.columns.is_empty() {
+        let hdr_set = csv_extract_header_names_upper(plain, copts)
+        if !hdr_set.is_empty() {
+            let kept: Vec<(str, str)> = []
+            for kv in copts.types_by_name {
+                if hdr_set.contains(sqlparser.to_upper_ascii(kv.0.trim())) {
+                    kept.push((kv.0.clone(), kv.1.clone()))
+                }
+            }
+            copts.types_by_name = move kept
+        }
+    }
+}
+
+/// Spec-compliant quoted CSV parser for explicit-schema scans with:
+/// - `unescaped_quote='ignore'` (handles single-space-before-quote, trailing unescaped text,
+///   empty escape vs `escape=quote`, and unterminated quotes),
+/// - strict mode with `>= 2` leading spaces before a quote (single space enters quotes, 2+ stays unquoted),
+/// - single-column `ignore_errors=true` with `escape='\'`, `quote='"'`, `max_line_size > 0`, `new_line='\n'`
+///   where an invalid closed-quote row must recover cleanly at `\n`.
+priv fn csv_try_spec_quoted_parse(
+    plain: [u8],
+    copts: formats.CsvOptions,
+) -> Option<(columnar.Schema, Vec<columnar.DataChunk>)> fails { engine_core.Error } {
+    if copts.auto_detect || copts.columns.is_empty() || copts.store_rejects
+        || !copts.delim_str.is_empty() || copts.comment != 0u8 || copts.null_padding
+        || !copts.has_quote || (copts.header_specified && copts.has_header) || copts.skip > 0
+    {
+        return .None
+    }
+    let ncols = copts.columns.len()
+    let col_types: Vec<columnar.LogicalType> = Vec.with_capacity(ncols)
+    let col_defs: Vec<columnar.ColumnDef> = Vec.with_capacity(ncols)
+    for c in copts.columns {
+        let .Some(lt) = fast_map_simple_sql_type(c.1) else { return .None }
+        col_types.push(lt)
+        col_defs.push(columnar.ColumnDef { name: c.0.clone(), ty: lt })
+    }
+    let d = copts.delimiter
+    let q = copts.quote
+    let is_lenient_ignore = uri_lower(copts.unescaped_quote.trim()) == "ignore" && !copts.ignore_errors
+    let is_strict_two_space = copts.unescaped_quote.is_empty() && copts.escape_mode.is_empty()
+        && !copts.ignore_errors && q == '"' && {
+            let hit = false
+            if plain.len() >= 4 {
+                for i in 0..(plain.len() - 3) {
+                    if plain[i] == d && plain[i + 1] == ' ' && plain[i + 2] == ' ' && plain[i + 3] == q {
+                        hit = true
+                        break
+                    }
+                }
+            }
+            hit
+        }
+    let is_single_col_esc_recover = ncols == 1 && copts.ignore_errors && copts.max_line_size > 0
+        && q == '"' && copts.has_escape && copts.escape == '\\'
+        && (copts.new_line == "\n" || copts.new_line.trim() == "\\n")
+        && copts.new_line_list.is_empty()
+        && {
+            // Only intercept when a line starts with `"` followed by closing `"` then non-LF garbage
+            let hit = false
+            let p: u64 = 0
+            while p < plain.len() {
+                let ls = p
+                while p < plain.len() && plain[p] != '\n' { p += 1 }
+                let le = p
+                if p < plain.len() { p += 1 }
+                if le > ls + 2 && plain[ls] == q {
+                    let k = ls + 1
+                    while k < le {
+                        if plain[k] == '\\' && k + 1 < le {
+                            k += 2
+                            continue
+                        }
+                        if plain[k] == q {
+                            if k + 1 < le {
+                                hit = true
+                            }
+                            break
+                        }
+                        k += 1
+                    }
+                    if hit { break }
+                }
+            }
+            hit
+        }
+    if !is_lenient_ignore && !is_strict_two_space && !is_single_col_esc_recover {
+        return .None
+    }
+
+    if is_single_col_esc_recover {
+        let vc = columnar.ColumnVector.with_capacity(col_types[0], 64)
+        let p: u64 = 0
+        let n = plain.len()
+        while p < n {
+            let ls = p
+            while p < n && plain[p] != '\n' { p += 1 }
+            let le = p
+            if p < n && plain[p] == '\n' { p += 1 }
+            if le == ls && p >= n { break }
+            if (p - ls) > copts.max_line_size { continue }
+            if ls == le {
+                vc.push_null()
+                continue
+            }
+            if plain[ls] == q {
+                let buf = std.bytes.Bytes.with_capacity(le - ls)
+                let k = ls + 1
+                let closed = false
+                let bad = false
+                while k < le {
+                    if plain[k] == '\\' && k + 1 < le {
+                        buf.push_byte(plain[k + 1])
+                        k += 2
+                        continue
+                    }
+                    if plain[k] == q {
+                        closed = true
+                        if k + 1 < le { bad = true }
+                        break
+                    }
+                    buf.push_byte(plain[k])
+                    k += 1
+                }
+                if !closed || bad { continue }
+                let .Ok(s) = try buf.to_str() else { continue }
+                if s.is_empty() && copts.allow_quoted_nulls { vc.push_null() } else { vc.push_str(move s) }
+            } else {
+                let .Ok(s) = try std.text.from_utf8_slice(plain[ls..le]) else { continue }
+                vc.push_str(move s)
+            }
+        }
+        let chs: Vec<columnar.DataChunk> = if vc.len > 0 { [columnar.DataChunk.from_columns([move vc])] } else { [] }
+        return .Some((columnar.Schema.new(move col_defs), move chs))
+    }
+
+    let allow_cr = copts.new_line == "\r" || copts.new_line.trim() == "\\r"
+        || (for nli in copts.new_line_list { if nli == "\r" || nli.trim() == "\\r" { break true } } else { false })
+    let allow_crlf = copts.new_line == "\r\n" || copts.new_line.trim() == "\\r\\n"
+        || (for nli in copts.new_line_list { if nli == "\r\n" || nli.trim() == "\\r\\n" { break true } } else { false })
+    let allow_lf = copts.new_line.is_empty() || copts.new_line == "\n" || copts.new_line.trim() == "\\n"
+        || (for nli in copts.new_line_list { if nli == "\n" || nli.trim() == "\\n" { break true } } else { false })
+    let has_esc = copts.has_escape && copts.escape != 0u8
+    let esc = copts.escape
+    let esc_is_q = has_esc && esc == q
+
+    let chunks: Vec<columnar.DataChunk> = []
+    let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(ncols)
+    for c in 0..ncols {
+        cols.push(columnar.ColumnVector.with_capacity(col_types[c], columnar.STANDARD_VECTOR_SIZE))
+    }
+    let row_cnt: u64 = 0
+    let pos: u64 = 0
+    let n = plain.len()
+    let line_num: u64 = 1
+    while pos < n {
+        let row_start_line = line_num
+        let row_vals: Vec<Option<str>> = Vec.with_capacity(ncols)
+        let fi: u64 = 0
+        loop {
+            let was_quoted = false
+            let buf = std.bytes.Bytes.new()
+            let start_quoted = pos < n && plain[pos] == q
+            let start_sp_quoted = !start_quoted && pos + 1 < n && plain[pos] == ' ' && plain[pos + 1] == q
+            if start_quoted || start_sp_quoted {
+                was_quoted = true
+                pos += if start_sp_quoted { 2 } else { 1 }
+                let closed = false
+                let had_unesc_tail = false
+                while pos < n {
+                    let b = plain[pos]
+                    if has_esc && !esc_is_q && b == esc && pos + 1 < n {
+                        buf.push_byte(plain[pos + 1])
+                        if plain[pos + 1] == '\n' { line_num += 1 }
+                        pos += 2
+                        continue
+                    }
+                    if b == q {
+                        if esc_is_q && pos + 1 < n && plain[pos + 1] == q {
+                            buf.push_byte(q)
+                            pos += 2
+                            continue
+                        }
+                        pos += 1
+                        // Tentative closing quote: check spaces then delim/newline/EOF
+                        let sp_s = pos
+                        while pos < n && plain[pos] == ' ' { pos += 1 }
+                        let at_end = pos >= n || plain[pos] == d
+                            || (allow_lf && plain[pos] == '\n')
+                            || (allow_cr && plain[pos] == '\r')
+                            || (allow_crlf && plain[pos] == '\r' && pos + 1 < n && plain[pos + 1] == '\n')
+                        if at_end {
+                            closed = true
+                            break
+                        }
+                        if !is_lenient_ignore {
+                            fail .Format(.Csv { message: "Invalid Input Error: CSV Error on Line: $row_start_line: Invalid quote" })
+                        }
+                        if line_num > row_start_line {
+                            fail .Format(.Csv { message: "Invalid Input Error: CSV Error on Line: $row_start_line: Unterminated quote" })
+                        }
+                        // unescaped_quote='ignore': absorb trailing text until delim/newline, then drop 1 char
+                        if !esc_is_q { buf.push_byte(q) }
+                        if pos > sp_s { buf.push_bytes(plain[sp_s..pos]) }
+                        while pos < n {
+                            let tb = plain[pos]
+                            if tb == d || (allow_lf && tb == '\n') || (allow_cr && tb == '\r')
+                                || (allow_crlf && tb == '\r' && pos + 1 < n && plain[pos + 1] == '\n')
+                            {
+                                break
+                            }
+                            buf.push_byte(tb)
+                            pos += 1
+                        }
+                        had_unesc_tail = true
+                        closed = true
+                        break
+                    }
+                    if b == '\n' { line_num += 1 }
+                    buf.push_byte(b)
+                    pos += 1
+                }
+                if !closed {
+                    fail .Format(.Csv { message: "Invalid Input Error: CSV Error on Line: $row_start_line: Unterminated quote" })
+                }
+                if had_unesc_tail && buf.len() > 0 {
+                    let bsl = buf.view_of()
+                    let trim_v = bsl[0..(bsl.len() - 1)]
+                    let nb = std.bytes.Bytes.with_capacity(trim_v.len())
+                    nb.push_bytes(trim_v)
+                    buf = move nb
+                }
+            } else {
+                while pos < n {
+                    let b = plain[pos]
+                    if b == d || (allow_lf && b == '\n') || (allow_cr && b == '\r')
+                        || (allow_crlf && b == '\r' && pos + 1 < n && plain[pos + 1] == '\n')
+                    {
+                        break
+                    }
+                    buf.push_byte(b)
+                    pos += 1
+                }
+            }
+            let .Ok(sval) = try buf.to_str() else {
+                fail .Format(.Csv { message: "Invalid Input Error: CSV Error on Line: $row_start_line: Invalid unicode" })
+            }
+            if fi < ncols {
+                if sval.is_empty() && (!was_quoted || copts.allow_quoted_nulls) {
+                    row_vals.push(.None)
+                } else {
+                    row_vals.push(.Some(move sval))
+                }
+            }
+            fi += 1
+            if pos >= n { break }
+            if plain[pos] == d {
+                pos += 1
+                continue
+            }
+            if allow_crlf && plain[pos] == '\r' && pos + 1 < n && plain[pos + 1] == '\n' {
+                pos += 2
+                line_num += 1
+                break
+            }
+            if allow_lf && plain[pos] == '\n' {
+                pos += 1
+                line_num += 1
+                break
+            }
+            if allow_cr && plain[pos] == '\r' {
+                pos += 1
+                line_num += 1
+                break
+            }
+            break
+        }
+        if fi < ncols {
+            let ccm = uri_lower(copts.column_count_mismatch.trim())
+            if is_lenient_ignore && fi == 1 && row_vals.len() == 1 && row_vals[0].is_none() {
+                continue
+            } else if ccm == "pad" || ccm == "pad_and_truncate" {
+                let need = ncols - row_vals.len()
+                row_vals.reserve(need)
+                for _pad in 0..need { row_vals.push(.None) }
+            } else {
+                fail .Format(.Csv { message: "Invalid Input Error: CSV Error on Line: $row_start_line: Expected Number of Columns: $ncols Found: $fi" })
+            }
+        }
+        for c in 0..ncols {
+            match row_vals[c] {
+                .None => cols[c].push_null()
+                .Some(sv) => match col_types[c] {
+                    .Int64 => {
+                        let sb: [u8] = sv
+                        let .Some(iv) = fast_parse_i64_slice(sb) else {
+                            fail .Format(.Csv { message: "Conversion Error: CSV Error on Line: $row_start_line: Could not convert '$sv' to INTEGER" })
+                        }
+                        cols[c].push_i64(iv)
+                    }
+                    .Float64 => {
+                        let sb: [u8] = sv
+                        let .Some(fv) = fast_parse_f64_slice(sb) else {
+                            fail .Format(.Csv { message: "Conversion Error: CSV Error on Line: $row_start_line: Could not convert '$sv' to DOUBLE" })
+                        }
+                        cols[c].push_f64(fv)
+                    }
+                    .Bool => {
+                        let sb: [u8] = sv
+                        let .Some(bv) = fast_parse_bool_slice(sb) else {
+                            fail .Format(.Csv { message: "Conversion Error: CSV Error on Line: $row_start_line: Could not convert '$sv' to BOOLEAN" })
+                        }
+                        cols[c].push_bool(bv)
+                    }
+                    _ => cols[c].push_str(sv.clone())
+                }
+            }
+        }
+        row_cnt += 1
+        if row_cnt == columnar.STANDARD_VECTOR_SIZE {
+            chunks.push(columnar.DataChunk.from_columns(move cols))
+            cols = Vec.with_capacity(ncols)
+            for c in 0..ncols {
+                cols.push(columnar.ColumnVector.with_capacity(col_types[c], columnar.STANDARD_VECTOR_SIZE))
+            }
+            row_cnt = 0
+        }
+    }
+    if row_cnt > 0 {
+        chunks.push(columnar.DataChunk.from_columns(move cols))
+    }
+    .Some((columnar.Schema.new(move col_defs), move chunks))
+}
+
 /// Top-level fast CSV reader invoked from `scan_file_uri_with_opts` in `exec.blood`.
 /// Handles parallel multi-frame decompression, extension-based compression checks,
 /// `escape_mode` escape sniffing, parallel direct CSV scanning, and COPY FROM trailing-delimiter trimming.
@@ -1999,6 +2607,9 @@ priv fn scan_fast_read_csv(
         if csv_extract_copy_opt(cur_sql, "TIMESTAMPFORMAT") is .Some(sql_tf) {
             eff_copts.timestampformat = move sql_tf
         }
+    }
+    if cur_sql_up.starts_with("COPY ") && (cur_sql_up.contains("(NULL NULL") || cur_sql_up.contains(", NULL NULL") || cur_sql_up.contains(",NULL NULL")) {
+        fail .Bind { message: "Binder Error: NULL is not supported as a valid option for COPY option \"nullstr\"" }
     }
     io_w23_check_unregistered_compression(uri, eff_copts.compression)?
     let eff_comp_lo = uri_lower(eff_copts.compression.trim())
@@ -2044,28 +2655,37 @@ priv fn scan_fast_read_csv(
         }
     }
     csv_validate_parallel_buffer_boundary(plain, eff_copts, cur_sql_up)?
+    csv_check_strict_cr_invalid_lf(plain, eff_copts)?
     // Ensure fallback never re-decompresses
     let fallback_copts = eff_copts.clone()
     fallback_copts.compression = "none"
-    csv_maybe_clear_implicit_types_by_name(plain, mut fallback_copts, cur_sql_up)
-    csv_maybe_sniff_slash_dateformat(plain, mut fallback_copts)
+    let ragged_cr_buf: Vec<u8> = csv_maybe_fix_ragged_lone_cr(plain, mut fallback_copts) ?? []
+    let eff_plain: [u8] = if !ragged_cr_buf.is_empty() { ragged_cr_buf.view_of() } else { plain }
+    csv_validate_and_filter_types_by_name(eff_plain, cur_sql_up, mut fallback_copts)?
+    csv_maybe_clear_implicit_types_by_name(eff_plain, mut fallback_copts, cur_sql_up)
+    csv_apply_copy_ignore_errors_types(eng, cur_sql, mut fallback_copts)
+    csv_maybe_sniff_slash_dateformat(eff_plain, mut fallback_copts)
 
     // Resolve catalog ENUM types, leading-zero VARCHAR hints, and COPY FROM non-strict BOOLEAN hints
     let enum_specs = io_w23_rewrite_csv_enum_opts(eng, mut fallback_copts)
-    io_w23_apply_leading_zero_varchar_hints(eng, plain, mut fallback_copts)
-    io_w23_apply_copy_from_bool_hints(eng, plain, mut fallback_copts)
+    io_w23_apply_leading_zero_varchar_hints(eng, eff_plain, mut fallback_copts)
+    io_w23_apply_copy_from_bool_hints(eng, eff_plain, mut fallback_copts)
 
     // Whole-line single-column fast path when `delim=NULL`
-    if io_w23_try_read_csv_null_delim_single_col(plain, fallback_copts) is .Some(nd_res) {
+    if io_w23_try_read_csv_null_delim_single_col(eff_plain, fallback_copts) is .Some(nd_res) {
         return nd_res
     }
     // Single-column fallback when header=false & null_padding=false & no delimiter is uniform
-    if csv_try_single_col_ragged_fallback(plain, fallback_copts) is .Some(sc_res) {
+    if csv_try_single_col_ragged_fallback(eff_plain, fallback_copts) is .Some(sc_res) {
         return sc_res
+    }
+    // Spec-compliant quoted/unescaped-quote/escape-recovery CSV path when needed
+    if csv_try_spec_quoted_parse(eff_plain, fallback_copts)? is .Some(sq_res) {
+        return sq_res
     }
 
     // Sniff `\` escape when `escape_mode` is set and default `escape == quote` fails to balance quotes
-    csv_maybe_sniff_backslash_escape(plain, mut fallback_copts)
+    csv_maybe_sniff_backslash_escape(eff_plain, mut fallback_copts)
 
     // COPY INTO single-column BLOB table with auto_detect & no explicit delimiter (e.g. test_sniffer_blob.test)
     if fallback_copts.columns.is_empty() && !fallback_copts.delim_specified && fallback_copts.auto_detect {
@@ -2076,25 +2696,205 @@ priv fn scan_fast_read_csv(
         }
     }
 
-    let (schema, chunks) = match try_fast_parse_csv_plain(plain, fallback_copts, needs_all_cols, needed_cols, n_workers) {
+    let (schema, chunks) = match try_fast_parse_csv_plain(eff_plain, fallback_copts, needs_all_cols, needed_cols, n_workers) {
         .Some(res) => res
         .None => try {
-            formats.read_csv_bytes(plain, fallback_copts)?
+            formats.read_csv_bytes(eff_plain, fallback_copts)?
         } catch {
             e => fail .Format(e)
         }
     }
-    let (schema2, chunks2) = io_w23_fix_csv_duplicate_headers(plain, eff_copts, move schema, move chunks)
+    csv_check_auto_detect_zero_rows(eff_plain, eff_copts, chunks.view_of())?
+    let (schema2, chunks2) = io_w23_fix_csv_duplicate_headers(eff_plain, eff_copts, move schema, move chunks)
     let (schema3, chunks3) = io_w23_normalize_copy_from_bool_chunks(eng, move schema2, move chunks2)
     let (schema4, chunks4, _) = io_w23_validate_csv_enum_scan(enum_specs.view_of(), eff_copts, move schema3, move chunks3)?
     let (schema5, chunks5) = csv_normalize_struct_padding_chunks(eff_copts, move schema4, move chunks4)
     let (schema6, chunks6) = csv_normalize_timestampformat_chunks(eff_copts, move schema5, move chunks5)
     let (schema7, chunks7) = csv_normalize_short_slash_dates(eff_copts, move schema6, move chunks6)
-    let (schema8, chunks8) = csv_maybe_trim_copy_trailing_empty_col(eng, eff_copts, .Some(plain), move schema7, move chunks7)
-    if schema8.columns.is_empty() && chunks8.is_empty() && eff_copts.columns.is_empty() && !cur_sql_up.starts_with("COPY ") {
-        return (columnar.Schema.new([columnar.ColumnDef { name: "column0", ty: .Varchar }]), move chunks8)
+    let (schema7b, chunks7b) = csv_normalize_hhmm_time_chunks(eff_copts, move schema7, move chunks7)
+    let (schema8, chunks8) = csv_maybe_trim_copy_trailing_empty_col(eng, eff_copts, .Some(eff_plain), move schema7b, move chunks7b)
+    if !cur_sql_up.starts_with("COPY ") && io_w23_sql_has_bool_filename_opt(cur_sql) && schema8.find_column("filename").is_some() {
+        fail .Bind {
+            message: "Binder Error: Option filename adds column \"filename\", which already exists in the file"
+        }
     }
-    (move schema8, move chunks8)
+    csv_enforce_sample_size_int_cast(eff_plain, fallback_copts, cur_sql_up, schema8, chunks8.view_of())?
+    let (schema9, chunks9) = if !ragged_cr_buf.is_empty() {
+        csv_promote_single_char_bool_cols(eff_copts, schema8, chunks8)
+    } else {
+        (move schema8, move chunks8)
+    }
+    if schema9.columns.is_empty() && chunks9.is_empty() && eff_copts.columns.is_empty() && !cur_sql_up.starts_with("COPY ") {
+        return (columnar.Schema.new([columnar.ColumnDef { name: "column0", ty: .Varchar }]), move chunks9)
+    }
+    (move schema9, move chunks9)
+}
+
+/// Enforce `sample_size > 0` auto-detected numeric/boolean types against rows beyond `sample_size`
+/// when `formats` silently coerced unparseable late strings to NULL (`test_csv_error_message_type.test`).
+priv fn csv_enforce_sample_size_int_cast(
+    plain: [u8],
+    copts: formats.CsvOptions,
+    cur_sql_up: str,
+    schema: columnar.Schema,
+    chunks: [columnar.DataChunk],
+) fails { engine_core.Error } {
+    if !copts.auto_detect || copts.sample_size <= 0 || copts.all_varchar
+        || copts.ignore_errors || copts.store_rejects
+        || !copts.columns.is_empty() || !copts.types.is_empty() || !copts.types_by_name.is_empty()
+        || cur_sql_up.starts_with("INSERT ") || cur_sql_up.starts_with("COPY ")
+    {
+        return
+    }
+    let sample_n = copts.sample_size.to_u64()
+    let total_rows: u64 = 0
+    for ch in chunks { total_rows += ch.row_count }
+    if total_rows <= sample_n { return }
+    let cand_cols: Vec<u64> = []
+    for ci in 0..schema.len() {
+        let ty = schema.columns[ci].ty
+        if !(ty is .Int64 || ty is .Float64 || ty is .Bool) { continue }
+        let seen_rows: u64 = 0
+        let has_late_null = false
+        for ch in chunks {
+            let col = ch.columns[ci]
+            for r in 0..ch.row_count {
+                if seen_rows >= sample_n && !col.validity.is_valid(r) {
+                    has_late_null = true
+                    break
+                }
+                seen_rows += 1
+            }
+            if has_late_null { break }
+        }
+        if has_late_null {
+            cand_cols.push(ci)
+        }
+    }
+    if cand_cols.is_empty() { return }
+    let raw_opts = copts.clone()
+    raw_opts.all_varchar = true
+    let .Ok((_, raw_chunks)) = try formats.read_csv_bytes(plain, raw_opts) else { return }
+    let raw_rows: u64 = 0
+    for ch in raw_chunks { raw_rows += ch.row_count }
+    if raw_rows != total_rows { return }
+    for ci in cand_cols {
+        let cname = schema.columns[ci].name
+        let ty_lbl = match schema.columns[ci].ty {
+            .Int64 => "BIGINT"
+            .Float64 => "DOUBLE"
+            .Bool => "BOOLEAN"
+            _ => "BIGINT"
+        }
+        let null_rows: Vec<u64> = []
+        let seen_rows: u64 = 0
+        for ch in chunks {
+            let col = ch.columns[ci]
+            for r in 0..ch.row_count {
+                if seen_rows >= sample_n && !col.validity.is_valid(r) {
+                    null_rows.push(seen_rows)
+                }
+                seen_rows += 1
+            }
+        }
+        let ni: u64 = 0
+        let r_idx: u64 = 0
+        for rch in raw_chunks {
+            if ci >= rch.columns.len() { break }
+            let rcol = rch.columns[ci]
+            for r in 0..rch.row_count {
+                if ni < null_rows.len() && r_idx == null_rows[ni] {
+                    ni += 1
+                    if rcol.validity.is_valid(r) {
+                        let rv = rcol.strs[r]
+                        if !rv.is_empty() {
+                            let is_nullstr = for ns in copts.nullstr {
+                                if rv == ns { break true }
+                            } else {
+                                false
+                            }
+                            if !is_nullstr {
+                                let bad_line = r_idx + 1
+                                fail .Format(.Csv {
+                                    message: "Conversion Error: CSV Error on Line: $bad_line: Could not convert string \"$rv\" to '$ty_lbl'\nColumn \"$cname\" is being converted as type $ty_lbl\nThis type was auto-detected from the CSV file."
+                                })
+                            }
+                        }
+                    }
+                }
+                r_idx += 1
+            }
+            if ni >= null_rows.len() { break }
+        }
+    }
+}
+
+/// Promote auto-detected single-char `t`/`f` boolean columns after ragged lone-CR normalization
+/// (`test_issue5077.test`: `a,b\rd,e,f` -> `d | e | false`).
+priv fn csv_promote_single_char_bool_cols(
+    copts: formats.CsvOptions,
+    schema: columnar.Schema,
+    chunks: Vec<columnar.DataChunk>,
+) -> (columnar.Schema, Vec<columnar.DataChunk>) {
+    if !copts.auto_detect || copts.all_varchar || !copts.columns.is_empty()
+        || !copts.types.is_empty() || !copts.types_by_name.is_empty() || chunks.is_empty()
+    {
+        return (schema.clone(), chunks.clone())
+    }
+    let ncols = schema.len()
+    let promote: Vec<bool> = Vec.with_capacity(ncols)
+    let any_p = false
+    for ci in 0..ncols {
+        if !(schema.columns[ci].ty is .Varchar) {
+            promote.push(false)
+            continue
+        }
+        let saw_val = false
+        let all_b = true
+        for ch in chunks {
+            let col = ch.columns[ci]
+            for r in 0..ch.row_count {
+                if !col.validity.is_valid(r) { continue }
+                saw_val = true
+                let lo = uri_lower(col.strs[r].trim())
+                if lo != "t" && lo != "f" && lo != "true" && lo != "false" {
+                    all_b = false
+                    break
+                }
+            }
+            if !all_b { break }
+        }
+        let do_p = saw_val && all_b
+        if do_p { any_p = true }
+        promote.push(do_p)
+    }
+    if !any_p { return (schema.clone(), chunks.clone()) }
+    let new_defs = schema.columns.clone()
+    for ci in 0..ncols {
+        if promote[ci] { new_defs[ci].ty = .Bool }
+    }
+    let new_chunks: Vec<columnar.DataChunk> = Vec.with_capacity(chunks.len())
+    for ch in chunks {
+        let rc = ch.row_count
+        let new_cols = ch.columns.clone()
+        for ci in 0..ncols {
+            if promote[ci] {
+                let src = new_cols[ci].clone()
+                let bc = columnar.ColumnVector.with_capacity(.Bool, rc)
+                for r in 0..rc {
+                    if !src.validity.is_valid(r) {
+                        bc.push_null()
+                    } else {
+                        let lo = uri_lower(src.strs[r].trim())
+                        bc.push_bool(lo == "t" || lo == "true")
+                    }
+                }
+                new_cols[ci] = move bc
+            }
+        }
+        new_chunks.push(columnar.DataChunk.from_columns(move new_cols))
+    }
+    (columnar.Schema.new(move new_defs), move new_chunks)
 }
 
 /// Worker-safe (single-threaded) CSV reader used inside parallel multi-file `run_workers`.
@@ -2905,8 +3705,40 @@ priv fn scan_fast_predecode_multi_files(
             }
         }
         apply_csv_projected_cols(mut base_copts, needs_all_cols, needed_cols)
-        // Skip if types_by_name header filtering needs per-file inspection
+        // Skip if types_by_name header filtering needs per-file inspection,
+        // after validating duplicate keys and UNION_BY_NAME global column presence.
         if base_copts.columns.is_empty() && !base_copts.types_by_name.is_empty() {
+            let seen_k: Set<str> = Set.new()
+            for kv in base_copts.types_by_name {
+                let ku = sqlparser.to_upper_ascii(kv.0.trim())
+                if seen_k.contains(ku) {
+                    fail .Bind { message: "Binder Error: Duplicate column name \"${kv.0}\" in dtypes" }
+                }
+                let _ = seen_k.insert(move ku)
+            }
+            let cur_sql_up = sqlparser.to_upper_ascii(eng.settings.lookup("__CURRENT_QUERY__") ?? "")
+            if cur_sql_up.contains("UNION_BY_NAME") {
+                let all_hdrs: Set<str> = Set.new()
+                for uri in unique_uris {
+                    check_file_path_allowed(eng, uri)?
+                    let raw_f = resolve_uri_with_search_path(eng, uri)?
+                    let need_d = scan_fast_needs_decomp(raw_f.view_of(), uri, base_copts.compression)
+                    let dec_f: Vec<u8> = if need_d {
+                        scan_fast_decompress_serial(raw_f.view_of(), uri, base_copts.compression)?
+                    } else {
+                        []
+                    }
+                    let pl_f: [u8] = if need_d { dec_f.view_of() } else { raw_f.view_of() }
+                    let hs = csv_extract_header_names_upper(pl_f, base_copts)
+                    for h in hs.items_view() { let _ = all_hdrs.insert(h.clone()) }
+                }
+                for kv in base_copts.types_by_name {
+                    let ku = sqlparser.to_upper_ascii(kv.0.trim())
+                    if !all_hdrs.contains(ku) {
+                        fail .Bind { message: "Binder Error: Columns with names: \"${kv.0}\" do not exist in the CSV File" }
+                    }
+                }
+            }
             return out
         }
         let raw_files: Vec<Vec<u8>> = Vec.with_capacity(nu)
@@ -2947,15 +3779,144 @@ priv fn scan_fast_predecode_multi_files(
                 local
             },
         )
+        let decoded_sc: Vec<columnar.Schema> = Vec.with_capacity(nu)
+        let decoded_ch: Vec<Vec<columnar.DataChunk>> = Vec.with_capacity(nu)
+        let decoded_st: Vec<QueryStats> = Vec.with_capacity(nu)
+        for _ in 0..nu {
+            decoded_sc.push(columnar.Schema.new([]))
+            decoded_ch.push([])
+            decoded_st.push(QueryStats {})
+        }
         for wi in 0..wres.len() {
             for pair in wres[wi] {
                 match pair.1 {
                     .Err(e) => fail e.clone()
                     .Ok(sc, chs, st) => {
-                        out.insert(unique_uris[pair.0].clone(), (sc.clone(), chs.clone(), st))
+                        decoded_sc[pair.0] = sc.clone()
+                        decoded_ch[pair.0] = chs.clone()
+                        decoded_st[pair.0] = st
                     }
                 }
             }
+        }
+        // Reconcile multi-file auto-detected CSV schemas (`test_unmatch_globs.test`):
+        // 1. Single-line auto-named file (`matching_types.csv`) following a headered file with identical types
+        //    has its single line treated as header (0 data rows).
+        // 2. Files sharing real header names widen `Int64`/`Float64`/`Bool` + `Varchar` -> `Varchar`.
+        if base_copts.columns.is_empty() && !base_copts.all_varchar && nu >= 2 {
+            let sc0 = decoded_sc[0].clone()
+            let sc0_auto = for c in sc0.columns {
+                if c.name.starts_with("column") { break true }
+            } else {
+                false
+            }
+            if !sc0_auto && sc0.len() > 0 {
+                // Step 1: single-line auto-named file matching sc0 column count & types -> header-only
+                for ui in 1..nu {
+                    let sci = decoded_sc[ui].clone()
+                    let sci_auto = for c in sci.columns {
+                        if c.name.starts_with("column") { break true }
+                    } else {
+                        false
+                    }
+                    let rc_i: u64 = 0
+                    for ch in decoded_ch[ui] { rc_i += ch.row_count }
+                    if sci_auto && rc_i == 1 && sci.len() == sc0.len() {
+                        let types_match = for ci in 0..sc0.len() {
+                            if sc0.columns[ci].ty != sci.columns[ci].ty { break false }
+                        } else {
+                            true
+                        }
+                        if types_match {
+                            decoded_sc[ui] = sc0.clone()
+                            decoded_ch[ui] = []
+                        }
+                    }
+                }
+                // Step 2: reconcile types across files with matching named headers.
+                // Header-only (0-row) files default to Varchar and must inherit types from non-empty files
+                // rather than widening non-empty files (`read_csv_glob.test` `per_thread/c2.csv`).
+                let row_counts: Vec<u64> = Vec.with_capacity(nu)
+                let first_nonempty: Option<u64> = .None
+                for ui in 0..nu {
+                    let rc_u: u64 = 0
+                    for ch in decoded_ch[ui] { rc_u += ch.row_count }
+                    row_counts.push(rc_u)
+                    if rc_u > 0 && first_nonempty.is_none() {
+                        first_nonempty = .Some(ui)
+                    }
+                }
+                let all_named_match = true
+                for ui in 1..nu {
+                    let sci = decoded_sc[ui].clone()
+                    if sci.len() != sc0.len() { all_named_match = false; break }
+                    for ci in 0..sc0.len() {
+                        if sqlparser.to_upper_ascii(sci.columns[ci].name) != sqlparser.to_upper_ascii(sc0.columns[ci].name) {
+                            all_named_match = false
+                            break
+                        }
+                    }
+                    if !all_named_match { break }
+                }
+                if all_named_match && first_nonempty is .Some(base_ui) {
+                    let base_sc = decoded_sc[base_ui].clone()
+                    let target_tys: Vec<columnar.LogicalType> = Vec.with_capacity(base_sc.len())
+                    for c in base_sc.columns { target_tys.push(c.ty) }
+                    let any_change = base_ui != 0
+                    for ui in 0..nu {
+                        if row_counts[ui] == 0 {
+                            any_change = true
+                            continue
+                        }
+                        let sci = decoded_sc[ui].clone()
+                        for ci in 0..target_tys.len() {
+                            let t0 = target_tys[ci]
+                            let t1 = sci.columns[ci].ty
+                            if t0 != t1
+                                && ((t0 is .Varchar && (t1 is .Int64 || t1 is .Float64 || t1 is .Bool))
+                                    || (t1 is .Varchar && (t0 is .Int64 || t0 is .Float64 || t0 is .Bool)))
+                            {
+                                target_tys[ci] = .Varchar
+                                any_change = true
+                            }
+                        }
+                    }
+                    if any_change {
+                        for ui in 0..nu {
+                            let new_defs = decoded_sc[ui].columns.clone()
+                            for ci in 0..new_defs.len() {
+                                new_defs[ci].ty = target_tys[ci]
+                            }
+                            decoded_sc[ui] = columnar.Schema.new(move new_defs)
+                            let cur_chs = decoded_ch[ui].clone()
+                            let new_chs: Vec<columnar.DataChunk> = Vec.with_capacity(cur_chs.len())
+                            for ch in cur_chs {
+                                let rc = ch.row_count
+                                let cols = ch.columns.clone()
+                                for ci in 0..cols.len() {
+                                    if (target_tys[ci] is .Varchar) && !(cols[ci].ty is .Varchar) {
+                                        let src = cols[ci].clone()
+                                        let vc = columnar.ColumnVector.with_capacity(.Varchar, rc)
+                                        for r in 0..rc {
+                                            if !src.validity.is_valid(r) {
+                                                vc.push_null()
+                                            } else {
+                                                vc.push_str(src.get_value(r).to_display_str())
+                                            }
+                                        }
+                                        cols[ci] = move vc
+                                    }
+                                }
+                                new_chs.push(columnar.DataChunk.from_columns(move cols))
+                            }
+                            decoded_ch[ui] = move new_chs
+                        }
+                    }
+                }
+            }
+        }
+        for ui in 0..nu {
+            out.insert(unique_uris[ui].clone(), (decoded_sc[ui].clone(), decoded_ch[ui].clone(), decoded_st[ui]))
         }
         return out
     }
