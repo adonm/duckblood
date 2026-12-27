@@ -35,6 +35,16 @@ bandage-audit base="origin/main" *args:
 bandage-baseline:
     bandage --save-baseline bandage-baseline.json
 
+# Run architecture guardrails (bandage layers/boundaries + xtask arch-check LOC & import ratchet)
+arch *args: xtask-build
+    bandage --baseline bandage-baseline.json --fail-on error
+    .tmp/xtask arch-check {{args}}
+
+# Run full static-analysis & architecture audit (bandage diff audit + xtask arch-check)
+audit base="origin/main" *args: xtask-build
+    bandage audit --base "{{base}}"
+    .tmp/xtask arch-check {{args}}
+
 # Build pure-Blood developer tooling CLI into .tmp/xtask
 xtask-build:
     mkdir -p .tmp
