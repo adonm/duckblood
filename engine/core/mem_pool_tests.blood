@@ -263,3 +263,154 @@ test "thp_hint env value and batch policy" {
     assert !should_enable_batch_thp(false, 512u64)
     assert !should_enable_batch_thp(false, 1999u64)
 }
+
+test "mem_pool cooperative MemoryConsumer handles, cache tiers, and serialized arbitration" {
+    let pool = MemoryPool.new(1000u64)
+    pool.set_cache_tiers(400u64, 200u64)
+    assert pool.snapshot().block_cache_bytes == 400u64
+    assert pool.snapshot().page_cache_bytes == 200u64
+    assert pool.snapshot().cache_bytes == 600u64
+
+    let c1 = pool.register_consumer("agg_1", .HashAgg, true)
+    let c2 = pool.register_consumer_with_priority("join_1", .HashJoin, .High, false)
+    assert pool.snapshot().active_consumers == 2u64
+    assert pool.snapshot().spillable_consumers == 1u64
+    assert pool.fair_share_bytes() == 900u64
+
+    // Reserve 300 fits under 900 soft limit (300 + 600 = 900).
+    assert c1.try_reserve(pool, 300u64) is .Granted
+    assert c1.reserved() == 300u64
+
+    // Reserve 300 more -> triggers serialized ShrinkCache callback (target = 900 - 600 = 300).
+    let shrink_calls = std.sync.Atomic.new(0u64)
+    let out1 = c1.reserve_with_reclaim(pool, 300u64, { target =>
+        let _ = shrink_calls.fetch_add(1u64, .AcqRel)
+        target
+    })
+    assert out1 is .Granted
+    assert shrink_calls.load(.Acquire) == 1u64
+    assert c1.reserved() == 600u64
+    assert pool.snapshot().cache_bytes == 300u64
+    assert pool.snapshot().arbitration_count == 1u64
+
+    // Reserve 500 more -> first shrinks cache to 0, then triggers NeedSpill on spillable c1!
+    let spill_calls = std.sync.Atomic.new(0u64)
+    let out2 = c1.reserve_with_arbitration(
+        pool,
+        500u64,
+        { target => target },
+        { _need =>
+            let _ = spill_calls.fetch_add(1u64, .AcqRel)
+            400u64
+        },
+    )
+    assert out2 is .Granted
+    assert spill_calls.load(.Acquire) == 1u64
+    // c1 had 600, spilled/freed 400 -> 200, then reserved 500 -> 700
+    assert c1.reserved() == 700u64
+    assert c1.snapshot().spilled_bytes == 400u64
+    assert pool.snapshot().spilled_bytes == 400u64
+    assert pool.snapshot().spill_count == 1u64
+
+    // Non-spillable c2 trying to reserve 400 (700 + 400 > 1000) gets NeedSpill without calling spill_fn
+    let c2_spill = std.sync.Atomic.new(0u64)
+    let out3 = c2.reserve_with_arbitration(pool, 400u64, { t => t }, { _ =>
+        let _ = c2_spill.fetch_add(1u64, .AcqRel)
+        400u64
+    })
+    assert out3 is .NeedSpill
+    assert c2_spill.load(.Acquire) == 0u64
+
+    // Shrink and unregister cleanly return all bytes to 0
+    c1.shrink(pool, 250u64)
+    assert c1.reserved() == 250u64
+    assert pool.snapshot().operator_bytes == 250u64
+    c1.unregister(pool)
+    c1.unregister(pool) // idempotent
+    c2.unregister(pool)
+    assert pool.snapshot().operator_bytes == 0u64
+    assert pool.snapshot().active_consumers == 0u64
+    assert pool.snapshot().spillable_consumers == 0u64
+}
+
+test "streaming block SpillWriter/SpillReader Zstd roundtrip, CRC check, and atomic TempDirQuota" {
+    let schema = columnar.Schema.new([
+        columnar.ColumnDef { name: "id", ty: .Int64 },
+        columnar.ColumnDef { name: "val", ty: .Float64 },
+        columnar.ColumnDef { name: "flag", ty: .Bool },
+        columnar.ColumnDef { name: "txt", ty: .Varchar },
+    ])
+    let c_id = columnar.ColumnVector.with_capacity(.Int64, 128u64)
+    let c_val = columnar.ColumnVector.with_capacity(.Float64, 128u64)
+    let c_flag = columnar.ColumnVector.with_capacity(.Bool, 128u64)
+    let c_txt = columnar.ColumnVector.with_capacity(.Varchar, 128u64)
+    for i in 0i64..128i64 {
+        if i % 7 == 0 {
+            c_id.push_null()
+            c_val.push_null()
+            c_flag.push_null()
+            c_txt.push_null()
+        } else {
+            c_id.push_i64(i * 10)
+            c_val.push_f64(i.to_f64() * 0.25)
+            c_flag.push_bool(i % 2 == 0)
+            c_txt.push_str("payload_row_${i}_compressible_text_aaaaabbbbb")
+        }
+    }
+    let ch1 = columnar.DataChunk.from_columns([move c_id, move c_val, move c_flag, move c_txt])
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/spill_stream_test")?
+        let quota = TempDirQuota.new(1024u64 * 1024u64)
+        let path = "/spill_stream_test/run_0.dbsp"
+        let w = SpillWriter.open(path, schema, .Zstd, SPILL_BLOCK_MIN_BYTES, quota)?
+        let wr1 = try w.write_chunk(ch1, quota)
+        if wr1 is .Err(e) { w.abort(quota); fail e }
+        let wr2 = try w.write_chunk(ch1, quota)
+        if wr2 is .Err(e) { w.abort(quota); fail e }
+        let stats = w.finish(quota)?
+        assert stats.blocks_written == 2u64
+        assert stats.rows_written == 256u64
+        assert stats.disk_bytes < stats.raw_bytes
+        assert quota.used() == stats.disk_bytes
+
+        // Stream back one block at a time
+        let r = SpillReader.open(path)?
+        defer r.close()
+        let total_rows: u64 = 0u64
+        let block_cnt: u64 = 0u64
+        while true {
+            let .Some(got) = r.next_chunk()? else { break }
+            assert got.row_count == 128u64
+            assert got.columns[0].get_value(0u64) is .Null
+            assert got.columns[0].get_value(1u64).key_eq(.Int64(10i64))
+            assert got.columns[3].get_value(2u64).key_eq(.Varchar("payload_row_2_compressible_text_aaaaabbbbb"))
+            total_rows += got.row_count
+            block_cnt += 1u64
+        }
+        assert block_cnt == 2u64 && total_rows == 256u64
+
+        // Corruption detection: flip a byte inside block 1 payload -> CRC32C fails!
+        let bytes = std.sys.Fs.read(path)?
+        let pos = std.num.min(48u64, bytes.len() - 1u64)
+        bytes[pos] = bytes[pos] ^ 0xFFu8
+        let bad_path = "/spill_stream_test/corrupt.dbsp"
+        std.sys.Fs.write(bad_path, bytes)?
+        let br = SpillReader.open(bad_path)?
+        let bad_res = try br.next_chunk()
+        br.close()
+        assert bad_res.is_err()
+
+        // Removing spill file releases quota back to 0
+        remove_spill_file(path, quota)
+        assert quota.used() == 0u64
+
+        // Tight atomic quota rejects oversized write and cleans up cleanly
+        let tight = TempDirQuota.new(40u64)
+        let tw = SpillWriter.open("/spill_stream_test/tight.dbsp", schema, .Zstd, SPILL_BLOCK_MIN_BYTES, tight)?
+        let res = try tw.write_chunk(ch1, tight)
+        tw.abort(tight)
+        assert res.is_err()
+        assert tight.used() == 0u64
+    }
+}

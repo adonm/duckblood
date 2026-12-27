@@ -1,7 +1,7 @@
 namespace engine_core
 
 // ============================================================================
-// Unified Thread-Safe MemoryPool Governor (`engine/core/mem_pool.blood`)
+// Unified Thread-Safe Cooperative MemoryPool Governor (`engine/core/mem_pool.blood`)
 // ============================================================================
 
 /// Outcome of an operator memory reservation request against `MemoryPool`.
@@ -21,30 +21,93 @@ pub enum MemoryReserveOutcome {
     Exceeded
 }
 
-/// Point-in-time atomic accounting snapshot of a `MemoryPool`.
+/// Operator category for registered `MemoryConsumer` handles.
 @derive(Eq, Copy, Show)
+pub enum ConsumerKind {
+    HashAgg
+    HashJoin
+    Sort
+    Window
+    ScanBuffer
+    TempTable
+    Other
+}
+
+/// Reclaim priority tier for `MemoryConsumer` arbitration.
+@derive(Eq, Copy, Show)
+pub enum ConsumerPriority {
+    Low
+    Normal
+    High
+}
+
+/// Point-in-time atomic accounting snapshot of a `MemoryPool`.
+@derive(Eq, Show)
 pub struct MemoryPoolStats {
     pub limit_bytes: u64
     pub cache_bytes: u64
+    pub block_cache_bytes: u64
+    pub page_cache_bytes: u64
     pub operator_bytes: u64
     pub total_bytes: u64
     pub spilled_bytes: u64
     pub spill_count: u64
     pub peak_operator_bytes: u64
     pub peak_total_bytes: u64
+    pub active_consumers: u64
+    pub spillable_consumers: u64
+    pub arbitration_count: u64
+    pub cache_shrink_count: u64
+}
+
+/// Point-in-time snapshot of an individual registered `MemoryConsumer`.
+@derive(Eq, Copy, Show)
+pub struct MemoryConsumerSnapshot {
+    pub id: u64
+    pub kind: ConsumerKind
+    pub priority: ConsumerPriority
+    pub spillable: bool
+    pub active: bool
+    pub reserved_bytes: u64
+    pub peak_bytes: u64
+    pub spilled_bytes: u64
 }
 
 /// Unified thread-safe memory governor coordinating S3-FIFO block cache,
-/// decompressed page cache, and operator budgets (`HashAgg`, `HashJoin`,
-/// `Sort`, `Window`) under a single `MEMORY_LIMIT` (`0` = unlimited).
+/// decompressed page cache, and registered operator `MemoryConsumer` budgets
+/// (`HashAgg`, `HashJoin`, `Sort`, `Window`, `ScanBuffer`) under a single
+/// `MEMORY_LIMIT` (`0` = unlimited), with serialized arbitration.
 pub struct MemoryPool {
     pub limit_bytes: u64
     pub cache_bytes: std.sync.Atomic<u64>
+    pub block_cache_bytes: std.sync.Atomic<u64>
+    pub page_cache_bytes: std.sync.Atomic<u64>
     pub operator_bytes: std.sync.Atomic<u64>
     pub spilled_bytes: std.sync.Atomic<u64>
     pub spill_count: std.sync.Atomic<u64>
     pub peak_operator_bytes: std.sync.Atomic<u64>
     pub peak_total_bytes: std.sync.Atomic<u64>
+    pub active_consumers: std.sync.Atomic<u64>
+    pub spillable_consumers: std.sync.Atomic<u64>
+    pub next_consumer_id: std.sync.Atomic<u64>
+    pub arbitration_count: std.sync.Atomic<u64>
+    pub cache_shrink_count: std.sync.Atomic<u64>
+    pub arb_lock: std.sync.Semaphore
+}
+
+/// Registered cooperative operator reservation handle bound to a `MemoryPool`.
+/// Tracks per-consumer reserved/peak/spilled bytes and participates in
+/// serialized `Granted -> ShrinkCache -> NeedSpill -> Exceeded` arbitration.
+pub struct MemoryConsumer {
+    pub id: u64
+    pub name: str
+    pub kind: ConsumerKind
+    pub priority: ConsumerPriority
+    pub spillable: bool
+    pub reserved_bytes: std.sync.Atomic<u64>
+    pub peak_bytes: std.sync.Atomic<u64>
+    pub spilled_bytes: std.sync.Atomic<u64>
+    pub active: std.sync.Atomic<u64>
 }
 
 /// Compute `floor(limit * 0.90)` exactly without intermediate `u64` overflow.
@@ -70,16 +133,39 @@ priv fn mem_pool_update_peak(peak: std.sync.Atomic<u64>, candidate: u64) {
     }
 }
 
+/// Atomically subtract `delta` from `counter`, saturating at `0`, and return actual subtracted amount.
+@inline(always)
+priv fn mem_pool_sat_sub_atomic(counter: std.sync.Atomic<u64>, delta: u64) -> u64 {
+    if delta == 0u64 { return 0u64 }
+    let cur = counter.load(.Acquire)
+    while cur > 0u64 {
+        let sub = if cur >= delta { delta } else { cur }
+        let next = cur - sub
+        let (prev, ok) = counter.compare_exchange(cur, next, .AcqRel, .Acquire)
+        if ok { return sub }
+        cur = prev
+    }
+    0u64
+}
+
 /// Create a new `MemoryPool` governed by `limit_bytes` (`0` = unlimited).
 pub fn MemoryPool.new(limit_bytes: u64) -> MemoryPool {
     MemoryPool {
         limit_bytes
         cache_bytes: std.sync.Atomic.new(0u64)
+        block_cache_bytes: std.sync.Atomic.new(0u64)
+        page_cache_bytes: std.sync.Atomic.new(0u64)
         operator_bytes: std.sync.Atomic.new(0u64)
         spilled_bytes: std.sync.Atomic.new(0u64)
         spill_count: std.sync.Atomic.new(0u64)
         peak_operator_bytes: std.sync.Atomic.new(0u64)
         peak_total_bytes: std.sync.Atomic.new(0u64)
+        active_consumers: std.sync.Atomic.new(0u64)
+        spillable_consumers: std.sync.Atomic.new(0u64)
+        next_consumer_id: std.sync.Atomic.new(1u64)
+        arbitration_count: std.sync.Atomic.new(0u64)
+        cache_shrink_count: std.sync.Atomic.new(0u64)
+        arb_lock: std.sync.Semaphore.new(1u64)
     }
 }
 
@@ -104,6 +190,15 @@ pub fn MemoryPool.cache_budget_for_operators(pool: MemoryPool, op_bytes: u64) ->
     if op_bytes >= soft { 0u64 } else { soft - op_bytes }
 }
 
+/// Fair-share byte cap per active spillable consumer (DataFusion `FairSpillPool`-style).
+/// Returns `std.u64.MAX` when unlimited.
+pub fn MemoryPool.fair_share_bytes(pool: MemoryPool) -> u64 {
+    if pool.limit_bytes == 0u64 { return std.u64.MAX }
+    let spillable = std.num.max(pool.spillable_consumers.load(.Acquire), 1u64)
+    let avail = mem_pool_soft_limit(pool.limit_bytes)
+    std.num.max(avail / spillable, 1u64)
+}
+
 /// Attempt to reserve `bytes` for an execution operator (`HashAgg`, `HashJoin`,
 /// `Sort`, `Window`).
 ///
@@ -113,11 +208,12 @@ pub fn MemoryPool.cache_budget_for_operators(pool: MemoryPool, op_bytes: u64) ->
 ///   `cache_bytes` exceeds the 90% soft ceiling and `cache_bytes` is above what
 ///   operators leave of 90% of `limit_bytes`, returns `.ShrinkCache { target_cache_bytes }`
 ///   so caches evict before operators spill.
-/// - If `operator_bytes + bytes > limit_bytes` while `bytes <= limit_bytes`
-///   (meaning existing operators hold memory that can be spilled), returns `.NeedSpill`.
-/// - Otherwise atomically reserves `bytes` and returns `.Granted`.
+/// - If `operator_bytes + bytes` exceeds `limit_bytes` (while `bytes <= limit_bytes`
+///   and existing operators hold bytes), returns `.NeedSpill`.
 pub fn MemoryPool.try_reserve_operator(pool: MemoryPool, bytes: u64) -> MemoryReserveOutcome {
-    if bytes == 0u64 { return .Granted }
+    if bytes == 0u64 {
+        return .Granted
+    }
     let limit = pool.limit_bytes
     if limit == 0u64 {
         let cur = pool.operator_bytes.load(.Acquire)
@@ -174,14 +270,7 @@ pub fn MemoryPool.try_reserve_operator(pool: MemoryPool, bytes: u64) -> MemoryRe
 
 /// Release `bytes` previously reserved by an execution operator (saturating at 0).
 pub fn MemoryPool.release_operator(pool: MemoryPool, bytes: u64) {
-    if bytes == 0u64 { return }
-    let cur = pool.operator_bytes.load(.Acquire)
-    while cur > 0u64 {
-        let next = if cur >= bytes { cur - bytes } else { 0u64 }
-        let (prev, ok) = pool.operator_bytes.compare_exchange(cur, next, .AcqRel, .Acquire)
-        if ok { return }
-        cur = prev
-    }
+    let _ = mem_pool_sat_sub_atomic(pool.operator_bytes, bytes)
 }
 
 /// Update current resident cache footprint (S3-FIFO block cache + decompressed page cache).
@@ -189,6 +278,14 @@ pub fn MemoryPool.set_cache_bytes(pool: MemoryPool, bytes: u64) {
     pool.cache_bytes.store(bytes, .Release)
     let cur_op = pool.operator_bytes.load(.Acquire)
     mem_pool_update_peak(pool.peak_total_bytes, mem_pool_sat_add(cur_op, bytes))
+}
+
+/// Update S3-FIFO raw block cache and decompressed page cache tiers independently,
+/// keeping aggregate `cache_bytes = block_bytes + page_bytes` synchronized.
+pub fn MemoryPool.set_cache_tiers(pool: MemoryPool, block_bytes: u64, page_bytes: u64) {
+    pool.block_cache_bytes.store(block_bytes, .Release)
+    pool.page_cache_bytes.store(page_bytes, .Release)
+    pool.set_cache_bytes(mem_pool_sat_add(block_bytes, page_bytes))
 }
 
 /// Shrink `cache_bytes` down to what operators leave of 90% of `limit_bytes`
@@ -205,7 +302,10 @@ pub fn MemoryPool.reclaim_cache_budget(pool: MemoryPool) -> u64 {
     let cur_cache = pool.cache_bytes.load(.Acquire)
     while cur_cache > allowed {
         let (prev, ok) = pool.cache_bytes.compare_exchange(cur_cache, allowed, .AcqRel, .Acquire)
-        if ok { return allowed }
+        if ok {
+            let _ = pool.cache_shrink_count.fetch_add(1u64, .AcqRel)
+            return allowed
+        }
         cur_cache = prev
     }
     allowed
@@ -217,6 +317,72 @@ pub fn MemoryPool.record_spill(pool: MemoryPool, bytes: u64) {
     let _ = pool.spill_count.fetch_add(1u64, .AcqRel)
 }
 
+/// Register a cooperative operator `MemoryConsumer` handle against `pool`.
+pub fn MemoryPool.register_consumer(
+    pool: MemoryPool,
+    name: str,
+    kind: ConsumerKind,
+    spillable: bool,
+) -> MemoryConsumer {
+    pool.register_consumer_with_priority(name, kind, .Normal, spillable)
+}
+
+/// Register a cooperative `MemoryConsumer` handle with explicit priority tier.
+pub fn MemoryPool.register_consumer_with_priority(
+    pool: MemoryPool,
+    name: str,
+    kind: ConsumerKind,
+    priority: ConsumerPriority,
+    spillable: bool,
+) -> MemoryConsumer {
+    let id = pool.next_consumer_id.fetch_add(1u64, .AcqRel)
+    let _ = pool.active_consumers.fetch_add(1u64, .AcqRel)
+    if spillable {
+        let _ = pool.spillable_consumers.fetch_add(1u64, .AcqRel)
+    }
+    MemoryConsumer {
+        id
+        name: name.clone()
+        kind
+        priority
+        spillable
+        reserved_bytes: std.sync.Atomic.new(0u64)
+        peak_bytes: std.sync.Atomic.new(0u64)
+        spilled_bytes: std.sync.Atomic.new(0u64)
+        active: std.sync.Atomic.new(1u64)
+    }
+}
+
+/// Serialized arbitration helper on `MemoryPool`: tries fast-path lock-free reservation first,
+/// and only enters the serialized `arb_lock` slow path when cache shrinking is required.
+/// Invokes `shrink_cache(target_cache_bytes) -> new_resident_cache_bytes` under arbitration so
+/// concurrent workers do not stampede or over-evict caches.
+pub fn MemoryPool.arbitrate_reserve(
+    pool: MemoryPool,
+    bytes: u64,
+    shrink_cache: |u64| -> u64,
+) -> MemoryReserveOutcome {
+    let fast = pool.try_reserve_operator(bytes)
+    if !(fast is .ShrinkCache { .. }) {
+        return fast
+    }
+    pool.arb_lock.acquire(1u64)
+    defer pool.arb_lock.release(1u64)
+    let _ = pool.arbitration_count.fetch_add(1u64, .AcqRel)
+
+    // Re-check inside serialized arbitration in case another waiter already shrank cache.
+    let res = pool.try_reserve_operator(bytes)
+    match res {
+        .ShrinkCache { target_cache_bytes } => {
+            let after_cache = shrink_cache(target_cache_bytes)
+            pool.set_cache_bytes(after_cache)
+            let _ = pool.cache_shrink_count.fetch_add(1u64, .AcqRel)
+            pool.try_reserve_operator(bytes)
+        }
+        other => other
+    }
+}
+
 /// Capture an atomic snapshot of all `MemoryPool` counters.
 pub fn MemoryPool.snapshot(pool: MemoryPool) -> MemoryPoolStats {
     let cache_b = pool.cache_bytes.load(.Acquire)
@@ -224,11 +390,166 @@ pub fn MemoryPool.snapshot(pool: MemoryPool) -> MemoryPoolStats {
     MemoryPoolStats {
         limit_bytes: pool.limit_bytes
         cache_bytes: cache_b
+        block_cache_bytes: pool.block_cache_bytes.load(.Acquire)
+        page_cache_bytes: pool.page_cache_bytes.load(.Acquire)
         operator_bytes: op_b
         total_bytes: mem_pool_sat_add(cache_b, op_b)
         spilled_bytes: pool.spilled_bytes.load(.Acquire)
         spill_count: pool.spill_count.load(.Acquire)
         peak_operator_bytes: pool.peak_operator_bytes.load(.Acquire)
         peak_total_bytes: pool.peak_total_bytes.load(.Acquire)
+        active_consumers: pool.active_consumers.load(.Acquire)
+        spillable_consumers: pool.spillable_consumers.load(.Acquire)
+        arbitration_count: pool.arbitration_count.load(.Acquire)
+        cache_shrink_count: pool.cache_shrink_count.load(.Acquire)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// `MemoryConsumer` Reservation, Arbitration, Shrink & Lifecycle Operations
+// ----------------------------------------------------------------------------
+
+/// Lock-free reservation attempt attributed to consumer `c` against `pool`.
+pub fn MemoryConsumer.try_reserve(c: MemoryConsumer, pool: MemoryPool, bytes: u64) -> MemoryReserveOutcome {
+    if bytes == 0u64 { return .Granted }
+    if c.active.load(.Acquire) == 0u64 { return .Exceeded }
+    let out = pool.try_reserve_operator(bytes)
+    if out is .Granted {
+        let next = c.reserved_bytes.fetch_add(bytes, .AcqRel) + bytes
+        mem_pool_update_peak(c.peak_bytes, next)
+    }
+    out
+}
+
+/// Reserve `bytes` for consumer `c` with serialized cache-shrink arbitration:
+/// `Granted -> ShrinkCache(shrink_cache) -> NeedSpill -> Exceeded`.
+pub fn MemoryConsumer.reserve_with_reclaim(
+    c: MemoryConsumer,
+    pool: MemoryPool,
+    bytes: u64,
+    shrink_cache: |u64| -> u64,
+) -> MemoryReserveOutcome {
+    if bytes == 0u64 { return .Granted }
+    if c.active.load(.Acquire) == 0u64 { return .Exceeded }
+    let out = pool.arbitrate_reserve(bytes, shrink_cache)
+    if out is .Granted {
+        let next = c.reserved_bytes.fetch_add(bytes, .AcqRel) + bytes
+        mem_pool_update_peak(c.peak_bytes, next)
+    }
+    out
+}
+
+/// Full cooperative reservation loop serialized through `pool.arb_lock`:
+/// 1. Fast-path lock-free `try_reserve`.
+/// 2. Under `arb_lock`: if `.ShrinkCache`, call `shrink_cache(target_cache_bytes) -> new_cache_bytes`.
+/// 3. If `.NeedSpill` and `c.spillable`, call `spill_fn(bytes) -> bytes_freed`; if `bytes_freed > 0`,
+///    record spill, release `bytes_freed` from `c`, and retry!
+/// 4. Returns `.Granted`, `.NeedSpill` (if unable to free enough / non-spillable), or `.Exceeded`.
+pub fn MemoryConsumer.reserve_with_arbitration(
+    c: MemoryConsumer,
+    pool: MemoryPool,
+    bytes: u64,
+    shrink_cache: |u64| -> u64,
+    spill_fn: |u64| -> u64,
+) -> MemoryReserveOutcome {
+    if bytes == 0u64 { return .Granted }
+    if c.active.load(.Acquire) == 0u64 { return .Exceeded }
+    let fast = c.try_reserve(pool, bytes)
+    if fast is .Granted || fast is .Exceeded {
+        return fast
+    }
+    pool.arb_lock.acquire(1u64)
+    defer pool.arb_lock.release(1u64)
+    let _ = pool.arbitration_count.fetch_add(1u64, .AcqRel)
+
+    for _round in 0u64..4u64 {
+        let res = pool.try_reserve_operator(bytes)
+        match res {
+            .Granted => {
+                let next = c.reserved_bytes.fetch_add(bytes, .AcqRel) + bytes
+                mem_pool_update_peak(c.peak_bytes, next)
+                return .Granted
+            }
+            .Exceeded => return .Exceeded
+            .ShrinkCache { target_cache_bytes } => {
+                let after = shrink_cache(target_cache_bytes)
+                pool.set_cache_bytes(after)
+                let _ = pool.cache_shrink_count.fetch_add(1u64, .AcqRel)
+            }
+            .NeedSpill => {
+                if !c.spillable { return .NeedSpill }
+                let freed = spill_fn(bytes)
+                if freed == 0u64 { return .NeedSpill }
+                c.record_spill(pool, freed, freed)
+            }
+        }
+    }
+    pool.try_reserve_operator(bytes)
+}
+
+/// Release `bytes` reserved by consumer `c` back to `pool` (exact saturating accounting).
+pub fn MemoryConsumer.release(c: MemoryConsumer, pool: MemoryPool, bytes: u64) {
+    let actual = mem_pool_sat_sub_atomic(c.reserved_bytes, bytes)
+    if actual > 0u64 {
+        pool.release_operator(actual)
+    }
+}
+
+/// Shrink consumer `c`'s reservation down to `new_bytes` (no-op if already `<= new_bytes`).
+pub fn MemoryConsumer.shrink(c: MemoryConsumer, pool: MemoryPool, new_bytes: u64) {
+    let cur = c.reserved_bytes.load(.Acquire)
+    while cur > new_bytes {
+        let delta = cur - new_bytes
+        let (prev, ok) = c.reserved_bytes.compare_exchange(cur, new_bytes, .AcqRel, .Acquire)
+        if ok {
+            pool.release_operator(delta)
+            return
+        }
+        cur = prev
+    }
+}
+
+/// Record a completed spill for consumer `c` (`spilled` written, `freed` released).
+pub fn MemoryConsumer.record_spill(c: MemoryConsumer, pool: MemoryPool, spilled: u64, freed: u64) {
+    if spilled > 0u64 {
+        let _ = c.spilled_bytes.fetch_add(spilled, .AcqRel)
+        pool.record_spill(spilled)
+    }
+    if freed > 0u64 {
+        c.release(pool, freed)
+    }
+}
+
+/// Current reserved byte count held by consumer `c`.
+@inline(always)
+pub fn MemoryConsumer.reserved(c: MemoryConsumer) -> u64 {
+    c.reserved_bytes.load(.Acquire)
+}
+
+/// Unregister consumer `c`, releasing any remaining reserved bytes (idempotent).
+pub fn MemoryConsumer.unregister(c: MemoryConsumer, pool: MemoryPool) {
+    let prev = c.active.swap(0u64, .AcqRel)
+    if prev == 0u64 { return }
+    let rem = c.reserved_bytes.swap(0u64, .AcqRel)
+    if rem > 0u64 {
+        pool.release_operator(rem)
+    }
+    let _ = mem_pool_sat_sub_atomic(pool.active_consumers, 1u64)
+    if c.spillable {
+        let _ = mem_pool_sat_sub_atomic(pool.spillable_consumers, 1u64)
+    }
+}
+
+/// Capture an atomic snapshot of consumer `c`.
+pub fn MemoryConsumer.snapshot(c: MemoryConsumer) -> MemoryConsumerSnapshot {
+    MemoryConsumerSnapshot {
+        id: c.id
+        kind: c.kind
+        priority: c.priority
+        spillable: c.spillable
+        active: c.active.load(.Acquire) != 0u64
+        reserved_bytes: c.reserved_bytes.load(.Acquire)
+        peak_bytes: c.peak_bytes.load(.Acquire)
+        spilled_bytes: c.spilled_bytes.load(.Acquire)
     }
 }
