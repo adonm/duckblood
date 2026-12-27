@@ -1,0 +1,252 @@
+namespace engine_core
+
+// ============================================================================
+// Morsel-Driven Parallel Dispatcher (`engine/core/morsel.blood`)
+// ============================================================================
+
+/// Default morsel size (4,096 rows = 2 standard vectors) balancing cache locality and dispatch overhead.
+pub const DEFAULT_MORSEL_SIZE: u64 = 4096u64
+/// Minimum supported morsel size (matches `STANDARD_VECTOR_SIZE`).
+pub const MIN_MORSEL_SIZE: u64 = 2048u64
+/// Maximum supported default morsel size (16,384 rows).
+pub const MAX_MORSEL_SIZE: u64 = 16_384u64
+/// Number of lock-free work-stealing range slots in `MorselDispatcher`.
+priv const STEAL_RING_SLOTS: u64 = 64u64
+
+/// Half-open row range `[start, end)` representing one parallel work morsel.
+@derive(Eq, Copy, Show)
+pub struct MorselRange {
+    pub start: u64
+    pub end: u64
+}
+
+@inline(always)
+pub fn MorselRange.len(r: MorselRange) -> u64 {
+    if r.end > r.start { r.end - r.start } else { 0u64 }
+}
+
+@inline(always)
+pub fn MorselRange.is_empty(r: MorselRange) -> bool {
+    r.end <= r.start
+}
+
+/// Split `r` into two non-empty halves `(left, right)` when `r.len() >= min_split_size * 2`.
+pub fn MorselRange.split_half(r: MorselRange, min_split_size: u64) -> Option<(MorselRange, MorselRange)> {
+    let n = r.len()
+    let min_half = std.num.max(min_split_size, 1u64)
+    if n < min_half * 2u64 {
+        return .None
+    }
+    let mid = r.start + (n >> 1u64)
+    .Some((MorselRange { start: r.start, end: mid }, MorselRange { start: mid, end: r.end }))
+}
+
+/// Point-in-time metrics snapshot for a `MorselDispatcher`.
+@derive(Eq, Copy, Show)
+pub struct MorselStats {
+    pub total_rows: u64
+    pub morsel_size: u64
+    pub dispatched_rows: u64
+    pub completed_rows: u64
+    pub claimed_morsels: u64
+    pub stolen_splits: u64
+    pub pending_steals: u64
+}
+
+/// Lock-free morsel-driven range dispatcher with configurable morsel size and
+/// mid-flight work-stealing range splits (Leis et al., SIGMOD 2014).
+///
+/// Primary dispatch is a single atomic `fetch_add` on `cursor`. Workers processing
+/// skewed/expensive ranges can call `offer_split(remaining)` mid-flight to publish
+/// the upper half of their unfinished range into the lock-free steal buffer so idle
+/// workers finish tail work ("photo-finish" load balancing).
+pub struct MorselDispatcher {
+    pub total_rows: u64
+    pub morsel_size: u64
+    pub min_split_size: u64
+    pub cursor: std.sync.Atomic<u64>
+    pub claimed_morsels: std.sync.Atomic<u64>
+    pub stolen_splits: std.sync.Atomic<u64>
+    pub completed_rows: std.sync.Atomic<u64>
+    pub steal_lock: std.sync.Semaphore
+    /// Packed steal-slot entries: `steal_state[i]` is 0 (empty) or 1 (occupied).
+    pub steal_state: Vec<std.sync.Atomic<u64>>
+    pub steal_start: Vec<std.sync.Atomic<u64>>
+    pub steal_end: Vec<std.sync.Atomic<u64>>
+    pub pending_steals: std.sync.Atomic<u64>
+}
+
+/// Create a `MorselDispatcher` covering `[0, total_rows)` with `morsel_size` rows per claim.
+pub fn MorselDispatcher.new(total_rows: u64, morsel_size: u64) -> MorselDispatcher {
+    let eff_size = if morsel_size == 0u64 { DEFAULT_MORSEL_SIZE } else { morsel_size }
+    let min_split = std.num.max(eff_size >> 2u64, 1u64)
+    MorselDispatcher.with_min_split(total_rows, eff_size, min_split)
+}
+
+/// Create a `MorselDispatcher` with explicit `morsel_size` and `min_split_size` for work-stealing.
+pub fn MorselDispatcher.with_min_split(
+    total_rows: u64,
+    morsel_size: u64,
+    min_split_size: u64,
+) -> MorselDispatcher {
+    let eff_size = if morsel_size == 0u64 { DEFAULT_MORSEL_SIZE } else { morsel_size }
+    let eff_min = std.num.max(min_split_size, 1u64)
+    let st_state: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(STEAL_RING_SLOTS)
+    let st_start: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(STEAL_RING_SLOTS)
+    let st_end: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(STEAL_RING_SLOTS)
+    for _i in 0u64..STEAL_RING_SLOTS {
+        st_state.push(std.sync.Atomic.new(0u64))
+        st_start.push(std.sync.Atomic.new(0u64))
+        st_end.push(std.sync.Atomic.new(0u64))
+    }
+    MorselDispatcher {
+        total_rows
+        morsel_size: eff_size
+        min_split_size: eff_min
+        cursor: std.sync.Atomic.new(0u64)
+        claimed_morsels: std.sync.Atomic.new(0u64)
+        stolen_splits: std.sync.Atomic.new(0u64)
+        completed_rows: std.sync.Atomic.new(0u64)
+        steal_lock: std.sync.Semaphore.new(1u64)
+        steal_state: move st_state
+        steal_start: move st_start
+        steal_end: move st_end
+        pending_steals: std.sync.Atomic.new(0u64)
+    }
+}
+
+/// Claim the next available `MorselRange` (first from the lock-free primary cursor,
+/// then from any published mid-flight work-stealing splits). Returns `.None` when all
+/// currently available work is claimed.
+pub fn MorselDispatcher.next_morsel(d: MorselDispatcher) -> Option<MorselRange> {
+    // 1. Lock-free primary range cursor (`fetch_add`).
+    let cur = d.cursor.load(.Acquire)
+    if cur < d.total_rows {
+        let start = d.cursor.fetch_add(d.morsel_size, .AcqRel)
+        if start < d.total_rows {
+            let end = std.num.min(start + d.morsel_size, d.total_rows)
+            let _ = d.claimed_morsels.fetch_add(1u64, .AcqRel)
+            return .Some(MorselRange { start, end })
+        }
+    }
+    // 2. Steal a mid-flight split range published by a busy worker.
+    d.try_steal()
+}
+
+/// True when the primary cursor has been exhausted and idle workers may be waiting
+/// for mid-flight range splits from straggling workers.
+@inline(always)
+pub fn MorselDispatcher.primary_exhausted(d: MorselDispatcher) -> bool {
+    d.cursor.load(.Acquire) >= d.total_rows
+}
+
+/// Mid-flight work-stealing split: a worker holding unfinished range `remaining` splits
+/// off the upper half and publishes it for idle workers, returning the shrunk local range
+/// to continue processing. Returns `remaining` unchanged if too small or steal queue is full.
+pub fn MorselDispatcher.offer_split(d: MorselDispatcher, remaining: MorselRange) -> MorselRange {
+    let .Some((keep, donate)) = remaining.split_half(d.min_split_size) else {
+        return remaining
+    }
+    if d.push_steal(donate) {
+        return keep
+    }
+    remaining
+}
+
+/// Publish an arbitrary range into the steal buffer (returns `true` if accepted).
+pub fn MorselDispatcher.push_steal(d: MorselDispatcher, range: MorselRange) -> bool {
+    if range.is_empty() { return false }
+    d.steal_lock.acquire(1u64)
+    defer d.steal_lock.release(1u64)
+    for i in 0u64..STEAL_RING_SLOTS {
+        if d.steal_state[i].load(.Acquire) == 0u64 {
+            d.steal_start[i].store(range.start, .Release)
+            d.steal_end[i].store(range.end, .Release)
+            d.steal_state[i].store(1u64, .Release)
+            let _ = d.pending_steals.fetch_add(1u64, .AcqRel)
+            return true
+        }
+    }
+    false
+}
+
+/// Try stealing one published split range (prefers largest available range for best tail balance).
+pub fn MorselDispatcher.try_steal(d: MorselDispatcher) -> Option<MorselRange> {
+    if d.pending_steals.load(.Acquire) == 0u64 {
+        return .None
+    }
+    d.steal_lock.acquire(1u64)
+    defer d.steal_lock.release(1u64)
+    let best_idx: u64 = STEAL_RING_SLOTS
+    let best_len: u64 = 0u64
+    for i in 0u64..STEAL_RING_SLOTS {
+        if d.steal_state[i].load(.Acquire) != 0u64 {
+            let s = d.steal_start[i].load(.Acquire)
+            let e = d.steal_end[i].load(.Acquire)
+            let l = if e > s { e - s } else { 0u64 }
+            if l > best_len {
+                best_len = l
+                best_idx = i
+            }
+        }
+    }
+    if best_idx >= STEAL_RING_SLOTS {
+        return .None
+    }
+    let s = d.steal_start[best_idx].load(.Acquire)
+    let e = d.steal_end[best_idx].load(.Acquire)
+    d.steal_state[best_idx].store(0u64, .Release)
+    let _ = d.pending_steals.fetch_sub(1u64, .AcqRel)
+    let _ = d.stolen_splits.fetch_add(1u64, .AcqRel)
+    let _ = d.claimed_morsels.fetch_add(1u64, .AcqRel)
+    .Some(MorselRange { start: s, end: e })
+}
+
+/// Record `rows` as completed by a worker (for progress tracking and completion checks).
+@inline(always)
+pub fn MorselDispatcher.complete_rows(d: MorselDispatcher, rows: u64) {
+    if rows > 0u64 {
+        let _ = d.completed_rows.fetch_add(rows, .AcqRel)
+    }
+}
+
+/// True when all `total_rows` have been marked completed.
+@inline(always)
+pub fn MorselDispatcher.is_done(d: MorselDispatcher) -> bool {
+    d.completed_rows.load(.Acquire) >= d.total_rows
+}
+
+/// Choose effective worker count for `total_rows` and `morsel_size` (single-thread fast path
+/// when `total_rows <= morsel_size` or `max_workers <= 1`).
+@inline(always)
+pub fn choose_morsel_workers(total_rows: u64, morsel_size: u64, max_workers: u64) -> u64 {
+    if total_rows == 0u64 || max_workers <= 1u64 { return 1u64 }
+    let eff_morsel = if morsel_size == 0u64 { DEFAULT_MORSEL_SIZE } else { morsel_size }
+    if total_rows <= eff_morsel { return 1u64 }
+    let needed = (total_rows + eff_morsel - 1u64) / eff_morsel
+    std.num.min(max_workers, needed)
+}
+
+/// Drain all available morsels from `d` on the current worker thread, invoking `body(range)`
+/// for each claimed morsel and recording completed rows.
+pub fn MorselDispatcher.run_worker(d: MorselDispatcher, body: |MorselRange| -> ()) {
+    while true {
+        let .Some(range) = d.next_morsel() else { break }
+        body(range)
+        d.complete_rows(range.len())
+    }
+}
+
+/// Capture an atomic metrics snapshot of `d`.
+pub fn MorselDispatcher.snapshot(d: MorselDispatcher) -> MorselStats {
+    let raw_cur = d.cursor.load(.Acquire)
+    MorselStats {
+        total_rows: d.total_rows
+        morsel_size: d.morsel_size
+        dispatched_rows: std.num.min(raw_cur, d.total_rows)
+        completed_rows: d.completed_rows.load(.Acquire)
+        claimed_morsels: d.claimed_morsels.load(.Acquire)
+        stolen_splits: d.stolen_splits.load(.Acquire)
+        pending_steals: d.pending_steals.load(.Acquire)
+    }
+}

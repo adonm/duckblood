@@ -1,15 +1,107 @@
 namespace engine_core
 
 // ============================================================================
-// Memory Limit Enforcement & Temp-Disk Parquet Spill (`pkg/engine/spill.blood`)
+// Memory Limit Enforcement & Streaming Block Spill (`engine/core/spill.blood`)
 // ============================================================================
+
+/// Streaming spill file magic (`"DBSP"` v1).
+priv const SPILL_FILE_MAGIC: u32 = 0x50534244u32
+/// Spill format version 1.
+priv const SPILL_FORMAT_VERSION: u16 = 1u16
+/// Block frame magic (`"BLK1"`).
+priv const SPILL_BLOCK_MAGIC: u32 = 0x314B4C42u32
+/// End-of-stream footer magic (`"EOF1"`).
+priv const SPILL_EOF_MAGIC: u32 = 0x31464F45u32
+
+/// Minimum streaming spill block target (64 KiB).
+pub const SPILL_BLOCK_MIN_BYTES: u64 = 65_536u64
+/// Default streaming spill block target (128 KiB).
+pub const SPILL_BLOCK_DEFAULT_BYTES: u64 = 131_072u64
+/// Maximum streaming spill block target (256 KiB).
+pub const SPILL_BLOCK_MAX_BYTES: u64 = 262_144u64
+/// Maximum allowed decompressed block payload (64 MiB safety cap).
+priv const SPILL_MAX_RAW_BLOCK_BYTES: u64 = 67_108_864u64
+
+/// Compression codec for streaming spill blocks.
+@derive(Eq, Copy, Show)
+pub enum SpillCodec {
+    /// Uncompressed raw binary block.
+    Raw
+    /// Zstandard compressed block (`std.compress.zstd` with reusable scratch).
+    Zstd
+}
+
+/// Atomic quota tracker for `max_temp_directory_size` (`0` = unlimited).
+/// Avoids O(N) `Fs.list` + `Fs.stat` directory scans on every spill block.
+pub struct TempDirQuota {
+    pub max_bytes: u64
+    pub used_bytes: std.sync.Atomic<u64>
+    pub files_created: std.sync.Atomic<u64>
+}
+
+pub fn TempDirQuota.new(max_bytes: u64) -> TempDirQuota {
+    TempDirQuota {
+        max_bytes
+        used_bytes: std.sync.Atomic.new(0u64)
+        files_created: std.sync.Atomic.new(0u64)
+    }
+}
+
+pub fn TempDirQuota.from_settings(settings: Map<str, str>) -> TempDirQuota {
+    TempDirQuota.new(parse_max_temp_dir_size_setting(settings))
+}
+
+/// Atomically reserve `bytes` from the temp-dir disk quota.
+/// Returns `true` if within budget (or unlimited), `false` if quota would be exceeded.
+pub fn TempDirQuota.try_reserve(q: TempDirQuota, bytes: u64) -> bool {
+    if bytes == 0u64 { return true }
+    if q.max_bytes == 0u64 {
+        let _ = q.used_bytes.fetch_add(bytes, .AcqRel)
+        return true
+    }
+    let cur = q.used_bytes.load(.Acquire)
+    while true {
+        if bytes > std.u64.MAX - cur || cur + bytes > q.max_bytes {
+            return false
+        }
+        let (prev, ok) = q.used_bytes.compare_exchange(cur, cur + bytes, .AcqRel, .Acquire)
+        if ok { return true }
+        cur = prev
+    }
+    false
+}
+
+/// Release `bytes` previously reserved from the temp-dir disk quota (saturating at 0).
+pub fn TempDirQuota.release(q: TempDirQuota, bytes: u64) {
+    if bytes == 0u64 { return }
+    let cur = q.used_bytes.load(.Acquire)
+    while cur > 0u64 {
+        let next = if cur >= bytes { cur - bytes } else { 0u64 }
+        let (prev, ok) = q.used_bytes.compare_exchange(cur, next, .AcqRel, .Acquire)
+        if ok { return }
+        cur = prev
+    }
+}
+
+@inline(always)
+pub fn TempDirQuota.used(q: TempDirQuota) -> u64 {
+    q.used_bytes.load(.Acquire)
+}
+
+/// Summary statistics returned when finalizing a `SpillWriter`.
+@derive(Eq, Copy, Show)
+pub struct SpillFileStats {
+    pub blocks_written: u64
+    pub rows_written: u64
+    pub raw_bytes: u64
+    pub disk_bytes: u64
+}
 
 /// Parse human-readable byte sizes such as `'32MiB'`, `'48GB'`, `'512MB'`, `'64KB'`, `'1024B'`,
 /// `'1.5GiB'`, or bare integer byte counts into an exact `u64` byte budget.
 pub fn parse_byte_size(s: str) -> Option<u64> {
     let trimmed = s.trim()
     if trimmed.is_empty() { return .None }
-    // Strip optional matching quotes
     let inner: str = if trimmed.len() >= 2
         && ((trimmed.byte(0) == '\'' && trimmed.byte(trimmed.len() - 1) == '\'')
             || (trimmed.byte(0) == '"' && trimmed.byte(trimmed.len() - 1) == '"'))
@@ -84,13 +176,21 @@ pub fn estimate_chunks_bytes(chunks: [columnar.DataChunk]) -> u64 {
     for ch in chunks {
         for col in ch.columns {
             let n = col.len
+            if col.is_compact_const() {
+                total += 32u64
+                continue
+            }
             match col.ty {
                 .Bool | .Null => total += n
                 .Int64 | .Float64 | .Date | .Timestamp => total += n * 8
                 .Varchar => {
-                    total += n * 24
-                    for r in 0..col.strs.len() {
-                        total += col.strs[r].len()
+                    if col.strs.is_empty() && col.str_views is .Some(sv) {
+                        total += n * 16 + sv.arena.total_bytes
+                    } else {
+                        total += n * 24
+                        for r in 0..col.strs.len() {
+                            total += col.strs[r].len()
+                        }
                     }
                 }
                 .Blob => {
@@ -115,6 +215,19 @@ pub fn parse_memory_limit_setting(settings: Map<str, str>) -> u64 {
         if !trimmed.is_empty() && sqlparser.to_upper_ascii(trimmed) != "UNLIMITED" {
             if parse_byte_size(trimmed) is .Some(limit) {
                 return limit
+            }
+        }
+    }
+    0u64
+}
+
+/// Parse `settings["MAX_TEMP_DIRECTORY_SIZE"]` into a byte budget (`0` = unlimited or unset).
+pub fn parse_max_temp_dir_size_setting(settings: Map<str, str>) -> u64 {
+    if settings.get_view("MAX_TEMP_DIRECTORY_SIZE") is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() && sqlparser.to_upper_ascii(trimmed) != "UNLIMITED" {
+            if parse_byte_size(trimmed) is .Some(max_temp) {
+                return max_temp
             }
         }
     }
@@ -164,8 +277,634 @@ priv fn sanitize_spill_tag(tag: str) -> str {
     if s.is_empty() { "spill" } else { s }
 }
 
-/// Spill columnar `chunks` to disk inside `temp_directory` as a ZSTD Parquet file,
-/// enforcing `max_temp_directory_size` when configured. Returns the written file path.
+// ----------------------------------------------------------------------------
+// Compact Binary Encoding Helpers for Streaming Block Spill
+// ----------------------------------------------------------------------------
+
+@inline(always)
+priv fn spill_ty_to_u8(ty: columnar.LogicalType) -> u8 {
+    match ty {
+        .Null => 0u8
+        .Bool => 1u8
+        .Int64 => 2u8
+        .Float64 => 3u8
+        .Varchar => 4u8
+        .Date => 5u8
+        .Timestamp => 6u8
+        .Blob => 7u8
+    }
+}
+
+@inline(always)
+priv fn spill_u8_to_ty(b: u8) -> columnar.LogicalType fails { Error } {
+    if b == 0u8 { .Null }
+    else if b == 1u8 { .Bool }
+    else if b == 2u8 { .Int64 }
+    else if b == 3u8 { .Float64 }
+    else if b == 4u8 { .Varchar }
+    else if b == 5u8 { .Date }
+    else if b == 6u8 { .Timestamp }
+    else if b == 7u8 { .Blob }
+    else { fail .Exec { message: "corrupt spill file: invalid logical type tag $b" } }
+}
+
+@inline(always)
+priv fn spill_read_u16_le(b: [u8], pos: u64) -> u16 {
+    b[pos].to_u16() | (b[pos + 1u64].to_u16() << 8u16)
+}
+
+@inline(always)
+priv fn spill_read_u32_le(b: [u8], pos: u64) -> u32 {
+    b[pos].to_u32()
+        | (b[pos + 1u64].to_u32() << 8u32)
+        | (b[pos + 2u64].to_u32() << 16u32)
+        | (b[pos + 3u64].to_u32() << 24u32)
+}
+
+@inline(always)
+priv fn spill_read_u64_le(b: [u8], pos: u64) -> u64 {
+    let lo = spill_read_u32_le(b, pos).to_u64()
+    let hi = spill_read_u32_le(b, pos + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+/// Encode a single `DataChunk` into reusable `buf` (`Bytes`).
+priv fn spill_encode_chunk_into(chunk: columnar.DataChunk, mut buf: std.bytes.Bytes) {
+    let n = chunk.row_count
+    buf.push_u32_le(n.to_u32())
+    buf.push_u32_le(chunk.columns.len().to_u32())
+    for col in chunk.columns {
+        buf.push_byte(spill_ty_to_u8(col.ty))
+        let flat = if col.is_compact_const() || (col.ty is .Varchar && col.strs.is_empty() && col.str_views.is_some()) {
+            col.materialize_flat()
+        } else {
+            col.clone()
+        }
+        if flat.validity.all_valid {
+            buf.push_byte(1u8)
+        } else {
+            buf.push_byte(0u8)
+            let nw = columnar.bitmap_word_count(n)
+            buf.push_u32_le(nw.to_u32())
+            for w in 0..nw {
+                let word = if w < flat.validity.bits.len() { flat.validity.bits[w] } else { std.u64.MAX }
+                buf.push_u64_le(word)
+            }
+        }
+        match flat.ty {
+            .Null => {}
+            .Bool => {
+                for r in 0..n {
+                    buf.push_byte(if r < flat.bools.len() { flat.bools[r] } else { 0u8 })
+                }
+            }
+            .Int64 | .Date | .Timestamp => {
+                for r in 0..n {
+                    let v = if r < flat.ints.len() { flat.ints[r] } else { 0i64 }
+                    buf.push_u64_le(v.to_u64())
+                }
+            }
+            .Float64 => {
+                for r in 0..n {
+                    let v = if r < flat.floats.len() { flat.floats[r] } else { 0.0 }
+                    buf.push_u64_le(std.f64.to_bits(v))
+                }
+            }
+            .Varchar => {
+                for r in 0..n {
+                    if flat.validity.is_valid(r) && r < flat.strs.len() {
+                        let sb: [u8] = flat.strs[r]
+                        buf.push_u32_le(sb.len().to_u32())
+                        buf.push_bytes(sb)
+                    } else {
+                        buf.push_u32_le(0u32)
+                    }
+                }
+            }
+            .Blob => {
+                for r in 0..n {
+                    if flat.validity.is_valid(r) && r < flat.blobs.len() {
+                        let bb = flat.blobs[r].view_of()
+                        buf.push_u32_le(bb.len().to_u32())
+                        buf.push_bytes(bb)
+                    } else {
+                        buf.push_u32_le(0u32)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Decode one `DataChunk` from raw uncompressed block bytes.
+priv fn spill_decode_chunk(raw: [u8]) -> columnar.DataChunk fails { Error } {
+    let total = raw.len()
+    if total < 8u64 {
+        fail .Exec { message: "corrupt spill block: truncated header" }
+    }
+    let n = spill_read_u32_le(raw, 0u64).to_u64()
+    let ncols = spill_read_u32_le(raw, 4u64).to_u64()
+    let pos: u64 = 8u64
+    let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(ncols)
+    for _ci in 0..ncols {
+        if pos + 2u64 > total {
+            fail .Exec { message: "corrupt spill block: truncated column header" }
+        }
+        let ty = spill_u8_to_ty(raw[pos])?
+        let all_valid = raw[pos + 1u64] != 0u8
+        pos += 2u64
+        let validity = if all_valid {
+            columnar.ValidityMask.all_valid_mask()
+        } else {
+            if pos + 4u64 > total { fail .Exec { message: "corrupt spill block: truncated validity header" } }
+            let nw = spill_read_u32_le(raw, pos).to_u64()
+            pos += 4u64
+            if pos + nw * 8u64 > total { fail .Exec { message: "corrupt spill block: truncated validity words" } }
+            let bits: Vec<u64> = Vec.filled(nw, 0u64)
+            let bdst = bits.slice_mut(0u64, nw)
+            for w in 0..nw {
+                bdst[w] = spill_read_u64_le(raw, pos)
+                pos += 8u64
+            }
+            columnar.ValidityMask { all_valid: false, bits: move bits }
+        }
+        match ty {
+            .Null => {
+                cols.push(columnar.ColumnVector { ty: .Null, len: n, validity: move validity })
+            }
+            .Bool => {
+                if pos + n > total { fail .Exec { message: "corrupt spill block: truncated bools" } }
+                let bs: Vec<u8> = Vec.filled(n, 0u8)
+                let dst = bs.slice_mut(0u64, n)
+                for r in 0..n { dst[r] = raw[pos + r] }
+                pos += n
+                cols.push(columnar.ColumnVector { ty: .Bool, len: n, validity: move validity, bools: move bs })
+            }
+            .Int64 | .Date | .Timestamp => {
+                if pos + n * 8u64 > total { fail .Exec { message: "corrupt spill block: truncated ints" } }
+                let xs: Vec<i64> = Vec.filled(n, 0i64)
+                let dst = xs.slice_mut(0u64, n)
+                for r in 0..n {
+                    dst[r] = spill_read_u64_le(raw, pos).to_i64()
+                    pos += 8u64
+                }
+                cols.push(columnar.ColumnVector { ty, len: n, validity: move validity, ints: move xs })
+            }
+            .Float64 => {
+                if pos + n * 8u64 > total { fail .Exec { message: "corrupt spill block: truncated floats" } }
+                let fs: Vec<f64> = Vec.filled(n, 0.0)
+                let dst = fs.slice_mut(0u64, n)
+                for r in 0..n {
+                    dst[r] = std.f64.from_bits(spill_read_u64_le(raw, pos))
+                    pos += 8u64
+                }
+                cols.push(columnar.ColumnVector { ty: .Float64, len: n, validity: move validity, floats: move fs })
+            }
+            .Varchar => {
+                let ss: Vec<str> = Vec.with_capacity(n)
+                for _r in 0..n {
+                    if pos + 4u64 > total { fail .Exec { message: "corrupt spill block: truncated str len" } }
+                    let slen = spill_read_u32_le(raw, pos).to_u64()
+                    pos += 4u64
+                    if pos + slen > total { fail .Exec { message: "corrupt spill block: truncated str payload" } }
+                    if slen == 0u64 {
+                        ss.push("")
+                    } else {
+                        let s = try { std.text.from_utf8_slice(raw[pos..(pos + slen)])? } catch {
+                            std.Malformed { .. } => fail .Exec { message: "corrupt spill block: invalid UTF-8 string" }
+                        }
+                        ss.push(move s)
+                    }
+                    pos += slen
+                }
+                cols.push(columnar.ColumnVector { ty: .Varchar, len: n, validity: move validity, strs: move ss })
+            }
+            .Blob => {
+                let bbs: Vec<Vec<u8>> = Vec.with_capacity(n)
+                for _r in 0..n {
+                    if pos + 4u64 > total { fail .Exec { message: "corrupt spill block: truncated blob len" } }
+                    let blen = spill_read_u32_le(raw, pos).to_u64()
+                    pos += 4u64
+                    if pos + blen > total { fail .Exec { message: "corrupt spill block: truncated blob payload" } }
+                    let bv: Vec<u8> = Vec.filled(blen, 0u8)
+                    let dst = bv.slice_mut(0u64, blen)
+                    for k in 0..blen { dst[k] = raw[pos + k] }
+                    bbs.push(move bv)
+                    pos += blen
+                }
+                cols.push(columnar.ColumnVector { ty: .Blob, len: n, validity: move validity, blobs: move bbs })
+            }
+        }
+    }
+    columnar.DataChunk { columns: move cols, row_count: n }
+}
+
+// ----------------------------------------------------------------------------
+// Streaming Block `SpillWriter` & `SpillReader` (64–256 KiB Zstd Frames + CRC32C)
+// ----------------------------------------------------------------------------
+
+/// Streaming block spill writer with reusable compression scratch buffers and
+/// incremental atomic `TempDirQuota` enforcement (peak RAM = O(1 block)).
+pub linear struct SpillWriter {
+    pub path: str
+    pub fd: std.os.Fd
+    pub codec: SpillCodec
+    pub target_block_bytes: u64
+    pub raw_buf: std.bytes.Bytes
+    pub comp_buf: Vec<u8>
+    pub frame_hdr: std.bytes.Bytes
+    pub zstd_scratch: std.compress.zstd.CompressScratch
+    pub blocks_written: u64
+    pub rows_written: u64
+    pub raw_bytes: u64
+    pub disk_bytes: u64
+}
+
+/// Open a new streaming spill file at `path`, writing the file header and reserving
+/// header bytes atomically against `quota`.
+pub fn SpillWriter.open(
+    path: str,
+    schema: columnar.Schema,
+    codec: SpillCodec,
+    target_block_bytes: u64,
+    quota: TempDirQuota,
+) -> SpillWriter needs { std.sys.Fs } fails { Error } {
+    let clamped_block = std.num.min(
+        std.num.max(target_block_bytes, SPILL_BLOCK_MIN_BYTES),
+        SPILL_BLOCK_MAX_BYTES,
+    )
+    let hdr = std.bytes.Bytes.with_capacity(12u64 + schema.columns.len())
+    hdr.push_u32_le(SPILL_FILE_MAGIC)
+    hdr.push_u16_le(SPILL_FORMAT_VERSION)
+    hdr.push_u16_le(0u16)
+    hdr.push_u32_le(schema.columns.len().to_u32())
+    for c in schema.columns {
+        hdr.push_byte(spill_ty_to_u8(c.ty))
+    }
+    let hdr_bytes = hdr.len()
+    if !quota.try_reserve(hdr_bytes) {
+        fail .Exec {
+            message: "Out of Memory Error: max_temp_directory_size exceeded (${quota.used() + hdr_bytes} > ${quota.max_bytes} bytes)"
+        }
+    }
+    let fd = try { std.sys.Fs.open(path, .Truncate)? } catch {
+        ioe => {
+            quota.release(hdr_bytes)
+            fail .Exec { message: "failed to open spill file '$path': ${std.text.show(ioe)}" }
+        }
+    }
+    let write_res = try std.sys.Fs.write_all(fd, hdr.view_of())
+    if write_res is .Err(ioe) {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+        quota.release(hdr_bytes)
+        fail .Exec { message: "failed to write spill header '$path': ${std.text.show(ioe)}" }
+    }
+    let _ = quota.files_created.fetch_add(1u64, .AcqRel)
+    SpillWriter {
+        path: path.clone()
+        fd: move fd
+        codec
+        target_block_bytes: clamped_block
+        raw_buf: std.bytes.Bytes.with_capacity(clamped_block)
+        comp_buf: Vec.with_capacity(clamped_block)
+        frame_hdr: std.bytes.Bytes.with_capacity(24u64)
+        zstd_scratch: std.compress.zstd.CompressScratch.new()
+        blocks_written: 0u64
+        rows_written: 0u64
+        raw_bytes: 0u64
+        disk_bytes: hdr_bytes
+    }
+}
+
+/// Stream one `DataChunk` as a compressed, CRC32C-verified block frame directly to disk.
+/// Automatically splits oversized chunks into sub-blocks targeting `target_block_bytes`.
+pub fn SpillWriter.write_chunk(
+    mut w: SpillWriter,
+    chunk: columnar.DataChunk,
+    quota: TempDirQuota,
+) needs { std.sys.Fs } fails { Error } {
+    if chunk.row_count == 0u64 { return }
+    let est = estimate_chunks_bytes([chunk.clone()])
+    if est > w.target_block_bytes && chunk.row_count > 64u64 {
+        let rows_per_block = std.num.max((chunk.row_count * w.target_block_bytes) / est, 64u64)
+        let off: u64 = 0u64
+        while off < chunk.row_count {
+            let take = std.num.min(rows_per_block, chunk.row_count - off)
+            let sub = chunk.slice_rows(off, take)
+            w.write_single_frame(sub, quota)?
+            off += take
+        }
+        return
+    }
+    w.write_single_frame(chunk, quota)?
+}
+
+priv fn SpillWriter.write_single_frame(
+    mut w: SpillWriter,
+    chunk: columnar.DataChunk,
+    quota: TempDirQuota,
+) needs { std.sys.Fs } fails { Error } {
+    w.raw_buf.clear()
+    spill_encode_chunk_into(chunk, mut w.raw_buf)
+    let raw_slice = w.raw_buf.view_of()
+    let raw_len = raw_slice.len()
+
+    let used_codec: u8 = 0u8
+    let payload_len = raw_len
+    if w.codec is .Zstd && raw_len >= 64u64 {
+        w.comp_buf.clear()
+        let comp_n = std.compress.zstd.compress_with_scratch_into(raw_slice, mut w.zstd_scratch, mut w.comp_buf)
+        if comp_n > 0u64 && comp_n < raw_len {
+            used_codec = 1u8
+            payload_len = comp_n
+        }
+    }
+
+    let crc = if used_codec == 1u8 {
+        std.hash.crc32c(w.comp_buf.view_of()[0..payload_len])
+    } else {
+        std.hash.crc32c(raw_slice)
+    }
+
+    let frame_total = 24u64 + payload_len
+    if !quota.try_reserve(frame_total) {
+        fail .Exec {
+            message: "Out of Memory Error: max_temp_directory_size exceeded (${quota.used() + frame_total} > ${quota.max_bytes} bytes)"
+        }
+    }
+
+    w.frame_hdr.clear()
+    w.frame_hdr.push_u32_le(SPILL_BLOCK_MAGIC)
+    w.frame_hdr.push_byte(used_codec)
+    w.frame_hdr.push_byte(0u8)
+    w.frame_hdr.push_u16_le(0u16)
+    w.frame_hdr.push_u32_le(chunk.row_count.to_u32())
+    w.frame_hdr.push_u32_le(raw_len.to_u32())
+    w.frame_hdr.push_u32_le(payload_len.to_u32())
+    w.frame_hdr.push_u32_le(crc)
+
+    try {
+        std.sys.Fs.write_all(w.fd, w.frame_hdr.view_of())?
+        if used_codec == 1u8 {
+            std.sys.Fs.write_all(w.fd, w.comp_buf.view_of()[0..payload_len])?
+        } else {
+            std.sys.Fs.write_all(w.fd, raw_slice)?
+        }
+    } catch {
+        ioe => {
+            quota.release(frame_total)
+            fail .Exec { message: "failed to write spill block to '${w.path}': ${std.text.show(ioe)}" }
+        }
+    }
+    w.blocks_written += 1u64
+    w.rows_written += chunk.row_count
+    w.raw_bytes += raw_len
+    w.disk_bytes += frame_total
+}
+
+/// Finalize the spill stream by writing the EOF footer and closing the file descriptor.
+pub fn SpillWriter.finish(move w: SpillWriter, quota: TempDirQuota) -> SpillFileStats needs { std.sys.Fs } fails { Error } {
+    let SpillWriter {
+        path: p,
+        fd,
+        blocks_written: blocks,
+        rows_written: rows,
+        raw_bytes: raw_b,
+        disk_bytes: used_so_far,
+        ..
+    } = move w
+    let footer = std.bytes.Bytes.with_capacity(24u64)
+    footer.push_u32_le(SPILL_EOF_MAGIC)
+    footer.push_u64_le(blocks)
+    footer.push_u64_le(rows)
+    let fcrc = std.hash.crc32c(footer.view_of())
+    footer.push_u32_le(fcrc)
+
+    let foot_len = footer.len()
+    if !quota.try_reserve(foot_len) {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try { std.sys.Fs.remove(p)?; true } catch { std.sys.IoError { .. } => false }
+        quota.release(used_so_far)
+        fail .Exec {
+            message: "Out of Memory Error: max_temp_directory_size exceeded (${quota.used() + foot_len} > ${quota.max_bytes} bytes)"
+        }
+    }
+    let wr = try std.sys.Fs.write_all(fd, footer.view_of())
+    let disk_b = used_so_far + foot_len
+    std.sys.Fs.close_quiet(move fd)
+    if wr is .Err(ioe) {
+        let _ = try { std.sys.Fs.remove(p)?; true } catch { std.sys.IoError { .. } => false }
+        quota.release(disk_b)
+        fail .Exec { message: "failed to write spill footer '$p': ${std.text.show(ioe)}" }
+    }
+    SpillFileStats {
+        blocks_written: blocks
+        rows_written: rows
+        raw_bytes: raw_b
+        disk_bytes: disk_b
+    }
+}
+
+/// Abort a streaming spill writer, closing and deleting the partial file and releasing quota.
+pub fn SpillWriter.abort(move w: SpillWriter, quota: TempDirQuota) needs { std.sys.Fs } {
+    let SpillWriter { path: p, fd, disk_bytes: used, .. } = move w
+    std.sys.Fs.close_quiet(move fd)
+    let _ = try { std.sys.Fs.remove(p)?; true } catch { std.sys.IoError { .. } => false }
+    quota.release(used)
+}
+
+/// Streaming block spill reader that reads and decompresses one CRC32C-verified block at a time
+/// with reusable scratch buffers (peak RAM = O(1 block)).
+pub linear struct SpillReader {
+    pub path: str
+    pub fd: std.os.Fd
+    pub file_size: u64
+    pub offset: u64
+    pub col_types: Vec<columnar.LogicalType>
+    pub io_buf: std.bytes.Bytes
+    pub raw_buf: Vec<u8>
+    pub zstd_scratch: std.compress.zstd.DecompressScratch
+    pub blocks_read: u64
+    pub eof: bool
+}
+
+/// Open a streaming `"DBSP"` v1 spill file for sequential block-by-block reading.
+pub fn SpillReader.open(path: str) -> SpillReader needs { std.sys.Fs } fails { Error } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch {
+        ioe => fail .Exec { message: "failed to open spill file '$path': ${std.text.show(ioe)}" }
+    }
+    let fsize = try { std.sys.Fs.size(fd)? } catch {
+        ioe => {
+            std.sys.Fs.close_quiet(move fd)
+            fail .Exec { message: "failed to stat spill file '$path': ${std.text.show(ioe)}" }
+        }
+    }
+    if fsize < 12u64 {
+        std.sys.Fs.close_quiet(move fd)
+        fail .Exec { message: "corrupt spill file '$path': file shorter than header ($fsize bytes)" }
+    }
+    let hdr = std.bytes.Bytes.with_capacity(12u64)
+    let hr = try std.sys.Fs.read_at(fd, 0u64, 12u64, mut hdr)
+    if hr is .Err(ioe) {
+        std.sys.Fs.close_quiet(move fd)
+        fail .Exec { message: "failed to read spill header '$path': ${std.text.show(ioe)}" }
+    }
+    let hb = hdr.view_of()
+    if hb.len() < 12u64
+        || spill_read_u32_le(hb, 0u64) != SPILL_FILE_MAGIC
+        || spill_read_u16_le(hb, 4u64) != SPILL_FORMAT_VERSION
+    {
+        std.sys.Fs.close_quiet(move fd)
+        fail .Exec { message: "corrupt spill file '$path': invalid DBSP header magic or version" }
+    }
+    let ncols = spill_read_u32_le(hb, 8u64).to_u64()
+    if 12u64 + ncols > fsize {
+        std.sys.Fs.close_quiet(move fd)
+        fail .Exec { message: "corrupt spill file '$path': truncated schema types" }
+    }
+    let col_types: Vec<columnar.LogicalType> = Vec.with_capacity(ncols)
+    if ncols > 0u64 {
+        let tbuf = std.bytes.Bytes.with_capacity(ncols)
+        let tr = try std.sys.Fs.read_at(fd, 12u64, ncols, mut tbuf)
+        if tr is .Err(ioe) {
+            std.sys.Fs.close_quiet(move fd)
+            fail .Exec { message: "failed to read spill schema '$path': ${std.text.show(ioe)}" }
+        }
+        let tb = tbuf.view_of()
+        for i in 0..ncols {
+            let ty_r = try spill_u8_to_ty(tb[i])
+            match ty_r {
+                .Ok(t) => col_types.push(t)
+                .Err(e) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    fail e
+                }
+            }
+        }
+    }
+    SpillReader {
+        path: path.clone()
+        fd: move fd
+        file_size: fsize
+        offset: 12u64 + ncols
+        col_types: move col_types
+        io_buf: std.bytes.Bytes.with_capacity(SPILL_BLOCK_DEFAULT_BYTES)
+        raw_buf: Vec.with_capacity(SPILL_BLOCK_DEFAULT_BYTES)
+        zstd_scratch: std.compress.zstd.DecompressScratch.new()
+        blocks_read: 0u64
+        eof: false
+    }
+}
+
+/// Read, verify CRC32C, decompress, and decode the next `DataChunk` from the spill stream.
+/// Returns `.None` upon reaching the verified `"EOF1"` footer.
+pub fn SpillReader.next_chunk(mut r: SpillReader) -> Option<columnar.DataChunk> needs { std.sys.Fs } fails { Error } {
+    if r.eof || r.offset >= r.file_size {
+        r.eof = true
+        return .None
+    }
+    if r.offset + 24u64 > r.file_size {
+        fail .Exec { message: "corrupt spill file '${r.path}': truncated block/footer header at ${r.offset}" }
+    }
+    r.io_buf.clear()
+    let got_hdr = try { std.sys.Fs.read_at(r.fd, r.offset, 24u64, mut r.io_buf)? } catch {
+        ioe => fail .Exec { message: "failed to read spill block header '${r.path}': ${std.text.show(ioe)}" }
+    }
+    if got_hdr < 24u64 {
+        fail .Exec { message: "corrupt spill file '${r.path}': short block header" }
+    }
+    let hb = r.io_buf.view_of()
+    let magic = spill_read_u32_le(hb, 0u64)
+    if magic == SPILL_EOF_MAGIC {
+        let expect_crc = spill_read_u32_le(hb, 20u64)
+        let actual_crc = std.hash.crc32c(hb[0..20])
+        if actual_crc != expect_crc {
+            fail .Exec { message: "corrupt spill file '${r.path}': EOF footer CRC32C mismatch" }
+        }
+        let total_blocks = spill_read_u64_le(hb, 4u64)
+        if total_blocks != r.blocks_read {
+            fail .Exec { message: "corrupt spill file '${r.path}': block count mismatch (${r.blocks_read} != $total_blocks)" }
+        }
+        r.offset += 24u64
+        r.eof = true
+        return .None
+    }
+    if magic != SPILL_BLOCK_MAGIC {
+        fail .Exec { message: "corrupt spill file '${r.path}': invalid block magic at ${r.offset}" }
+    }
+    let codec_b = hb[4]
+    let raw_len = spill_read_u32_le(hb, 12u64).to_u64()
+    let comp_len = spill_read_u32_le(hb, 16u64).to_u64()
+    let expect_crc = spill_read_u32_le(hb, 20u64)
+    if raw_len > SPILL_MAX_RAW_BLOCK_BYTES {
+        fail .Exec { message: "corrupt spill file '${r.path}': block raw_len $raw_len exceeds cap" }
+    }
+    r.offset += 24u64
+    if r.offset + comp_len > r.file_size {
+        fail .Exec { message: "corrupt spill file '${r.path}': truncated block payload" }
+    }
+
+    r.io_buf.clear()
+    let got_pay = try { std.sys.Fs.read_at(r.fd, r.offset, comp_len, mut r.io_buf)? } catch {
+        ioe => fail .Exec { message: "failed to read spill block payload '${r.path}': ${std.text.show(ioe)}" }
+    }
+    if got_pay < comp_len {
+        fail .Exec { message: "corrupt spill file '${r.path}': short block payload" }
+    }
+    r.offset += comp_len
+
+    let pay = r.io_buf.view_of()
+    let actual_crc = std.hash.crc32c(pay)
+    if actual_crc != expect_crc {
+        fail .Exec { message: "corrupt spill file '${r.path}': block CRC32C mismatch" }
+    }
+
+    let chunk = if codec_b == 0u8 {
+        spill_decode_chunk(pay)?
+    } else if codec_b == 1u8 {
+        r.raw_buf.clear()
+        let dec_len = try {
+            std.compress.zstd.decompress_with_scratch_into(
+                pay,
+                raw_len,
+                mut r.zstd_scratch,
+                mut r.raw_buf,
+            )?
+        } catch {
+            ze => fail .Exec { message: "corrupt spill block zstd decode error: ${std.text.show(ze)}" }
+        }
+        if dec_len != raw_len {
+            fail .Exec { message: "corrupt spill block: decompressed length mismatch ($dec_len != $raw_len)" }
+        }
+        spill_decode_chunk(r.raw_buf.view_of()[0..dec_len])?
+    } else {
+        fail .Exec { message: "corrupt spill file '${r.path}': unsupported codec tag $codec_b" }
+    }
+    r.blocks_read += 1u64
+    .Some(move chunk)
+}
+
+/// Close a `SpillReader` file descriptor.
+pub fn SpillReader.close(move r: SpillReader) needs { std.sys.Fs } {
+    let SpillReader { fd, .. } = move r
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Delete a spill file and release its size from `quota`.
+pub fn remove_spill_file(path: str, quota: TempDirQuota) needs { std.sys.Fs } {
+    let sz = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    quota.release(sz)
+}
+
+// ----------------------------------------------------------------------------
+// Backwards-Compatible High-Level Spill APIs (Backed by Streaming Block Spill)
+// ----------------------------------------------------------------------------
+
+/// Spill columnar `chunks` to disk inside `temp_directory` using streaming 128 KiB
+/// Zstd-compressed blocks with CRC32C verification, enforcing `max_temp_directory_size`.
+/// Returns the written spill file path.
 pub fn spill_chunks_to_temp(
     settings: Map<str, str>,
     spill_counter: u64,
@@ -183,33 +922,27 @@ pub fn spill_chunks_to_temp(
     } catch {
         ioe => fail .Exec { message: "failed to create temp_directory '$temp_dir': ${std.text.show(ioe)}" }
     }
-    let encoded = try {
-        formats.write_parquet_bytes(schema, chunks, .Zstd, 65536)?
-    } catch {
-        fe => fail .Format(fe)
+    let max_temp = parse_max_temp_dir_size_setting(settings)
+    let quota = TempDirQuota.new(max_temp)
+    if max_temp > 0u64 {
+        let existing = temp_dir_used_bytes(temp_dir)
+        let _ = quota.used_bytes.store(existing, .Release)
     }
-    let write_bytes = encoded.len()
-    if settings.get_view("MAX_TEMP_DIRECTORY_SIZE") is .Some(raw) {
-        let trimmed = raw.trim()
-        if !trimmed.is_empty() && sqlparser.to_upper_ascii(trimmed) != "UNLIMITED" {
-            if parse_byte_size(trimmed) is .Some(max_temp) {
-                let used = temp_dir_used_bytes(temp_dir)
-                if max_temp > 0 && used + write_bytes > max_temp {
-                    fail .Exec {
-                        message: "Out of Memory Error: max_temp_directory_size exceeded (${used + write_bytes} > $max_temp bytes)"
-                    }
-                }
-            }
+
+    let safe_tag = sanitize_spill_tag(tag)
+    let uid = std.sync.next_unique_id()
+    let file_name = "${safe_tag}_${spill_counter}_${uid}.dbsp"
+    let full_path = std.path.join(temp_dir, file_name)
+
+    let writer = SpillWriter.open(full_path, schema, .Zstd, SPILL_BLOCK_DEFAULT_BYTES, quota)?
+    for ch in chunks {
+        let wr = try writer.write_chunk(ch, quota)
+        if wr is .Err(e) {
+            writer.abort(quota)
+            fail e
         }
     }
-    let safe_tag = sanitize_spill_tag(tag)
-    let file_name = "${safe_tag}_${spill_counter}_${write_bytes}.parquet"
-    let full_path = std.path.join(temp_dir, file_name)
-    try {
-        std.sys.Fs.write(full_path, encoded)?
-    } catch {
-        ioe => fail .Exec { message: "failed to write spill file '$full_path': ${std.text.show(ioe)}" }
-    }
+    let _stats = writer.finish(quota)?
     full_path
 }
 
@@ -228,8 +961,39 @@ pub fn spill_chunks_with_pool(
     path
 }
 
-/// Reload columnar `DataChunk`s from a spilled Parquet file on disk.
+/// Reload columnar `DataChunk`s from a spilled file on disk.
+/// Streams block-by-block for `"DBSP"` v1 spill files and falls back to Parquet
+/// for legacy `.parquet` spill files.
 pub fn load_spilled_chunks(path: str) -> Vec<columnar.DataChunk> needs { std.sys.Fs } fails { Error } {
+    // Peek magic bytes to dispatch `"DBSP"` streaming block reader vs legacy Parquet.
+    let is_dbsp = try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let b = std.bytes.Bytes.with_capacity(4u64)
+        let n = std.sys.Fs.read_at(fd, 0u64, 4u64, mut b)?
+        n == 4u64 && spill_read_u32_le(b.view_of(), 0u64) == SPILL_FILE_MAGIC
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if is_dbsp {
+        let reader = SpillReader.open(path)?
+        let out: Vec<columnar.DataChunk> = []
+        while true {
+            let nr = try reader.next_chunk()
+            match move nr {
+                .Ok(.Some(ch)) => out.push(move ch)
+                .Ok(.None) => break
+                .Err(e) => {
+                    reader.close()
+                    fail e
+                }
+            }
+        }
+        reader.close()
+        return out
+    }
+
+    // Legacy Parquet spill fallback
     let raw = try {
         std.sys.Fs.read(path)?
     } catch {
