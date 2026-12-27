@@ -1,0 +1,668 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave 30 Track 30E: Iceberg Pure-Blood Attached Native REST / Mock Catalog Binder
+//
+// Wires `blood-data/pkg/iceberg`'s `IcebergRestCatalog`, `MockRestCatalog`, and
+// `ICEBERG_BUCKET` / `ICEBERG_TRUNCATE` transforms into DuckBlood:
+//   - `ICEBERG_TEST_CATALOG_INIT(root [, origins => [...]])`
+//   - `ICEBERG_TEST_CATALOG_REQUEST(method, path, body)`
+//   - `ICEBERG_LOAD_TABLE_RESPONSE(table)`
+//   - `ATTACH ... (TYPE ICEBERG, URI ..., PREFIX ..., ACCESS_DELEGATION_MODE ..., ...)`
+//     with live `/v1/config` handshake, defaults/overrides precedence, ETag/304 cache,
+//     HTTP request logging into `duckdb_logs_parsed('HTTP')`, and SigV4/delegation headers
+//   - Exported clean public hooks for frozen monoliths (`exec.blood`, `dml_ext.blood`,
+//     `engine/expr`) during Phase 30-Merge.
+// ============================================================================
+
+priv const ICEBERG_MOCK_KEY: str = "__ICEBERG_MOCK_CATALOG_STATE__"
+
+priv fn load_mock_catalog_from_eng(eng: Engine) -> Option<iceberg.MockRestCatalog> {
+    let .Some(raw) = eng.settings.lookup(ICEBERG_MOCK_KEY) else { return .None }
+    (try iceberg.MockRestCatalog.decode_state_json(raw)).ok()
+}
+
+priv fn save_mock_catalog_to_eng(mut eng: Engine, mock: iceberg.MockRestCatalog) {
+    eng.settings.insert(ICEBERG_MOCK_KEY.clone(), mock.encode_state_json())
+}
+
+priv fn load_rest_client_from_eng(eng: Engine, cat_key: str) -> Option<iceberg.IcebergRestCatalog> {
+    let .Some(raw) = eng.settings.lookup("__ICEBERG_REST_CLIENT__$cat_key") else { return .None }
+    (try iceberg.IcebergRestCatalog.decode_state_json(raw)).ok()
+}
+
+priv fn save_rest_client_to_eng(mut eng: Engine, cat_key: str, client: iceberg.IcebergRestCatalog) {
+    eng.settings.insert("__ICEBERG_REST_CLIENT__$cat_key", client.encode_state_json())
+}
+
+/// Push `IcebergRestCatalog.http_logs` into `eng.logs` using the exact JSON envelope expected by
+/// `scan_duckdb_logs_parsed_http` (`duckdb_logs_parsed('HTTP')`).
+priv fn flush_iceberg_http_logs(mut eng: Engine, mut client: iceberg.IcebergRestCatalog) {
+    if client.http_logs.is_empty() { return }
+    let allow_http = if eng.logging_enabled {
+        let mode_up = sqlparser.to_upper_ascii(eng.settings.lookup("LOGGING_MODE") ?? "LEVEL_ONLY")
+        let en_up = sqlparser.to_upper_ascii(eng.settings.lookup("ENABLED_LOG_TYPES") ?? "")
+        let dis_up = sqlparser.to_upper_ascii(eng.settings.lookup("DISABLED_LOG_TYPES") ?? "")
+        if mode_up == "ENABLE_SELECTED" {
+            en_up.contains("HTTP")
+        } else if mode_up == "DISABLE_SELECTED" {
+            !dis_up.contains("HTTP")
+        } else {
+            true
+        }
+    } else {
+        false
+    }
+    if allow_http {
+        for entry in client.http_logs {
+            let req_h_pairs: Vec<(str, columnar.Value)> = []
+            for hk in entry.request_headers.keys_view() {
+                if entry.request_headers.lookup(hk) is .Some(hv) {
+                    req_h_pairs.push((hk.clone(), .Varchar(hv)))
+                }
+            }
+            let resp_h_pairs: Vec<(str, columnar.Value)> = []
+            for hk in entry.response_headers.keys_view() {
+                if entry.response_headers.lookup(hk) is .Some(hv) {
+                    resp_h_pairs.push((hk.clone(), .Varchar(hv)))
+                }
+            }
+            let req_hdr_json = engine_expr.format_json_object_nested(req_h_pairs.view_of())
+            let resp_hdr_json = engine_expr.format_json_object_nested(resp_h_pairs.view_of())
+            let req_json = engine_expr.format_json_object_nested([
+                ("type", .Varchar(entry.method.clone())),
+                ("url", .Varchar(entry.url.clone())),
+                ("headers", .Varchar(move req_hdr_json)),
+            ])
+            let resp_json = engine_expr.format_json_object_nested([
+                ("status", .Int64(entry.status.to_i64())),
+                ("headers", .Varchar(move resp_hdr_json)),
+            ])
+            let msg_json = engine_expr.format_json_object_nested([
+                ("request", .Varchar(move req_json)),
+                ("response", .Varchar(move resp_json)),
+            ])
+            let ts_next = (eng.logs.len() + 1).to_i64() * 1000i64
+            eng.logs.push(LogEntry {
+                scope: "CONNECTION"
+                timestamp_us: ts_next
+                log_type: "HTTP"
+                log_level: "INFO"
+                message: move msg_json
+            })
+        }
+    }
+    client.http_logs.clear()
+}
+
+priv fn parse_extra_headers_map(raw: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return out }
+    // Handle JSON object `{"k": "v"}` or DuckDB `MAP {'k': 'v'}` syntax
+    if (try iceberg.RJson.parse(trimmed)).ok() is .Some(.Obj(pairs)) {
+        for p in pairs {
+            if p.1 is .Str(vs) { out.insert(p.0.clone(), vs.clone()) }
+        }
+        return out
+    }
+    let inner = trimmed
+    if (try inner.find("{")).ok() is .Some(lb) {
+        if (try inner.find_from("}", lb + 1)).ok() is .Some(rb) {
+            let v: view str = inner[(lb + 1)..rb]
+            inner = v.to_owned()
+        }
+    }
+    for pair in inner.split(",") {
+        if (try pair.find(":")).ok() is .Some(cp) {
+            let k_v: view str = pair[0..cp]
+            let v_v: view str = pair[(cp + 1)..pair.len()]
+            let k = k_v.trim().replace("'", "").replace("\"", "")
+            let v = v_v.trim().replace("'", "").replace("\"", "")
+            if !k.is_empty() { out.insert(k, v) }
+        }
+    }
+    out
+}
+
+/// Live `ATTACH ... (TYPE ICEBERG, ...)` handler wired directly from `ext_exec.blood::exec_attach`.
+/// Runs real `/v1/config` negotiation against the in-process `MockRestCatalog` when attached to
+/// a registered mock origin, emits HTTP logs, and initializes catalog schemas.
+pub fn exec_iceberg_attach(
+    mut eng: Engine,
+    name: str,
+    uri: str,
+    read_only: bool,
+) -> QueryResult needs {
+    std.sys.Clock,
+} fails { engine_core.Error } {
+    let key = Engine.table_key(name)
+    let _ = eng.attached_dbs.insert(key.clone())
+    let _ = eng.schemas.insert(key.clone())
+    let _ = eng.schemas.insert("$key.DEFAULT")
+    eng.settings.insert("__ICEBERG_ATTACH__$key", uri.clone())
+    if !uri.is_empty() {
+        eng.settings.insert("__ATTACH_URI__$key", uri.clone())
+    }
+    eng.settings.insert("__ATTACH_RO__$key", if read_only { "1" } else { "0" })
+
+    let cfg = iceberg.RestCatalogConfig {
+        catalog_name: name.clone()
+        uri: uri.clone()
+        warehouse: uri.clone()
+    }
+    if !uri.is_empty() { let _ = cfg.explicit_keys.insert("WAREHOUSE") }
+
+    // Collect ATTACH options directly from `__CURRENT_QUERY__` (since `w25_collect_attach_options`
+    // may have already consumed `__ATTACH_EXT_OPTS__`) and merge any remaining stashed options.
+    let raw_opts = w25_parse_attach_options_map(eng.settings.lookup("__CURRENT_QUERY__") ?? "")
+    let opts_map: Map<str, str> = Map.new()
+    for ok in raw_opts.keys_view() {
+        if raw_opts.get_view(ok) is .Some(ov) {
+            let k_up = sqlparser.to_upper_ascii(ok.trim())
+            let v_s = ov.to_owned()
+            opts_map.insert(k_up.clone(), v_s.clone())
+            eng.settings.insert("__ICEBERG_OPT__${key}__$k_up", v_s.clone())
+            if k_up == "URI" || k_up == "ENDPOINT" {
+                eng.settings.insert("__ICEBERG_ATTACH__$key", v_s)
+            }
+        }
+    }
+    let last_j_opt = eng.settings.remove("__ATTACH_LAST_OPTS__")
+    let ext_j_opt = eng.settings.remove("__ATTACH_EXT_OPTS__")
+    for j_opt in [last_j_opt, ext_j_opt] {
+        if j_opt is .Some(j) {
+            if (try std.json.decode<Map<str, str>>(j)).ok() is .Some(stashed) {
+                for ok in stashed.keys_view() {
+                    if stashed.get_view(ok) is .Some(ov) {
+                        let k_up = sqlparser.to_upper_ascii(ok.trim())
+                        let v_s = ov.to_owned()
+                        if !opts_map.contains(k_up) {
+                            opts_map.insert(k_up.clone(), v_s.clone())
+                            eng.settings.insert("__ICEBERG_OPT__${key}__$k_up", v_s.clone())
+                            if k_up == "URI" || k_up == "ENDPOINT" {
+                                eng.settings.insert("__ICEBERG_ATTACH__$key", v_s)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for ok in opts_map.keys_view() {
+        let ov = opts_map.lookup(ok) ?? ""
+        let _ = cfg.explicit_keys.insert(ok.clone())
+        if ok == "URI" || ok == "ENDPOINT" {
+            cfg.uri = ov
+        } else if ok == "PREFIX" {
+            cfg.prefix = ov
+        } else if ok == "DEFAULT_SCHEMA" {
+            cfg.default_schema = ov
+        } else if ok == "NAMESPACE_SEPARATOR" {
+            cfg.namespace_separator = ov
+        } else if ok == "ENCODE_ENTIRE_PREFIX" {
+            let vl = sqlparser.to_upper_ascii(ov.trim())
+            cfg.encode_entire_prefix = vl == "TRUE" || vl == "1"
+        } else if ok == "AUTHORIZATION_TYPE" {
+            cfg.authorization_type = ov
+        } else if ok == "ACCESS_DELEGATION_MODE" {
+            cfg.access_delegation_mode = ov
+        } else if ok == "STAGE_CREATE_TABLES" {
+            let vl = sqlparser.to_upper_ascii(ov.trim())
+            cfg.stage_create_tables = vl == "TRUE" || vl == "1"
+        } else if ok == "DISABLE_MULTI_TABLE_COMMIT" {
+            let vl = sqlparser.to_upper_ascii(ov.trim())
+            cfg.disable_multi_table_commit = vl == "TRUE" || vl == "1"
+        } else if ok == "SIGV4_REGION" {
+            cfg.sigv4_region = ov
+        } else if ok == "SIGV4_SERVICE" {
+            cfg.sigv4_service = ov
+        } else if ok == "EXTRA_HTTP_HEADERS" {
+            cfg.extra_http_headers = parse_extra_headers_map(ov)
+        }
+    }
+
+    // If mock catalog is active (or attaching `http://iceberg-mock.invalid`), run live `/v1/config` handshake!
+    let mock_opt = load_mock_catalog_from_eng(eng)
+    let eff_mock_opt: Option<iceberg.MockRestCatalog> = if mock_opt.is_some() {
+        mock_opt
+    } else if cfg.uri.starts_with("http://iceberg-mock.invalid") {
+        let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+        (try iceberg.MockRestCatalog.init("/tmp/opencode/iceberg-native-auto", [], now_ms)).ok()
+    } else {
+        .None
+    }
+
+    if eff_mock_opt is .Some(m) {
+        let mock = m.clone()
+        if !cfg.uri.is_empty() && (cfg.uri.starts_with("http://") || cfg.uri.starts_with("https://")) {
+            let client = try {
+                iceberg.IcebergRestCatalog.attach_mock(cfg, mut mock)?
+            } catch {
+                e => {
+                    // Clean up partial attach on handshake failure
+                    let _ = eng.attached_dbs.remove(key)
+                    let _ = eng.schemas.remove(key)
+                    let _ = eng.schemas.remove("$key.DEFAULT")
+                    let _ = eng.settings.remove("__ICEBERG_ATTACH__$key")
+                    fail .Exec { message: e.message() }
+                }
+            }
+            flush_iceberg_http_logs(mut eng, mut client)
+            save_mock_catalog_to_eng(mut eng, mock)
+            save_rest_client_to_eng(mut eng, key, client)
+            return make_status_result("status", "Attached Iceberg REST catalog '$name'")
+        }
+    }
+
+    let plain_client = iceberg.IcebergRestCatalog { config: cfg }
+    save_rest_client_to_eng(mut eng, key, plain_client)
+    make_status_result("status", "Attached Iceberg catalog '$name'")
+}
+
+/// `CALL iceberg_test_catalog_init(root [, origins => ['http://...']])` TVF.
+pub fn scan_iceberg_test_catalog_init_tvf(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    args: [sqlparser.ExprId],
+    named_args: [(str, sqlparser.ExprId)],
+    outer_vals: Map<str, columnar.Value>,
+    alias: str,
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    if args.is_empty() {
+        fail .Bind { message: "Invalid Input Error: iceberg_test_catalog_init requires a root directory argument" }
+    }
+    if arena.exprs[args[0].raw.to_u64()] is .LiteralNull {
+        fail .Exec { message: "Invalid Input Error: Native catalog root, method and path cannot be NULL" }
+    }
+    let root_val = eval_arg_str_outer(mut eng, arena, args[0], outer_vals)?
+    let extra_origins: Vec<str> = []
+    for na in named_args {
+        if na.0 == "ORIGINS" {
+            if arena.exprs[na.1.raw.to_u64()] is .LiteralNull {
+                fail .Exec { message: "Invalid Input Error: Native catalog origins cannot be NULL" }
+            }
+            let raw_o = eval_arg_str_outer(mut eng, arena, na.1, outer_vals)?
+            let cleaned = raw_o.trim()
+            if cleaned.starts_with("[") && cleaned.ends_with("]") {
+                let inner_v: view str = cleaned[1..(cleaned.len() - 1)]
+                let inner_s = inner_v.to_owned()
+                for part in inner_s.split(",") {
+                    let p = part.trim().replace("'", "").replace("\"", "")
+                    if !p.is_empty() { extra_origins.push(p) }
+                }
+            } else if !cleaned.is_empty() {
+                extra_origins.push(cleaned)
+            }
+        }
+    }
+
+    if load_mock_catalog_from_eng(eng) is .Some(ex) {
+        let existing = ex.clone()
+        if existing.root != root_val.trim() {
+            fail .Exec { message: "Invalid Input Error: Native Iceberg test catalog is already initialized with another root" }
+        }
+        for o in extra_origins {
+            try { existing.add_origin(o)? } catch { e => fail .Exec { message: e.message() } }
+        }
+        save_mock_catalog_to_eng(mut eng, existing)
+    } else {
+        let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+        let mock = try {
+            iceberg.MockRestCatalog.init(root_val, extra_origins.view_of(), now_ms)?
+        } catch {
+            e => fail .Exec { message: "Invalid Input Error: ${e.message()}" }
+        }
+        save_mock_catalog_to_eng(mut eng, mock)
+    }
+
+    let schema = columnar.Schema.new([columnar.ColumnDef { name: "Success", ty: .Bool }])
+    let c0 = columnar.ColumnVector.with_capacity(.Bool, 1)
+    c0.push_bool(true)
+    let qual = if alias.is_empty() { "iceberg_test_catalog_init" } else { alias.clone() }
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(schema, qual)
+        chunks: [columnar.DataChunk.from_columns([move c0])]
+        stats: QueryStats {}
+    }
+}
+
+/// `SELECT status, body FROM iceberg_test_catalog_request(method, path, body)` TVF.
+pub fn scan_iceberg_test_catalog_request_tvf(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    args: [sqlparser.ExprId],
+    outer_vals: Map<str, columnar.Value>,
+    alias: str,
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    if args.len() < 3 {
+        fail .Bind { message: "Invalid Input Error: iceberg_test_catalog_request(method, path, body) requires 3 arguments" }
+    }
+    if arena.exprs[args[0].raw.to_u64()] is .LiteralNull || arena.exprs[args[1].raw.to_u64()] is .LiteralNull {
+        fail .Exec { message: "Invalid Input Error: Native catalog root, method and path cannot be NULL" }
+    }
+    let method = eval_arg_str_outer(mut eng, arena, args[0], outer_vals)?
+    let path = eval_arg_str_outer(mut eng, arena, args[1], outer_vals)?
+    if !path.starts_with("/") {
+        fail .Exec { message: "Invalid Input Error: Native catalog request path must start with '/'" }
+    }
+    let body = if arena.exprs[args[2].raw.to_u64()] is .LiteralNull {
+        ""
+    } else {
+        let bv = eval_arg_val_outer(mut eng, arena, args[2], outer_vals)?
+        if bv is .Null { "" } else { bv.to_display_str() }
+    }
+
+    let mock = match load_mock_catalog_from_eng(eng) {
+        .Some(m) => m
+        .None => {
+            let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+            try { iceberg.MockRestCatalog.init("/tmp/opencode/iceberg-native-default", [], now_ms)? } catch {
+                e => fail .Exec { message: e.message() }
+            }
+        }
+    }
+    let resp = mock.request(method, path, body, Map.new())
+    save_mock_catalog_to_eng(mut eng, mock)
+
+    let schema = columnar.Schema.new([
+        columnar.ColumnDef { name: "status", ty: .Int64 },
+        columnar.ColumnDef { name: "body", ty: .Varchar },
+    ])
+    let c0 = columnar.ColumnVector.from_i64([resp.status.to_i64()])
+    let c1 = columnar.ColumnVector.from_str([resp.body])
+    let qual = if alias.is_empty() { "iceberg_test_catalog_request" } else { alias.clone() }
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(schema, qual)
+        chunks: [columnar.DataChunk.from_columns([move c0, move c1])]
+        stats: QueryStats {}
+    }
+}
+
+/// Extract a raw `catalog.namespace.table` identifier from either a string literal or dotted column ref AST node.
+priv fn extract_iceberg_table_arg(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    arg_id: sqlparser.ExprId,
+    outer_vals: Map<str, columnar.Value>,
+) -> str needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    match arena.exprs[arg_id.raw.to_u64()] {
+        .ColumnRef { table, name } => {
+            if table.is_empty() { name.clone() } else { "$table.$name" }
+        }
+        _ => eval_arg_str_outer(mut eng, arena, arg_id, outer_vals)?
+    }
+}
+
+/// `SELECT metadata_location, metadata, config, storage_credentials, request_url FROM iceberg_load_table_response(tbl)` TVF.
+pub fn scan_iceberg_load_table_response_tvf(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    args: [sqlparser.ExprId],
+    outer_vals: Map<str, columnar.Value>,
+    alias: str,
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    if args.is_empty() {
+        fail .Bind { message: "Binder Error: iceberg_load_table_response(table) requires a table argument" }
+    }
+    let raw_target = extract_iceberg_table_arg(mut eng, arena, args[0], outer_vals)?
+    let parts = raw_target.split(".")
+    if parts.len() < 3 {
+        fail .Bind { message: "Binder Error: iceberg_load_table_response expects catalog.namespace.table, got '$raw_target'" }
+    }
+    let cat_key = Engine.table_key(engine_expr.strip_ident_quotes(parts[0]))
+    let tbl_name = engine_expr.strip_ident_quotes(parts[parts.len() - 1])
+    let ns_parts: Vec<str> = []
+    for i in 1..(parts.len() - 1) {
+        ns_parts.push(engine_expr.strip_ident_quotes(parts[i]))
+    }
+
+    let .Some(client) = load_rest_client_from_eng(eng, cat_key) else {
+        fail .Bind { message: "Catalog Error: Iceberg catalog '${parts[0]}' is not attached" }
+    }
+    let .Some(mock) = load_mock_catalog_from_eng(eng) else {
+        fail .Exec { message: "Catalog Error: Iceberg mock catalog is not initialized" }
+    }
+    let ltr = try {
+        client.load_table_mock(mut mock, ns_parts.view_of(), tbl_name)?
+    } catch {
+        e => fail .Exec { message: e.message() }
+    }
+    flush_iceberg_http_logs(mut eng, mut client)
+    save_mock_catalog_to_eng(mut eng, mock)
+    save_rest_client_to_eng(mut eng, cat_key, client)
+
+    let cfg_pairs: Vec<(str, iceberg.RJson)> = []
+    for k in ltr.config.keys_view() {
+        if ltr.config.lookup(k) is .Some(v) { cfg_pairs.push((k.clone(), .Str(v))) }
+    }
+    let creds_arr: Vec<iceberg.RJson> = []
+    for sc in ltr.storage_credentials {
+        let cp: Vec<(str, iceberg.RJson)> = []
+        for k in sc.config.keys_view() {
+            if sc.config.lookup(k) is .Some(v) { cp.push((k.clone(), .Str(v))) }
+        }
+        creds_arr.push(.Obj([("prefix", .Str(sc.prefix.clone())), ("config", .Obj(move cp))]))
+    }
+
+    let schema = columnar.Schema.new([
+        columnar.ColumnDef { name: "metadata_location", ty: .Varchar },
+        columnar.ColumnDef { name: "metadata", ty: .Varchar },
+        columnar.ColumnDef { name: "config", ty: .Varchar },
+        columnar.ColumnDef { name: "storage_credentials", ty: .Varchar },
+        columnar.ColumnDef { name: "request_url", ty: .Varchar },
+    ])
+    let c0 = columnar.ColumnVector.from_str([ltr.metadata_location])
+    let c1 = columnar.ColumnVector.from_str([ltr.metadata_json])
+    let c2 = columnar.ColumnVector.from_str([iceberg.RJson.Obj(move cfg_pairs).encode()])
+    let c3 = columnar.ColumnVector.from_str([iceberg.RJson.Arr(move creds_arr).encode()])
+    let c4 = columnar.ColumnVector.from_str([ltr.request_url])
+    let qual = if alias.is_empty() { "iceberg_load_table_response" } else { alias.clone() }
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(schema, qual)
+        chunks: [columnar.DataChunk.from_columns([move c0, move c1, move c2, move c3, move c4])]
+        stats: QueryStats {}
+    }
+}
+
+// ============================================================================
+// Exported Clean Public Hooks for Frozen Monoliths (Phase 30-Merge)
+// ============================================================================
+
+/// Phase 30-Merge hook for `exec_opt_storage.blood` (`CREATE SCHEMA cat.ns`):
+/// returns `true` if `cat_key` is an attached Iceberg REST catalog and the namespace was created.
+pub fn try_exec_iceberg_create_schema(
+    mut eng: Engine,
+    cat_key: str,
+    ns_parts: [str],
+    if_not_exists: bool,
+) -> bool fails { engine_core.Error } {
+    let .Some(client) = load_rest_client_from_eng(eng, cat_key) else { return false }
+    let .Some(mock) = load_mock_catalog_from_eng(eng) else { return false }
+    let res = try client.create_namespace_mock(mut mock, ns_parts, Map.new())
+    flush_iceberg_http_logs(mut eng, mut client)
+    save_mock_catalog_to_eng(mut eng, mock)
+    save_rest_client_to_eng(mut eng, cat_key, client)
+    match res {
+        .Ok(_) => {
+            let ns_vec: Vec<str> = Vec.with_capacity(ns_parts.len())
+            for p in ns_parts { ns_vec.push(p.clone()) }
+            let joined = std.text.join(ns_vec, ".")
+            let _ = eng.schemas.insert("$cat_key.${Engine.table_key(joined)}")
+            true
+        }
+        .Err(e) => {
+            if if_not_exists && e.message().contains("AlreadyExistsException") {
+                return true
+            }
+            fail .Exec { message: e.message() }
+        }
+    }
+}
+
+/// Phase 30-Merge hook for `exec_opt_storage.blood` (`CREATE TABLE cat.ns.tbl (...)`):
+/// creates the table via REST (staged or direct) and returns `true` when handled.
+pub fn try_exec_iceberg_create_table(
+    mut eng: Engine,
+    cat_key: str,
+    ns_parts: [str],
+    tbl_name: str,
+    schema: columnar.Schema,
+    properties: Map<str, str>,
+) -> bool fails { engine_core.Error } {
+    let .Some(client) = load_rest_client_from_eng(eng, cat_key) else { return false }
+    let .Some(mock) = load_mock_catalog_from_eng(eng) else { return false }
+    let _ = try {
+        client.create_table_mock(mut mock, ns_parts, tbl_name, schema, properties)?
+    } catch {
+        e => {
+            flush_iceberg_http_logs(mut eng, mut client)
+            save_mock_catalog_to_eng(mut eng, mock)
+            save_rest_client_to_eng(mut eng, cat_key, client)
+            fail .Exec { message: e.message() }
+        }
+    }
+    flush_iceberg_http_logs(mut eng, mut client)
+    save_mock_catalog_to_eng(mut eng, mock)
+    save_rest_client_to_eng(mut eng, cat_key, client)
+    true
+}
+
+/// Phase 30-Merge hook for `exec_opt_storage.blood` (`DROP TABLE cat.ns.tbl`):
+pub fn try_exec_iceberg_drop_table(
+    mut eng: Engine,
+    cat_key: str,
+    ns_parts: [str],
+    tbl_name: str,
+    if_exists: bool,
+) -> bool fails { engine_core.Error } {
+    let .Some(client) = load_rest_client_from_eng(eng, cat_key) else { return false }
+    let .Some(mock) = load_mock_catalog_from_eng(eng) else { return false }
+    let res = try client.drop_table_mock(mut mock, ns_parts, tbl_name)
+    flush_iceberg_http_logs(mut eng, mut client)
+    save_mock_catalog_to_eng(mut eng, mock)
+    save_rest_client_to_eng(mut eng, cat_key, client)
+    match res {
+        .Ok(_) => true
+        .Err(e) => {
+            if if_exists && e.message().contains("NoSuchTableException") {
+                return true
+            }
+            fail .Exec { message: e.message() }
+        }
+    }
+}
+
+/// Phase 30-Merge hook for `exec.blood` (`SELECT ... FROM cat.ns.tbl`):
+/// resolves an attached Iceberg REST catalog table and scans its current metadata snapshot.
+pub fn try_scan_iceberg_catalog_table(
+    mut eng: Engine,
+    cat_key: str,
+    ns_parts: [str],
+    tbl_name: str,
+    alias: str,
+) -> Option<ScanOutput> fails { engine_core.Error } {
+    let .Some(client) = load_rest_client_from_eng(eng, cat_key) else { return .None }
+    let .Some(mock) = load_mock_catalog_from_eng(eng) else { return .None }
+    let ltr = try {
+        client.load_table_mock(mut mock, ns_parts, tbl_name)?
+    } catch {
+        e => {
+            flush_iceberg_http_logs(mut eng, mut client)
+            save_mock_catalog_to_eng(mut eng, mock)
+            save_rest_client_to_eng(mut eng, cat_key, client)
+            fail .Bind { message: e.message() }
+        }
+    }
+    flush_iceberg_http_logs(mut eng, mut client)
+    save_mock_catalog_to_eng(mut eng, mock)
+    save_rest_client_to_eng(mut eng, cat_key, client)
+
+    let meta = try {
+        let bs: [u8] = ltr.metadata_json
+        iceberg.parse_table_metadata_json(bs)?
+    } catch {
+        e => fail .Iceberg(e)
+    }
+    let schema = meta.schema()
+    let qual = if alias.is_empty() { tbl_name.clone() } else { alias.clone() }
+    .Some(ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(schema, qual)
+        chunks: []
+        stats: QueryStats {}
+    })
+}
+
+/// Phase 30-Merge scalar hook for `ICEBERG_BUCKET(num_buckets, val)`:
+/// dispatches NULL-safely to exact Apache Iceberg Appendix B Murmur3 x86_32 bucket transform.
+pub fn eval_iceberg_bucket_sql(
+    num_buckets_val: columnar.Value,
+    val: columnar.Value,
+) -> columnar.Value fails { engine_core.Error } {
+    if num_buckets_val is .Null || val is .Null { return .Null }
+    let nb = match num_buckets_val {
+        .Int64(n) => n.to_i32()
+        _ => fail .Exec { message: "iceberg_bucket: num_buckets must be an integer" }
+    }
+    let res = match val {
+        .Int64(n) => try iceberg.iceberg_bucket_i64(nb, n)
+        .Date(d) => try iceberg.iceberg_bucket_i64(nb, d)
+        .Timestamp(us) => try iceberg.iceberg_bucket_i64(nb, us)
+        .Varchar(s) => try iceberg.iceberg_bucket_str(nb, s)
+        .Blob(bs) => try iceberg.iceberg_bucket_bytes(nb, bs.view_of())
+        _ => fail .Exec { message: "iceberg_bucket: unsupported input value type" }
+    }
+    match res {
+        .Ok(b) => .Int64(b.to_i64())
+        .Err(e) => fail .Exec { message: e.message() }
+    }
+}
+
+/// Phase 30-Merge scalar hook for `ICEBERG_TRUNCATE(width, val)`:
+/// dispatches NULL-safely to exact Apache Iceberg truncate transform.
+pub fn eval_iceberg_truncate_sql(
+    width_val: columnar.Value,
+    val: columnar.Value,
+) -> columnar.Value fails { engine_core.Error } {
+    if width_val is .Null || val is .Null { return .Null }
+    let w = match width_val {
+        .Int64(n) => n
+        _ => fail .Exec { message: "iceberg_truncate: width must be a positive integer" }
+    }
+    match val {
+        .Int64(n) => match (try iceberg.iceberg_truncate_i64(w, n)) {
+            .Ok(v) => .Int64(v)
+            .Err(e) => fail .Exec { message: e.message() }
+        }
+        .Varchar(s) => match (try iceberg.iceberg_truncate_str(w, s)) {
+            .Ok(v) => .Varchar(move v)
+            .Err(e) => fail .Exec { message: e.message() }
+        }
+        .Blob(bs) => match (try iceberg.iceberg_truncate_bytes(w, bs.view_of())) {
+            .Ok(v) => .Blob(move v)
+            .Err(e) => fail .Exec { message: e.message() }
+        }
+        _ => fail .Exec { message: "iceberg_truncate: unsupported input value type" }
+    }
+}
