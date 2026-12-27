@@ -576,8 +576,8 @@ priv fn fast_split_newline_ranges(data: [u8], start: u64, end: u64, n_parts: u64
 // CSV Dialect Helpers + Fast Parallel Direct-to-ColumnVector CSV Scanner
 // ============================================================================
 
-/// Sniff `escape = '\\'` when `escape_mode` is explicitly set (e.g. `escape_mode='anywhere'`)
-/// and default `escape == quote` produces unbalanced quotes on sampled lines while `\\` balances them.
+/// Sniff `escape = '\\'` via our unified CleverCSV multi-hypothesis sniffer when `escape_mode`
+/// is explicitly set (e.g. `escape_mode='anywhere'`) and default `escape == quote` fails to balance.
 priv fn csv_maybe_sniff_backslash_escape(plain: [u8], mut copts: formats.CsvOptions) {
     if !copts.auto_detect || copts.escape_specified || !copts.has_quote || !copts.has_escape {
         return
@@ -585,74 +585,8 @@ priv fn csv_maybe_sniff_backslash_escape(plain: [u8], mut copts: formats.CsvOpti
     if copts.escape != copts.quote || copts.escape_mode.trim().is_empty() {
         return
     }
-    let q = copts.quote
-    let d = copts.delimiter
-    let limit = std.num.min(plain.len(), 65536)
-    let pos: u64 = 0
-    let lines_checked: u64 = 0
-    let fixed_by_bs: u64 = 0
-    while pos < limit && lines_checked < 64 {
-        let ls = pos
-        while pos < limit && plain[pos] != '\n' { pos += 1 }
-        let le = pos
-        if pos < limit && plain[pos] == '\n' { pos += 1 }
-        if le > ls && plain[le - 1] == '\r' { le -= 1 }
-        if ls >= le { continue }
-        lines_checked += 1
-        // Simulate doubled-quote vs backslash-escape on this line
-        let has_bs_q = false
-        let dq_in_q = false
-        let dq_err = false
-        let i = ls
-        while i < le {
-            let c = plain[i]
-            if dq_in_q {
-                if c == q {
-                    if i + 1 < le && plain[i + 1] == q {
-                        i += 2
-                        continue
-                    }
-                    dq_in_q = false
-                    if i + 1 < le && plain[i + 1] != d {
-                        dq_err = true
-                    }
-                }
-            } else if c == q && (i == ls || plain[i - 1] == d) {
-                dq_in_q = true
-            }
-            i += 1
-        }
-        if dq_in_q { dq_err = true }
-
-        let bs_in_q = false
-        let bs_err = false
-        let j = ls
-        while j < le {
-            let c = plain[j]
-            if bs_in_q {
-                if c == '\\' && j + 1 < le {
-                    if plain[j + 1] == q { has_bs_q = true }
-                    j += 2
-                    continue
-                }
-                if c == q {
-                    bs_in_q = false
-                    if j + 1 < le && plain[j + 1] != d {
-                        bs_err = true
-                    }
-                }
-            } else if c == q && (j == ls || plain[j - 1] == d) {
-                bs_in_q = true
-            }
-            j += 1
-        }
-        if bs_in_q { bs_err = true }
-
-        if has_bs_q && dq_err && !bs_err {
-            fixed_by_bs += 1
-        }
-    }
-    if fixed_by_bs > 0 {
+    let sn = formats.sniff_csv_bytes(plain, copts)
+    if sn.escape == "\\" {
         copts.escape = '\\'
         copts.escape_specified = true
     }
@@ -1282,12 +1216,15 @@ priv fn try_fast_parse_csv_plain(
         }
     }
 
-    let ranges = fast_split_newline_ranges(plain, data_start_byte, plain.len(), eff_w)
-    let nw = ranges.len()
+    // Use exact 256x19 CSV DFA boundary monoid for parallel record-aligned slices!
+    let dfa = formats.build_csv_dfa(formats.csv_dfa_dialect_from_options(copts))
+    let block_sz = std.num.max(rem_bytes / eff_w, 64)
+    let dfa_bounds = formats.find_csv_parallel_boundaries(dfa, plain, data_start_byte, plain.len(), block_sz)
+    let nw = dfa_bounds.len()
     let wres: Vec<FastCsvWorkerRes> = std.tasks.run_workers(
         nw,
         { wid =>
-            let (rs, re) = ranges[wid]
+            let (rs, re, _) = dfa_bounds[wid]
             csv_fast_parse_slice(
                 plain,
                 rs,
@@ -2601,6 +2538,13 @@ priv fn scan_fast_read_csv(
     if comp_lo.is_empty() || comp_lo == "auto" {
         if csv_extract_copy_opt(cur_sql, "COMPRESSION") is .Some(sql_comp) {
             eff_copts.compression = move sql_comp
+        }
+    }
+    if eff_copts.dateformat.trim().is_empty() {
+        if csv_extract_copy_opt(cur_sql, "DATEFORMAT") is .Some(sql_df) {
+            if sqlparser.to_upper_ascii(sql_df.trim()) != "AUTO" {
+                eff_copts.dateformat = move sql_df
+            }
         }
     }
     if eff_copts.timestampformat.trim().is_empty() {
@@ -3985,10 +3929,13 @@ priv fn scan_fast_predecode_multi_files(
     }
 
     if fmt0 == "PARQUET" && where_opt.is_none() && !needed_cols.contains("FILE_ROW_GROUP_NUMBER") {
-        // Parallel local Parquet decode when all files are local, modest in size, and have no INT96 columns
+        // Parallel local Parquet decode with subtree leaf projection for flat, nested & VARIANT columns
         let raw_files: Vec<Vec<u8>> = Vec.with_capacity(nu)
         let proj_per_file: Vec<Vec<u64>> = Vec.with_capacity(nu)
+        let plan_per_file: Vec<Option<formats.ParquetProjectionPlan>> = Vec.with_capacity(nu)
         let cols_total_per_file: Vec<u64> = Vec.with_capacity(nu)
+        let needed_lower: Set<str> = Set.new()
+        for nc in needed_cols.items_view() { let _ = needed_lower.insert(uri_lower(nc)) }
         for uri in unique_uris {
             if !scan_fast_is_local_uri(uri) { return out }
             check_file_path_allowed(eng, uri)?
@@ -3996,15 +3943,22 @@ priv fn scan_fast_predecode_multi_files(
             if meta.size > SCAN_FAST_MAX_LOCAL_PARQUET_BYTES { return out }
             let cols_total = footer.leaves.len()
             let proj: Vec<u64> = []
-            if !needs_all_cols && !needed_cols.is_empty() {
-                for ci in 0..cols_total {
-                    if needed_cols.contains(sqlparser.to_upper_ascii(footer.leaves[ci].name)) {
-                        proj.push(ci)
+            let plan_opt: Option<formats.ParquetProjectionPlan> = if footer.has_nested_cols && !footer.root_children.is_empty() {
+                let target_set: Set<str> = if needs_all_cols || needed_lower.is_empty() { Set.new() } else { needed_lower.clone() }
+                let p = formats.plan_parquet_projection_by_names(footer, target_set, Map.new())
+                .Some(move p)
+            } else {
+                if !needs_all_cols && !needed_cols.is_empty() {
+                    for ci in 0..cols_total {
+                        if needed_cols.contains(sqlparser.to_upper_ascii(footer.leaves[ci].name)) {
+                            proj.push(ci)
+                        }
                     }
                 }
-            }
-            if !needs_all_cols && needed_cols.is_empty() && cols_total > 0 {
-                proj.push(0)
+                if !needs_all_cols && needed_cols.is_empty() && cols_total > 0 {
+                    proj.push(0)
+                }
+                .None
             }
             let has_int96 = for ci in 0..cols_total {
                 if footer.leaves[ci].physical_type is .Int96 { break true }
@@ -4015,6 +3969,7 @@ priv fn scan_fast_predecode_multi_files(
             let raw = try { eng.cache.read_all(uri)? } catch { e => fail .Vfs(e) }
             raw_files.push(move raw)
             proj_per_file.push(move proj)
+            plan_per_file.push(move plan_opt)
             cols_total_per_file.push(cols_total)
         }
         let w = std.num.min(n_workers, nu)
@@ -4043,7 +3998,12 @@ priv fn scan_fast_predecode_multi_files(
                         std.tasks.SimClock
                         std.tasks.Tasks.Deterministic
                     } {
-                        try formats.read_parquet_ranged(local_cache, uri, proj_per_file[ui].view_of(), [])
+                        match plan_per_file[ui] {
+                            .Some(plan) => try formats.read_parquet_ranged_projected(
+                                local_cache, uri, plan.clone(), [], formats.ParquetVirtualCols {},
+                            )
+                            .None => try formats.read_parquet_ranged(local_cache, uri, proj_per_file[ui].view_of(), [])
+                        }
                     }
                     local_cache.release()
                     mh.release()
