@@ -1,6 +1,6 @@
 # DuckBlood Architecture
 
-DuckBlood is a **100% pure-Blood (`v0.0.24+`), zero-`unsafe`, zero-FFI** vectorized columnar SQL OLAP, geospatial (**GEOS/PROJ/MVT + GeoParquet 2.0/1.1 / `gpio` + Tier 1 GDAL/OGR drivers**), full-text search (**BM25**), vector search (**HNSW/VSS**), and lakehouse (**DuckLake, Apache Iceberg, Delta Lake, SQLite, PostgreSQL, AWS S3/S3 Tables**) analytical engine, paired with a `pgvs3`-inspired immutable S3-FIFO + NVMe object-caching data plane.
+DuckBlood is a **100% pure-Blood (`v0.0.25+`), zero-`unsafe`, zero-FFI** vectorized columnar SQL OLAP, geospatial (**GEOS/PROJ/MVT + GeoParquet 2.0/1.1 / `gpio` + Tier 1 GDAL/OGR drivers**), full-text search (**BM25**), vector search (**HNSW/VSS**), and lakehouse (**DuckLake, Apache Iceberg, Delta Lake, SQLite, PostgreSQL, AWS S3/S3 Tables**) analytical engine, paired with a `pgvs3`-inspired immutable S3-FIFO + NVMe object-caching data plane.
 
 ---
 
