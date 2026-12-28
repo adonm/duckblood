@@ -59,7 +59,7 @@ priv fn sqlite_build_memfs_from_eng_tables(
         let k = ks[i]
         if !k.starts_with(pfx) { continue }
         if eng.tables.get_view(k) is .Some(td) {
-            let tname = td.name.clone()
+            let tname = sq_cp_strip_quotes(last_ident_part_raw(td.name))
             let rids: Vec<i64> = if eng.settings.get_view("__ROWID_DEL_RANGES__$k") is .Some(rj) {
                 let del_r = decode_u64_pair_list(rj.to_owned())
                 let tot_r = td.row_count()
@@ -219,4 +219,583 @@ priv fn sqlite_try_split_with_insert(sql: str) -> Option<(str, str)> {
     let sel_part: view str = trimmed[p..trimmed.len()]
     let eff_with = sqlite_rewrite_counting_recursive_cte(with_part.to_owned().trim())
     .Some((move tname, "${eff_with} ${sel_part.to_owned().trim()}"))
+}
+
+// ============================================================================
+// Wave 32 SQLite Helpers: Defaults, EXPLAIN Scan/Cardinality, Lazy TIME
+// Validation, and Multi-Connection Busy/Locked Commit Handling
+// ============================================================================
+
+/// Preserve compound DEFAULT SQL expressions (e.g. `'hello, ' || 'world'`) for SQLite tables
+/// so `PRAGMA table_info` displays `('hello, ' || 'world')` while `INSERT ... VALUES (DEFAULT)`
+/// still evaluates it cleanly.
+pub fn sqlite_fixup_create_table_defaults_w32(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    key: str,
+    ct_dbk: str,
+    col_defaults: [(str, sqlparser.ExprId)],
+) {
+    if !eng.sqlite_catalogs.contains(ct_dbk) || col_defaults.is_empty() { return }
+    let dmap = eng.table_defaults.remove(key) ?? Map.new()
+    for cd in col_defaults {
+        let eid = cd.1
+        let is_simple = match arena.exprs[eid.raw.to_u64()] {
+            .LiteralInt(_) | .LiteralFloat(_) | .LiteralStr(_) | .LiteralBool(_)
+                | .LiteralNull | .LiteralDate(_) | .LiteralTimestamp(_) => true
+            _ => false
+        }
+        if !is_simple {
+            let up_c = sqlparser.to_upper_ascii(cd.0)
+            let raw_s = expr_to_sql_str(arena, eid).trim()
+            if !raw_s.is_empty() {
+                let disp = if raw_s.starts_with("(") && raw_s.ends_with(")") {
+                    raw_s
+                } else {
+                    "($raw_s)"
+                }
+                dmap.insert(up_c, "SQL:$disp")
+            }
+        }
+    }
+    if !dmap.is_empty() {
+        eng.table_defaults.insert(key.clone(), move dmap)
+    }
+}
+
+priv fn sqlite_resolve_attached_cat_for_table(eng: Engine, name: str) -> Option<str> {
+    let tkey = resolve_table_key(eng, name)
+    if split_two_part(tkey) is .Some((sc_k, _)) && eng.sqlite_catalogs.contains(sc_k) {
+        return .Some(sc_k)
+    }
+    if !tkey.contains(".") {
+        let cur_k = Engine.table_key(eng.current_schema)
+        if eng.sqlite_catalogs.contains(cur_k) {
+            return .Some(cur_k)
+        }
+    }
+    .None
+}
+
+/// Adjust `EXPLAIN` scan node for attached SQLite tables:
+/// - Display name: `"Sqlite Scan"`
+/// - Respects `sqlite_enable_filter_pushdown` and `sqlite_all_varchar` for `"Filters"`
+/// - Cardinality estimate matches DuckDB's SQLite rowid span (`max_rowid - min_rowid`)
+pub fn sqlite_explain_adjust_scan_w32(
+    eng: Engine,
+    name: str,
+    mut est: u64,
+    mut ex: Vec<(str, str)>,
+) -> str {
+    if sqlite_resolve_attached_cat_for_table(eng, name).is_none() {
+        return "Seq Scan"
+    }
+    let fp_en = sqlparser.to_upper_ascii((eng.settings.lookup("SQLITE_ENABLE_FILTER_PUSHDOWN") ?? "true").trim()) != "FALSE"
+    if !fp_en || sqlite_is_all_varchar(eng) {
+        let kept: Vec<(str, str)> = Vec.with_capacity(ex.len())
+        for kv in ex {
+            if kv.0 != "Filters" { kept.push((kv.0.clone(), kv.1.clone())) }
+        }
+        ex = move kept
+    }
+    let tkey = resolve_table_key(eng, name)
+    if eng.tables.get_view(tkey) is .Some(tbl) {
+        let rc = tbl.row_count()
+        if rc == 0 {
+            est = 0
+        } else {
+            // Check if table has a single INTEGER/BIGINT PRIMARY KEY (SQLite rowid alias)
+            let pk_span_opt: Option<u64> = if eng.table_pks.get_view(tkey) is .Some(pks) && pks.len() == 1 {
+                if tbl.schema.find_column(pks[0]) is .Some(pci) && tbl.schema.columns[pci].ty is .Int64 {
+                    let has_v = false
+                    let mn: i64 = 0
+                    let mx: i64 = 0
+                    for ch in tbl.chunks {
+                        for r in 0..ch.row_count {
+                            if ch.columns[pci].get_value(r) is .Int64(iv) {
+                                if !has_v { mn = iv; mx = iv; has_v = true }
+                                else {
+                                    if iv < mn { mn = iv }
+                                    if iv > mx { mx = iv }
+                                }
+                            }
+                        }
+                    }
+                    if has_v && mx >= mn { .Some((mx - mn).to_u64()) } else { .None }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            if pk_span_opt is .Some(sp) {
+                est = sp
+            } else {
+                let del_r: Vec<(u64, u64)> = if eng.settings.contains("__SQLITE_TX_WRITE_SYNC__$tkey") {
+                    []
+                } else {
+                    match eng.settings.get_view("__ROWID_DEL_RANGES__$tkey") {
+                        .Some(rj) => decode_u64_pair_list(rj.to_owned())
+                        .None => []
+                    }
+                }
+                let min_rid = map_live_row_to_rowid(0, del_r.view_of()) + 1
+                let max_rid = map_live_row_to_rowid(rc - 1, del_r.view_of()) + 1
+                est = if max_rid >= min_rid { max_rid - min_rid } else { 0 }
+            }
+        }
+    }
+    "Sqlite Scan"
+}
+
+priv fn sqlite_collect_from_tables_rec(
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    mut out: Vec<str>,
+    depth: u32,
+) {
+    if depth >= 32u32 { return }
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Table { name, .. } => out.push(name.clone())
+        .Join { left, right, .. } => {
+            sqlite_collect_from_tables_rec(arena, left, mut out, depth + 1u32)
+            sqlite_collect_from_tables_rec(arena, right, mut out, depth + 1u32)
+        }
+        .Subquery { query, .. } => {
+            if arena.queries[query.raw.to_u64()] is .Select(st) && st.from is .Some(f) {
+                sqlite_collect_from_tables_rec(arena, f, mut out, depth + 1u32)
+            }
+        }
+        .Sample { source, .. } => sqlite_collect_from_tables_rec(arena, source, mut out, depth + 1u32)
+        _ => {}
+    }
+}
+
+priv fn sqlite_expr_refs_col_rec(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    want_col_up: str,
+    depth: u32,
+) -> bool {
+    if depth >= 32u32 { return false }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .Star { .. } => true
+        .ColumnRef { name, .. } => sqlparser.to_upper_ascii(name) == want_col_up
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. } | .Collate { expr, .. } =>
+            sqlite_expr_refs_col_rec(arena, expr, want_col_up, nd)
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } =>
+            sqlite_expr_refs_col_rec(arena, left, want_col_up, nd) || sqlite_expr_refs_col_rec(arena, right, want_col_up, nd)
+        .FuncCall { args, named_args, .. } => {
+            for a in args { if sqlite_expr_refs_col_rec(arena, a, want_col_up, nd) { return true } }
+            for na in named_args { if sqlite_expr_refs_col_rec(arena, na.1, want_col_up, nd) { return true } }
+            false
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(op) && sqlite_expr_refs_col_rec(arena, op, want_col_up, nd) { return true }
+            for wc in whens {
+                if sqlite_expr_refs_col_rec(arena, wc.0, want_col_up, nd) || sqlite_expr_refs_col_rec(arena, wc.1, want_col_up, nd) { return true }
+            }
+            if else_expr is .Some(ee) && sqlite_expr_refs_col_rec(arena, ee, want_col_up, nd) { return true }
+            false
+        }
+        .Between { expr, lo, hi, .. } =>
+            sqlite_expr_refs_col_rec(arena, expr, want_col_up, nd)
+                || sqlite_expr_refs_col_rec(arena, lo, want_col_up, nd)
+                || sqlite_expr_refs_col_rec(arena, hi, want_col_up, nd)
+        .InList { expr, items, .. } => {
+            if sqlite_expr_refs_col_rec(arena, expr, want_col_up, nd) { return true }
+            for it in items { if sqlite_expr_refs_col_rec(arena, it, want_col_up, nd) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn sqlite_select_refs_col(arena: sqlparser.AstArena, st: sqlparser.SelectStmt, want_col_up: str) -> bool {
+    for it in st.items {
+        let e = arena.exprs[it.expr.raw.to_u64()]
+        // Pure COUNT(*) does not read any column data!
+        if e is .FuncCall { name, args, .. } && name == "COUNT"
+            && (args.is_empty() || (args.len() == 1 && arena.exprs[args[0].raw.to_u64()] is .Star { .. }))
+        {
+            continue
+        }
+        if sqlite_expr_refs_col_rec(arena, it.expr, want_col_up, 0u32) { return true }
+    }
+    if st.where_expr is .Some(w) && sqlite_expr_refs_col_rec(arena, w, want_col_up, 0u32) { return true }
+    for g in st.group_by { if sqlite_expr_refs_col_rec(arena, g, want_col_up, 0u32) { return true } }
+    if st.having is .Some(h) && sqlite_expr_refs_col_rec(arena, h, want_col_up, 0u32) { return true }
+    for o in st.order_by { if sqlite_expr_refs_col_rec(arena, o.expr, want_col_up, 0u32) { return true } }
+    false
+}
+
+/// Hook called before executing a `.Query(qid)`:
+/// 1. Lazily validates projected SQLite `TIME` columns (so invalid int/real/text/blob raises
+///    Conversion Error on read, while `SELECT count(*)` on unprojected columns succeeds).
+/// 2. Records active read-tx lock on non-WAL attached SQLite databases for busy-commit checks.
+pub fn sqlite_on_query_w32(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+) fails { engine_core.Error } {
+    if eng.sqlite_catalogs.is_empty() { return }
+    let st_opt: Option<sqlparser.SelectStmt> = match arena.queries[qid.raw.to_u64()] {
+        .Select(st) => .Some(st.clone())
+        _ => .None
+    }
+    let .Some(st) = st_opt else { return }
+    let from_tbls: Vec<str> = []
+    if st.from is .Some(ftr) {
+        sqlite_collect_from_tables_rec(arena, ftr, mut from_tbls, 0u32)
+    }
+    if from_tbls.is_empty() { return }
+    let all_vc = sqlite_is_all_varchar(eng)
+    for tname in from_tbls {
+        let .Some(cat_k) = sqlite_resolve_attached_cat_for_table(eng, tname) else { continue }
+        if eng.tx_active && eng.settings.get_view("__SQLITE_JM_WAL__$cat_k") != .Some("1") {
+            eng.settings.insert("__SQ_HAS_READER__$cat_k", "1")
+        }
+        if all_vc { continue }
+        let tkey = resolve_table_key(eng, tname)
+        if eng.tables.get_view(tkey) is .Some(tbl) {
+            for ci in 0..tbl.schema.len() {
+                let col_up = sqlparser.to_upper_ascii(tbl.schema.columns[ci].name)
+                if eng.settings.get_view("__COLTYPE__${tkey}__$col_up") == .Some("TIME") {
+                    if sqlite_select_refs_col(arena, st, col_up) {
+                        for ch in tbl.chunks {
+                            for r in 0..ch.row_count {
+                                let _ = sqlite_val_to_time_str_checked(ch.columns[ci].get_value(r))?
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Track active explicit transactions for multi-connection SQLite busy-commit detection.
+pub fn sqlite_tx_on_begin_w32(mut eng: Engine) {
+    if eng.sqlite_catalogs.is_empty() { return }
+    let cur = (try std.num.parse_u64(eng.settings.lookup("__SQ_OPEN_TX_CNT__") ?? "0")).ok() ?? 0u64
+    eng.settings.insert("__SQ_OPEN_TX_CNT__", "${cur + 1}")
+}
+
+/// Decrement active explicit transaction count and clear reader markers when all txs finish.
+pub fn sqlite_tx_on_end_w32(mut eng: Engine) {
+    let cur = (try std.num.parse_u64(eng.settings.lookup("__SQ_OPEN_TX_CNT__") ?? "0")).ok() ?? 0u64
+    let next = if cur > 0 { cur - 1 } else { 0 }
+    eng.settings.insert("__SQ_OPEN_TX_CNT__", "$next")
+    let drops: Vec<str> = []
+    for sk in eng.settings.keys_view() {
+        if (next == 0 && sk.starts_with("__SQ_HAS_READER__")) || sk.starts_with("__SQLITE_TX_WRITE_SYNC__") {
+            drops.push(sk.clone())
+        }
+    }
+    for dk in drops { let _ = eng.settings.remove(dk) }
+}
+
+/// Target table/storage coordinates for post-`sqlite_query` write synchronization.
+pub struct SqliteQueryWriteTarget {
+    pub tk_sq: str
+    pub cat_key: str
+    pub storage_uri: str
+    pub tname: str
+}
+
+/// Clear stale rowid delete ranges after a `sqlite_query` write re-synced an attached table,
+/// and mark the table for commit-time re-sync if running inside an explicit transaction.
+pub fn sqlite_after_query_write_w32(
+    mut eng: Engine,
+    target: SqliteQueryWriteTarget,
+) {
+    let tk_sq = target.tk_sq
+    let cat_key = target.cat_key
+    let storage_uri = target.storage_uri
+    let tname = target.tname
+    let _ = eng.settings.remove("__ROWID_DEL_RANGES__$tk_sq")
+    let _ = eng.settings.remove("__W22_TX_HAS_STATE__$tk_sq")
+    let drop_w22: Vec<str> = []
+    for sk in eng.settings.keys_view() {
+        if sk.starts_with("__W22_TX_LOCAL_DEL__${tk_sq}__")
+            || sk.starts_with("__W22_TX_LOCAL_DEL_DIFF__${tk_sq}__")
+            || sk.starts_with("__W22_TX_LOCAL_ROWS__${tk_sq}__")
+        {
+            drop_w22.push(sk.clone())
+        }
+    }
+    for dk in drop_w22 { let _ = eng.settings.remove(dk) }
+    if eng.tx_active {
+        eng.settings.insert("__SQLITE_TX_WRITE_SYNC__$tk_sq", "$cat_key|$storage_uri|$tname")
+    }
+}
+
+/// Reload attached SQLite tables from on-disk `ObjectStore` on `ATTACH` when `sqlite_all_varchar`
+/// is enabled, preventing stale `__DETACHED_DB__` in-memory snapshots from masking raw SQLite text.
+pub fn sqlite_on_attach_w32(
+    mut eng: Engine,
+    cat_key: str,
+) needs { s3fifo.ObjectStore, std.sys.Clock } {
+    if !sqlite_is_all_varchar(eng) { return }
+    let .Some(sq_uri) = eng.sqlite_catalogs.lookup(cat_key) else { return }
+    if sq_uri.is_empty() || sq_uri == ":memory:" { return }
+    let .Ok(raw) = try s3fifo.ObjectStore.read_all(sq_uri) else { return }
+    if raw.is_empty() { return }
+    let _ = (try eng.cache.put(sq_uri, raw.view_of())).ok()
+    let .Ok(tbls) = try duckblood.sqlite_ext.list_sqlite_tables_bytes(raw.view_of()) else { return }
+    for t in tbls {
+        let tlow = uri_lower(t.name)
+        if tlow.starts_with("sqlite_") { continue }
+        if uri_lower(t.table_type) == "table" {
+            sqlite_sync_eng_table_from_bytes(mut eng, cat_key, raw.view_of(), t.name)
+        }
+    }
+}
+
+priv fn sqlite_tx_wrote_catalog(eng: Engine, cat_k: str) -> bool {
+    let pfx = "$cat_k."
+    for tk in eng.tables.keys_view() {
+        if !tk.starts_with(pfx) { continue }
+        let cur_rc = match eng.tables.get_view(tk) { .Some(t) => t.row_count(), .None => 0 }
+        let snap_rc_opt: Option<u64> = match eng.tx_tables_snap.get_view(tk) { .Some(t) => .Some(t.row_count()), .None => .None }
+        if snap_rc_opt is .None || snap_rc_opt != .Some(cur_rc) {
+            return true
+        }
+    }
+    for tk in eng.tx_tables_snap.keys_view() {
+        if tk.starts_with(pfx) && !eng.tables.contains(tk) { return true }
+    }
+    false
+}
+
+/// Enforce SQLite non-WAL busy/locked error on COMMIT when another open transaction
+/// holds a read snapshot on the same SQLite database, rolling back cleanly.
+pub fn sqlite_tx_check_commit_busy_w32(mut eng: Engine) needs { s3fifo.ObjectStore, std.sys.Clock, std.tasks.Tasks } fails { engine_core.Error } {
+    if eng.sqlite_catalogs.is_empty() { return }
+    let open_cnt = (try std.num.parse_u64(eng.settings.lookup("__SQ_OPEN_TX_CNT__") ?? "0")).ok() ?? 0u64
+    if open_cnt >= 2 {
+        let sq_keys: Vec<str> = []
+        for k in eng.sqlite_catalogs.keys_view() { sq_keys.push(k.clone()) }
+        for cat_k in sq_keys {
+            if eng.settings.get_view("__SQLITE_JM_WAL__$cat_k") == .Some("1") { continue }
+            if eng.settings.get_view("__SQ_HAS_READER__$cat_k") == .Some("1") && sqlite_tx_wrote_catalog(eng, cat_k) {
+                eng.tables = eng.tx_tables_snap.clone()
+                if (try exec_rollback_tx(mut eng)).is_err() {}
+                sqlite_tx_on_end_w32(mut eng)
+                fail .Exec { message: "IO Error: Failed to commit SQLite transaction: database is locked" }
+            }
+        }
+    }
+    let sync_specs: Vec<(str, str)> = []
+    for sk in eng.settings.keys_view() {
+        if sk.starts_with("__SQLITE_TX_WRITE_SYNC__") {
+            let tk_v: view str = sk[24..sk.len()]
+            if eng.settings.get_view(sk) is .Some(sv) {
+                sync_specs.push((tk_v.to_owned(), sv.to_owned()))
+            }
+        }
+    }
+    for sp in sync_specs {
+        let parts = sp.1.split("|")
+        if parts.len() == 3 {
+            if (try eng.cache.read_all(parts[1])).ok() is .Some(raw) && !raw.is_empty() {
+                sqlite_sync_eng_table_from_bytes(mut eng, parts[0], raw.view_of(), parts[2])
+                let _ = eng.settings.remove("__ROWID_DEL_RANGES__${sp.0}")
+            }
+        }
+    }
+    sqlite_tx_on_end_w32(mut eng)
+}
+
+/// Shift 1-based SQLite `rowid` literal comparisons in `DELETE ... WHERE` to 0-based row indices
+/// expected by `exec_delete_ext` (e.g. `rowid > 2000` -> `rowid > 1999`).
+pub fn sqlite_shift_delete_rowid_w32(
+    mut arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    depth: u32,
+) {
+    if depth >= 32u32 { return }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .Binary { op, left, right } => {
+            if op is .And | .Or {
+                sqlite_shift_delete_rowid_w32(mut arena, left, nd)
+                sqlite_shift_delete_rowid_w32(mut arena, right, nd)
+                return
+            }
+            let l_is_rid = arena.exprs[left.raw.to_u64()] is .ColumnRef { name: ln, .. }
+                && (sqlparser.to_upper_ascii(ln) == "ROWID" || sqlparser.to_upper_ascii(ln) == "_ROWID_" || sqlparser.to_upper_ascii(ln) == "OID")
+            let r_is_rid = arena.exprs[right.raw.to_u64()] is .ColumnRef { name: rn, .. }
+                && (sqlparser.to_upper_ascii(rn) == "ROWID" || sqlparser.to_upper_ascii(rn) == "_ROWID_" || sqlparser.to_upper_ascii(rn) == "OID")
+            if l_is_rid && arena.exprs[right.raw.to_u64()] is .LiteralInt(rv) && rv > 0 {
+                arena.exprs[right.raw.to_u64()] = .LiteralInt(rv - 1)
+            } else if r_is_rid && arena.exprs[left.raw.to_u64()] is .LiteralInt(lv) && lv > 0 {
+                arena.exprs[left.raw.to_u64()] = .LiteralInt(lv - 1)
+            }
+        }
+        .Unary { expr, .. } => sqlite_shift_delete_rowid_w32(mut arena, expr, nd)
+        _ => {}
+    }
+}
+
+/// Record `__COLTYPE__<qual>__<col> = "TIME"` for `sqlite_scan(...)` TVF outputs so `typeof(t)` returns `TIME`.
+pub fn sqlite_mark_time_coltypes_w32(
+    mut eng: Engine,
+    qual: str,
+    schema: columnar.Schema,
+    ddl_types: Map<str, str>,
+) {
+    let qk = Engine.table_key(qual)
+    for ci in 0..schema.len() {
+        let col_up = sqlparser.to_upper_ascii(schema.columns[ci].name)
+        let dt = ddl_types.lookup(col_up) ?? ""
+        if duckblood.sqlite_ext.is_sqlite_time_decl(dt) {
+            eng.settings.insert("__COLTYPE__${qk}__$col_up", "TIME")
+        }
+    }
+}
+
+/// Preserve original raw SQLite cell strings for TIME columns (e.g. `'2000-01-01 11:12:13'`)
+/// so flushing untouched rows back to disk does not overwrite the SQLite text with the parsed time-only string.
+pub fn sqlite_record_raw_time_cells_w32(
+    mut eng: Engine,
+    full_key: str,
+    raw_sc: columnar.Schema,
+    raw_chs: [columnar.DataChunk],
+    parsed_sc: columnar.Schema,
+    parsed_chs: [columnar.DataChunk],
+    ddl_types: Map<str, str>,
+) {
+    if raw_sc.len() != parsed_sc.len() || raw_chs.len() != parsed_chs.len() { return }
+    for ci in 0..parsed_sc.len() {
+        let col_up = sqlparser.to_upper_ascii(parsed_sc.columns[ci].name)
+        let dt = ddl_types.lookup(col_up) ?? ""
+        if !duckblood.sqlite_ext.is_sqlite_time_decl(dt) { continue }
+        let raw_map: Map<str, str> = Map.new()
+        for chi in 0..parsed_chs.len() {
+            let rc = parsed_chs[chi].row_count
+            if raw_chs[chi].row_count != rc { continue }
+            for r in 0..rc {
+                let rv = raw_chs[chi].columns[ci].get_value(r)
+                let pv = parsed_chs[chi].columns[ci].get_value(r)
+                let rk_s = if ci > 0 { parsed_chs[chi].columns[0].get_value(r).to_display_str() } else { "" }
+                if rv is .Varchar(rs) && pv is .Varchar(ps) && rs != ps {
+                    raw_map.insert("${rk_s}|$ps", rs)
+                }
+            }
+        }
+        if !raw_map.is_empty() {
+            eng.settings.insert("__SQLITE_RAW_TIME__${full_key}__$col_up", std.json.encode(raw_map))
+        }
+    }
+}
+
+/// Restore preserved raw SQLite TIME strings before flushing an attached SQLite table back to disk.
+pub fn sqlite_restore_raw_time_chunks_w32(
+    eng: Engine,
+    tkey: str,
+    schema: columnar.Schema,
+    chunks: [columnar.DataChunk],
+) -> Vec<columnar.DataChunk> {
+    let col_maps: Map<u64, Map<str, str>> = Map.new()
+    for ci in 0..schema.len() {
+        let col_up = sqlparser.to_upper_ascii(schema.columns[ci].name)
+        if eng.settings.get_view("__SQLITE_RAW_TIME__${tkey}__$col_up") is .Some(mj) {
+            if (try std.json.decode<Map<str, str>>(mj.to_owned())).ok() is .Some(m) && !m.is_empty() {
+                col_maps.insert(ci, move m)
+            }
+        }
+    }
+    if col_maps.is_empty() {
+        let out: Vec<columnar.DataChunk> = Vec.with_capacity(chunks.len())
+        for ch in chunks { out.push(ch.clone()) }
+        return out
+    }
+    let out: Vec<columnar.DataChunk> = Vec.with_capacity(chunks.len())
+    for ch in chunks {
+        let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(ch.columns.len())
+        for ci in 0..ch.columns.len() {
+            if col_maps.get_view(ci) is .Some(rm) {
+                let cv = columnar.ColumnVector.with_capacity(ch.columns[ci].ty, ch.row_count)
+                for r in 0..ch.row_count {
+                    match ch.columns[ci].get_value(r) {
+                        .Varchar(s) => {
+                            let rk_s = if ci > 0 { ch.columns[0].get_value(r).to_display_str() } else { "" }
+                            let rep = rm.lookup("${rk_s}|$s") ?? s
+                            cv.push_str(rep)
+                        }
+                        other => cv.push_value(other)
+                    }
+                }
+                cols.push(move cv)
+            } else {
+                cols.push(ch.columns[ci].clone())
+            }
+        }
+        out.push(columnar.DataChunk.from_columns(move cols))
+    }
+    out
+}
+
+/// When executing a write statement via `sqlite_query` inside an open transaction on an attached
+/// SQLite catalog, seed MemFs from live in-memory `eng.tables` so the write sees uncommitted rows.
+pub fn sqlite_seed_write_bytes_w32(
+    eng: Engine,
+    is_attached_sq: bool,
+    cat_key: str,
+    move prev_opt: Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    if is_attached_sq && eng.tx_active && sqlite_cat_has_eng_tables(eng, cat_key) {
+        let built = match prev_opt {
+            .Some(prev) => sqlite_build_memfs_from_eng_tables(eng, cat_key, .Some(prev.view_of()))
+            .None => sqlite_build_memfs_from_eng_tables(eng, cat_key, .None)
+        }
+        if built is .Some(b) { return .Some(b) }
+    }
+    prev_opt
+}
+
+/// Coordinates for restoring a detached SQLite view on re-`ATTACH`.
+pub struct SqliteDetachedViewRestore {
+    pub akey: str
+    pub eff_alias: str
+    pub old_alias: str
+    pub sv_k: str
+    pub sv_sql: str
+}
+
+/// Restore a detached view on re-`ATTACH`, preserving lowercase view name and qualifying
+/// unqualified table/view references inside its AST with the attached catalog alias.
+pub fn sqlite_restore_detached_view_w32(
+    mut eng: Engine,
+    spec: SqliteDetachedViewRestore,
+) {
+    let akey = spec.akey
+    let eff_alias = spec.eff_alias
+    let old_alias = spec.old_alias
+    let sv_k = spec.sv_k
+    let sv_sql = spec.sv_sql
+    let vkey = "$akey.$sv_k"
+    if eng.views.contains(vkey) { return }
+    let eff_vsql = rewrite_sql_catalog_alias(sv_sql, old_alias, eff_alias)
+    let .Ok(vp) = try sqlparser.parse_sql(eff_vsql) else { return }
+    let .Query(vqid) = vp.stmt else { return }
+    let arena = vp.arena
+    for tri in 0..arena.table_refs.len() {
+        if arena.table_refs[tri] is .Table { name, alias, version, col_aliases } {
+            let clean = engine_expr.strip_ident_quotes(name)
+            let parts = clean.split(".")
+            let mapped = if parts.len() == 1 {
+                "$eff_alias.$name"
+            } else if parts.len() == 2 && sqlparser.to_upper_ascii(parts[0]) == "MAIN" {
+                "$eff_alias.$name"
+            } else {
+                name.clone()
+            }
+            arena.table_refs[tri] = .Table { name: move mapped, alias: alias.clone(), version, col_aliases: col_aliases.clone() }
+        }
+    }
+    let vname_lo = engine_expr.to_lower_ascii(sv_k)
+    eng.views.insert(vkey, ViewDef { name: "$eff_alias.$vname_lo", arena: move arena, query: vqid })
 }

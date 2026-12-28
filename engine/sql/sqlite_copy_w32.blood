@@ -1,0 +1,1144 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave 32 SQLite-Aware `COPY FROM DATABASE`
+// Handles all 3 SQLite copy directions cleanly with real SQLite DDL/DML,
+// `duckdb_logs()` warnings, skip rules, and atomic rollback on error:
+//   1. SQLite -> SQLite (preserves exact definitions, converts virtual tables)
+//   2. DuckDB -> SQLite (translates types/constraints/defaults/views/indexes)
+//   3. SQLite -> DuckDB (validates types/PKs, maps defaults/views/indexes)
+// ============================================================================
+
+priv fn sq_cp_quote(name: str) -> str {
+    "\"${name.replace("\"", "\"\"")}\""
+}
+
+priv fn sq_cp_emit_warn(mut eng: Engine, detail: str) {
+    if !eng.logging_enabled { return }
+    let lvl = eng.settings.lookup("LOGGING_LEVEL") ?? "INFO"
+    if log_level_rank(lvl) > 3 { return }
+    let seq = (eng.logs.len() + 1).to_i64()
+    eng.logs.push(LogEntry {
+        context_id: seq
+        scope: "CONNECTION"
+        connection_id: 1
+        transaction_id: 1
+        query_id: seq
+        thread_id: 1
+        timestamp_us: seq * 1000
+        log_type: "CopyDatabase"
+        log_level: "WARNING"
+        message: "COPY FROM DATABASE: $detail"
+    })
+}
+
+priv fn sq_cp_strip_quotes(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2 {
+        let f = t.byte(0)
+        let l = t.byte(t.len() - 1)
+        if (f == '"' && l == '"') || (f == '`' && l == '`') || (f == '[' && l == ']') {
+            let v: view str = t[1..(t.len() - 1)]
+            return v.to_owned().replace("\"\"", "\"")
+        }
+    }
+    t
+}
+
+/// Record exact original SQLite DDL from `sqlite_query` so `COPY FROM DATABASE`
+/// retains full expressions even when `bsqlite` simplifies `DEFAULT (...)` or expression indexes.
+pub fn sqlite_record_raw_ddl_w32(mut eng: Engine, storage_uri: str, sql: str) {
+    let t = sql.trim()
+    let up = sqlparser.to_upper_ascii(t)
+    let (obj_ty, off): (str, u64) = if up.starts_with("CREATE VIRTUAL TABLE ") {
+        ("TABLE", 21)
+    } else if up.starts_with("CREATE TABLE IF NOT EXISTS ") {
+        ("TABLE", 27)
+    } else if up.starts_with("CREATE TABLE ") {
+        ("TABLE", 13)
+    } else if up.starts_with("CREATE UNIQUE INDEX IF NOT EXISTS ") {
+        ("INDEX", 34)
+    } else if up.starts_with("CREATE UNIQUE INDEX ") {
+        ("INDEX", 20)
+    } else if up.starts_with("CREATE INDEX IF NOT EXISTS ") {
+        ("INDEX", 27)
+    } else if up.starts_with("CREATE INDEX ") {
+        ("INDEX", 13)
+    } else if up.starts_with("CREATE VIEW IF NOT EXISTS ") {
+        ("VIEW", 26)
+    } else if up.starts_with("CREATE VIEW ") {
+        ("VIEW", 12)
+    } else if up.starts_with("CREATE TRIGGER IF NOT EXISTS ") {
+        ("TRIGGER", 29)
+    } else if up.starts_with("CREATE TRIGGER ") {
+        ("TRIGGER", 15)
+    } else {
+        return
+    }
+    if off >= t.len() { return }
+    let rest_v: view str = t[off..t.len()]
+    let rest = rest_v.to_owned().trim()
+    let rb: [u8] = rest
+    if rb.is_empty() { return }
+    let name = if rb[0] == '"' || rb[0] == '`' || rb[0] == '[' {
+        let cl: u8 = if rb[0] == '[' { ']' } else { rb[0] }
+        let p: u64 = 1
+        while p < rb.len() && rb[p] != cl { p += 1 }
+        let nv: view str = rest[1..p]
+        nv.to_owned()
+    } else {
+        let p: u64 = 0
+        while p < rb.len() && rb[p] != ' ' && rb[p] != '\t' && rb[p] != '\n' && rb[p] != '(' && rb[p] != ';' { p += 1 }
+        let nv: view str = rest[0..p]
+        nv.to_owned()
+    }
+    if !name.is_empty() {
+        eng.settings.insert("__SQLITE_RAW_DDL__${storage_uri}__${obj_ty}__${sqlparser.to_upper_ascii(name)}", t)
+    }
+}
+
+priv struct SqCopyDbPair {
+    src_db: str
+    dst_db: str
+    src_key: str
+    dst_key: str
+}
+
+priv fn sq_cp_lookup_raw_ddl(eng: Engine, storage_uri: str, obj_ty: str, obj: SqMasterObj) -> str {
+    let k = "__SQLITE_RAW_DDL__${storage_uri}__${sqlparser.to_upper_ascii(obj_ty)}__${sqlparser.to_upper_ascii(obj.name)}"
+    eng.settings.lookup(k) ?? obj.sql
+}
+
+priv fn sq_cp_storage_uri(eng: Engine, cat_key: str) -> str {
+    let u = eng.sqlite_catalogs.lookup(cat_key) ?? ""
+    if u.is_empty() || u == ":memory:" { "__sqlite_mem__/$cat_key" } else { u }
+}
+
+priv fn sq_cp_read_sqlite_bytes(
+    eng: Engine,
+    cat_key: str,
+) -> Option<Vec<u8>> needs { s3fifo.ObjectStore, std.sys.Clock, std.tasks.Tasks } {
+    let raw_u = eng.sqlite_catalogs.lookup(cat_key) ?? ""
+    if raw_u.is_empty() || raw_u == ":memory:" {
+        return sqlite_build_memfs_from_eng_tables(eng, cat_key, .None)
+    }
+    match try resolve_uri_with_search_path(eng, raw_u) {
+        .Ok(bs) if !bs.is_empty() => .Some(move bs)
+        _ => sqlite_build_memfs_from_eng_tables(eng, cat_key, .None)
+    }
+}
+
+priv fn sq_cp_put_sqlite_bytes(
+    mut eng: Engine,
+    cat_key: str,
+    bytes: [u8],
+) needs { s3fifo.ObjectStore, std.sys.Clock } {
+    let raw_u = eng.sqlite_catalogs.lookup(cat_key) ?? ""
+    if raw_u.is_empty() || raw_u == ":memory:" { return }
+    let _ = (try eng.cache.put(raw_u, bytes)).ok()
+    if !eng.tx_active {
+        let _ = (try s3fifo.ObjectStore.put(raw_u, bytes)).ok()
+    }
+}
+
+priv struct SqMasterObj {
+    pub obj_type: str
+    pub name: str
+    pub tbl_name: str
+    pub sql: str
+}
+
+priv fn sq_cp_read_master(bytes: [u8]) -> Vec<SqMasterObj> {
+    let out: Vec<SqMasterObj> = []
+    let qres = try duckblood.sqlite_ext.query_sqlite_bytes(
+        bytes,
+        "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL",
+    )
+    if qres is .Ok((_, chs)) {
+        for ch in chs {
+            if ch.columns.len() < 4 { continue }
+            for r in 0..ch.row_count {
+                out.push(SqMasterObj {
+                    obj_type: engine_expr.to_lower_ascii(ch.columns[0].get_value(r).to_display_str().trim())
+                    name: ch.columns[1].get_value(r).to_display_str().trim()
+                    tbl_name: ch.columns[2].get_value(r).to_display_str().trim()
+                    sql: ch.columns[3].get_value(r).to_display_str().trim()
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn sq_cp_is_vtab_shadow(name: str, vtab_names: Set<str>) -> bool {
+    let lo = engine_expr.to_lower_ascii(name)
+    for vn in vtab_names.items_view() {
+        let pfx = "${vn}_"
+        if lo.starts_with(pfx) {
+            let suf_v: view str = lo[pfx.len()..lo.len()]
+            let suf = suf_v.to_owned()
+            if suf == "data" || suf == "idx" || suf == "content" || suf == "docsize" || suf == "config"
+                || suf == "node" || suf == "rowid" || suf == "parent" || suf == "segments" || suf == "segdir" || suf == "stat"
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn sq_cp_hex_blob_lit(bs: [u8]) -> str {
+    let hex_s = "0123456789ABCDEF"
+    let hb: [u8] = hex_s
+    let out = std.bytes.Bytes.with_capacity(bs.len() * 2 + 3)
+    out.push_str("X'")
+    for b in bs {
+        let v = b.to_u64()
+        out.push_byte(hb[(v >> 4) & 0xFu64])
+        out.push_byte(hb[v & 0xFu64])
+    }
+    out.push_byte('\'')
+    out.to_str() ?? "X''"
+}
+
+priv fn sq_cp_sql_lit(v: columnar.Value) -> str {
+    match v {
+        .Null => "NULL"
+        .Bool(b) => if b { "1" } else { "0" }
+        .Int64(x) => "$x"
+        .Float64(f) => if !std.f64.is_finite(f) { "NULL" } else { columnar.format_f64_clean(f) }
+        .Date(d) => "'${columnar.format_date_days(d)}'"
+        .Timestamp(us) => "'${columnar.format_timestamp_us(us)}'"
+        .Varchar(s) => "'${s.replace("'", "''")}'"
+        .Blob(bs) => sq_cp_hex_blob_lit(bs.view_of())
+    }
+}
+
+priv fn sq_cp_parse_vtab_cols(ddl: str) -> Vec<str> {
+    let .Some(lp) = (try ddl.find("(")).ok() else { return [] }
+    let .Some(rp) = (try ddl.rfind(")")).ok() else { return [] }
+    if rp <= lp + 1 { return [] }
+    let inner_v: view str = ddl[(lp + 1)..rp]
+    let out: Vec<str> = []
+    for part in inner_v.to_owned().split(",") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        let toks = p.split(" ")
+        let cn = sq_cp_strip_quotes(toks[0])
+        if !cn.is_empty() { out.push(move cn) }
+    }
+    out
+}
+
+// ----------------------------------------------------------------------------
+// 1. SQLite -> SQLite
+// ----------------------------------------------------------------------------
+
+priv fn sq_cp_sqlite_to_sqlite(
+    mut eng: Engine,
+    src_key: str,
+    dst_key: str,
+    schema_only: bool,
+    data_only: bool,
+) -> QueryResult needs { s3fifo.ObjectStore, std.sys.Clock, std.tasks.Tasks } fails { engine_core.Error } {
+    let src_suri = sq_cp_storage_uri(eng, src_key)
+    let src_bytes_opt = sq_cp_read_sqlite_bytes(eng, src_key)
+    let .Some(src_bytes) = src_bytes_opt else {
+        return make_status_result("status", "Copied SQLite database")
+    }
+    let objs = sq_cp_read_master(src_bytes.view_of())
+    let vtab_names: Set<str> = Set.new()
+    for o in objs {
+        if o.obj_type == "table" && sqlparser.to_upper_ascii(o.sql).starts_with("CREATE VIRTUAL TABLE") {
+            let _ = vtab_names.insert(engine_expr.to_lower_ascii(o.name))
+        }
+    }
+    let stmts: Vec<str> = []
+    let regular_tables: Vec<SqMasterObj> = []
+    let virtual_tables: Vec<SqMasterObj> = []
+    let indexes: Vec<SqMasterObj> = []
+    let views: Vec<SqMasterObj> = []
+    for o in objs {
+        let nlo = engine_expr.to_lower_ascii(o.name)
+        if nlo.starts_with("sqlite_") { continue }
+        if o.obj_type == "trigger" {
+            if !data_only {
+                sq_cp_emit_warn(mut eng, "skipped trigger \"${o.name}\": SQLite triggers cannot be copied")
+            }
+            continue
+        }
+        if o.obj_type == "table" {
+            if sq_cp_is_vtab_shadow(o.name, vtab_names) { continue }
+            if sqlparser.to_upper_ascii(o.sql).starts_with("CREATE VIRTUAL TABLE") {
+                virtual_tables.push(o.clone())
+            } else {
+                regular_tables.push(o.clone())
+            }
+        } else if o.obj_type == "index" {
+            indexes.push(o.clone())
+        } else if o.obj_type == "view" {
+            views.push(o.clone())
+        }
+    }
+    if !data_only {
+        for vt in virtual_tables {
+            let cols = sq_cp_parse_vtab_cols(vt.sql)
+            let is_rtree = engine_expr.to_lower_ascii(vt.sql).contains("using rtree")
+            let cdefs: Vec<str> = []
+            for ci in 0..cols.len() {
+                let cty = if is_rtree { if ci == 0 { "INTEGER" } else { "REAL" } } else { "BLOB" }
+                cdefs.push("${sq_cp_quote(cols[ci])} $cty")
+            }
+            stmts.push("CREATE TABLE ${sq_cp_quote(vt.name)} (${std.text.join(cdefs, ", ")})")
+        }
+        for rt in regular_tables {
+            let raw_ddl = sq_cp_lookup_raw_ddl(eng, src_suri, "TABLE", rt)
+            stmts.push(raw_ddl)
+        }
+    }
+    if !schema_only {
+        for vt in virtual_tables {
+            let is_fts = engine_expr.to_lower_ascii(vt.sql).contains("using fts")
+            if (try duckblood.sqlite_ext.read_sqlite_table_bytes(src_bytes.view_of(), vt.name)).ok() is .Some((sc, chs)) {
+                let cnames: Vec<str> = []
+                for c in sc.columns { cnames.push(sq_cp_quote(c.name)) }
+                let col_hdr = std.text.join(cnames, ", ")
+                for ch in chs {
+                    for r in 0..ch.row_count {
+                        let vals: Vec<str> = []
+                        for ci in 0..sc.len() {
+                            let v = ch.columns[ci].get_value(r)
+                            if is_fts && v is .Varchar(vs) {
+                                vals.push(sq_cp_hex_blob_lit(std.bytes.of_str(vs).view_of()))
+                            } else {
+                                vals.push(sq_cp_sql_lit(v))
+                            }
+                        }
+                        stmts.push("INSERT INTO ${sq_cp_quote(vt.name)} ($col_hdr) VALUES (${std.text.join(vals, ", ")})")
+                    }
+                }
+            }
+        }
+        for rt in regular_tables {
+            let raw_ddl = sq_cp_lookup_raw_ddl(eng, src_suri, "TABLE", rt)
+            let (_, _, _, gen_cols) = sqlite_parse_ddl_meta(raw_ddl)
+            if (try duckblood.sqlite_ext.read_sqlite_table_bytes(src_bytes.view_of(), rt.name)).ok() is .Some((sc, chs)) {
+                let keep_idxs: Vec<u64> = []
+                let cnames: Vec<str> = []
+                for ci in 0..sc.len() {
+                    if !gen_cols.contains(sqlparser.to_upper_ascii(sc.columns[ci].name)) {
+                        keep_idxs.push(ci)
+                        cnames.push(sq_cp_quote(sc.columns[ci].name))
+                    }
+                }
+                let col_hdr = std.text.join(cnames, ", ")
+                for ch in chs {
+                    for r in 0..ch.row_count {
+                        let vals: Vec<str> = []
+                        for ki in keep_idxs {
+                            vals.push(sq_cp_sql_lit(ch.columns[ki].get_value(r)))
+                        }
+                        stmts.push("INSERT INTO ${sq_cp_quote(rt.name)} ($col_hdr) VALUES (${std.text.join(vals, ", ")})")
+                    }
+                }
+            }
+        }
+    }
+    if !data_only {
+        for ix in indexes {
+            stmts.push(sq_cp_lookup_raw_ddl(eng, src_suri, "INDEX", ix))
+        }
+        for vw in views {
+            stmts.push(sq_cp_lookup_raw_ddl(eng, src_suri, "VIEW", vw))
+        }
+    }
+    let dst_prev = sq_cp_read_sqlite_bytes(eng, dst_key)
+    let new_bytes = try {
+        match dst_prev {
+            .Some(pb) => duckblood.sqlite_ext.sqlite_exec_script_bytes(.Some(pb.view_of()), stmts.view_of())?
+            .None => duckblood.sqlite_ext.sqlite_exec_script_bytes(.None, stmts.view_of())?
+        }
+    } catch {
+        e => fail .Sqlite(e)
+    }
+    sq_cp_put_sqlite_bytes(mut eng, dst_key, new_bytes.view_of())
+    eng.settings.insert("__SQLITE_PRESERVE_DISK__$dst_key", "1")
+    for vt in virtual_tables {
+        sqlite_sync_eng_table_from_bytes(mut eng, dst_key, new_bytes.view_of(), vt.name)
+    }
+    for rt in regular_tables {
+        sqlite_sync_eng_table_from_bytes(mut eng, dst_key, new_bytes.view_of(), rt.name)
+    }
+    make_status_result("status", "Copied database")
+}
+
+// ----------------------------------------------------------------------------
+// 2. DuckDB -> SQLite
+// ----------------------------------------------------------------------------
+
+priv fn sq_cp_duckdb_type_to_sqlite(decl: str, fallback: columnar.LogicalType) -> str {
+    let u = sqlparser.to_upper_ascii(decl.trim())
+    if u.is_empty() {
+        return match fallback {
+            .Int64 | .Bool => "INTEGER"
+            .Float64 => "REAL"
+            .Blob => "BLOB"
+            _ => "VARCHAR"
+        }
+    }
+    if u == "BOOLEAN" || u == "BOOL" || u == "TINYINT" || u == "SMALLINT" || u == "INTEGER" || u == "INT" || u == "BIGINT"
+        || u == "INT1" || u == "INT2" || u == "INT4" || u == "INT8" || u == "UTINYINT" || u == "USMALLINT" || u == "UINTEGER"
+    {
+        return "INTEGER"
+    }
+    if u == "FLOAT" || u == "DOUBLE" || u == "REAL" || u == "FLOAT4" || u == "FLOAT8" {
+        return "REAL"
+    }
+    if u == "BLOB" || u == "BYTEA" { return "BLOB" }
+    "VARCHAR"
+}
+
+priv fn sq_cp_check_compatible_with_sqlite(
+    chk_sql: str,
+    col_types: Map<str, str>,
+) -> bool {
+    let up = sqlparser.to_upper_ascii(chk_sql)
+    if up.contains("/") || up.contains("REGEXP_") || up.contains("CAST(") || up.contains("DATE '") {
+        return false
+    }
+    for ck in col_types.keys_view() {
+        let ct = sqlparser.to_upper_ascii(col_types.lookup(ck) ?? "")
+        if ct.starts_with("DECIMAL") || ct.starts_with("NUMERIC") || ct == "DATE" || ct.starts_with("TIMESTAMP") {
+            let ck_lo = engine_expr.to_lower_ascii(ck)
+            let chk_lo = engine_expr.to_lower_ascii(chk_sql)
+            // Check identifier boundary around column name
+            if (try chk_lo.find(ck_lo)).ok() is .Some(p) {
+                let left_ok = p == 0 || !sq_cp_is_ident_char(chk_lo.byte(p - 1))
+                let right_i = p + ck_lo.len()
+                let right_ok = right_i >= chk_lo.len() || !sq_cp_is_ident_char(chk_lo.byte(right_i))
+                if left_ok && right_ok { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn sq_cp_is_ident_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn sq_cp_default_to_sqlite(
+    mut eng: Engine,
+    raw_def: str,
+) -> Option<str> needs { s3fifo.ObjectStore, std.sys.Clock, std.tasks.Tasks } {
+    if raw_def.starts_with("NEXTVAL:") { return .None }
+    if raw_def.starts_with("SQL:") {
+        let body_v: view str = raw_def[4..raw_def.len()]
+        let body = body_v.to_owned().trim()
+        let up = sqlparser.to_upper_ascii(body)
+        if up.contains("NEXTVAL") || up.contains("NOW(") || up.contains("RANDOM(") || up.contains("CURRENT_TIMESTAMP") || up.contains("UUID(") {
+            return .None
+        }
+        if (try eng.execute_sql("SELECT $body")).ok() is .Some(qr) {
+            if !qr.chunks.is_empty() && qr.chunks[0].row_count > 0 && qr.chunks[0].columns.len() > 0 {
+                return .Some(sq_cp_sql_lit(qr.chunks[0].columns[0].get_value(0)))
+            }
+        }
+        return .None
+    }
+    if raw_def.starts_with("ENC:") {
+        let ev_v: view str = raw_def[4..raw_def.len()]
+        let v = engine_expr.decode_session_value(ev_v.to_owned())
+        return .Some(sq_cp_sql_lit(v))
+    }
+    let up = sqlparser.to_upper_ascii(raw_def.trim())
+    if up.contains("NEXTVAL") || up.contains("NOW(") || up.contains("RANDOM(") { return .None }
+    if (try eng.execute_sql("SELECT ${raw_def.trim()}")).ok() is .Some(qr) {
+        if !qr.chunks.is_empty() && qr.chunks[0].row_count > 0 && qr.chunks[0].columns.len() > 0 {
+            return .Some(sq_cp_sql_lit(qr.chunks[0].columns[0].get_value(0)))
+        }
+    }
+    .Some(raw_def.clone())
+}
+
+priv fn sq_cp_rewrite_date_lits(s: str) -> str {
+    let up = sqlparser.to_upper_ascii(s)
+    if !up.contains("DATE '") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 24)
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let rem_u: view str = up[i..up.len()]
+        if rem_u.starts_with("DATE '") {
+            let j = i + 6
+            while j < b.len() && b[j] != '\'' { j += 1 }
+            if j < b.len() {
+                let lv: view str = s[(i + 6)..j]
+                out.push_str("CAST('${lv.to_owned()}' AS DATE)")
+                i = j + 1
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn sq_cp_format_check_warn(chk_sql: str) -> str {
+    let t = sq_cp_rewrite_date_lits(chk_sql.trim())
+    let up = sqlparser.to_upper_ascii(t)
+    if up.contains("REGEXP_MATCHES") {
+        let low_r = t.replace("REGEXP_MATCHES(", "regexp_matches(")
+        if low_r.starts_with("(") && low_r.ends_with(")") && low_r.len() >= 2 {
+            let v: view str = low_r[1..(low_r.len() - 1)]
+            return v.to_owned()
+        }
+        return low_r
+    }
+    if t.starts_with("(") && t.ends_with(")") { t } else { "($t)" }
+}
+
+priv fn sq_cp_find_cross_db_ref(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    src_key: str,
+    src_views_map: Map<str, ViewDef>,
+    visited: Set<str>,
+) -> Option<(str, str)> {
+    for tr in arena.table_refs {
+        if tr is .Table { name, .. } {
+            let clean = sq_cp_strip_quotes(name)
+            let parts = clean.split(".")
+            if parts.len() >= 2 {
+                let head = Engine.table_key(parts[0])
+                let leaf = sq_cp_strip_quotes(parts[parts.len() - 1])
+                if head != src_key && head != "MAIN" && (eng.attached_dbs.contains(head) || eng.sqlite_catalogs.contains(head) || eng.pg_catalogs.contains(head)) {
+                    return .Some((leaf, engine_expr.to_lower_ascii(parts[0])))
+                }
+                if head == src_key && parts.len() == 2 {
+                    let vn_up = sqlparser.to_upper_ascii(leaf)
+                    if !visited.contains(vn_up) && src_views_map.get_view(vn_up) is .Some(sub_vw) {
+                        let nv = visited.clone()
+                        let _ = nv.insert(vn_up)
+                        if sq_cp_find_cross_db_ref(eng, sub_vw.arena, src_key, src_views_map, nv) is .Some(found) {
+                            return .Some(found)
+                        }
+                    }
+                }
+            } else {
+                let vn_up = sqlparser.to_upper_ascii(clean)
+                if !visited.contains(vn_up) && src_views_map.get_view(vn_up) is .Some(sub_vw) {
+                    let nv = visited.clone()
+                    let _ = nv.insert(vn_up)
+                    if sq_cp_find_cross_db_ref(eng, sub_vw.arena, src_key, src_views_map, nv) is .Some(found) {
+                        return .Some(found)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn sq_cp_strip_src_qualifiers_sql(sql: str, src_db: str) -> str {
+    let lo = engine_expr.to_lower_ascii(src_db.trim())
+    let up = sqlparser.to_upper_ascii(lo)
+    let s1 = sql.replace("\"${lo}.main.", "\"").replace("\"${up}.MAIN.", "\"").replace("\"${up}.main.", "\"")
+    let s2 = s1.replace("\"${lo}.", "\"").replace("\"${up}.", "\"")
+    let s3 = s2.replace("${lo}.main.", "").replace("${up}.MAIN.", "").replace("${up}.main.", "")
+    let s4 = s3.replace("${lo}.", "").replace("${up}.", "").replace("main.", "").replace("MAIN.", "")
+    s4.replace("~~", "LIKE")
+}
+
+priv fn sq_cp_duckdb_to_sqlite(
+    mut eng: Engine,
+    pair: SqCopyDbPair,
+    schema_only: bool,
+    data_only: bool,
+) -> QueryResult needs { s3fifo.ObjectStore, std.sys.Clock, std.tasks.Tasks } fails { engine_core.Error } {
+    let src_db = pair.src_db
+    let dst_db = pair.dst_db
+    let src_key = pair.src_key
+    let dst_key = pair.dst_key
+    let src_pfx = "$src_key."
+    let dst_prev_bytes = sq_cp_read_sqlite_bytes(eng, dst_key)
+    let dst_existing: Set<str> = Set.new()
+    if dst_prev_bytes is .Some(pb) {
+        for o in sq_cp_read_master(pb.view_of()) {
+            let _ = dst_existing.insert(sqlparser.to_upper_ascii(o.name))
+        }
+    }
+    for tk in eng.tables.keys_view() {
+        if tk.starts_with("$dst_key.") {
+            let lv: view str = tk[(dst_key.len() + 1)..tk.len()]
+            let _ = dst_existing.insert(lv.to_owned())
+        }
+    }
+
+    // Collect non-main schemas belonging to src_key
+    let non_main_schemas: Set<str> = Set.new()
+    let non_main_names: Vec<str> = []
+    for sk in eng.schemas.items_view() {
+        if sk.starts_with(src_pfx) {
+            let rem_v: view str = sk[src_pfx.len()..sk.len()]
+            let rem = rem_v.to_owned()
+            if rem != "MAIN" && !rem.is_empty() {
+                let _ = non_main_schemas.insert(rem.clone())
+                non_main_names.push(engine_expr.to_lower_ascii(rem))
+            }
+        }
+    }
+    non_main_names.sort()
+
+    // Collect source main-schema tables
+    let main_tables: Vec<(str, str)> = [] // (src_tkey, leaf_name)
+    let reserved_tables: Vec<str> = []
+    let tkeys_s: Vec<str> = []
+    for k in eng.tables.keys_view() { tkeys_s.push(k.clone()) }
+    tkeys_s.sort()
+    for tk in tkeys_s {
+        let .Some(rem) = match_catalog_source_key(eng, tk, src_key, dst_key) else { continue }
+        if rem.contains(".") {
+            let dot = (try rem.find(".")).ok() ?? 0
+            let sc_part: view str = rem[0..dot]
+            if sc_part != "MAIN" { continue }
+        }
+        let .Some(td) = eng.tables.get_view(tk) else { continue }
+        let leaf = sq_cp_strip_quotes(last_ident_part_raw(td.name))
+        if engine_expr.to_lower_ascii(leaf).starts_with("sqlite_") {
+            reserved_tables.push(move leaf)
+            continue
+        }
+        if !data_only && dst_existing.contains(sqlparser.to_upper_ascii(leaf)) {
+            fail .Exec { message: "Catalog Error: Cannot copy table \"$leaf\": the target SQLite database has an object with this name" }
+        }
+        main_tables.push((tk.clone(), move leaf))
+    }
+
+    // Order FK parents before children
+    let ordered_tables: Vec<(str, str)> = []
+    let placed_tkeys: Set<str> = Set.new()
+    for _pass in 0..main_tables.len() {
+        for mt in main_tables {
+            if placed_tkeys.contains(mt.0) { continue }
+            let fks = collect_table_fks(eng, mt.0)
+            let deps_ok = for fk in fks {
+                let pk = resolve_fk_parent_key_for_child(eng, mt.0, fk)
+                if pk != mt.0 && !placed_tkeys.contains(pk) { break false }
+            } else { true }
+            if deps_ok {
+                ordered_tables.push((mt.0.clone(), mt.1.clone()))
+                let _ = placed_tkeys.insert(mt.0.clone())
+            }
+        }
+    }
+    for mt in main_tables {
+        if !placed_tkeys.contains(mt.0) { ordered_tables.push((mt.0.clone(), mt.1.clone())) }
+    }
+
+    // Validate NOT NULL + NaN BEFORE mutating destination (atomicity!)
+    if !schema_only {
+        for mt in ordered_tables {
+            let src_tkey = mt.0
+            let leaf = mt.1
+            if data_only && !dst_existing.contains(sqlparser.to_upper_ascii(leaf)) { continue }
+            let .Some(td) = eng.tables.get_view(src_tkey) else { continue }
+            let nn_set: Set<str> = Set.new()
+            if eng.table_not_nulls.get_view(src_tkey) is .Some(nns) {
+                for i in 0..nns.len() { let _ = nn_set.insert(sqlparser.to_upper_ascii(nns[i].clone())) }
+            }
+            if eng.table_pks.get_view(src_tkey) is .Some(pks) {
+                for i in 0..pks.len() { let _ = nn_set.insert(sqlparser.to_upper_ascii(pks[i].clone())) }
+            }
+            for ci in 0..td.schema.len() {
+                let cname = td.schema.columns[ci].name.clone()
+                if !nn_set.contains(sqlparser.to_upper_ascii(cname)) { continue }
+                for ch in td.chunks {
+                    for r in 0..ch.row_count {
+                        let v = ch.columns[ci].get_value(r)
+                        if v is .Null {
+                            fail .Exec { message: "Constraint Error: NOT NULL constraint failed: $leaf.$cname" }
+                        }
+                        if v is .Float64(fv) && std.f64.is_nan(fv) {
+                            fail .Exec { message: "Constraint Error: NOT NULL constraint failed: $leaf.$cname" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Log skipped non-SQLite DuckDB objects (schema mode)
+    if !data_only {
+        for sn in non_main_names {
+            sq_cp_emit_warn(mut eng, "skipped schema \"$sn\": SQLite does not support schemas")
+        }
+        for rt in reserved_tables {
+            sq_cp_emit_warn(mut eng, "skipped table \"$rt\": name is reserved by SQLite")
+        }
+        for sqk in eng.sequences.keys_view() {
+            if match_catalog_source_key(eng, sqk, src_key, dst_key) is .Some(rem) && !rem.contains(".") {
+                sq_cp_emit_warn(mut eng, "skipped sequence \"${engine_expr.to_lower_ascii(rem)}\": SQLite does not support sequences")
+            }
+        }
+        let logged_types: Set<str> = Set.new()
+        for ek in eng.enum_types.keys_view() {
+            if match_catalog_source_key(eng, ek, src_key, dst_key) is .Some(rem) && !rem.contains(".") {
+                let nm = engine_expr.to_lower_ascii(rem)
+                if !logged_types.contains(nm) {
+                    let _ = logged_types.insert(nm.clone())
+                    sq_cp_emit_warn(mut eng, "skipped type \"$nm\": SQLite does not support user-defined types")
+                }
+            }
+        }
+        for sk in eng.settings.keys_view() {
+            if sk.starts_with("__TYPE_ALIAS__") {
+                let inner_v: view str = sk[14..sk.len()]
+                if match_catalog_source_key(eng, inner_v.to_owned(), src_key, dst_key) is .Some(rem) && !rem.contains(".") {
+                    let nm = engine_expr.to_lower_ascii(rem)
+                    if !logged_types.contains(nm) {
+                        let _ = logged_types.insert(nm.clone())
+                        sq_cp_emit_warn(mut eng, "skipped type \"$nm\": SQLite does not support user-defined types")
+                    }
+                }
+            }
+        }
+        let logged_macros: Set<str> = Set.new()
+        for sk in eng.settings.keys_view() {
+            if sk.starts_with("__MACRO__") && !sk.starts_with("__MACRO____") {
+                let inner_v: view str = sk[9..sk.len()]
+                if match_catalog_source_key(eng, inner_v.to_owned(), src_key, dst_key) is .Some(rem) && !rem.contains(".") {
+                    let nm = engine_expr.to_lower_ascii(rem)
+                    if !logged_macros.contains(nm) {
+                        let _ = logged_macros.insert(nm.clone())
+                        sq_cp_emit_warn(mut eng, "skipped macro \"$nm\": SQLite does not support macros")
+                    }
+                }
+            }
+        }
+        for trk in eng.triggers.keys_view() {
+            if match_catalog_source_key(eng, trk, src_key, dst_key) is .Some(rem) && !rem.contains(".") {
+                let nm = if eng.triggers.get_view(trk) is .Some(tr) { tr.name.clone() } else { engine_expr.to_lower_ascii(rem) }
+                sq_cp_emit_warn(mut eng, "skipped trigger \"$nm\": triggers cannot be copied")
+            }
+        }
+    }
+
+    let stmts: Vec<str> = []
+    let copied_table_names: Set<str> = Set.new()
+    let copied_tkey_to_leaf: Map<str, str> = Map.new()
+
+    for mt in ordered_tables {
+        let src_tkey = mt.0
+        let leaf = mt.1
+        let dst_tkey = "$dst_key.${Engine.table_key(leaf)}"
+        let .Some(td_v) = eng.tables.get_view(src_tkey) else { continue }
+        let td = td_v.to_owned()
+        if data_only && !dst_existing.contains(sqlparser.to_upper_ascii(leaf)) {
+            sq_cp_emit_warn(mut eng, "skipped the rows of table \"$leaf\": the table does not exist in the target database")
+            continue
+        }
+        let _ = copied_table_names.insert(sqlparser.to_upper_ascii(leaf))
+        copied_tkey_to_leaf.insert(src_tkey.clone(), leaf.clone())
+
+        let pk_list: Vec<str> = match eng.table_pks.get_view(src_tkey) { .Some(v) => v.to_owned(), .None => [] }
+        let nn_list: Vec<str> = match eng.table_not_nulls.get_view(src_tkey) { .Some(v) => v.to_owned(), .None => [] }
+        let uq_list: Vec<Vec<str>> = match eng.table_uniques.get_view(src_tkey) { .Some(v) => v.to_owned(), .None => [] }
+        let chk_list: Vec<str> = match eng.table_checks.get_view(src_tkey) { .Some(v) => v.to_owned(), .None => [] }
+        let def_map: Map<str, str> = match eng.table_defaults.get_view(src_tkey) { .Some(v) => v.to_owned(), .None => Map.new() }
+        let gen_set: Set<str> = Set.new()
+        if eng.table_generated.get_view(src_tkey) is .Some(gs) {
+            for g in gs { let _ = gen_set.insert(sqlparser.to_upper_ascii(g.name)) }
+        }
+        let fks = collect_table_fks(eng, src_tkey)
+
+        let col_type_map: Map<str, str> = Map.new()
+        let nn_set: Set<str> = Set.new()
+        for c in nn_list { let _ = nn_set.insert(sqlparser.to_upper_ascii(c)) }
+        let kept_defs: Map<str, str> = Map.new()
+        let kept_chks: Vec<str> = []
+
+        if !data_only {
+            let col_parts: Vec<str> = []
+            for c in td.schema.columns {
+                let cu = sqlparser.to_upper_ascii(c.name)
+                let decl = eng.settings.lookup("__COLTYPE__${src_tkey}__$cu") ?? ""
+                col_type_map.insert(cu.clone(), decl.clone())
+                if gen_set.contains(cu) {
+                    sq_cp_emit_warn(mut eng, "generated column \"${c.name}\" of table \"$leaf\" is copied as a regular column")
+                }
+                if eng.settings.contains("__COLCOLL__${src_tkey}__$cu") {
+                    sq_cp_emit_warn(mut eng, "column \"${c.name}\" of table \"$leaf\" is copied without its collation")
+                }
+                let sq_ty = sq_cp_duckdb_type_to_sqlite(decl, c.ty)
+                let cdef = std.bytes.Bytes.new()
+                cdef.push_str("${sq_cp_quote(c.name)} $sq_ty")
+                if nn_set.contains(cu) { cdef.push_str(" NOT NULL") }
+                if def_map.lookup(cu) is .Some(raw_d) {
+                    match sq_cp_default_to_sqlite(mut eng, raw_d) {
+                        .Some(sq_d) => {
+                            cdef.push_str(" DEFAULT $sq_d")
+                            kept_defs.insert(cu.clone(), raw_d)
+                        }
+                        .None => {
+                            sq_cp_emit_warn(mut eng, "column \"${c.name}\" of table \"$leaf\" is copied without its default value")
+                        }
+                    }
+                }
+                col_parts.push(cdef.to_str() ?? "")
+            }
+            if !pk_list.is_empty() {
+                let qpk: Vec<str> = []
+                for p in pk_list { qpk.push(sq_cp_quote(engine_expr.to_lower_ascii(p))) }
+                col_parts.push("PRIMARY KEY(${std.text.join(qpk, ", ")})")
+            }
+            for uq in uq_list {
+                let quq: Vec<str> = []
+                for u in uq { quq.push(sq_cp_quote(engine_expr.to_lower_ascii(u))) }
+                col_parts.push("UNIQUE(${std.text.join(quq, ", ")})")
+            }
+            for chk in chk_list {
+                if sq_cp_check_compatible_with_sqlite(chk, col_type_map) {
+                    col_parts.push("CHECK($chk)")
+                    kept_chks.push(chk.clone())
+                } else {
+                    sq_cp_emit_warn(mut eng, "table \"$leaf\" is copied without the constraint CHECK(${sq_cp_format_check_warn(chk)})")
+                }
+            }
+            for fk in fks {
+                let par_leaf = sq_cp_strip_quotes(last_ident_part_raw(fk.parent_table))
+                let qcc: Vec<str> = []
+                for c in fk.child_cols { qcc.push(sq_cp_quote(engine_expr.to_lower_ascii(c))) }
+                let qpc: Vec<str> = []
+                for c in fk.parent_cols { qpc.push(sq_cp_quote(engine_expr.to_lower_ascii(c))) }
+                col_parts.push("FOREIGN KEY(${std.text.join(qcc, ", ")}) REFERENCES ${sq_cp_quote(par_leaf)}(${std.text.join(qpc, ", ")})")
+            }
+            stmts.push("CREATE TABLE ${sq_cp_quote(leaf)} (${std.text.join(col_parts, ", ")})")
+        }
+
+        if !schema_only {
+            let cnames: Vec<str> = []
+            for c in td.schema.columns { cnames.push(sq_cp_quote(c.name)) }
+            let col_hdr = std.text.join(cnames, ", ")
+            for ch in td.chunks {
+                for r in 0..ch.row_count {
+                    let vals: Vec<str> = []
+                    for ci in 0..td.schema.len() {
+                        vals.push(sq_cp_sql_lit(ch.columns[ci].get_value(r)))
+                    }
+                    stmts.push("INSERT INTO ${sq_cp_quote(leaf)} ($col_hdr) VALUES (${std.text.join(vals, ", ")})")
+                }
+            }
+        }
+
+        // Mirror into eng catalog for DuckDB queries/DML constraint enforcement
+        if !data_only {
+            let out_chunks: Vec<columnar.DataChunk> = if schema_only { [] } else { td.chunks.clone() }
+            eng.tables.insert(dst_tkey.clone(), TableData { name: "$dst_db.$leaf", schema: td.schema.clone(), chunks: move out_chunks })
+            if !pk_list.is_empty() { eng.table_pks.insert(dst_tkey.clone(), pk_list) }
+            if !nn_list.is_empty() { eng.table_not_nulls.insert(dst_tkey.clone(), nn_list) }
+            if !uq_list.is_empty() { eng.table_uniques.insert(dst_tkey.clone(), uq_list) }
+            if !kept_chks.is_empty() { eng.table_checks.insert(dst_tkey.clone(), kept_chks) }
+            if !kept_defs.is_empty() { eng.table_defaults.insert(dst_tkey.clone(), kept_defs) }
+            for c in td.schema.columns {
+                let cu = sqlparser.to_upper_ascii(c.name)
+                if eng.settings.lookup("__COLTYPE__${src_tkey}__$cu") is .Some(ct) {
+                    eng.settings.insert("__COLTYPE__${dst_tkey}__$cu", ct)
+                }
+            }
+        } else if !schema_only {
+            if eng.tables.remove(dst_tkey) is .Some(dt) {
+                let chs = dt.chunks
+                for ch in td.chunks { chs.push(ch.clone()) }
+                eng.tables.insert(dst_tkey.clone(), TableData { name: dt.name, schema: dt.schema, chunks: move chs })
+            }
+        }
+    }
+
+    // Views (main schema of src -> SQLite)
+    if !data_only {
+        let src_views_map: Map<str, ViewDef> = Map.new()
+        let view_list: Vec<(str, str, ViewDef, str)> = [] // (vk, vname, vw, vsql)
+        let vks: Vec<str> = []
+        for vk in eng.views.keys_view() { vks.push(vk.clone()) }
+        vks.sort()
+        for vk in vks {
+            let .Some(rem) = match_catalog_source_key(eng, vk, src_key, dst_key) else { continue }
+            if rem.contains(".") { continue }
+            let .Some(vw) = eng.views.get_view(vk) else { continue }
+            let vname = sq_cp_strip_quotes(last_ident_part_raw(vw.name))
+            let vsql_raw = eng.settings.lookup("__VIEW_SQL__$vk") ?? ""
+            let vsql = if vsql_raw.trim().is_empty() { render_query_sql(vw.arena, vw.query, 0u32) ?? "" } else { vsql_raw }
+            src_views_map.insert(sqlparser.to_upper_ascii(vname), vw.to_owned())
+            view_list.push((vk.clone(), move vname, vw.to_owned(), move vsql))
+        }
+        // Determine valid views (fixed point for view->view dependencies)
+        let bad_views: Map<str, str> = Map.new()
+        let src_macro_names: Set<str> = Set.new()
+        for sk in eng.settings.keys_view() {
+            let pref_len: u64 = if sk.starts_with("__MACRO__") && !sk.starts_with("__MACRO____") {
+                9
+            } else if sk.starts_with("__MACRO_OVL__") {
+                13
+            } else if sk.starts_with("__CNAME__MACRO_TYPED__") {
+                22
+            } else if sk.starts_with("__CNAME__TMACRO_TYPED__") {
+                23
+            } else {
+                0
+            }
+            if pref_len > 0 {
+                let iv: view str = sk[pref_len..sk.len()]
+                if match_catalog_source_key(eng, iv.to_owned(), src_key, dst_key) is .Some(rem) && !rem.contains(".") {
+                    let _ = src_macro_names.insert(rem)
+                }
+            }
+        }
+        for item in view_list {
+            let vk = item.0
+            let vname = item.1
+            let vw = item.2
+            let vsql = item.3
+            let v_up = sqlparser.to_upper_ascii(vname)
+            let vsql_up = sqlparser.to_upper_ascii(vsql)
+            if sq_cp_find_cross_db_ref(eng, vw.arena, src_key, src_views_map, Set.new()) is .Some((rtbl, rdb)) {
+                bad_views.insert(v_up, "it references \"$rtbl\" in another database, \"$rdb\"")
+                continue
+            }
+            let has_exclude = vsql_up.contains(" EXCLUDE ") || vsql_up.contains(" EXCLUDE(")
+            if !has_exclude {
+                for e in vw.arena.exprs {
+                    if e is .Star { exclude, .. } && !exclude.is_empty() { has_exclude = true; break }
+                }
+            }
+            if has_exclude {
+                bad_views.insert(v_up, "DuckDB syntax not supported in SQLite")
+                continue
+            }
+            // Check TVFs like range() or non-main schemas or macros
+            let has_bad_ref = for tr in vw.arena.table_refs {
+                match tr {
+                    .TableFunc { .. } => break true
+                    .Table { name, .. } => {
+                        let ps = sq_cp_strip_quotes(name).split(".")
+                        if ps.len() >= 2 && non_main_schemas.contains(Engine.table_key(ps[ps.len() - 2])) {
+                            break true
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                false
+            }
+            if has_bad_ref {
+                bad_views.insert(v_up, "references object unsupported in SQLite")
+                continue
+            }
+            let has_macro = eng.settings.contains("__CNAME__VIEW_MDEPS__$vk")
+            if !has_macro {
+                for e in vw.arena.exprs {
+                    if e is .FuncCall { name: fnm, .. } && src_macro_names.contains(sqlparser.to_upper_ascii(fnm)) {
+                        has_macro = true; break
+                    }
+                }
+            }
+            if !has_macro {
+                for mn in src_macro_names.items_view() {
+                    if vsql_up.contains("${mn}(") { has_macro = true; break }
+                }
+            }
+            if has_macro {
+                bad_views.insert(v_up, "references DuckDB macro")
+                continue
+            }
+        }
+        // Propagate bad view dependencies
+        for _p in 0..view_list.len() {
+            for item in view_list {
+                let v_up = sqlparser.to_upper_ascii(item.1)
+                if bad_views.contains(v_up) { continue }
+                for tr in item.2.arena.table_refs {
+                    if tr is .Table { name, .. } {
+                        let leaf_u = sqlparser.to_upper_ascii(sq_cp_strip_quotes(last_ident_part_raw(name)))
+                        if bad_views.lookup(leaf_u) is .Some(reason) {
+                            bad_views.insert(v_up.clone(), reason)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        // Emit warnings for bad views, and create valid views (z_view before a_view)
+        let valid_views: Vec<(str, str, ViewDef, str)> = []
+        for item in view_list {
+            let v_up = sqlparser.to_upper_ascii(item.1)
+            if bad_views.lookup(v_up) is .Some(reason) {
+                sq_cp_emit_warn(mut eng, "skipped view \"${item.1}\": $reason")
+            } else {
+                valid_views.push((item.0.clone(), item.1.clone(), item.2.clone(), item.3.clone()))
+            }
+        }
+        let placed_v: Set<str> = Set.new()
+        let ordered_v: Vec<(str, str, ViewDef, str)> = []
+        for _p in 0..valid_views.len() {
+            for vv in valid_views {
+                let vu = sqlparser.to_upper_ascii(vv.1)
+                if placed_v.contains(vu) { continue }
+                let ready = for tr in vv.2.arena.table_refs {
+                    if tr is .Table { name, .. } {
+                        let lu = sqlparser.to_upper_ascii(sq_cp_strip_quotes(last_ident_part_raw(name)))
+                        if lu != vu && src_views_map.contains(lu) && !bad_views.contains(lu) && !placed_v.contains(lu) {
+                            break false
+                        }
+                    }
+                } else { true }
+                if ready {
+                    ordered_v.push((vv.0.clone(), vv.1.clone(), vv.2.clone(), vv.3.clone()))
+                    let _ = placed_v.insert(vu)
+                }
+            }
+        }
+        for vv in valid_views {
+            let vu = sqlparser.to_upper_ascii(vv.1)
+            if !placed_v.contains(vu) { ordered_v.push((vv.0.clone(), vv.1.clone(), vv.2.clone(), vv.3.clone())) }
+        }
+        for vv in ordered_v {
+            let src_vk = vv.0
+            let vname = vv.1
+            let vw = vv.2
+            let raw_vsql = vv.3
+            let body_only = if sqlparser.to_upper_ascii(raw_vsql.trim()).starts_with("CREATE ") {
+                extract_view_body_from_ddl(raw_vsql) ?? raw_vsql
+            } else {
+                raw_vsql
+            }
+            let unwrapped_body = unwrap_view_cols_wrapper_sql(body_only)
+            let clean_body = sq_cp_strip_src_qualifiers_sql(unwrapped_body, src_db)
+            let vcols_opt: Option<Vec<str>> = if eng.settings.get_view("__VIEW_COLS__$src_vk") is .Some(vcj) {
+                (try std.json.decode<Vec<str>>(vcj.to_owned())).ok()
+            } else {
+                .None
+            }
+            let create_v = if vcols_opt is .Some(vcs) && !vcs.is_empty() {
+                let qcs: Vec<str> = []
+                for c in vcs { qcs.push(sq_cp_quote(c)) }
+                "CREATE VIEW ${sq_cp_quote(vname)} (${std.text.join(qcs, ", ")}) AS $clean_body"
+            } else {
+                "CREATE VIEW ${sq_cp_quote(vname)} AS $clean_body"
+            }
+            stmts.push(create_v)
+            let dst_vk = "$dst_key.${Engine.table_key(vname)}"
+            let new_arena = vw.arena.clone()
+            for tri in 0..new_arena.table_refs.len() {
+                if new_arena.table_refs[tri] is .Table { name, alias, version, col_aliases } {
+                    let leaf_r = sq_cp_strip_quotes(last_ident_part_raw(name))
+                    new_arena.table_refs[tri] = .Table {
+                        name: "$dst_db.$leaf_r"
+                        alias: alias.clone()
+                        version
+                        col_aliases: col_aliases.clone()
+                    }
+                }
+            }
+            eng.views.insert(dst_vk.clone(), ViewDef { name: "$dst_db.$vname", arena: move new_arena, query: vw.query })
+            eng.settings.insert("__VIEW_SQL__$dst_vk", clean_body)
+            if vcols_opt is .Some(vcs) && !vcs.is_empty() {
+                eng.settings.insert("__VIEW_COLS__$dst_vk", std.json.encode(vcs))
+            }
+        }
+
+        // Indexes (main schema of src -> SQLite)
+        let iks: Vec<str> = []
+        for ik in eng.indexes.keys_view() { iks.push(ik.clone()) }
+        iks.sort()
+        for ik in iks {
+            let .Some(idef) = eng.indexes.get_view(ik) else { continue }
+            let resolved_tbl = resolve_table_key(eng, idef.table)
+            let .Some(tbl_leaf) = copied_tkey_to_leaf.lookup(resolved_tbl) else { continue }
+            let iname = idef.name.clone()
+            let iname_u = sqlparser.to_upper_ascii(iname)
+            if copied_table_names.contains(iname_u) || placed_v.contains(iname_u) {
+                sq_cp_emit_warn(mut eng, "skipped index \"$iname\": name conflicts with existing table or view")
+                continue
+            }
+            let cols_joined = std.text.join(idef.cols, ", ")
+            let cols_up = sqlparser.to_upper_ascii(cols_joined)
+            if cols_up.contains("MD5(") || cols_up.contains("REGEXP_") {
+                sq_cp_emit_warn(mut eng, "skipped index \"$iname\": unsupported function in SQLite")
+                continue
+            }
+            if idef.unique && cols_up.contains("/") {
+                sq_cp_emit_warn(mut eng, "skipped index \"$iname\": division semantics differ in SQLite")
+                continue
+            }
+            let qcols: Vec<str> = []
+            for c in idef.cols {
+                let ct = c.trim()
+                if ct.contains("(") { qcols.push(ct) } else { qcols.push(sq_cp_quote(sq_cp_strip_quotes(ct))) }
+            }
+            let uq_kw = if idef.unique { "UNIQUE " } else { "" }
+            stmts.push("CREATE ${uq_kw}INDEX ${sq_cp_quote(iname)} ON ${sq_cp_quote(tbl_leaf)} (${std.text.join(qcols, ", ")})")
+        }
+    }
+
+    let new_bytes = try {
+        match dst_prev_bytes {
+            .Some(pb) => duckblood.sqlite_ext.sqlite_exec_script_bytes(.Some(pb.view_of()), stmts.view_of())?
+            .None => duckblood.sqlite_ext.sqlite_exec_script_bytes(.None, stmts.view_of())?
+        }
+    } catch {
+        e => fail .Sqlite(e)
+    }
+    sq_cp_put_sqlite_bytes(mut eng, dst_key, new_bytes.view_of())
+    eng.settings.insert("__SQLITE_PRESERVE_DISK__$dst_key", "1")
+    make_status_result("status", "Copied database $src_db -> $dst_db")
+}
+
+/// Entrypoint for `COPY FROM DATABASE` when either source or destination is an attached SQLite database.
+pub fn exec_copy_from_database_sqlite_w32(
+    mut eng: Engine,
+    src_db: str,
+    dst_db: str,
+    schema_only: bool,
+) -> QueryResult needs { s3fifo.ObjectStore, std.sys.Clock, std.tasks.Tasks } fails { engine_core.Error } {
+    let src_clean = src_db.trim()
+    let dst_clean = dst_db.trim()
+    let main_stem_key = Engine.table_key(default_main_db_name(eng))
+    let raw_src_k = Engine.table_key(src_clean)
+    let raw_dst_k = Engine.table_key(dst_clean)
+    let src_key = if !eng.attached_dbs.contains(raw_src_k) && !eng.sqlite_catalogs.contains(raw_src_k) && raw_src_k == main_stem_key { "MEMORY" } else { raw_src_k }
+    let dst_key = if !eng.attached_dbs.contains(raw_dst_k) && !eng.sqlite_catalogs.contains(raw_dst_k) && raw_dst_k == main_stem_key { "MEMORY" } else { raw_dst_k }
+    let data_only = !schema_only && query_is_copy_db_data_only(eng)
+
+    if src_key == dst_key {
+        fail .Bind { message: "FROM and TO databases are the same ('$src_clean')" }
+    }
+    let src_is_sq = eng.sqlite_catalogs.contains(src_key)
+    let dst_is_sq = eng.sqlite_catalogs.contains(dst_key)
+    if !src_is_sq && !catalog_exists(eng, src_key) {
+        fail .Bind { message: "Catalog Error: Database '$src_clean' does not exist" }
+    }
+    if !dst_is_sq && !catalog_exists(eng, dst_key) {
+        fail .Bind { message: "Catalog Error: Database '$dst_clean' does not exist" }
+    }
+    check_db_not_read_only(eng, dst_key, false)?
+
+    if src_is_sq && dst_is_sq {
+        return sq_cp_sqlite_to_sqlite(mut eng, src_key, dst_key, schema_only, data_only)?
+    }
+    if !src_is_sq && dst_is_sq {
+        return sq_cp_duckdb_to_sqlite(
+            mut eng,
+            SqCopyDbPair { src_db: src_clean, dst_db: dst_clean, src_key, dst_key },
+            schema_only,
+            data_only,
+        )?
+    }
+    sq_cp_sqlite_to_duckdb(
+        mut eng,
+        SqCopyDbPair { src_db: src_clean, dst_db: dst_clean, src_key, dst_key },
+        schema_only,
+        data_only,
+    )?
+}
