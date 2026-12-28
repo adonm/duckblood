@@ -52,8 +52,8 @@ xtask-build:
 
 # Run all Blood unit, object-cache, Parquet, SQL, and HTTP Range tests (file-targeted via xtask)
 alias t := test
-test *args: xtask-build
-    @if [ -z "{{args}}" ]; then .tmp/xtask unit-tests; else scripts/blood-slot.sh blood test {{args}}; fi
+test *args:
+    @if [ -z "{{args}}" ]; then just xtask-build && .tmp/xtask unit-tests; else scripts/blood-slot.sh blood test {{args}}; fi
 
 # Run unit tests filtered by package or filename substring (e.g. just test-pkg engine/core)
 test-pkg pkg: xtask-build
@@ -64,15 +64,23 @@ test-filter substr: xtask-build
 
 # Build native Blood CLI binary into .tmp/duckblood and print its size
 alias b := build
-build:
-    mkdir -p .tmp
-    blood build duckblood.main -o .tmp/duckblood
-    ls -lh .tmp/duckblood
+build: (_build-app "default")
 
 # Build optimized native Blood CLI binary (--opt 3 --lto thin) into .tmp/duckblood
-build-opt:
-    mkdir -p .tmp
-    blood build duckblood.main -o .tmp/duckblood --opt 3 --lto thin
+build-opt: (_build-app "opt3-thin" "--opt 3 --lto thin")
+
+# Blood keys its finished-build receipt on the output path. Keep each profile's
+# output stable and publish a separate copy at the usual CLI path.
+_build-app profile flags="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    output=".tmp/build/{{profile}}/duckblood"
+    mkdir -p "$(dirname "$output")"
+    blood build duckblood.main {{flags}} -o "$output"
+    staged=$(mktemp .tmp/.duckblood.XXXXXX)
+    trap 'rm -f "$staged"' EXIT
+    cp -p "$output" "$staged"
+    mv -f "$staged" .tmp/duckblood
     ls -lh .tmp/duckblood
 
 # Build PGO-optimized native Blood CLI binary (instrument -> --bench -> llvm-profdata merge -> use)
@@ -96,6 +104,12 @@ build-slt-fast:
     mkdir -p .tmp
     blood build --opt 1 --lto off duckblood.slt.main -o .tmp/duckblood-slt-fast
     ls -lh .tmp/duckblood-slt-fast
+
+# Run one SQLLogicTest with the unoptimized native runner for fast edit/replay cycles
+slt-test file *args:
+    mkdir -p .tmp
+    scripts/blood-slot.sh blood build --opt 0 --lto off duckblood.slt.main -o .tmp/duckblood-slt-dev
+    .tmp/duckblood-slt-dev --slt "{{file}}" --slt-verbose {{args}}
 
 # Build C-ABI shared library and emit .tmp/duckblood.h
 build-capi:
