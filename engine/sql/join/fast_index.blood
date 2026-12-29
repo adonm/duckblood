@@ -594,6 +594,7 @@ priv struct FastStrJoinIndex {
     has_dups: bool
     null_rows: Vec<u32>
     has_any_null: bool
+    build_sv: Option<columnar.StringViewCol> = .None
 }
 
 priv fn FastStrJoinIndex.build(
@@ -604,6 +605,80 @@ priv fn FastStrJoinIndex.build(
     FastStrJoinIndex.build_opts(col, null_safe, dedup, true, false)
 }
 
+priv fn fast_str_index_build_sv_opts(
+    sv: columnar.StringViewCol,
+    null_safe: bool,
+    dedup: bool,
+    use_rf: bool,
+    weak_hash: bool,
+) -> FastStrJoinIndex {
+    let n = sv.len()
+    let vs = sv.views.view_of()
+    let all_v = sv.validity.all_valid
+    let min_len: u64 = std.u64.MAX
+    let max_len: u64 = 0
+    let non_null_count: u64 = 0
+    let null_rows: Vec<u32> = []
+    let has_any_null = false
+    for r in 0..n {
+        if all_v || sv.validity.is_valid(r) {
+            let sl = vs[r].len.to_u64()
+            if sl < min_len { min_len = sl }
+            if sl > max_len { max_len = sl }
+            non_null_count += 1
+        } else {
+            has_any_null = true
+            if null_safe && (!dedup || null_rows.is_empty()) { null_rows.push(r.to_u32()) }
+        }
+    }
+    if non_null_count == 0 {
+        return FastStrJoinIndex {
+            rf: StrRuntimeFilter.empty(), slots: [], mask: 0, chain_next: [],
+            has_dups: false, null_rows: move null_rows, has_any_null,
+            build_sv: .Some(sv.clone()),
+        }
+    }
+    let bloom = if use_rf { JoinBlockedBloom.new(non_null_count) } else { JoinBlockedBloom { words: [], word_mask: 0, enabled: false } }
+    let cap = next_pow2_min16(non_null_count)
+    let mask = cap - 1
+    let slots: Vec<StrSlot> = Vec.filled(cap, StrSlot { hash: 0u64, head: JOIN_HT_EMPTY, next: JOIN_HT_EMPTY })
+    let chain_next: Vec<u32> = []
+    let has_dups = false
+    let r_i = n
+    while r_i > 0 {
+        r_i -= 1
+        if !all_v && !sv.validity.is_valid(r_i) { continue }
+        let rv = vs[r_i]
+        let h = engine_core.weak_hash_tag(weak_hash, engine_expr.sv_view_hash_join(sv.arena, rv))
+        if bloom.enabled { bloom.insert_hash(h) }
+        let s = (h ^ (h >> 32)) & mask
+        while true {
+            let cur_h = slots[s].head
+            if cur_h == JOIN_HT_EMPTY {
+                slots[s] = StrSlot { hash: h, head: r_i.to_u32(), next: JOIN_HT_EMPTY }
+                break
+            }
+            if slots[s].hash == h && sv.arena.eq_views(vs[cur_h.to_u64()], sv.arena, rv) {
+                if !dedup {
+                    if !has_dups { has_dups = true; chain_next = Vec.filled(n, JOIN_HT_EMPTY) }
+                    let old_next = slots[s].next
+                    if old_next != JOIN_HT_EMPTY { chain_next[cur_h.to_u64()] = old_next }
+                    slots[s].next = cur_h
+                    slots[s].head = r_i.to_u32()
+                }
+                break
+            }
+            s = (s + 1) & mask
+        }
+    }
+    FastStrJoinIndex {
+        rf: StrRuntimeFilter { non_null_count, min_len, max_len, bloom: move bloom },
+        use_rf, weak_hash, slots: move slots, mask, chain_next: move chain_next,
+        has_dups, null_rows: move null_rows, has_any_null,
+        build_sv: .Some(sv.clone()),
+    }
+}
+
 priv fn FastStrJoinIndex.build_opts(
     col: columnar.ColumnVector,
     null_safe: bool,
@@ -611,6 +686,9 @@ priv fn FastStrJoinIndex.build_opts(
     use_rf: bool,
     weak_hash: bool,
 ) -> FastStrJoinIndex {
+    if col.strs.is_empty() && col.str_views is .Some(sv) {
+        return fast_str_index_build_sv_opts(sv, null_safe, dedup, use_rf, weak_hash)
+    }
     let n = col.len
     let strs = col.strs.view_of()
     let all_v = col.validity.all_valid
@@ -733,6 +811,19 @@ priv fn FastStrJoinIndex.lookup_head_next(
     }
     let mask = ht.mask
     let s = (h ^ (h >> 32)) & mask
+    if ht.build_sv is .Some(bsv) {
+        let bvs = bsv.views.view_of()
+        let pp = columnar.sv_pack4(pb, 0u64)
+        while true {
+            let sl = ht.slots[s]
+            if sl.head == JOIN_HT_EMPTY { return (JOIN_HT_EMPTY, JOIN_HT_EMPTY) }
+            if sl.hash == h && bsv.arena.eq_bytes(bvs[sl.head.to_u64()], pb, pp) {
+                return (sl.head, sl.next)
+            }
+            s = (s + 1) & mask
+        }
+        return (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+    }
     while true {
         let sl = ht.slots[s]
         if sl.head == JOIN_HT_EMPTY {
@@ -740,6 +831,48 @@ priv fn FastStrJoinIndex.lookup_head_next(
         }
         if sl.hash == h && build_strs[sl.head.to_u64()] == probe_s {
             return (sl.head, sl.next)
+        }
+        s = (s + 1) & mask
+    }
+    (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+}
+
+/// Zero-alloc lookup probing a 16-byte German `StringView` against either a `StringViewCol` or flat `build_strs`.
+priv fn FastStrJoinIndex.lookup_sv_view(
+    ht: FastStrJoinIndex,
+    build_strs: [str],
+    probe_arena: columnar.StringArena,
+    probe_v: columnar.StringView,
+) -> (u32, u32) {
+    if ht.rf.non_null_count == 0 { return (JOIN_HT_EMPTY, JOIN_HT_EMPTY) }
+    if ht.use_rf {
+        let slen = probe_v.len.to_u64()
+        if slen < ht.rf.min_len || slen > ht.rf.max_len { return (JOIN_HT_EMPTY, JOIN_HT_EMPTY) }
+    }
+    let h = engine_core.weak_hash_tag(ht.weak_hash, engine_expr.sv_view_hash_join(probe_arena, probe_v))
+    if ht.rf.bloom.enabled && !ht.rf.bloom.might_contain_hash(h) { return (JOIN_HT_EMPTY, JOIN_HT_EMPTY) }
+    let mask = ht.mask
+    let s = (h ^ (h >> 32)) & mask
+    if ht.build_sv is .Some(bsv) {
+        let bvs = bsv.views.view_of()
+        while true {
+            let sl = ht.slots[s]
+            if sl.head == JOIN_HT_EMPTY { return (JOIN_HT_EMPTY, JOIN_HT_EMPTY) }
+            if sl.hash == h && bsv.arena.eq_views(bvs[sl.head.to_u64()], probe_arena, probe_v) {
+                return (sl.head, sl.next)
+            }
+            s = (s + 1) & mask
+        }
+        return (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+    }
+    while true {
+        let sl = ht.slots[s]
+        if sl.head == JOIN_HT_EMPTY { return (JOIN_HT_EMPTY, JOIN_HT_EMPTY) }
+        if sl.hash == h {
+            let bb: [u8] = build_strs[sl.head.to_u64()]
+            if probe_arena.eq_bytes(probe_v, bb, columnar.sv_pack4(bb, 0u64)) {
+                return (sl.head, sl.next)
+            }
         }
         s = (s + 1) & mask
     }
@@ -779,6 +912,15 @@ priv fn fast_str_index_lookup(ht: FastStrJoinIndex, build_strs: [str], probe_s: 
     ht.lookup_head_next(build_strs, probe_s)
 }
 
+priv fn fast_str_index_lookup_sv_view(
+    ht: FastStrJoinIndex,
+    build_strs: [str],
+    probe_arena: columnar.StringArena,
+    probe_v: columnar.StringView,
+) -> (u32, u32) {
+    ht.lookup_sv_view(build_strs, probe_arena, probe_v)
+}
+
 priv fn fast_i64_index_build_opts(col: columnar.ColumnVector, null_safe: bool, dedup: bool, use_rf: bool, weak_hash: bool) -> FastI64JoinIndex {
     if use_rf && !weak_hash {
         fast_i64_index_build(col, null_safe, dedup)
@@ -801,4 +943,143 @@ priv fn fast_str_index_build_opts(col: columnar.ColumnVector, null_safe: bool, d
     } else {
         FastStrJoinIndex.build_opts(col, null_safe, dedup, use_rf, weak_hash)
     }
+}
+
+// ----------------------------------------------------------------------------
+// 4. Unboxed 128-bit `Decimal128Col` / `I128` Open-Addressing Join Index
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Dec128Slot {
+    hi: i64
+    lo: u64
+    head: u32
+    next: u32
+}
+
+priv struct Dec128RuntimeFilter {
+    non_null_count: u64
+    min_hi: i64
+    min_lo: u64
+    max_hi: i64
+    max_lo: u64
+    bloom: JoinBlockedBloom
+}
+
+priv struct FastDec128JoinIndex {
+    rf: Dec128RuntimeFilter
+    use_rf: bool = true
+    weak_hash: bool = false
+    scale: u32 = 0u32
+    slots: Vec<Dec128Slot>
+    mask: u64
+    chain_next: Vec<u32>
+    has_dups: bool
+    null_rows: Vec<u32>
+    has_any_null: bool
+}
+
+priv fn fast_dec128_index_build_opts(
+    dc: engine_expr.Decimal128Col,
+    null_safe: bool,
+    dedup: bool,
+    use_rf: bool,
+    weak_hash: bool,
+) -> FastDec128JoinIndex {
+    let n = dc.len()
+    let all_v = dc.validity.all_valid
+    let min_hi: i64 = std.i64.MAX
+    let min_lo: u64 = std.u64.MAX
+    let max_hi: i64 = std.i64.MIN
+    let max_lo: u64 = 0u64
+    let non_null_count: u64 = 0u64
+    let null_rows: Vec<u32> = []
+    let has_any_null = false
+    for r in 0..n {
+        if all_v || dc.validity.is_valid(r) {
+            let (hi, lo) = engine_expr.dec128_col_raw_parts(dc, r)
+            if non_null_count == 0u64 || engine_expr.dec128_i128_cmp(hi, lo, min_hi, min_lo) is .Less {
+                min_hi = hi; min_lo = lo
+            }
+            if non_null_count == 0u64 || engine_expr.dec128_i128_cmp(hi, lo, max_hi, max_lo) is .Greater {
+                max_hi = hi; max_lo = lo
+            }
+            non_null_count += 1u64
+        } else {
+            has_any_null = true
+            if null_safe && (!dedup || null_rows.is_empty()) { null_rows.push(r.to_u32()) }
+        }
+    }
+    if non_null_count == 0u64 {
+        return FastDec128JoinIndex {
+            rf: Dec128RuntimeFilter {
+                non_null_count: 0u64, min_hi: 0i64, min_lo: 0u64, max_hi: 0i64, max_lo: 0u64,
+                bloom: JoinBlockedBloom { words: [], word_mask: 0u64, enabled: false },
+            },
+            use_rf, weak_hash, scale: dc.scale, slots: [], mask: 0u64,
+            chain_next: [], has_dups: false, null_rows: move null_rows, has_any_null,
+        }
+    }
+    let bloom = if use_rf { JoinBlockedBloom.new(non_null_count) } else { JoinBlockedBloom { words: [], word_mask: 0u64, enabled: false } }
+    let cap = next_pow2_min16(non_null_count)
+    let mask = cap - 1u64
+    let slots: Vec<Dec128Slot> = Vec.filled(cap, Dec128Slot { hi: 0i64, lo: 0u64, head: JOIN_HT_EMPTY, next: JOIN_HT_EMPTY })
+    let chain_next: Vec<u32> = []
+    let has_dups = false
+    let r_i = n
+    while r_i > 0u64 {
+        r_i -= 1u64
+        if !all_v && !dc.validity.is_valid(r_i) { continue }
+        let (hi, lo) = engine_expr.dec128_col_raw_parts(dc, r_i)
+        let h = engine_core.weak_hash_tag(weak_hash, engine_expr.dec128_i128_hash(hi, lo))
+        if bloom.enabled { bloom.insert_hash(h) }
+        let s = (h ^ (h >> 32)) & mask
+        while true {
+            let cur_h = slots[s].head
+            if cur_h == JOIN_HT_EMPTY {
+                slots[s] = Dec128Slot { hi, lo, head: r_i.to_u32(), next: JOIN_HT_EMPTY }
+                break
+            }
+            if slots[s].hi == hi && slots[s].lo == lo {
+                if !dedup {
+                    if !has_dups { has_dups = true; chain_next = Vec.filled(n, JOIN_HT_EMPTY) }
+                    let old_next = slots[s].next
+                    if old_next != JOIN_HT_EMPTY { chain_next[cur_h.to_u64()] = old_next }
+                    slots[s].next = cur_h
+                    slots[s].head = r_i.to_u32()
+                }
+                break
+            }
+            s = (s + 1u64) & mask
+        }
+    }
+    FastDec128JoinIndex {
+        rf: Dec128RuntimeFilter { non_null_count, min_hi, min_lo, max_hi, max_lo, bloom: move bloom },
+        use_rf, weak_hash, scale: dc.scale, slots: move slots, mask,
+        chain_next: move chain_next, has_dups, null_rows: move null_rows, has_any_null,
+    }
+}
+
+priv fn fast_dec128_index_lookup(ht: FastDec128JoinIndex, hi: i64, lo: u64) -> (u32, u32) {
+    if ht.rf.non_null_count == 0u64 { return (JOIN_HT_EMPTY, JOIN_HT_EMPTY) }
+    if ht.use_rf {
+        if engine_expr.dec128_i128_cmp(hi, lo, ht.rf.min_hi, ht.rf.min_lo) is .Less
+            || engine_expr.dec128_i128_cmp(hi, lo, ht.rf.max_hi, ht.rf.max_lo) is .Greater
+        {
+            return (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+        }
+    }
+    let h = engine_core.weak_hash_tag(ht.weak_hash, engine_expr.dec128_i128_hash(hi, lo))
+    if ht.rf.bloom.enabled && !ht.rf.bloom.might_contain_hash(h) {
+        return (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+    }
+    let mask = ht.mask
+    let s = (h ^ (h >> 32)) & mask
+    while true {
+        let sl = ht.slots[s]
+        if sl.head == JOIN_HT_EMPTY { return (JOIN_HT_EMPTY, JOIN_HT_EMPTY) }
+        if sl.hi == hi && sl.lo == lo { return (sl.head, sl.next) }
+        s = (s + 1u64) & mask
+    }
+    (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
 }
