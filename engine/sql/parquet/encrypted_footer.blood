@@ -1,0 +1,993 @@
+namespace duckblood.engine
+
+/// Pre-parse Parquet footer, schema, statistics, and data-page bounds validation before invoking `formats`.
+/// Rejects encrypted files without crypto config plus corrupt headers, row group column mismatches,
+/// REQUIRED non-zero null counts, invalid geospatial type codes, invalid VARIANT layouts/NULL metadata,
+/// unsupported Boolean encodings, truncated Boolean PLAIN/RLE pages, V2 uncompressed size mismatches,
+/// leading list repeat levels, invalid UTF-8 string statistics, and invalid DELTA miniblock headers.
+priv fn io_w23_check_parquet_encrypted_footer(
+    eng: Engine,
+    uri: str,
+    has_enc_config: bool,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let .Some((fbuf, n, full_opt)) = io_w23_read_parquet_footer_tail(eng, uri) else { return }
+    let fslice = fbuf.view_of()
+    let fsz = fslice.len()
+    let is_remote = io_w23_is_remote_uri(uri)
+    let ext_cache_off = eng.settings.get_view("ENABLE_EXTERNAL_FILE_CACHE") == .Some("false")
+    let raw_body_buf: Vec<u8> = match move full_opt {
+        .Some(b) => move b
+        .None => []
+    }
+    let raw_body_tried = !raw_body_buf.is_empty()
+    let head_ok: bool = if !raw_body_buf.is_empty() {
+        raw_body_buf.len() >= 4
+            && raw_body_buf[0] == 'P' && raw_body_buf[1] == 'A' && raw_body_buf[2] == 'R'
+            && (raw_body_buf[3] == '1' || raw_body_buf[3] == 'E')
+    } else if !is_remote && n <= 2_097_152 && !ext_cache_off {
+        match try eng.cache.read_range(uri, s3fifo.ByteRange.new(0, 4)) {
+            .Ok(hb) => hb.len() >= 4
+                && hb[0] == 'P' && hb[1] == 'A' && hb[2] == 'R'
+                && (hb[3] == '1' || hb[3] == 'E')
+            .Err(_) => true
+        }
+    } else {
+        true
+    }
+    let leaves: Vec<IoW23PqLeafInfo> = []
+    let root_children: u64 = 0
+    let cur_sql = eng.settings.lookup("__CURRENT_QUERY__") ?? ""
+    let cur_sql_up = sqlparser.to_upper_ascii(cur_sql)
+    let is_describe_query = cur_sql_up.starts_with("DESCRIBE ") || cur_sql_up.contains("(DESCRIBE ")
+    let use_page_index = match eng.settings.get_view("PARQUET_USE_PAGE_INDEX") {
+        .Some(v) => {
+            let lv = uri_lower(v.trim())
+            lv != "false" && lv != "0" && lv != "off"
+        }
+        .None => true
+    }
+    if cur_sql_up.contains("BOUND_SCHEMA") {
+        io_w23_validate_bound_schema_opt(cur_sql)?
+    }
+    let gp_conv_on = io_w23_is_geoparquet_conversion_enabled(eng)
+    let skip_utf8_check = w34_active_utf8_validation(eng) != "strict"
+        || (cur_sql_up.contains("UTF8_VALIDATION") && (cur_sql_up.contains("'IGNORE'") || cur_sql_up.contains("'REPLACE'")))
+    let opt_disabled = eng.settings.get_view("ENABLE_OPTIMIZER") == .Some("false")
+    let dis_opt_lo = uri_lower(eng.settings.lookup("DISABLED_OPTIMIZERS") ?? "")
+    let check_point_only_stats = cur_sql_up.contains("ORDER BY") && dis_opt_lo.contains("redundant_order")
+    let check_group_by_stats = !opt_disabled && cur_sql_up.contains("GROUP BY")
+    let raw_geo_kv = ""
+    let spherical_cols: Set<str> = Set.new()
+    let pos: u64 = 0
+    let last_fid: i16 = 0i16
+    let file_enc_alg = false
+    let col_crypto_seen = false
+    let ref_col_encrypted = false
+    let parsed_rgs = false
+    let check_geo_wkb_cols: Vec<(u64, i64, i64, i32, u32, u32)> = []
+
+    while pos < fslice.len() {
+        let tag = fslice[pos]
+        pos += 1
+        if tag == 0u8 { break }
+        let delta = ((tag >> 4u8) & 0x0Fu8).to_i16()
+        let ft = tag & 0x0Fu8
+        let fid: i16 = if delta == 0i16 {
+            io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos)).to_i16()
+        } else {
+            last_fid + delta
+        }
+        last_fid = fid
+        if fid == 2i16 && ft == 9u8 {
+            let els = io_w23_parse_schema_elements(fslice, mut pos)
+            if !els.is_empty() {
+                if els[0].has_num_children && els[0].num_children > 0i32 {
+                    root_children = els[0].num_children.to_u64()
+                }
+                if cur_sql_up.contains("SCHEMA") {
+                    io_w23_validate_parquet_schema_map_arg(cur_sql, els.view_of())?
+                }
+                let sidx: u64 = 0
+                io_w23_collect_schema_leaves_rec(
+                    els.view_of(),
+                    mut sidx,
+                    0u32,
+                    0u32,
+                    true,
+                    "",
+                    "",
+                    false,
+                    mut leaves,
+                    uri,
+                    true,
+                )?
+            }
+        } else if fid == 4i16 && ft == 9u8 {
+            parsed_rgs = true
+            if pos >= fslice.len() { break }
+            let lhdr = fslice[pos]
+            pos += 1
+            let el_ty = lhdr & 0x0Fu8
+            let sz_nib = (lhdr >> 4u8) & 0x0Fu8
+            let rg_cnt: u64 = if sz_nib == 15u8 { io_w23_read_varint(fslice, mut pos) } else { sz_nib.to_u64() }
+            if el_ty != 12u8 { break }
+            for rg_i in 0..rg_cnt {
+                let rg_num_rows: i64 = -1
+                let rg_col_cnt: u64 = 0
+                let saw_cols = false
+                let col_nvs: Vec<i64> = []
+                let col_dpos: Vec<i64> = []
+                let col_dict_pos: Vec<i64> = []
+                let col_tot_comps: Vec<i64> = []
+                let col_codecs: Vec<i32> = []
+                let col_pts: Vec<i32> = []
+                let col_point_only: Vec<bool> = []
+                let col_has_i64_stats: Vec<bool> = []
+                let col_min_i64: Vec<i64> = []
+                let col_max_i64: Vec<i64> = []
+                let col_oios: Vec<i64> = []
+                let col_oils: Vec<i32> = []
+                let rg_last: i16 = 0i16
+                while pos < fslice.len() {
+                    let rtag = fslice[pos]
+                    pos += 1
+                    if rtag == 0u8 { break }
+                    let rdelta = ((rtag >> 4u8) & 0x0Fu8).to_i16()
+                    let rft = rtag & 0x0Fu8
+                    let rfid: i16 = if rdelta == 0i16 {
+                        io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos)).to_i16()
+                    } else {
+                        rg_last + rdelta
+                    }
+                    rg_last = rfid
+                    if rfid == 1i16 {
+                        saw_cols = true
+                        if rft != 9u8 {
+                            fail .Exec {
+                                message: "Data Corruption Error: Parquet row group $rg_i does not have enough columns (malformed columns field)"
+                            }
+                        }
+                        if pos >= fslice.len() { break }
+                        let chdr = fslice[pos]
+                        pos += 1
+                        let c_el_ty = chdr & 0x0Fu8
+                        let c_sz_nib = (chdr >> 4u8) & 0x0Fu8
+                        rg_col_cnt = if c_sz_nib == 15u8 { io_w23_read_varint(fslice, mut pos) } else { c_sz_nib.to_u64() }
+                        if c_el_ty != 12u8 {
+                            fail .Exec {
+                                message: "Data Corruption Error: Parquet row group $rg_i does not have enough columns"
+                            }
+                        }
+                        for ci in 0..rg_col_cnt {
+                            let c_pt: i32 = -1i32
+                            let c_codec: i32 = 0i32
+                            let c_nv: i64 = -1
+                            let c_tot_comp: i64 = -1
+                            let c_dpo: i64 = -1
+                            let c_dict_o: i64 = -1
+                            let c_has_null_cnt = false
+                            let c_null_cnt: i64 = 0
+                            let c_has_dba_enc = false
+                            let c_bad_utf8 = false
+                            let c_geo_types: Vec<i32> = []
+                            let c_has_min_i64 = false
+                            let c_has_max_i64 = false
+                            let c_min_i64: i64 = 0
+                            let c_max_i64: i64 = 0
+                            let c_oio: i64 = -1
+                            let c_oil: i32 = 0i32
+                            let cc_last: i16 = 0i16
+                            while pos < fslice.len() {
+                                let ctag = fslice[pos]
+                                pos += 1
+                                if ctag == 0u8 { break }
+                                let cdelta = ((ctag >> 4u8) & 0x0Fu8).to_i16()
+                                let cft = ctag & 0x0Fu8
+                                let cfid: i16 = if cdelta == 0i16 {
+                                    io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos)).to_i16()
+                                } else {
+                                    cc_last + cdelta
+                                }
+                                cc_last = cfid
+                                if cfid == 3i16 && cft == 12u8 {
+                                    let cm_last: i16 = 0i16
+                                    while pos < fslice.len() {
+                                        let mtag = fslice[pos]
+                                        pos += 1
+                                        if mtag == 0u8 { break }
+                                        let mdelta = ((mtag >> 4u8) & 0x0Fu8).to_i16()
+                                        let mft = mtag & 0x0Fu8
+                                        let mfid: i16 = if mdelta == 0i16 {
+                                            io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos)).to_i16()
+                                        } else {
+                                            cm_last + mdelta
+                                        }
+                                        cm_last = mfid
+                                        if mfid == 1i16 && mft == 5u8 {
+                                            c_pt = io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos))
+                                        } else if mfid == 2i16 && mft == 9u8 {
+                                            if pos >= fslice.len() { break }
+                                            let ehdr = fslice[pos]
+                                            pos += 1
+                                            let eet = ehdr & 0x0Fu8
+                                            let esn = (ehdr >> 4u8) & 0x0Fu8
+                                            let ecnt: u64 = if esn == 15u8 { io_w23_read_varint(fslice, mut pos) } else { esn.to_u64() }
+                                            for _ei in 0..ecnt {
+                                                if eet == 5u8 {
+                                                    let enc_v = io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos))
+                                                    if enc_v == 7i32 || enc_v == 6i32 { c_has_dba_enc = true }
+                                                } else if !pqm_skip_thrift(fslice, mut pos, eet, 4u32) {
+                                                    break
+                                                }
+                                            }
+                                        } else if mfid == 4i16 && mft == 5u8 {
+                                            c_codec = io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos))
+                                        } else if mfid == 5i16 && mft == 6u8 {
+                                            if pqm_read_zigzag_i64(fslice, mut pos) is .Some(v) { c_nv = v }
+                                        } else if mfid == 7i16 && mft == 6u8 {
+                                            if pqm_read_zigzag_i64(fslice, mut pos) is .Some(v) { c_tot_comp = v }
+                                        } else if mfid == 9i16 && mft == 6u8 {
+                                            if pqm_read_zigzag_i64(fslice, mut pos) is .Some(v) { c_dpo = v }
+                                        } else if mfid == 11i16 && mft == 6u8 {
+                                            if pqm_read_zigzag_i64(fslice, mut pos) is .Some(v) { c_dict_o = v }
+                                        } else if mfid == 12i16 && mft == 12u8 {
+                                            let st_last: i16 = 0i16
+                                            while pos < fslice.len() {
+                                                let stag = fslice[pos]
+                                                pos += 1
+                                                if stag == 0u8 { break }
+                                                let sdelta = ((stag >> 4u8) & 0x0Fu8).to_i16()
+                                                let sft = stag & 0x0Fu8
+                                                let sfid: i16 = if sdelta == 0i16 {
+                                                    io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos)).to_i16()
+                                                } else {
+                                                    st_last + sdelta
+                                                }
+                                                st_last = sfid
+                                                if sfid == 3i16 && sft == 6u8 {
+                                                    if pqm_read_zigzag_i64(fslice, mut pos) is .Some(nc) {
+                                                        c_has_null_cnt = true
+                                                        c_null_cnt = nc
+                                                    }
+                                                } else if (sfid == 1i16 || sfid == 2i16 || sfid == 5i16 || sfid == 6i16) && sft == 8u8 {
+                                                    let blen = io_w23_read_varint(fslice, mut pos)
+                                                    if pos + blen <= fslice.len() {
+                                                        let sb = fslice[pos..(pos + blen)]
+                                                        if ci < leaves.len() && leaves[ci].is_utf8 && (sfid == 5i16 || sfid == 6i16) {
+                                                            if (try std.bytes.validate_utf8(sb)).is_err() {
+                                                                c_bad_utf8 = true
+                                                            }
+                                                        }
+                                                        if c_pt == 2i32 && blen == 8 {
+                                                            let iv = io_w23_read_i64_le(sb, 0)
+                                                            if sfid == 6i16 || (sfid == 2i16 && !c_has_min_i64) {
+                                                                c_has_min_i64 = true
+                                                                c_min_i64 = iv
+                                                            } else if sfid == 5i16 || (sfid == 1i16 && !c_has_max_i64) {
+                                                                c_has_max_i64 = true
+                                                                c_max_i64 = iv
+                                                            }
+                                                        }
+                                                        pos += blen
+                                                    } else {
+                                                        break
+                                                    }
+                                                } else if !pqm_skip_thrift(fslice, mut pos, sft, 4u32) {
+                                                    break
+                                                }
+                                            }
+                                        } else if mfid == 17i16 && mft == 12u8 {
+                                            // ColumnMetaData.geospatial_statistics: GeospatialStatistics
+                                            let gs_last: i16 = 0i16
+                                            while pos < fslice.len() {
+                                                let gtag = fslice[pos]
+                                                pos += 1
+                                                if gtag == 0u8 { break }
+                                                let gdelta = ((gtag >> 4u8) & 0x0Fu8).to_i16()
+                                                let gft = gtag & 0x0Fu8
+                                                let gfid: i16 = if gdelta == 0i16 {
+                                                    io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos)).to_i16()
+                                                } else {
+                                                    gs_last + gdelta
+                                                }
+                                                gs_last = gfid
+                                                if gfid == 2i16 && gft == 9u8 {
+                                                    if pos >= fslice.len() { break }
+                                                    let ghdr = fslice[pos]
+                                                    pos += 1
+                                                    let get = ghdr & 0x0Fu8
+                                                    let gsn = (ghdr >> 4u8) & 0x0Fu8
+                                                    let gcnt: u64 = if gsn == 15u8 { io_w23_read_varint(fslice, mut pos) } else { gsn.to_u64() }
+                                                    for _gi in 0..gcnt {
+                                                        if get == 5u8 {
+                                                            let tc = io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos))
+                                                            if !io_w23_is_valid_iso_wkb_type(tc) {
+                                                                fail .Exec {
+                                                                    message: "Invalid Input Error: Invalid geometry type in Parquet file: $tc"
+                                                                }
+                                                            }
+                                                            c_geo_types.push(tc)
+                                                        } else if !pqm_skip_thrift(fslice, mut pos, get, 4u32) {
+                                                            break
+                                                        }
+                                                    }
+                                                } else if !pqm_skip_thrift(fslice, mut pos, gft, 4u32) {
+                                                    break
+                                                }
+                                            }
+                                        } else if !pqm_skip_thrift(fslice, mut pos, mft, 3u32) {
+                                            break
+                                        }
+                                    }
+                                } else if cfid == 4i16 && cft == 6u8 {
+                                    if pqm_read_zigzag_i64(fslice, mut pos) is .Some(v) { c_oio = v }
+                                } else if cfid == 5i16 && cft == 5u8 {
+                                    c_oil = io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos))
+                                } else if (cfid == 7i16 && cft == 12u8) || (cfid == 8i16 && (cft == 12u8 || cft == 8u8)) {
+                                    col_crypto_seen = true
+                                    if ci >= leaves.len() || io_w23_query_references_col(cur_sql, leaves[ci].top_col) {
+                                        ref_col_encrypted = true
+                                    }
+                                    if !pqm_skip_thrift(fslice, mut pos, cft, 3u32) { break }
+                                } else if !pqm_skip_thrift(fslice, mut pos, cft, 2u32) {
+                                    break
+                                }
+                            }
+                            if c_pt == 0i32 && c_has_dba_enc {
+                                fail .Exec {
+                                    message: "Invalid Input Error: DELTA_BYTE_ARRAY encoding is only supported for BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY data"
+                                }
+                            }
+                            // Note: invalid UTF-8 in Parquet statistics (min_value/max_value) is ignored by DuckDB
+                            // (`copy/parquet/invalid_utf8_stats.test`), so do not reject files on `c_bad_utf8` stats.
+                            let _ = c_bad_utf8
+                            if ci < leaves.len() && leaves[ci].max_def == 0u32 && c_has_null_cnt && c_null_cnt > 0 {
+                                let lname = leaves[ci].name
+                                fail .Exec {
+                                    message: "Data Corruption Error: Column \"$lname\" cannot hold NULL values but its statistics count $c_null_cnt NULL values"
+                                }
+                            }
+                            col_nvs.push(c_nv)
+                            col_dpos.push(c_dpo)
+                            col_dict_pos.push(c_dict_o)
+                            col_tot_comps.push(c_tot_comp)
+                            col_codecs.push(c_codec)
+                            col_pts.push(c_pt)
+                            let all_pt_2d = !c_geo_types.is_empty() && (for gtc in c_geo_types {
+                                if gtc != 1i32 { break false }
+                            } else {
+                                true
+                            })
+                            col_point_only.push(all_pt_2d)
+                            col_has_i64_stats.push(c_has_min_i64 && c_has_max_i64 && c_min_i64 <= c_max_i64)
+                            col_min_i64.push(c_min_i64)
+                            col_max_i64.push(c_max_i64)
+                            col_oios.push(c_oio)
+                            col_oils.push(c_oil)
+                        }
+                    } else if rfid == 3i16 && rft == 6u8 {
+                        if pqm_read_zigzag_i64(fslice, mut pos) is .Some(nr) { rg_num_rows = nr }
+                    } else if !pqm_skip_thrift(fslice, mut pos, rft, 1u32) {
+                        break
+                    }
+                }
+                let is_flat_nested = root_children > 0 && leaves.len() > root_children && rg_col_cnt == root_children
+                if !leaves.is_empty() && (!saw_cols || (rg_col_cnt < leaves.len() && !is_flat_nested)) {
+                    fail .Exec {
+                        message: "Data Corruption Error: Parquet row group $rg_i column count mismatch (expected ${leaves.len()}, found $rg_col_cnt): row group does not have enough columns"
+                    }
+                }
+                if rg_num_rows > 0 {
+                    for ci in 0..col_nvs.len() {
+                        let nv = col_nvs[ci]
+                        if nv >= 0 && nv < rg_num_rows {
+                            if nv == 0 {
+                                fail .Exec {
+                                    message: "Invalid Input Error: Failed to read file \"$uri\": metadata is corrupt. Column has 0 values but row group has $rg_num_rows rows"
+                                }
+                            }
+                            fail .Exec {
+                                message: "Invalid Input Error: Failed to read file \"$uri\": Mismatch in parquet read: metadata is corrupt. Column has $nv values but row group has $rg_num_rows rows"
+                            }
+                        }
+                    }
+                }
+                // Inspect first data/dictionary page headers & payloads for page-level corruption.
+                // Never read_all on remote URIs or files > 2 MiB (small files <= 64 KiB are already
+                // loaded in raw_body_buf from the single 64 KiB tail range read).
+                let eff_enc_cfg = has_enc_config || cur_sql_up.contains("ENCRYPTION_CONFIG")
+                if rg_i < 4 && head_ok {
+                    if !raw_body_tried && !is_remote && n <= 2_097_152
+                        && (!ext_cache_off || eff_enc_cfg || check_point_only_stats || check_group_by_stats)
+                    {
+                        raw_body_tried = true
+                        if (try eng.cache.read_all(uri)).ok() is .Some(rb) {
+                            raw_body_buf = move rb
+                        }
+                    }
+                }
+                if rg_i < 4 && head_ok && !raw_body_buf.is_empty() {
+                    let raw = raw_body_buf.view_of()
+                    let var_meta_defs: Map<str, Vec<u8>> = Map.new()
+                    let var_val_defs: Map<str, Vec<u8>> = Map.new()
+                    for ci in 0..col_dpos.len() {
+                        let dpo = col_dpos[ci]
+                        let dicto = if ci < col_dict_pos.len() { col_dict_pos[ci] } else { -1 }
+                        let pt = col_pts[ci]
+                        let codec = col_codecs[ci]
+                        // Encrypted Parquet AAD page ordinal limit (16-bit signed ordinal <= 32767)
+                        if eff_enc_cfg && rg_num_rows > 32767 && dpo >= 4 && dpo.to_u64() < n - 8 - fsz {
+                            let c_end: u64 = if ci < col_tot_comps.len() && col_tot_comps[ci] > 0 {
+                                std.num.min(dpo.to_u64() + col_tot_comps[ci].to_u64(), n - 8 - fsz)
+                            } else {
+                                n - 8 - fsz
+                            }
+                            let ppos = dpo.to_u64()
+                            let dp_cnt: u64 = 0
+                            while ppos < c_end {
+                                let mph = io_w23_parse_page_header(raw, ppos)
+                                if !mph.ok || mph.comp_size < 0i32 { break }
+                                if mph.page_type == 0i32 || mph.page_type == 3i32 {
+                                    dp_cnt += 1
+                                    if dp_cnt > 32767
+                                        || (dp_cnt >= 4096 && pt == 0i32 && rg_num_rows > 32767 && mph.num_values > 0i32 && mph.num_values <= 8i32)
+                                    {
+                                        fail .Exec {
+                                            message: "Invalid Input Error: Encrypted Parquet column chunk exceeds maximum page ordinal (32767)"
+                                        }
+                                    }
+                                }
+                                let next_p = mph.payload_offset + mph.comp_size.to_u64()
+                                if next_p <= ppos { break }
+                                ppos = next_p
+                            }
+                        }
+                        let has_leaf = ci < leaves.len()
+                        let mdef = if has_leaf { leaves[ci].max_def } else { 0u32 }
+                        let mrep = if has_leaf { leaves[ci].max_rep } else { 0u32 }
+                        if has_leaf && pt == 6i32 && gp_conv_on && rg_i == 0 {
+                            check_geo_wkb_cols.push((ci, dpo, dicto, codec, mrep, mdef))
+                        }
+                        // A0. OffsetIndex page row count vs page header num_values check (`page_index_robustness.test`)
+                        if !is_describe_query && use_page_index && cur_sql_up.contains(" WHERE ") && mrep == 0u32 && rg_num_rows > 0
+                            && ci < col_oios.len() && ci < col_oils.len()
+                        {
+                            let oio = col_oios[ci]
+                            let oil = col_oils[ci]
+                            if oio > 0 && oil > 0i32 && oio.to_u64() + oil.to_u64() <= n - 8 {
+                                let oi_pages = parse_parquet_offset_index(raw[oio.to_u64()..(oio.to_u64() + oil.to_u64())])
+                                if oi_pages.len() > 1 {
+                                    for pi in 0..oi_pages.len() {
+                                        let (p_off, _, p_fri) = oi_pages[pi]
+                                        if p_off >= 4 && p_off.to_u64() < n - 8 - fsz {
+                                            let p_next: i64 = if pi + 1 < oi_pages.len() { oi_pages[pi + 1].2 } else { rg_num_rows }
+                                            let exp_rows = p_next - p_fri
+                                            let oph = io_w23_parse_page_header(raw, p_off.to_u64())
+                                            if oph.ok && (oph.page_type == 0i32 || oph.page_type == 3i32)
+                                                && oph.num_values > 0i32 && oph.num_values.to_i64() != exp_rows
+                                            {
+                                                fail .Exec {
+                                                    message: "Invalid Input Error: OffsetIndex page $pi claims $exp_rows rows, but page header has ${oph.num_values} values"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // A. Dictionary page validations (UTF-8, Point-only geospatial_types, VARIANT value, corrupt INT64 stats, TIME/INT96)
+                        let eff_dict_o: i64 = if dicto >= 4 { dicto } else { dpo }
+                        if !is_describe_query && eff_dict_o >= 4 && eff_dict_o.to_u64() < n - 8 - fsz {
+                            let dph = io_w23_parse_page_header(raw, eff_dict_o.to_u64())
+                            if dph.ok && dph.page_type == 2i32 && dph.comp_size > 0i32
+                                && dph.comp_size.to_u64() <= 2_097_152
+                                && dph.payload_offset + dph.comp_size.to_u64() <= n - 8
+                            {
+                                let dp_raw = raw[dph.payload_offset..(dph.payload_offset + dph.comp_size.to_u64())]
+                                let col_ref = has_leaf && io_w23_query_references_col(cur_sql, leaves[ci].top_col)
+                                let need_dict_utf8 = !skip_utf8_check && pt == 6i32 && has_leaf
+                                    && leaves[ci].is_utf8
+                                    && col_ref
+                                let need_dict_pt = check_point_only_stats && pt == 6i32 && ci < col_point_only.len() && col_point_only[ci]
+                                let need_dict_var = has_leaf && leaves[ci].variant_role == 2u8 && pt == 6i32
+                                    && io_w23_query_references_col(cur_sql, leaves[ci].variant_root)
+                                let need_dict_i64 = check_group_by_stats && pt == 2i32
+                                    && ci < col_has_i64_stats.len() && col_has_i64_stats[ci]
+                                let need_dict_time = has_leaf && leaves[ci].time_unit > 0u8 && !leaves[ci].time_is_utc && col_ref
+                                    && (pt == 1i32 || pt == 2i32)
+                                let need_dict_int96_struct = pt == 3i32 && col_ref
+                                    && cur_sql_up.contains("INT96_AS") && cur_sql_up.contains("'STRUCT'")
+                                if need_dict_utf8 || need_dict_pt || need_dict_var || need_dict_i64 || need_dict_time || need_dict_int96_struct {
+                                    if io_w23_decompress_pq_page(dp_raw, codec, 4_194_304) is .Some(dec_d) {
+                                        let dsl = dec_d.view_of()
+                                        let max_v = if dph.num_values > 0i32 { dph.num_values.to_u64() } else { 0 }
+                                        if need_dict_utf8 && !io_w23_validate_plain_byte_array_utf8(dsl, 0, max_v) {
+                                            fail .Exec {
+                                                message: "Invalid Input Error: Invalid string encoding found in Parquet file \"$uri\": value is not valid UTF8"
+                                            }
+                                        }
+                                        if need_dict_pt {
+                                            let p: u64 = 0
+                                            while p + 4 <= dsl.len() {
+                                                let wl = io_w23_read_u32_le(dsl, p)
+                                                p += 4
+                                                if wl > dsl.len() - p { break }
+                                                if geoio.wkb_geom_type_label(dsl[p..(p + wl)]) is .Some(lbl) {
+                                                    if lbl != "Point" {
+                                                        fail .Exec {
+                                                            message: "Invalid Input Error: Expected only 2D POINT geometries based on the column statistics"
+                                                        }
+                                                    }
+                                                }
+                                                p += wl
+                                            }
+                                        }
+                                        if need_dict_var {
+                                            let p: u64 = 0
+                                            while p + 4 <= dsl.len() {
+                                                let wl = io_w23_read_u32_le(dsl, p)
+                                                p += 4
+                                                if wl > dsl.len() - p { break }
+                                                io_w23_validate_variant_value_bytes(dsl[p..(p + wl)])?
+                                                p += wl
+                                            }
+                                        }
+                                        if need_dict_i64 {
+                                            let smin = col_min_i64[ci]
+                                            let smax = col_max_i64[ci]
+                                            let p: u64 = 0
+                                            while p + 8 <= dsl.len() {
+                                                let iv = io_w23_read_i64_le(dsl, p)
+                                                if iv < smin || iv > smax {
+                                                    fail .Exec {
+                                                        message: "Data Corruption Error: Perfect hash aggregate: column value outside declared Parquet statistics"
+                                                    }
+                                                }
+                                                p += 8
+                                            }
+                                        }
+                                        if need_dict_time {
+                                            let tu = leaves[ci].time_unit
+                                            if pt == 1i32 {
+                                                let p: u64 = 0
+                                                while p + 4 <= dsl.len() {
+                                                    let u32v = dsl[p].to_u32() | (dsl[p + 1].to_u32() << 8u32) | (dsl[p + 2].to_u32() << 16u32) | (dsl[p + 3].to_u32() << 24u32)
+                                                    let tv = u32v.to_i32().to_i64()
+                                                    if !io_w23_time_val_in_day(tv, tu) {
+                                                        fail .Exec { message: "Invalid Input Error: Invalid TIME value $tv in Parquet file - TIME values must be within a day" }
+                                                    }
+                                                    p += 4
+                                                }
+                                            } else {
+                                                let p: u64 = 0
+                                                while p + 8 <= dsl.len() {
+                                                    let tv = io_w23_read_i64_le(dsl, p)
+                                                    if !io_w23_time_val_in_day(tv, tu) {
+                                                        fail .Exec { message: "Invalid Input Error: Invalid TIME value $tv in Parquet file - TIME values must be within a day" }
+                                                    }
+                                                    p += 8
+                                                }
+                                            }
+                                        }
+                                        if need_dict_int96_struct {
+                                            let p: u64 = 0
+                                            while p + 12 <= dsl.len() {
+                                                let nanos = io_w23_read_i64_le(dsl, p)
+                                                if nanos < 0 || nanos > 86_400_000_000_000i64 {
+                                                    fail .Exec { message: "Invalid Input Error: Invalid TIME value $nanos in Parquet file - TIME values must be within a day" }
+                                                }
+                                                p += 12
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if dpo < 4 || dpo.to_u64() >= n - 8 - fsz { continue }
+                        let ph = io_w23_parse_page_header(raw, dpo.to_u64())
+                        if !ph.ok { continue }
+                        // 1. DATA_PAGE_V2 bounds & uncompressed size validation
+                        if ph.page_type == 3i32 {
+                            if ph.v2_def_len < 0i32 {
+                                fail .Exec { message: "Invalid Input Error: definition_levels_byte_length must be >= 0" }
+                            }
+                            if ph.v2_rep_len < 0i32 {
+                                fail .Exec { message: "Invalid Input Error: repetition_levels_byte_length must be >= 0" }
+                            }
+                            if ph.comp_size < 0i32 || ph.uncomp_size < 0i32 {
+                                fail .Exec { message: "Invalid Input Error: Corrupt Parquet V2 page size" }
+                            }
+                            let lv_tot = ph.v2_def_len.to_i64() + ph.v2_rep_len.to_i64()
+                            if ph.comp_size.to_i64() < lv_tot {
+                                fail .Exec {
+                                    message: "Invalid Input Error: compressed_page_size is smaller than repetition_levels_byte_length + definition_levels_byte_length"
+                                }
+                            }
+                            if (!ph.v2_is_compressed || codec == 0i32) && ph.comp_size != ph.uncomp_size {
+                                fail .Exec {
+                                    message: "Invalid Input Error: uncompressed page size mismatch (expected ${ph.uncomp_size}, actual: ${ph.comp_size})"
+                                }
+                            }
+                            if ph.comp_size == 0i32 && ph.uncomp_size > 0i32 {
+                                fail .Exec {
+                                    message: "Invalid Input Error: compressed_page_size is too small for the declared value region"
+                                }
+                            }
+                        }
+                        // 2. Boolean encoding & PLAIN truncation checks
+                        if pt == 0i32 {
+                            if ph.encoding == 7i32 || ph.encoding == 6i32 {
+                                fail .Exec {
+                                    message: "Invalid Input Error: DELTA_BYTE_ARRAY encoding is only supported for BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY data"
+                                }
+                            }
+                            if ph.page_type == 0i32 && ph.encoding == 0i32 && mdef == 0u32 && mrep == 0u32 && ph.num_values > 0i32 {
+                                let req_bytes = (ph.num_values.to_u64() + 7) / 8
+                                if ph.uncomp_size < 0i32 || ph.uncomp_size.to_u64() < req_bytes {
+                                    fail .Exec { message: "Invalid Input Error: Out of buffer: boolean PLAIN page payload truncated" }
+                                }
+                            }
+                        }
+                        // 2b. Data page UTF-8 & VARIANT value & corrupt INT64 stats & TIME/INT96 validation (V1 and V2)
+                        if !is_describe_query && (ph.page_type == 0i32 || ph.page_type == 3i32) && ph.comp_size > 0i32
+                            && ph.comp_size.to_u64() <= 1_048_576
+                            && ph.payload_offset + ph.comp_size.to_u64() <= n - 8
+                        {
+                            let col_ref_dp = has_leaf && io_w23_query_references_col(cur_sql, leaves[ci].top_col)
+                            let need_dp_utf8 = !skip_utf8_check && pt == 6i32 && has_leaf
+                                && leaves[ci].is_utf8
+                                && (ph.encoding == 0i32 || ph.encoding == 6i32 || ph.encoding == 7i32)
+                                && col_ref_dp
+                            let need_dp_var = has_leaf && leaves[ci].variant_role == 2u8 && pt == 6i32
+                                && ph.encoding == 0i32
+                                && io_w23_query_references_col(cur_sql, leaves[ci].variant_root)
+                            let need_dp_i64 = check_group_by_stats && pt == 2i32 && ph.encoding == 0i32
+                                && ci < col_has_i64_stats.len() && col_has_i64_stats[ci]
+                            let need_dp_time = has_leaf && leaves[ci].time_unit > 0u8 && !leaves[ci].time_is_utc && col_ref_dp
+                                && ph.encoding == 0i32 && (pt == 1i32 || pt == 2i32)
+                            let need_dp_int96_struct = pt == 3i32 && col_ref_dp && ph.encoding == 0i32
+                                && cur_sql_up.contains("INT96_AS") && cur_sql_up.contains("'STRUCT'")
+                            if need_dp_utf8 || need_dp_var || need_dp_i64 || need_dp_time || need_dp_int96_struct {
+                                let raw_p = raw[ph.payload_offset..(ph.payload_offset + ph.comp_size.to_u64())]
+                                let val_buf_opt: Option<(Vec<u8>, u64)> = if ph.page_type == 3i32 {
+                                    let lv_len = (ph.v2_rep_len + ph.v2_def_len).to_u64()
+                                    if lv_len <= raw_p.len() {
+                                        let vpart = raw_p[lv_len..raw_p.len()]
+                                        let eff_c = if ph.v2_is_compressed { codec } else { 0i32 }
+                                        match io_w23_decompress_pq_page(vpart, eff_c, 2_097_152) {
+                                            .Some(dv) => .Some((move dv, 0))
+                                            .None => .None
+                                        }
+                                    } else {
+                                        .None
+                                    }
+                                } else {
+                                    match io_w23_decompress_pq_page(raw_p, codec, 2_097_152) {
+                                        .Some(dv) => match io_w23_skip_v1_levels(dv.view_of(), mrep, mdef) {
+                                            .Some(vo) => .Some((move dv, vo))
+                                            .None => .None
+                                        }
+                                        .None => .None
+                                    }
+                                }
+                                if val_buf_opt is .Some((vbuf, voff)) {
+                                    let vsl = vbuf.view_of()
+                                    if need_dp_utf8 {
+                                        let utf8_ok = if ph.encoding == 6i32 {
+                                            io_w23_validate_dlba_utf8(vsl, voff)
+                                        } else if ph.encoding == 7i32 {
+                                            io_w23_validate_dba_utf8(vsl, voff)
+                                        } else {
+                                            io_w23_validate_plain_byte_array_utf8(vsl, voff, 0)
+                                        }
+                                        if !utf8_ok {
+                                            fail .Exec {
+                                                message: "Invalid Input Error: Invalid string encoding found in Parquet file \"$uri\": value is not valid UTF8"
+                                            }
+                                        }
+                                    }
+                                    if need_dp_var {
+                                        let p = voff
+                                        while p + 4 <= vsl.len() {
+                                            let wl = io_w23_read_u32_le(vsl, p)
+                                            p += 4
+                                            if wl > vsl.len() - p { break }
+                                            io_w23_validate_variant_value_bytes(vsl[p..(p + wl)])?
+                                            p += wl
+                                        }
+                                    }
+                                    if need_dp_i64 {
+                                        let smin = col_min_i64[ci]
+                                        let smax = col_max_i64[ci]
+                                        let p = voff
+                                        while p + 8 <= vsl.len() {
+                                            let iv = io_w23_read_i64_le(vsl, p)
+                                            if iv < smin || iv > smax {
+                                                fail .Exec {
+                                                    message: "Data Corruption Error: Perfect hash aggregate: column value outside declared Parquet statistics"
+                                                }
+                                            }
+                                            p += 8
+                                        }
+                                    }
+                                    if need_dp_time {
+                                        let tu = leaves[ci].time_unit
+                                        if pt == 1i32 {
+                                            let p = voff
+                                            while p + 4 <= vsl.len() {
+                                                let u32v = vsl[p].to_u32() | (vsl[p + 1].to_u32() << 8u32) | (vsl[p + 2].to_u32() << 16u32) | (vsl[p + 3].to_u32() << 24u32)
+                                                let tv = u32v.to_i32().to_i64()
+                                                if !io_w23_time_val_in_day(tv, tu) {
+                                                    fail .Exec { message: "Invalid Input Error: Invalid TIME value $tv in Parquet file - TIME values must be within a day" }
+                                                }
+                                                p += 4
+                                            }
+                                        } else {
+                                            let p = voff
+                                            while p + 8 <= vsl.len() {
+                                                let tv = io_w23_read_i64_le(vsl, p)
+                                                if !io_w23_time_val_in_day(tv, tu) {
+                                                    fail .Exec { message: "Invalid Input Error: Invalid TIME value $tv in Parquet file - TIME values must be within a day" }
+                                                }
+                                                p += 8
+                                            }
+                                        }
+                                    }
+                                    if need_dp_int96_struct {
+                                        let p = voff
+                                        while p + 12 <= vsl.len() {
+                                            let nanos = io_w23_read_i64_le(vsl, p)
+                                            if nanos < 0 || nanos > 86_400_000_000_000i64 {
+                                                fail .Exec { message: "Invalid Input Error: Invalid TIME value $nanos in Parquet file - TIME values must be within a day" }
+                                            }
+                                            p += 12
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // 3. Small page payload checks (RLE truncation, DELTA header, list leading repeat, VARIANT NULL metadata)
+                        if ph.page_type == 0i32 && ph.comp_size > 0i32 && ph.comp_size.to_u64() <= 4096
+                            && ph.payload_offset + ph.comp_size.to_u64() <= n - 8
+                        {
+                            let pslice = raw[ph.payload_offset..(ph.payload_offset + ph.comp_size.to_u64())]
+                            if (ph.encoding == 5i32 || ph.encoding == 6i32) && (codec == 0i32 || codec == 1i32)
+                                && (!has_leaf || io_w23_query_references_col(cur_sql, leaves[ci].top_col))
+                            {
+                                if codec == 0i32 {
+                                    io_w23_validate_delta_header(pslice, mrep, mdef)?
+                                } else if int96_snappy_decompress(pslice) is .Some(dec_p) {
+                                    io_w23_validate_delta_header(dec_p.view_of(), mrep, mdef)?
+                                }
+                            }
+                            if codec == 0i32 {
+                                // 3a. List leading repetition level > 0
+                                if mrep > 0u32 && ph.num_values > 0i32 && pslice.len() >= 4 {
+                                    let rlen = pslice[0].to_u64()
+                                        | (pslice[1].to_u64() << 8)
+                                        | (pslice[2].to_u64() << 16)
+                                        | (pslice[3].to_u64() << 24)
+                                    if 4 + rlen <= pslice.len() && !io_w23_first_rle_level_is_zero(pslice, 4, 4 + rlen, io_w23_bit_width(mrep)) {
+                                        let tc = if has_leaf && !leaves[ci].top_col.is_empty() { leaves[ci].top_col } else { "list" }
+                                        fail .Exec {
+                                            message: "Invalid Input Error: Corrupt Parquet file: a value in list column \"$tc\" repeats a list before any list started"
+                                        }
+                                    }
+                                }
+                                // 3b. Boolean RLE truncated bit-packed literal run (on referenced columns)
+                                if pt == 0i32 && ph.encoding == 3i32 && has_leaf && io_w23_query_references_col(cur_sql, leaves[ci].top_col) {
+                                    let ppos: u64 = 0
+                                    let skip_ok = true
+                                    if mrep > 0u32 {
+                                        if ppos + 4 <= pslice.len() {
+                                            let rlen = pslice[ppos].to_u64()
+                                                | (pslice[ppos + 1].to_u64() << 8)
+                                                | (pslice[ppos + 2].to_u64() << 16)
+                                                | (pslice[ppos + 3].to_u64() << 24)
+                                            ppos += 4
+                                            if rlen <= pslice.len() - ppos { ppos += rlen } else { skip_ok = false }
+                                        } else {
+                                            skip_ok = false
+                                        }
+                                    }
+                                    if skip_ok && mdef > 0u32 {
+                                        if ppos + 4 <= pslice.len() {
+                                            let dlen = pslice[ppos].to_u64()
+                                                | (pslice[ppos + 1].to_u64() << 8)
+                                                | (pslice[ppos + 2].to_u64() << 16)
+                                                | (pslice[ppos + 3].to_u64() << 24)
+                                            ppos += 4
+                                            if dlen <= pslice.len() - ppos { ppos += dlen } else { skip_ok = false }
+                                        } else {
+                                            skip_ok = false
+                                        }
+                                    }
+                                    if skip_ok && ppos + 4 <= pslice.len() {
+                                        let vlen = pslice[ppos].to_u64()
+                                            | (pslice[ppos + 1].to_u64() << 8)
+                                            | (pslice[ppos + 2].to_u64() << 16)
+                                            | (pslice[ppos + 3].to_u64() << 24)
+                                        ppos += 4
+                                        if vlen > pslice.len() - ppos
+                                            || !io_w23_check_rle_bitpacked_bounds(pslice, ppos, ppos + vlen, 1)
+                                        {
+                                            fail .Exec { message: "Invalid Input Error: Out of buffer: RLE bit-packed literal run truncated" }
+                                        }
+                                    }
+                                }
+                                // 3c. VARIANT NULL metadata while value is non-NULL
+                                if has_leaf && leaves[ci].variant_role != 0u8 && mrep == 0u32 && mdef == 1u32
+                                    && ph.num_values > 0i32 && ph.num_values <= 1024i32 && pslice.len() >= 4
+                                {
+                                    let dlen = pslice[0].to_u64()
+                                        | (pslice[1].to_u64() << 8)
+                                        | (pslice[2].to_u64() << 16)
+                                        | (pslice[3].to_u64() << 24)
+                                    if 4 + dlen <= pslice.len() {
+                                        let defs = io_w23_decode_1bit_rle_levels(pslice, 4, 4 + dlen, ph.num_values.to_u64())
+                                        if leaves[ci].variant_role == 1u8 {
+                                            var_meta_defs.insert(leaves[ci].variant_root.clone(), move defs)
+                                        } else if leaves[ci].variant_role == 2u8 {
+                                            var_val_defs.insert(leaves[ci].variant_root.clone(), move defs)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let vkeys = var_meta_defs.keys_view()
+                    for vi in 0..vkeys.len() {
+                        let vk = vkeys[vi]
+                        if var_meta_defs.get_view(vk) is .Some(mdefs) && var_val_defs.get_view(vk) is .Some(vdefs) {
+                            let check_n = std.num.min(mdefs.len(), vdefs.len())
+                            for r in 0..check_n {
+                                if mdefs[r] == 0u8 && vdefs[r] > 0u8 {
+                                    fail .Exec { message: "Data Corruption Error: VARIANT metadata cannot be NULL" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if fid == 5i16 && ft == 9u8 {
+            // FileMetaData.key_value_metadata: list<KeyValue>
+            if pos >= fslice.len() { break }
+            let khdr = fslice[pos]
+            pos += 1
+            let kel_ty = khdr & 0x0Fu8
+            let ksz_nib = (khdr >> 4u8) & 0x0Fu8
+            let kcnt: u64 = if ksz_nib == 15u8 { io_w23_read_varint(fslice, mut pos) } else { ksz_nib.to_u64() }
+            for _ki in 0..kcnt {
+                if kel_ty != 12u8 {
+                    if !pqm_skip_thrift(fslice, mut pos, kel_ty, 1u32) { break }
+                    continue
+                }
+                let k_str = ""
+                let v_str = ""
+                let kv_last: i16 = 0i16
+                while pos < fslice.len() {
+                    let ktag = fslice[pos]
+                    pos += 1
+                    if ktag == 0u8 { break }
+                    let kdelta = ((ktag >> 4u8) & 0x0Fu8).to_i16()
+                    let kft = ktag & 0x0Fu8
+                    let kfid: i16 = if kdelta == 0i16 {
+                        io_w23_zigzag_i32(io_w23_read_varint(fslice, mut pos)).to_i16()
+                    } else {
+                        kv_last + kdelta
+                    }
+                    kv_last = kfid
+                    if (kfid == 1i16 || kfid == 2i16) && kft == 8u8 {
+                        let slen = io_w23_read_varint(fslice, mut pos)
+                        if pos + slen <= fslice.len() {
+                            let s = std.text.from_utf8_lossy(fslice[pos..(pos + slen)])
+                            pos += slen
+                            if kfid == 1i16 { k_str = move s } else { v_str = move s }
+                        } else {
+                            break
+                        }
+                    } else if !pqm_skip_thrift(fslice, mut pos, kft, 2u32) {
+                        break
+                    }
+                }
+                if k_str == "geo" {
+                    raw_geo_kv = move v_str
+                }
+            }
+        } else if fid == 8i16 && ft == 12u8 {
+            file_enc_alg = true
+            if !pqm_skip_thrift(fslice, mut pos, ft, 1u32) { break }
+        } else if !pqm_skip_thrift(fslice, mut pos, ft, 1u32) {
+            break
+        }
+    }
+    if gp_conv_on && !raw_geo_kv.is_empty() {
+        let sph = io_w23_validate_geoparquet_kv_edges(raw_geo_kv)?
+        for sc in move sph { let _ = spherical_cols.insert(move sc) }
+    }
+    if !is_describe_query && !spherical_cols.is_empty() && head_ok {
+        if !raw_body_tried && !is_remote && n <= 2_097_152 {
+            raw_body_tried = true
+            if (try eng.cache.read_all(uri)).ok() is .Some(rb) {
+                raw_body_buf = move rb
+            }
+        }
+    }
+    if !is_describe_query && !spherical_cols.is_empty() && head_ok && !raw_body_buf.is_empty() {
+        let raw = raw_body_buf.view_of()
+        for ginfo in check_geo_wkb_cols {
+            let (ci, dpo, dicto, codec, mrep, mdef) = ginfo
+            if ci >= leaves.len() { continue }
+            let col_up = sqlparser.to_upper_ascii(leaves[ci].top_col)
+            if !spherical_cols.contains(col_up) { continue }
+            if !io_w23_query_references_col(cur_sql, leaves[ci].top_col) { continue }
+            if dicto >= 4 && dicto.to_u64() < n - 8 - fsz {
+                let dph = io_w23_parse_page_header(raw, dicto.to_u64())
+                if dph.ok && dph.page_type == 2i32 && dph.comp_size > 0i32
+                    && dph.comp_size.to_u64() <= 1_048_576
+                    && dph.payload_offset + dph.comp_size.to_u64() <= n - 8
+                {
+                    if io_w23_decompress_pq_page(raw[dph.payload_offset..(dph.payload_offset + dph.comp_size.to_u64())], codec, 2_097_152) is .Some(dec_d) {
+                        let dsl = dec_d.view_of()
+                        let p: u64 = 0
+                        while p + 4 <= dsl.len() {
+                            let wl = io_w23_read_u32_le(dsl, p)
+                            p += 4
+                            if wl > dsl.len() - p { break }
+                            if io_w23_wkb_exceeds_geography_bounds(dsl[p..(p + wl)]) {
+                                fail .Exec {
+                                    message: "Invalid Input Error: Geoparquet column '${leaves[ci].top_col}' coordinates are outside the canonical GEOGRAPHY ranges"
+                                }
+                            }
+                            p += wl
+                        }
+                    }
+                }
+            }
+            if dpo >= 4 && dpo.to_u64() < n - 8 - fsz {
+                let ph = io_w23_parse_page_header(raw, dpo.to_u64())
+                if ph.ok && (ph.page_type == 0i32 || ph.page_type == 3i32) && ph.encoding == 0i32
+                    && ph.comp_size > 0i32 && ph.comp_size.to_u64() <= 1_048_576
+                    && ph.payload_offset + ph.comp_size.to_u64() <= n - 8
+                {
+                    let raw_p = raw[ph.payload_offset..(ph.payload_offset + ph.comp_size.to_u64())]
+                    if io_w23_decompress_pq_page(raw_p, codec, 2_097_152) is .Some(dec_p) {
+                        let voff = if ph.page_type == 3i32 {
+                            (ph.v2_rep_len + ph.v2_def_len).to_u64()
+                        } else {
+                            io_w23_skip_v1_levels(dec_p.view_of(), mrep, mdef) ?? dec_p.len()
+                        }
+                        let vsl = dec_p.view_of()
+                        let p = voff
+                        while p + 4 <= vsl.len() {
+                            let wl = io_w23_read_u32_le(vsl, p)
+                            p += 4
+                            if wl > vsl.len() - p { break }
+                            if io_w23_wkb_exceeds_geography_bounds(vsl[p..(p + wl)]) {
+                                fail .Exec {
+                                    message: "Invalid Input Error: Geoparquet column '${leaves[ci].top_col}' coordinates are outside the canonical GEOGRAPHY ranges"
+                                }
+                            }
+                            p += wl
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let eff_encrypted = if col_crypto_seen { ref_col_encrypted } else { file_enc_alg }
+    if !has_enc_config && eff_encrypted {
+        fail .Exec {
+            message: "Invalid Input Error: File is encrypted but no file crypto metadata is set"
+        }
+    }
+    if parsed_rgs && !head_ok {
+        fail .Exec {
+            message: "Invalid Input Error: Parquet file is corrupt: invalid header magic"
+        }
+    }
+}

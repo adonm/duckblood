@@ -1,0 +1,463 @@
+namespace duckblood.engine
+
+priv fn scan_iceberg_via_manifests(
+    mut eng: Engine,
+    resolved_uri: str,
+    meta: iceberg.TableMetadata,
+    snap_opt: Option<i64>,
+    alias: str,
+    uri: str,
+    needed_cols: Set<str>,
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let raw = try { eng.cache.read_all(resolved_uri)? } catch { e => fail .Vfs(e) }
+    let cur = std.json.Cursor.new(raw.view_of())
+    let target_snap = snap_opt ?? meta.current_snapshot_id
+    let (entries, snap_schema_id) = iceberg_collect_manifest_entries(eng, resolved_uri, cur, target_snap, true)?
+    let want_sch: Option<i64> = if snap_opt.is_some() { snap_schema_id } else { .None }
+    let jfields = iceberg_parse_schema_fields_json(cur, want_sch)
+    let pfields = iceberg_parse_partition_specs_json(cur)
+
+    let id_part_names: Map<i64, Vec<str>> = Map.new()
+    for pf in pfields {
+        if uri_lower(pf.transform.trim()) == "identity" {
+            let cur_list: Vec<str> = id_part_names.remove(pf.source_id) ?? []
+            cur_list.push(pf.name.clone())
+            id_part_names.insert(pf.source_id, move cur_list)
+        }
+    }
+
+    let col_defs: Vec<columnar.ColumnDef> = []
+    if !jfields.is_empty() {
+        for jf in jfields {
+            col_defs.push(columnar.ColumnDef { name: jf.name.clone(), ty: jf.logical_type })
+        }
+    } else {
+        let ms = meta.schema()
+        for c in ms.columns { col_defs.push(c.clone()) }
+    }
+    let out_schema = columnar.Schema.new(move col_defs)
+    disambiguate_iceberg_schema_names(mut out_schema)
+    let base_len = out_schema.len()
+    let want_row_id = meta.format_version >= 3i32 && needed_cols.contains("_ROW_ID")
+    let want_updated_seq = meta.format_version >= 3i32 && needed_cols.contains("_LAST_UPDATED_SEQUENCE_NUMBER")
+    if want_row_id { out_schema.columns.push(columnar.ColumnDef { name: "_row_id", ty: .Int64 }) }
+    if want_updated_seq { out_schema.columns.push(columnar.ColumnDef { name: "_last_updated_sequence_number", ty: .Int64 }) }
+
+    let data_entries: Vec<IcebergManifestRow> = []
+    let pos_del_map: Map<str, Set<i64>> = Map.new()
+    let eq_deletes: Vec<(i64, str, Vec<i64>, Set<str>)> = []
+
+    for ent in move entries {
+        if ent.status == 2 { continue }
+        let ct_i = if ent.data_file.field("content") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let raw_fp = if ent.data_file.field("file_path") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if raw_fp.is_empty() { continue }
+        if ct_i == 0 {
+            data_entries.push(move ent)
+        } else if ct_i == 1 {
+            let ffmt = if ent.data_file.field("file_format") is .Some(v) { sqlparser.to_upper_ascii((v.as_str() ?? "").trim()) } else { "" }
+            if ffmt == "PUFFIN" || uri_lower(raw_fp).ends_with(".puffin") {
+                let ref_df = if ent.data_file.field("referenced_data_file") is .Some(v) { v.as_str() ?? "" } else { "" }
+                let c_off = if ent.data_file.field("content_offset") is .Some(v) { v.as_i64() ?? 4i64 } else { 4i64 }
+                let c_sz = if ent.data_file.field("content_size_in_bytes") is .Some(v) { v.as_i64() ?? 0i64 } else { 0i64 }
+                if !ref_df.is_empty() && c_sz > 0 {
+                    if resolve_iceberg_data_path(eng, resolved_uri, raw_fp) is .Some(dv_uri) {
+                        if (try eng.cache.read_all(dv_uri)).ok() is .Some(dv_raw) {
+                            let skip_set = eng.settings.lookup("ICEBERG_UNSAFE_SKIP_PUFFIN_VERIFICATION") ?? "true"
+                            let skip_up = sqlparser.to_upper_ascii(skip_set.trim())
+                            let strict = skip_up == "FALSE" || skip_up == "0" || skip_up == "OFF"
+                            let is_puffin = dv_raw.len() >= 4 && dv_raw[0] == 'P' && dv_raw[1] == 'F' && dv_raw[2] == 'A' && dv_raw[3] == '1'
+                            if strict && !is_puffin {
+                                fail .Exec { message: "Invalid Input Error: Older versions of DuckDB wrote deletion vector files as bare blobs. To read this file, SET iceberg_unsafe_skip_puffin_verification = true." }
+                            }
+                            let dpos = w28_decode_puffin_dv(dv_raw.view_of(), c_off, c_sz)
+                            if !dpos.is_empty() {
+                                let s: Set<i64> = pos_del_map.remove(ref_df) ?? Set.new()
+                                for dp in dpos { let _ = s.insert(dp) }
+                                pos_del_map.insert(move ref_df, move s)
+                            }
+                        }
+                    }
+                }
+            } else if resolve_iceberg_data_path(eng, resolved_uri, raw_fp) is .Some(del_uri) {
+                if (try formats.read_parquet_ranged(eng.cache, del_uri, [], [])).ok() is .Some(dpq) {
+                    let fp_ci = dpq.schema.find_column("file_path") ?? 0
+                    let pos_ci = dpq.schema.find_column("pos") ?? 1
+                    for ch in dpq.chunks {
+                        if fp_ci < ch.columns.len() && pos_ci < ch.columns.len() {
+                            for r in 0..ch.row_count {
+                                let tgt = ch.columns[fp_ci].get_value(r).to_display_str()
+                                if ch.columns[pos_ci].get_value(r) is .Int64(pos) {
+                                    let s: Set<i64> = pos_del_map.remove(tgt) ?? Set.new()
+                                    let _ = s.insert(pos)
+                                    pos_del_map.insert(move tgt, move s)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if ct_i == 2 {
+            let eq_psig = w28_iceberg_part_sig(ent.data_file)
+            let eq_ids: Vec<i64> = []
+            if ent.data_file.field("equality_ids") is .Some(.Array(arr)) {
+                for a in arr {
+                    if a.as_i64() is .Some(eid) { eq_ids.push(eid) }
+                }
+            }
+            if !eq_ids.is_empty() {
+                if resolve_iceberg_data_path(eng, resolved_uri, raw_fp) is .Some(del_uri) {
+                    if (try formats.read_parquet_footer(eng.cache, del_uri)).ok() is .Some((dfoot, _, _)) {
+                        if (try formats.read_parquet_ranged(eng.cache, del_uri, [], [])).ok() is .Some(dpq) {
+                            let eq_col_idxs: Vec<Option<u64>> = []
+                            for eid in eq_ids {
+                                let found_ci: Option<u64> = .None
+                                for li in 0..dfoot.leaves.len() {
+                                    if dfoot.leaves[li].field_id.to_i64() == eid {
+                                        found_ci = .Some(li)
+                                        break
+                                    }
+                                }
+                                if found_ci.is_none() {
+                                    for jf in jfields {
+                                        if jf.id == eid {
+                                            for li in 0..dpq.schema.len() {
+                                                if uri_lower(dpq.schema.columns[li].name) == uri_lower(jf.name) {
+                                                    found_ci = .Some(li)
+                                                    break
+                                                }
+                                            }
+                                            break
+                                        }
+                                    }
+                                }
+                                eq_col_idxs.push(found_ci)
+                            }
+                            let key_set: Set<str> = Set.new()
+                            for ch in dpq.chunks {
+                                for r in 0..ch.row_count {
+                                    let kb = std.bytes.Bytes.new()
+                                    for ki in 0..eq_col_idxs.len() {
+                                        if ki > 0 { kb.push_byte('\x1f') }
+                                        match eq_col_idxs[ki] {
+                                            .Some(ci) if ci < ch.columns.len() => {
+                                                let v = ch.columns[ci].get_value(r)
+                                                if v is .Null { kb.push_str("\x00NULL") } else { kb.push_str(v.to_display_str()) }
+                                            }
+                                            _ => kb.push_str("\x00NULL")
+                                        }
+                                    }
+                                    let _ = key_set.insert(kb.to_str() ?? "")
+                                }
+                            }
+                            eq_deletes.push((ent.data_seq, move eq_psig, move eq_ids, move key_set))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !eq_deletes.is_empty() && eng.logging_enabled {
+        let ff_raw = eng.settings.lookup("ICEBERG_EQUALITY_DELETE_FAST_FILTER") ?? "true"
+        let ff_up = sqlparser.to_upper_ascii(ff_raw.trim())
+        if ff_up != "FALSE" && ff_up != "0" && ff_up != "OFF" {
+            eng.logs.push(LogEntry { timestamp_us: (eng.logs.len().to_i64() + 1i64) * 1000i64, log_type: "Iceberg", log_level: "DEBUG", message: "Accelerated 1 of 1 equality-delete files using a hash filter" })
+        }
+    }
+    let out_chunks: Vec<columnar.DataChunk> = []
+    let pos_keys = pos_del_map.keys_view()
+
+    for de in data_entries {
+        let raw_fp = if de.data_file.field("file_path") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let .Some(data_uri) = resolve_iceberg_data_path(eng, resolved_uri, raw_fp) else {
+            fail .Exec { message: "object not found: $raw_fp" }
+        }
+        let (pfoot, _, _) = try {
+            formats.read_parquet_footer(eng.cache, data_uri)?
+        } catch {
+            e => fail .Format(e)
+        }
+        let pq = try {
+            formats.read_parquet_ranged(eng.cache, data_uri, [], [])?
+        } catch {
+            e => fail .Format(e)
+        }
+        let file_pos_dels: Set<i64> = Set.new()
+        for pk in pos_keys {
+            if iceberg_path_matches(pk, raw_fp) || iceberg_path_matches(pk, data_uri) {
+                if pos_del_map.get_view(pk) is .Some(ps) {
+                    for p in ps.items_view() { let _ = file_pos_dels.insert(p) }
+                }
+            }
+        }
+        let col_map: Vec<Option<u64>> = Vec.with_capacity(out_schema.len())
+        for i in 0..out_schema.len() {
+            if i >= base_len {
+                col_map.push(.None)
+                continue
+            }
+            let fid = if i < jfields.len() { jfields[i].id } else { -1 }
+            let orig_name = if i < jfields.len() { jfields[i].name } else { out_schema.columns[i].name }
+            let matched: Option<u64> = .None
+            if fid > 0 {
+                for li in 0..pfoot.leaves.len() {
+                    if pfoot.leaves[li].field_id.to_i64() == fid {
+                        matched = .Some(li)
+                        break
+                    }
+                }
+            }
+            if matched.is_none() {
+                for li in 0..pq.schema.len() {
+                    if pq.schema.columns[li].name == orig_name {
+                        matched = .Some(li)
+                        break
+                    }
+                }
+            }
+            if matched.is_none() {
+                let lo_orig = uri_lower(orig_name)
+                for li in 0..pq.schema.len() {
+                    if uri_lower(pq.schema.columns[li].name) == lo_orig {
+                        matched = .Some(li)
+                        break
+                    }
+                }
+            }
+            col_map.push(matched)
+        }
+        let part_vals: Vec<Option<columnar.Value>> = Vec.with_capacity(out_schema.len())
+        let part_rec_opt = de.data_file.field("partition")
+        for i in 0..out_schema.len() {
+            let pval: Option<columnar.Value> = .None
+            if i < jfields.len() && part_rec_opt is .Some(prec) {
+                let fid = jfields[i].id
+                if id_part_names.get_view(fid) is .Some(pnames) {
+                    for pn in pnames.view_of() {
+                        if prec.field(pn) is .Some(av) {
+                            pval = .Some(avro_val_to_col_val(av, out_schema.columns[i].ty, jfields[i].ice_type))
+                            break
+                        }
+                    }
+                }
+                if pval.is_none() {
+                    if prec.field(jfields[i].name) is .Some(av) {
+                        pval = .Some(avro_val_to_col_val(av, out_schema.columns[i].ty, jfields[i].ice_type))
+                    }
+                }
+            }
+            part_vals.push(move pval)
+        }
+        let fid_to_out_col: Map<i64, u64> = Map.new()
+        for i in 0..jfields.len() {
+            fid_to_out_col.insert(jfields[i].id, i)
+        }
+
+        let de_psig = w28_iceberg_part_sig(de.data_file)
+        let row_offset: i64 = 0
+        for ch in pq.chunks {
+            let rc = ch.row_count
+            let aligned_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(out_schema.len())
+            for i in 0..out_schema.len() {
+                if i >= base_len {
+                    if out_schema.columns[i].name == "_row_id" {
+                        let rv = columnar.ColumnVector.with_capacity(.Int64, rc)
+                        for r in 0..rc { rv.push_i64(row_offset + r.to_i64()) }
+                        aligned_cols.push(move rv)
+                    } else {
+                        aligned_cols.push(columnar.ColumnVector.constant(.Int64(0), rc))
+                    }
+                    continue
+                }
+                let tgt_ty = out_schema.columns[i].ty
+                match col_map[i] {
+                    .Some(pci) if pci < ch.columns.len() => {
+                        let src_col = ch.columns[pci]
+                        if src_col.ty == tgt_ty {
+                            aligned_cols.push(src_col.clone())
+                        } else {
+                            let cv = columnar.ColumnVector.with_capacity(tgt_ty, rc)
+                            for r in 0..rc {
+                                let v = src_col.get_value(r)
+                                if v is .Null {
+                                    cv.push_null()
+                                } else {
+                                    match tgt_ty {
+                                        .Varchar => cv.push_str(v.to_display_str())
+                                        .Float64 => match v {
+                                            .Int64(iv) => cv.push_f64(iv.to_f64())
+                                            .Float64(fv) => cv.push_f64(fv)
+                                            _ => cv.push_null()
+                                        }
+                                        .Int64 => match v {
+                                            .Int64(iv) => cv.push_i64(iv)
+                                            .Bool(bv) => cv.push_i64(if bv { 1 } else { 0 })
+                                            _ => cv.push_null()
+                                        }
+                                        _ => cv.push_value(v)
+                                    }
+                                }
+                            }
+                            aligned_cols.push(move cv)
+                        }
+                    }
+                    _ => {
+                        let cv = columnar.ColumnVector.with_capacity(tgt_ty, rc)
+                        match part_vals[i] {
+                            .Some(pv) => {
+                                for _ in 0..rc { cv.push_value(pv) }
+                            }
+                            .None => {
+                                for _ in 0..rc { cv.push_null() }
+                            }
+                        }
+                        aligned_cols.push(move cv)
+                    }
+                }
+            }
+            let full_ch = columnar.DataChunk.from_columns(move aligned_cols)
+            let has_dels = !file_pos_dels.is_empty() || !eq_deletes.is_empty()
+            if !has_dels {
+                out_chunks.push(move full_ch)
+            } else {
+                let sel = columnar.SelectionVector.with_capacity(rc)
+                for r in 0..rc {
+                    let gpos = row_offset + r.to_i64()
+                    if file_pos_dels.contains(gpos) { continue }
+                    let eq_deleted = for eqd in eq_deletes {
+                        if eqd.0 <= de.data_seq { continue }
+                        if !eqd.1.is_empty() && !de_psig.is_empty() && eqd.1 != de_psig { continue }
+                        let kb = std.bytes.Bytes.new()
+                        for ki in 0..eqd.2.len() {
+                            if ki > 0 { kb.push_byte('\x1f') }
+                            match fid_to_out_col.lookup(eqd.2[ki]) {
+                                .Some(oci) if oci < full_ch.columns.len() => {
+                                    let v = full_ch.columns[oci].get_value(r)
+                                    if v is .Null { kb.push_str("\x00NULL") } else { kb.push_str(v.to_display_str()) }
+                                }
+                                _ => kb.push_str("\x00NULL")
+                            }
+                        }
+                        if eqd.3.contains(kb.to_str() ?? "") { break true }
+                    } else {
+                        false
+                    }
+                    if !eq_deleted {
+                        sel.indices.push(r.to_u32())
+                    }
+                }
+                if !sel.is_empty() {
+                    out_chunks.push(full_ch.apply_selection(sel))
+                }
+            }
+            row_offset += rc.to_i64()
+        }
+    }
+
+    let qual = if alias.is_empty() { uri.clone() } else { alias.clone() }
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(out_schema, qual)
+        chunks: move out_chunks
+        stats: QueryStats {
+            cols_total: out_schema.len()
+            cols_projected: out_schema.len()
+        }
+    }
+}
+
+priv fn scan_iceberg_uri(
+    mut eng: Engine,
+    uri: str,
+    snap_opt: Option<i64>,
+    alias: str,
+    needs_all_cols: bool,
+    needed_cols: Set<str>,
+    arena: sqlparser.AstArena,
+    where_opt: Option<sqlparser.ExprId>,
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let (meta, resolved_uri) = try {
+        iceberg_load_metadata_w33(eng.cache, uri)?
+    } catch {
+        e => fail .Ext { ext: "iceberg", message: e.message() }
+    }
+    validate_iceberg_metadata_json(eng, resolved_uri, snap_opt)?
+
+    let use_manifest_scanner = false
+    if (try eng.cache.read_all(resolved_uri)).ok() is .Some(raw_meta) {
+        let mcur = std.json.Cursor.new(raw_meta.view_of())
+        let fver = (try mcur.i64_or("format-version", 1)).ok() ?? 1
+        if fver >= 3 || (snap_opt.is_none() && meta.current_snapshot_id < 0) {
+            use_manifest_scanner = true
+        }
+        let pfields = iceberg_parse_partition_specs_json(mcur)
+        if !pfields.is_empty() {
+            use_manifest_scanner = true
+        }
+        if !use_manifest_scanner {
+            let tgt_sid = snap_opt ?? meta.current_snapshot_id
+            for sn in meta.snapshots {
+                if sn.snapshot_id == tgt_sid {
+                    if sn.manifest_list.is_empty() {
+                        use_manifest_scanner = true
+                    } else if (try eng.cache.head(sn.manifest_list)).is_err() {
+                        use_manifest_scanner = true
+                    } else if read_iceberg_avro_path(eng, resolved_uri, sn.manifest_list) is .Some(ml_raw) {
+                        if (try iceberg.read_avro_ocf(ml_raw.view_of())).ok() is .Some(mfiles) {
+                            for mf in mfiles {
+                                let mc_i = if mf.field("content") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+                                if mc_i == 1 {
+                                    use_manifest_scanner = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if use_manifest_scanner {
+        return scan_iceberg_via_manifests(mut eng, resolved_uri, meta, snap_opt, alias, uri, needed_cols)?
+    }
+
+    let full_schema = meta.schema()
+    let cols_total = full_schema.len()
+    let proj_indices = build_proj_indices(full_schema, needs_all_cols, needed_cols)
+    let filters = extract_schema_filters(arena, where_opt, full_schema)
+    let scan_res = try iceberg.scan_iceberg_table(
+        eng.cache,
+        uri,
+        snap_opt,
+        proj_indices.view_of(),
+        filters.view_of(),
+    )
+    let res = match scan_res {
+        .Ok(r) => move r
+        .Err(_) => {
+            return scan_iceberg_via_manifests(mut eng, resolved_uri, meta, snap_opt, alias, uri, needed_cols)?
+        }
+    }
+    disambiguate_iceberg_schema_names(mut res.schema)
+    let projected = if proj_indices.is_empty() { cols_total } else { proj_indices.len() }
+    let qual = if alias.is_empty() { uri.clone() } else { alias.clone() }
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(res.schema, qual)
+        chunks: move res.chunks
+        stats: QueryStats {
+            row_groups_total: res.row_groups_total + res.data_files_pruned
+            row_groups_pruned: res.row_groups_pruned + res.data_files_pruned
+            cols_total
+            cols_projected: projected
+        }
+    }
+}

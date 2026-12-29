@@ -1,0 +1,826 @@
+namespace duckblood.engine
+
+// --- 2. CSV Helpers ---
+
+/// Reject C1 control bytes (`0x80..0x9F`) in `encoding='latin-1'` matching DuckDB's core encoder.
+priv fn io_w23_validate_csv_latin1(plain: [u8], encoding: str) fails { engine_core.Error } {
+    let enc = uri_lower(encoding.trim())
+    if enc != "latin-1" && enc != "latin1" && enc != "iso-8859-1" && enc != "iso8859-1" {
+        return
+    }
+    for b in plain {
+        if b >= 0x80u8 && b <= 0x9Fu8 {
+            fail .Format(.Csv { message: "Invalid Input Error: File is not latin-1 encoded" })
+        }
+    }
+}
+
+/// Validate `decimal_separator` option in `read_csv` (DuckDB only accepts `.` or `,`).
+priv fn io_w23_validate_decimal_sep(ds: str) fails { engine_core.Error } {
+    if ds != "." && ds != "," {
+        fail .Bind {
+            message: "Invalid Input Error: Unsupported parameter for DECIMAL_SEPARATOR: should be '.' or ','"
+        }
+    }
+}
+
+/// Validate `sniff_csv` named arguments (`types`/`dtypes`/`columns`/`names`) for NULL values.
+priv fn io_w23_validate_sniff_csv_named_args(
+    arena: sqlparser.AstArena,
+    named_args: [(str, sqlparser.ExprId)],
+) fails { engine_core.Error } {
+    for na in named_args {
+        let k = na.0
+        let v = na.1
+        if k == "NAMES" || k == "COLUMN_NAMES" {
+            match arena.exprs[v.raw.to_u64()] {
+                .LiteralNull | .Cast { .. } if io_w23_expr_is_null(arena, v) => {
+                    fail .Bind { message: "Binder Error: read_csv \"names\" parameter cannot be NULL" }
+                }
+                .ListLit(items) => {
+                    for it in items {
+                        if io_w23_expr_is_null(arena, it) {
+                            fail .Bind { message: "Binder Error: read_csv \"names\" parameter cannot have a NULL value" }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if k == "TYPES" || k == "DTYPES" || k == "COLUMN_TYPES" || k == "COLUMNS" {
+            let lbl = if k == "COLUMNS" { "columns" } else { "types" }
+            if io_w23_expr_is_null(arena, v) {
+                fail .Bind { message: "Binder Error: read_csv $lbl cannot be NULL" }
+            }
+            match arena.exprs[v.raw.to_u64()] {
+                .ListLit(items) => {
+                    for it in items {
+                        if io_w23_expr_is_null(arena, it) {
+                            fail .Bind { message: "Binder Error: read_csv $lbl cannot have a NULL type" }
+                        }
+                    }
+                }
+                .StructLit(fields) => {
+                    for f in fields {
+                        if io_w23_expr_is_null(arena, f.1) {
+                            fail .Bind { message: "Binder Error: read_csv $lbl cannot have a NULL type" }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn io_w23_expr_is_null(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> bool {
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralNull => true
+        .Cast { expr, .. } => io_w23_expr_is_null(arena, expr)
+        _ => false
+    }
+}
+
+/// Resolve a user-defined ENUM type name in `eng.enum_types`.
+priv fn io_w23_resolve_enum_type(eng: Engine, raw_ty: str) -> Option<(str, Vec<str>)> {
+    let tr = engine_expr.strip_ident_quotes(raw_ty.trim())
+    if tr.is_empty() { return .None }
+    let up = sqlparser.to_upper_ascii(tr)
+    if eng.enum_types.get_view(up) is .Some(ev) && !ev.is_empty() {
+        return .Some((tr, ev.to_owned()))
+    }
+    let norm = resolve_table_key(eng, tr)
+    if eng.enum_types.get_view(norm) is .Some(ev) && !ev.is_empty() {
+        return .Some((tr, ev.to_owned()))
+    }
+    // Try stripping schema prefix if present
+    let ekeys = eng.enum_types.keys_view()
+    for i in 0..ekeys.len() {
+        let ek = ekeys[i]
+        if ek == up || ek.ends_with(".$up") {
+            if eng.enum_types.get_view(ek) is .Some(ev) && !ev.is_empty() {
+                return .Some((tr, ev.to_owned()))
+            }
+        }
+    }
+    .None
+}
+
+priv struct IoW23CsvEnumSpec {
+    col_pos: i64
+    col_name_up: str
+    enum_name: str
+    allowed: Vec<str>
+}
+
+/// Rewrite catalog ENUM types inside `copts.columns`, `copts.types`, `copts.types_by_name`
+/// to `"VARCHAR"` so the underlying CSV reader succeeds, returning enum validation specs.
+priv fn io_w23_rewrite_csv_enum_opts(
+    eng: Engine,
+    mut copts: formats.CsvOptions,
+) -> Vec<IoW23CsvEnumSpec> {
+    let specs: Vec<IoW23CsvEnumSpec> = []
+    if eng.enum_types.is_empty() { return specs }
+    if !copts.columns.is_empty() {
+        let new_cols: Vec<(str, str)> = Vec.with_capacity(copts.columns.len())
+        for ci in 0..copts.columns.len() {
+            let (cn, ct) = copts.columns[ci]
+            if io_w23_resolve_enum_type(eng, ct) is .Some((ename, vals)) {
+                specs.push(IoW23CsvEnumSpec {
+                    col_pos: ci.to_i64()
+                    col_name_up: sqlparser.to_upper_ascii(cn)
+                    enum_name: move ename
+                    allowed: move vals
+                })
+                new_cols.push((cn.clone(), "VARCHAR"))
+            } else {
+                new_cols.push((cn.clone(), ct.clone()))
+            }
+        }
+        if !specs.is_empty() { copts.columns = move new_cols }
+    }
+    if !copts.types.is_empty() {
+        let new_tys: Vec<str> = Vec.with_capacity(copts.types.len())
+        let any_rw = false
+        for ci in 0..copts.types.len() {
+            let ct = copts.types[ci]
+            if io_w23_resolve_enum_type(eng, ct) is .Some((ename, vals)) {
+                specs.push(IoW23CsvEnumSpec {
+                    col_pos: ci.to_i64()
+                    col_name_up: ""
+                    enum_name: move ename
+                    allowed: move vals
+                })
+                new_tys.push("VARCHAR")
+                any_rw = true
+            } else {
+                new_tys.push(ct.clone())
+            }
+        }
+        if any_rw { copts.types = move new_tys }
+    }
+    if !copts.types_by_name.is_empty() {
+        let new_tbn: Vec<(str, str)> = Vec.with_capacity(copts.types_by_name.len())
+        let any_rw = false
+        for kv in copts.types_by_name {
+            if io_w23_resolve_enum_type(eng, kv.1) is .Some((ename, vals)) {
+                specs.push(IoW23CsvEnumSpec {
+                    col_pos: -1
+                    col_name_up: sqlparser.to_upper_ascii(kv.0)
+                    enum_name: move ename
+                    allowed: move vals
+                })
+                new_tbn.push((kv.0.clone(), "VARCHAR"))
+                any_rw = true
+            } else {
+                new_tbn.push((kv.0.clone(), kv.1.clone()))
+            }
+        }
+        if any_rw { copts.types_by_name = move new_tbn }
+    }
+    specs
+}
+
+/// Validate CSV rows against resolved catalog ENUM specs, returning filtered chunks and any
+/// `CsvRejectEntry` items for `store_rejects=true`.
+priv fn io_w23_validate_csv_enum_scan(
+    specs: [IoW23CsvEnumSpec],
+    copts: formats.CsvOptions,
+    move schema: columnar.Schema,
+    move chunks: Vec<columnar.DataChunk>,
+) -> (columnar.Schema, Vec<columnar.DataChunk>, Vec<formats.CsvRejectEntry>) fails { engine_core.Error } {
+    if specs.is_empty() {
+        return (move schema, move chunks, [])
+    }
+    let col_checks: Vec<(u64, str, Vec<str>)> = []
+    for sp in specs {
+        let ci_opt: Option<u64> = if !sp.col_name_up.is_empty() {
+            let found: Option<u64> = .None
+            for ci in 0..schema.columns.len() {
+                if sqlparser.to_upper_ascii(schema.columns[ci].name) == sp.col_name_up {
+                    found = .Some(ci)
+                    break
+                }
+            }
+            found
+        } else if sp.col_pos >= 0 && sp.col_pos.to_u64() < schema.columns.len() {
+            .Some(sp.col_pos.to_u64())
+        } else {
+            .None
+        }
+        if ci_opt is .Some(ci) {
+            col_checks.push((ci, sp.enum_name.clone(), sp.allowed.clone()))
+        }
+    }
+    if col_checks.is_empty() {
+        return (move schema, move chunks, [])
+    }
+    let out_chunks: Vec<columnar.DataChunk> = Vec.with_capacity(chunks.len())
+    let extra_rejects: Vec<formats.CsvRejectEntry> = []
+    let line_base: u64 = (if copts.has_header { 2 } else { 1 }) + copts.skip
+    let row_idx: u64 = 0
+    for ch in move chunks {
+        let rc = ch.row_count
+        let ncols = ch.columns.len()
+        let keep_mask: Vec<bool> = Vec.with_capacity(rc)
+        let any_drop = false
+        for r in 0..rc {
+            let ok_row = true
+            for ck in col_checks {
+                let ci = ck.0
+                if ci >= ncols { continue }
+                let col = ch.columns[ci]
+                if !col.validity.is_valid(r) { continue }
+                let sv = col.get_value(r).to_display_str()
+                let matched = for av in ck.2 {
+                    if av == sv { break true }
+                } else {
+                    false
+                }
+                if !matched {
+                    if copts.ignore_errors || copts.store_rejects {
+                        ok_row = false
+                        any_drop = true
+                        if copts.store_rejects {
+                            let row_parts: Vec<str> = Vec.with_capacity(ncols)
+                            for c2 in 0..ncols {
+                                if ch.columns[c2].validity.is_valid(r) {
+                                    row_parts.push(ch.columns[c2].get_value(r).to_display_str())
+                                } else {
+                                    row_parts.push("")
+                                }
+                            }
+                            let delim_s = if copts.delimiter == '\t' { "\t" }
+                                else if copts.delimiter == '|' { "|" }
+                                else if copts.delimiter == ';' { ";" }
+                                else { "," }
+                            extra_rejects.push(formats.CsvRejectEntry {
+                                line: line_base + row_idx
+                                line_byte_position: 0
+                                byte_position: .None
+                                column_idx: .Some(ci + 1)
+                                column_name: .Some(schema.columns[ci].name.clone())
+                                error_type: "CAST"
+                                csv_line: std.text.join(row_parts, delim_s)
+                                error_message: "Error when converting column \"${schema.columns[ci].name}\". Could not convert string \"$sv\" to '${ck.1}'"
+                            })
+                        }
+                        break
+                    } else {
+                        fail .Format(.Csv {
+                            message: "Conversion Error: CSV Error on Line: ${line_base + row_idx}: Could not convert string \"$sv\" to '${ck.1}'"
+                        })
+                    }
+                }
+            }
+            keep_mask.push(ok_row)
+            row_idx += 1
+        }
+        if !any_drop {
+            out_chunks.push(move ch)
+        } else {
+            let new_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(ncols)
+            for ci in 0..ncols {
+                new_cols.push(columnar.ColumnVector.with_capacity(ch.columns[ci].ty, rc))
+            }
+            for r in 0..rc {
+                if !keep_mask[r] { continue }
+                for ci in 0..ncols {
+                    new_cols[ci].push_value(ch.columns[ci].get_value(r))
+                }
+            }
+            let filtered = columnar.DataChunk.from_columns(move new_cols)
+            if filtered.row_count > 0 {
+                out_chunks.push(move filtered)
+            }
+        }
+    }
+    (move schema, move out_chunks, move extra_rejects)
+}
+
+/// Detect CSV columns whose sampled unquoted integer tokens have leading zeros (e.g. `09001`, `03`)
+/// and pin those columns to `VARCHAR` when `auto_detect` is active with no explicit types.
+priv fn io_w23_apply_leading_zero_varchar_hints(eng: Engine, plain: [u8], mut copts: formats.CsvOptions) {
+    if !copts.auto_detect || !copts.has_header || copts.all_varchar || !copts.columns.is_empty()
+        || !copts.types.is_empty() || !copts.types_by_name.is_empty()
+    {
+        return
+    }
+    if copy_from_target_table_ncols(eng).is_some() { return }
+    if plain.is_empty() || !copts.delim_str.is_empty() { return }
+    let d: u8 = if copts.delim_specified {
+        copts.delimiter
+    } else {
+        // Quick delimiter sniff on first line
+        let fl_end: u64 = 0
+        while fl_end < plain.len() && plain[fl_end] != '\n' && plain[fl_end] != '\r' { fl_end += 1 }
+        let c_comma: u64 = 0
+        let c_semi: u64 = 0
+        let c_tab: u64 = 0
+        let c_pipe: u64 = 0
+        for i in 0..fl_end {
+            let b = plain[i]
+            if b == ',' { c_comma += 1 }
+            else if b == ';' { c_semi += 1 }
+            else if b == '\t' { c_tab += 1 }
+            else if b == '|' { c_pipe += 1 }
+        }
+        if c_semi > c_comma && c_semi >= c_tab && c_semi >= c_pipe { ';' }
+        else if c_tab > c_comma && c_tab >= c_semi && c_tab >= c_pipe { '\t' }
+        else if c_pipe > c_comma && c_pipe >= c_semi && c_pipe >= c_tab { '|' }
+        else { ',' }
+    }
+    // Parse header line and up to 64 data lines
+    let pos: u64 = 0
+    let skipped: u64 = 0
+    while skipped < copts.skip && pos < plain.len() {
+        while pos < plain.len() && plain[pos] != '\n' { pos += 1 }
+        if pos < plain.len() { pos += 1 }
+        skipped += 1
+    }
+    let hdr_start = pos
+    while pos < plain.len() && plain[pos] != '\n' && plain[pos] != '\r' { pos += 1 }
+    let hdr_end = pos
+    if pos < plain.len() && plain[pos] == '\r' { pos += 1 }
+    if pos < plain.len() && plain[pos] == '\n' { pos += 1 }
+    if hdr_end <= hdr_start { return }
+    let hdr_names = io_w23_split_simple_csv_line(plain[hdr_start..hdr_end], d, copts.quote, copts.has_quote)
+    let ncols = hdr_names.len()
+    if ncols == 0 || pos >= plain.len() { return }
+    // Verify line 0 looks like a real header row (no cell starting with a digit)
+    for hn_chk in hdr_names {
+        let t = hn_chk.trim()
+        if t.is_empty() { return }
+        let b0 = t.byte(0)
+        if b0 >= '0' && b0 <= '9' { return }
+    }
+    let lz_flags: Vec<bool> = Vec.with_capacity(ncols)
+    for _ in 0..ncols { lz_flags.push(false) }
+    let sampled: u64 = 0
+    while pos < plain.len() && sampled < 64 {
+        let ls = pos
+        while pos < plain.len() && plain[pos] != '\n' && plain[pos] != '\r' { pos += 1 }
+        let le = pos
+        if pos < plain.len() && plain[pos] == '\r' { pos += 1 }
+        if pos < plain.len() && plain[pos] == '\n' { pos += 1 }
+        if le <= ls { continue }
+        let cells = io_w23_split_simple_csv_line(plain[ls..le], d, copts.quote, copts.has_quote)
+        if cells.len() != ncols { break }
+        for ci in 0..ncols {
+            if !lz_flags[ci] && io_w23_has_leading_zero_int(cells[ci]) {
+                lz_flags[ci] = true
+            }
+        }
+        sampled += 1
+    }
+    let any_lz = for f in lz_flags { if f { break true } } else { false }
+    if !any_lz { return }
+    for ci in 0..ncols {
+        if lz_flags[ci] {
+            let hn = hdr_names[ci].trim()
+            if !hn.is_empty() && !io_w23_looks_numeric(hn) {
+                copts.types_by_name.push((hn, "VARCHAR"))
+            }
+        }
+    }
+}
+
+priv fn io_w23_split_simple_csv_line(line: [u8], delim: u8, quote: u8, has_quote: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_q = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line[i]
+        if has_quote && b == quote {
+            if in_q && i + 1 < line.len() && line[i + 1] == quote {
+                cur.push_byte(quote)
+                i += 2
+                continue
+            }
+            in_q = !in_q
+            i += 1
+            continue
+        }
+        if !in_q && b == delim {
+            out.push(std.text.from_utf8_lossy(cur.view_of()))
+            cur.clear()
+            i += 1
+            continue
+        }
+        cur.push_byte(b)
+        i += 1
+    }
+    out.push(std.text.from_utf8_lossy(cur.view_of()))
+    out
+}
+
+priv fn io_w23_has_leading_zero_int(s: str) -> bool {
+    let tr = s.trim()
+    let b: [u8] = tr
+    if b.len() < 2 { return false }
+    let i: u64 = if b[0] == '-' || b[0] == '+' { 1 } else { 0 }
+    if i + 2 > b.len() { return false }
+    if b[i] != '0' { return false }
+    for j in (i + 1)..b.len() {
+        if b[j] < '0' || b[j] > '9' { return false }
+    }
+    true
+}
+
+priv fn io_w23_looks_numeric(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() { return false }
+    let i: u64 = if b[0] == '-' || b[0] == '+' { 1 } else { 0 }
+    if i >= b.len() { return false }
+    for j in i..b.len() {
+        let c = b[j]
+        if !((c >= '0' && c <= '9') || c == '.') { return false }
+    }
+    true
+}
+
+/// Normalize `on`/`off`/`y`/`n`/`yes`/`no` boolean strings in `COPY tbl FROM csv` when target
+/// column is BOOLEAN (matching DuckDB's non-strict cast on user-set BOOLEAN columns, and preventing
+/// a headerless first row like `a,on` from being swallowed as a header).
+priv fn io_w23_copy_from_bool_target_cols(eng: Engine) -> Option<(Vec<columnar.ColumnDef>, bool)> {
+    let cur_sql = eng.settings.lookup("__CURRENT_QUERY__") ?? ""
+    if cur_sql.is_empty() { return .None }
+    let trimmed = cur_sql.trim()
+    if !sqlparser.to_upper_ascii(trimmed).starts_with("COPY ") { return .None }
+    let parsed = (try sqlparser.parse_sql(trimmed)).ok()?
+    match parsed.stmt {
+        .CopyFrom { table, .. } => {
+            let key = resolve_table_key(eng, table)
+            let tbl = eng.tables.get_view(key)?
+            let any_bool = for cdef in tbl.schema.columns {
+                if cdef.ty is .Bool { break true }
+            } else {
+                false
+            }
+            if !any_bool { return .None }
+            .Some((tbl.schema.columns.clone(), true))
+        }
+        _ => .None
+    }
+}
+
+priv fn io_w23_is_nonstrict_bool_tok(s: str) -> Option<bool> {
+    let lo = uri_lower(s.trim())
+    if lo == "true" || lo == "t" || lo == "1" || lo == "yes" || lo == "y" || lo == "on" {
+        return .Some(true)
+    }
+    if lo == "false" || lo == "f" || lo == "0" || lo == "no" || lo == "n" || lo == "off" {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn io_w23_apply_copy_from_bool_hints(eng: Engine, plain: [u8], mut copts: formats.CsvOptions) {
+    if !copts.columns.is_empty() || !copts.types.is_empty() || !copts.types_by_name.is_empty() {
+        return
+    }
+    let .Some((dst_cols, _)) = io_w23_copy_from_bool_target_cols(eng) else { return }
+    if plain.is_empty() || copts.header_specified { return }
+    // Inspect first line: if every BOOLEAN target column's first-line token is a valid boolean
+    // (including `on`/`off`/`y`/`n`), the file has NO header!
+    let fl_end: u64 = 0
+    while fl_end < plain.len() && plain[fl_end] != '\n' && plain[fl_end] != '\r' { fl_end += 1 }
+    if fl_end == 0 { return }
+    let d: u8 = if copts.delim_specified { copts.delimiter } else { ',' }
+    let cells = io_w23_split_simple_csv_line(plain[0..fl_end], d, copts.quote, copts.has_quote)
+    if cells.len() != dst_cols.len() { return }
+    let all_bool_match = true
+    let any_nonstrict = false
+    for ci in 0..dst_cols.len() {
+        if dst_cols[ci].ty is .Bool {
+            let tok = cells[ci].trim()
+            let lo = uri_lower(tok)
+            if io_w23_is_nonstrict_bool_tok(tok).is_none() {
+                all_bool_match = false
+                break
+            }
+            if lo == "on" || lo == "off" || lo == "y" || lo == "n" || lo == "yes" || lo == "no" {
+                any_nonstrict = true
+            }
+        }
+    }
+    if all_bool_match && any_nonstrict {
+        copts.has_header = false
+        copts.header_specified = true
+        for ci in 0..dst_cols.len() {
+            let ty_s = if dst_cols[ci].ty is .Bool { "VARCHAR" } else { dst_cols[ci].ty.label() }
+            copts.columns.push((dst_cols[ci].name.clone(), ty_s))
+        }
+    }
+}
+
+priv fn io_w23_normalize_copy_from_bool_chunks(
+    eng: Engine,
+    move schema: columnar.Schema,
+    move chunks: Vec<columnar.DataChunk>,
+) -> (columnar.Schema, Vec<columnar.DataChunk>) {
+    let .Some((dst_cols, _)) = io_w23_copy_from_bool_target_cols(eng) else {
+        return (move schema, move chunks)
+    }
+    if schema.len() != dst_cols.len() {
+        return (move schema, move chunks)
+    }
+    let need_conv = for ci in 0..dst_cols.len() {
+        if (dst_cols[ci].ty is .Bool) && (schema.columns[ci].ty is .Varchar) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !need_conv {
+        return (move schema, move chunks)
+    }
+    let new_defs = schema.columns.clone()
+    for ci in 0..dst_cols.len() {
+        if (dst_cols[ci].ty is .Bool) && (new_defs[ci].ty is .Varchar) {
+            new_defs[ci].ty = .Bool
+        }
+    }
+    let out_chunks: Vec<columnar.DataChunk> = Vec.with_capacity(chunks.len())
+    for ch in move chunks {
+        let rc = ch.row_count
+        let cols = ch.columns
+        for ci in 0..dst_cols.len() {
+            if (dst_cols[ci].ty is .Bool) && (cols[ci].ty is .Varchar) {
+                let bc = columnar.ColumnVector.with_capacity(.Bool, rc)
+                let src = cols[ci]
+                let ok_all = for r in 0..rc {
+                    if !src.validity.is_valid(r) {
+                        bc.push_null()
+                    } else if io_w23_is_nonstrict_bool_tok(src.strs[r]) is .Some(bv) {
+                        bc.push_bool(bv)
+                    } else {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if ok_all {
+                    cols[ci] = move bc
+                } else {
+                    new_defs[ci].ty = .Varchar
+                }
+            }
+        }
+        out_chunks.push(columnar.DataChunk { columns: move cols, row_count: rc })
+    }
+    (columnar.Schema.new(move new_defs), move out_chunks)
+}
+
+/// Reconcile globbed CSV file schemas without `union_by_name`:
+/// - Uses first non-empty file's schema as base schema.
+/// - Subsequent files may have columns in different order or extra columns (ignored),
+///   as long as every non-virtual column of `base_sc` is present by name (case-insensitive).
+/// - Missing columns fail with `Column with name: "$col" is missing ... union_by_name=True`.
+/// - Widens `Int64`/`Float64` -> `Float64`, and `Varchar` + non-Date scalar -> `Varchar`
+///   when column names match (still rejecting `Date` vs `Int64` as `Schema mismatch between globbed files.`).
+priv fn io_w23_reconcile_csv_glob_schemas(
+    uris: [str],
+    file_schemas: [columnar.Schema],
+    file_chunks: [Vec<columnar.DataChunk>],
+    virt_names: Set<str>,
+    has_explicit_csv_types: bool,
+) -> columnar.Schema fails { engine_core.Error } {
+    let file_rows: Vec<u64> = Vec.with_capacity(file_chunks.len())
+    let first_ne: u64 = 0
+    let found_ne = false
+    for fi in 0..file_chunks.len() {
+        let cnt: u64 = 0
+        for ch in file_chunks[fi] { cnt += ch.row_count }
+        file_rows.push(cnt)
+        if cnt > 0 && !found_ne {
+            first_ne = fi
+            found_ne = true
+        }
+    }
+    let base_sc = file_schemas[first_ne].clone()
+    if !found_ne || has_explicit_csv_types {
+        return base_sc
+    }
+    let base_has_auto_names = for ci in 0..base_sc.len() {
+        let nm = base_sc.columns[ci].name
+        if !virt_names.contains(sqlparser.to_upper_ascii(nm)) && nm.starts_with("column") {
+            break true
+        }
+    } else {
+        false
+    }
+    for fi in 0..file_schemas.len() {
+        if fi == first_ne || file_rows[fi] == 0 { continue }
+        let cur_sc = file_schemas[fi]
+        let cur_uri = if fi < uris.len() { uris[fi].clone() } else { "" }
+        let cur_has_auto_names = for ci in 0..cur_sc.len() {
+            let nm = cur_sc.columns[ci].name
+            if !virt_names.contains(sqlparser.to_upper_ascii(nm)) && nm.starts_with("column") {
+                break true
+            }
+        } else {
+            false
+        }
+        // If base has real header names and this file has auto-generated `columnN` names -> mismatch!
+        if !base_has_auto_names && cur_has_auto_names {
+            fail .Bind {
+                message: "Invalid Input Error: Schema mismatch between globbed files. Current file: $cur_uri. If you are trying to read files with different schemas, try setting union_by_name=True"
+            }
+        }
+        // If both use positional auto names, column count must match
+        if base_has_auto_names && cur_has_auto_names && cur_sc.len() != base_sc.len() {
+            fail .Bind {
+                message: "Invalid Input Error: Schema mismatch between globbed files. Current file: $cur_uri. If you are trying to read files with different schemas, try setting union_by_name=True"
+            }
+        }
+        for ci in 0..base_sc.len() {
+            let cname = base_sc.columns[ci].name
+            if virt_names.contains(sqlparser.to_upper_ascii(cname)) { continue }
+            let match_ci_opt: Option<u64> = if base_has_auto_names && cur_has_auto_names {
+                if ci < cur_sc.len() { .Some(ci) } else { .None }
+            } else {
+                cur_sc.find_column(cname)
+            }
+            let .Some(mci) = match_ci_opt else {
+                fail .Bind {
+                    message: "Invalid Input Error: Column with name: \"$cname\" is missing in file \"$cur_uri\". Current file: $cur_uri. If you are trying to read files with different schemas, try setting union_by_name=True"
+                }
+            }
+            let t0 = base_sc.columns[ci].ty
+            let t1 = cur_sc.columns[mci].ty
+            if t0 == t1 || t0 is .Null || t1 is .Null { continue }
+            if (t0 is .Int64 && t1 is .Float64) || (t0 is .Float64 && t1 is .Int64) {
+                base_sc.columns[ci].ty = .Float64
+                continue
+            }
+            // Check if either column is all-NULL in its file
+            let c0_all_null = true
+            for ch in file_chunks[first_ne] {
+                for rr in 0..ch.row_count {
+                    if !(ch.columns[ci].get_value(rr) is .Null) { c0_all_null = false; break }
+                }
+                if !c0_all_null { break }
+            }
+            if c0_all_null {
+                base_sc.columns[ci].ty = t1
+                continue
+            }
+            let c1_all_null = true
+            for ch in file_chunks[fi] {
+                for rr in 0..ch.row_count {
+                    if !(ch.columns[mci].get_value(rr) is .Null) { c1_all_null = false; break }
+                }
+                if !c1_all_null { break }
+            }
+            if c1_all_null { continue }
+            // Allow VARCHAR + numeric/bool widening when named headers match (e.g. csv_hive_filename_union)
+            if !base_has_auto_names
+                && ((t0 is .Varchar && (t1 is .Int64 || t1 is .Float64 || t1 is .Bool))
+                    || (t1 is .Varchar && (t0 is .Int64 || t0 is .Float64 || t0 is .Bool)))
+            {
+                base_sc.columns[ci].ty = .Varchar
+                continue
+            }
+            fail .Bind { message: "Invalid Input Error: Schema mismatch between globbed files." }
+        }
+    }
+    base_sc
+}
+
+/// Apply DuckDB duplicate-column deduplication (`a, a, a_1` -> `a, a_1, a_1_1`;
+/// `a, a_1, a` -> `a, a_1, a_2`) to a raw list of column names.
+priv fn io_w23_dedup_col_names(raw_names: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(raw_names.len())
+    let seen: Set<str> = Set.new()
+    for nm in raw_names {
+        let up = sqlparser.to_upper_ascii(nm)
+        if !seen.contains(up) {
+            let _ = seen.insert(up)
+            out.push(nm.clone())
+        } else {
+            let k: u64 = 1
+            loop {
+                let cand = "${nm}_$k"
+                let cand_up = sqlparser.to_upper_ascii(cand)
+                if !seen.contains(cand_up) {
+                    let _ = seen.insert(cand_up)
+                    out.push(move cand)
+                    break
+                }
+                k += 1
+            }
+        }
+    }
+    out
+}
+
+/// Format DuckDB auto-generated CSV column name (`column0`..`column9` for <10 cols,
+/// `column00`..`column99` for 10..99 cols, etc.).
+priv fn io_w23_auto_col_name(ci: u64, ncols: u64) -> str {
+    let max_idx = if ncols > 0 { ncols - 1 } else { 0 }
+    let w: u64 = 1
+    let tmp = max_idx
+    while tmp >= 10 {
+        w += 1
+        tmp /= 10
+    }
+    let s = "$ci"
+    if s.len() >= w { return "column$s" }
+    let out = std.bytes.Bytes.with_capacity(6 + w)
+    out.push_str("column")
+    for _ in 0..(w - s.len()) { out.push_byte('0') }
+    out.push_str(s)
+    out.to_str() ?? "column$s"
+}
+
+/// Re-deduplicate and complete empty/unnamed CSV header names directly from the raw header line
+/// (matching DuckDB's `a, a, a_1 -> a, a_1, a_1_1`, `a, a_1, a -> a, a_1, a_2`, empty header
+/// completion `column00..column12`, and zero-padded auto names for >=10 columns).
+priv fn io_w23_fix_csv_duplicate_headers(
+    plain: [u8],
+    copts: formats.CsvOptions,
+    move schema: columnar.Schema,
+    move chunks: Vec<columnar.DataChunk>,
+) -> (columnar.Schema, Vec<columnar.DataChunk>) {
+    if !copts.columns.is_empty() || !copts.names.is_empty() || plain.is_empty() {
+        return (move schema, move chunks)
+    }
+    let ncols = schema.len()
+    // Zero-pad auto-generated `column0..columnN` when ncols >= 10 (e.g. unnamed_columns.csv)
+    if ncols >= 10 {
+        let all_unpadded_auto = for ci in 0..ncols {
+            if schema.columns[ci].name != "column$ci" { break false }
+        } else {
+            true
+        }
+        if all_unpadded_auto {
+            let new_defs = schema.columns.clone()
+            for ci in 0..ncols {
+                new_defs[ci].name = io_w23_auto_col_name(ci, ncols)
+            }
+            return (columnar.Schema.new(move new_defs), move chunks)
+        }
+    }
+    if !copts.has_header {
+        return (move schema, move chunks)
+    }
+    let pos: u64 = 0
+    if plain.len() >= 3 && plain[0] == 0xEFu8 && plain[1] == 0xBBu8 && plain[2] == 0xBFu8 {
+        pos = 3
+    }
+    let skipped: u64 = 0
+    while skipped < copts.skip && pos < plain.len() {
+        while pos < plain.len() && plain[pos] != '\n' { pos += 1 }
+        if pos < plain.len() { pos += 1 }
+        skipped += 1
+    }
+    let hs = pos
+    while pos < plain.len() && plain[pos] != '\n' && plain[pos] != '\r' { pos += 1 }
+    if pos <= hs { return (move schema, move chunks) }
+    let d: u8 = if copts.delim_specified { copts.delimiter } else { ',' }
+    let raw_hdr = io_w23_split_simple_csv_line(plain[hs..pos], d, copts.quote, copts.has_quote)
+    if raw_hdr.len() != ncols { return (move schema, move chunks) }
+    // Check if any header cell is empty or duplicated (case-insensitive)
+    let has_empty = false
+    let filled_hdr: Vec<str> = Vec.with_capacity(ncols)
+    for ci in 0..ncols {
+        let tr = raw_hdr[ci].trim()
+        if tr.is_empty() {
+            has_empty = true
+            filled_hdr.push(io_w23_auto_col_name(ci, ncols))
+        } else {
+            filled_hdr.push(raw_hdr[ci].clone())
+        }
+    }
+    let check_set: Set<str> = Set.new()
+    let has_dup = for h in filled_hdr {
+        let up = sqlparser.to_upper_ascii(h)
+        if check_set.contains(up) { break true }
+        let _ = check_set.insert(up)
+    } else {
+        false
+    }
+    if !has_dup && !has_empty { return (move schema, move chunks) }
+    // Do not rewrite if formats detected header=false (first line was data, not header)
+    // unless all raw_hdr cells were empty (e.g. `,,` in empty_header.csv).
+    let schema_is_all_auto = for ci in 0..ncols {
+        if !schema.columns[ci].name.starts_with("column") { break false }
+    } else {
+        true
+    }
+    let raw_all_empty = for h in raw_hdr {
+        if !h.trim().is_empty() { break false }
+    } else {
+        true
+    }
+    if schema_is_all_auto && !raw_all_empty {
+        return (move schema, move chunks)
+    }
+    let deduped = io_w23_dedup_col_names(filled_hdr.view_of())
+    let new_defs = schema.columns.clone()
+    for ci in 0..ncols {
+        new_defs[ci].name = deduped[ci].clone()
+    }
+    (columnar.Schema.new(move new_defs), move chunks)
+}

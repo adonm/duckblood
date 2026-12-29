@@ -1,0 +1,519 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Embedded DuckLake Catalog Integration (Serverless JSON + PostgreSQL via HostExt)
+// ============================================================================
+
+priv fn dl_parse_default_literal(raw_def: str, ty: columnar.LogicalType) -> columnar.Value {
+    let tr = raw_def.trim()
+    let up = sqlparser.to_upper_ascii(tr)
+    if tr.is_empty() || up == "NULL" { return .Null }
+    // Strip trailing `::TYPE` cast (e.g. `'NULL'::BLOB`)
+    let core = if (try tr.rfind("::")).ok() is .Some(cp) && cp > 0 {
+        let cv: view str = tr[0..cp]
+        cv.to_owned().trim()
+    } else {
+        tr.clone()
+    }
+    // Strip outer single quotes if string literal
+    let unq = if core.len() >= 2 && core.starts_with("'") && core.ends_with("'") {
+        let v: view str = core[1..(core.len() - 1)]
+        v.to_owned().replace("''", "'")
+    } else {
+        core.clone()
+    }
+    match ty {
+        .Int64 => match (try std.num.parse_i64(unq)).ok() {
+            .Some(n) => .Int64(n)
+            .None => .Null
+        }
+        .Float64 => match (try std.num.parse_f64(unq)).ok() {
+            .Some(f) => .Float64(f)
+            .None => .Null
+        }
+        .Bool => {
+            let u2 = sqlparser.to_upper_ascii(unq)
+            if u2 == "TRUE" || u2 == "1" { .Bool(true) }
+            else if u2 == "FALSE" || u2 == "0" { .Bool(false) }
+            else { .Null }
+        }
+        .Varchar => .Varchar(move unq)
+        .Blob => .Blob(std.bytes.of_str(unq))
+        .Date => .Varchar(move unq)
+        .Timestamp => .Varchar(move unq)
+        _ => .Null
+    }
+}
+
+priv fn dl_lookup_col_default(
+    eng: Engine,
+    cat_key: str,
+    tbl_name: str,
+    col_name: str,
+    ty: columnar.LogicalType,
+) -> columnar.Value {
+    let col_lo = uri_lower(col_name)
+    let col_up = sqlparser.to_upper_ascii(col_name)
+    let (sc_u, tb_u) = if (try tbl_name.find(".")).ok() is .Some(dp) && dp > 0 && dp + 1 < tbl_name.len() {
+        let sv: view str = tbl_name[0..dp]
+        let tv: view str = tbl_name[(dp + 1)..tbl_name.len()]
+        (sqlparser.to_upper_ascii(sv.to_owned()), sqlparser.to_upper_ascii(tv.to_owned()))
+    } else {
+        ("MAIN", sqlparser.to_upper_ascii(tbl_name))
+    }
+    if eng.settings.get_view("__DL_INIT_DEF__${cat_key}__${sc_u}__${tb_u}__$col_up") is .Some(idv) {
+        return dl_parse_default_literal(idv.to_owned(), ty)
+    }
+    if eng.settings.get_view("__DL_DEF__${cat_key}__${sc_u}__${tb_u}__$col_up") is .Some(dv) {
+        return dl_parse_default_literal(dv.to_owned(), ty)
+    }
+    let cand_keys: Vec<str> = [
+        Engine.table_key(tbl_name),
+        Engine.table_key("$cat_key.$tbl_name"),
+        Engine.table_key("$cat_key.MAIN.$tbl_name"),
+    ]
+    for tk in cand_keys {
+        if eng.table_defaults.get_view(tk) is .Some(dmap) {
+            if dmap.get_view(col_name) is .Some(dv) {
+                return dl_parse_default_literal(dv.to_owned(), ty)
+            }
+            if dmap.get_view(col_lo) is .Some(dv) {
+                return dl_parse_default_literal(dv.to_owned(), ty)
+            }
+            if dmap.get_view(col_up) is .Some(dv) {
+                return dl_parse_default_literal(dv.to_owned(), ty)
+            }
+        }
+    }
+    .Null
+}
+
+priv fn dl_read_delete_positions(
+    eng: Engine,
+    st: ducklake.CatalogState,
+    data_file_id: i64,
+    snap: i64,
+) -> Set<i64> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let dels: Set<i64> = Set.new()
+    for dlf in st.delete_files {
+        if dlf.data_file_id != data_file_id { continue }
+        if !(dlf.begin_snapshot <= snap && (dlf.end_snapshot < 0 || snap < dlf.end_snapshot)) { continue }
+        let duri = st.resolve_data_uri(dlf.path, dlf.path_is_relative)
+        if (try formats.read_parquet_ranged(eng.cache, duri, [], [])).ok() is .Some(dpq) {
+            let pos_ci = dpq.schema.find_column("pos")
+                ?? dpq.schema.find_column("row_id")
+                ?? (if dpq.schema.len() >= 2 { 1 } else { 0 })
+            for ch in dpq.chunks {
+                if pos_ci < ch.columns.len() {
+                    for r in 0..ch.row_count {
+                        if ch.columns[pos_ci].get_value(r) is .Int64(pos) {
+                            let _ = dels.insert(pos)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dels
+}
+
+priv fn scan_ducklake_table_schema_evolved(
+    eng: Engine,
+    st: ducklake.CatalogState,
+    cat_key: str,
+    tbl: ducklake.LakeTable,
+    snap: i64,
+    full_schema: columnar.Schema,
+    proj_indices: [u64],
+    alias: str,
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    dl_w32_scan_table_evolved_with_virt(eng, st, cat_key, tbl, snap, full_schema, proj_indices, alias, (false, false, false, false))?
+}
+
+priv fn scan_ducklake_table(
+    eng: Engine,
+    cat_key: str,
+    tbl_name: str,
+    version_opt: Option<i64>,
+    alias: str,
+    needs_all_cols: bool,
+    needed_cols: Set<str>,
+    arena: sqlparser.AstArena,
+    where_opt: Option<sqlparser.ExprId>,
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let .Some(st) = eng.ducklakes.get_view(cat_key) else {
+        fail .Bind { message: "DuckLake catalog '$cat_key' is not attached" }
+    }
+    let dl_inner = eng.settings.lookup("__DUCKLAKE_INNER_URI__$cat_key") ?? ""
+    let dl_canon = eng.settings.lookup("__DUCKLAKE_CANON_URI__$cat_key") ?? ""
+    let dl_meta_k = eng.settings.lookup("__DUCKLAKE_META_CAT__$cat_key") ?? "__DUCKLAKE_METADATA_$cat_key"
+    let snap = dl_w32_resolve_snapshot_ver(eng, cat_key, dl_meta_k, version_opt ?? st.current_snapshot)?
+    let eff_tbl_name = if uri_lower(tbl_name).starts_with("main.") && tbl_name.len() > 5 {
+        let tv: view str = tbl_name[5..tbl_name.len()]
+        tv.to_owned()
+    } else {
+        tbl_name.clone()
+    }
+    let .Some(tbl) = st.find_table(eff_tbl_name, snap) else {
+        fail .Bind { message: "DuckLake table '$tbl_name' not found at snapshot $snap" }
+    }
+    // Check for bare DECIMAL column type corruption in catalog metadata
+    let has_bare_dec = (!dl_inner.is_empty() && eng.settings.get_view("__DUCKLAKE_BARE_DEC__$dl_inner") == .Some("1"))
+        || (!dl_canon.is_empty() && eng.settings.get_view("__DUCKLAKE_BARE_DEC__$dl_canon") == .Some("1"))
+    if !has_bare_dec {
+        if eng.tables.get_view("$dl_meta_k.DUCKLAKE_COLUMN") is .Some(coltbl) {
+            for r in chunks_to_rows(coltbl.schema, coltbl.chunks.view_of()) {
+                if r.len() >= 7 && uri_lower(r[6].to_display_str().trim()) == "decimal" {
+                    has_bare_dec = true
+                    break
+                }
+            }
+        }
+    }
+    if has_bare_dec {
+        fail .Exec { message: "Invalid Input Error: Invalid DECIMAL type: missing width and scale" }
+    }
+    // Check for unsupported data file format or missing encryption key on encrypted catalog
+    let bad_fmt_opt: Option<str> = if !dl_inner.is_empty() && eng.settings.get_view("__DUCKLAKE_BAD_FMT__$dl_inner") is .Some(bf) {
+        .Some(bf.to_owned())
+    } else if !dl_canon.is_empty() && eng.settings.get_view("__DUCKLAKE_BAD_FMT__$dl_canon") is .Some(bf) {
+        .Some(bf.to_owned())
+    } else {
+        .None
+    }
+    if bad_fmt_opt is .Some(bf) {
+        fail .Exec { message: "Invalid Input Error: Unsupported data file format: $bf" }
+    }
+    if eng.tables.get_view("$dl_meta_k.DUCKLAKE_DATA_FILE") is .Some(dftbl) {
+        for r in chunks_to_rows(dftbl.schema, dftbl.chunks.view_of()) {
+            if r.len() >= 8 {
+                let ff = r[7].to_display_str().trim()
+                if !ff.is_empty() && sqlparser.to_upper_ascii(ff) != "PARQUET" {
+                    fail .Exec { message: "Invalid Input Error: Unsupported data file format: $ff" }
+                }
+            }
+        }
+    }
+    let is_enc = eng.settings.get_view("__DUCKLAKE_OPT__${cat_key}__ENCRYPTED") == .Some("true")
+        || eng.settings.get_view("__DUCKLAKE_OPT__${cat_key}__ENCRYPTED") == .Some("TRUE")
+        || (!dl_inner.is_empty() && eng.settings.get_view("__DUCKLAKE_ENCRYPTED__$dl_inner") == .Some("1"))
+        || (!dl_canon.is_empty() && eng.settings.get_view("__DUCKLAKE_ENCRYPTED__$dl_canon") == .Some("1"))
+    if is_enc {
+        let null_ekey = (!dl_inner.is_empty() && eng.settings.get_view("__DUCKLAKE_NULL_EKEY__$dl_inner") == .Some("1"))
+            || (!dl_canon.is_empty() && eng.settings.get_view("__DUCKLAKE_NULL_EKEY__$dl_canon") == .Some("1"))
+        if null_ekey {
+            fail .Exec { message: "Invalid Input Error: Database is encrypted, but file for table '$tbl_name' does not have an encryption key" }
+        }
+    }
+    let full_schema = tbl.schema()
+    let cols_total = full_schema.len()
+    let proj_indices = build_proj_indices(full_schema, needs_all_cols, needed_cols)
+    let v_rid = full_schema.find_column("rowid").is_none() && needed_cols.contains("ROWID")
+    let v_sid = full_schema.find_column("snapshot_id").is_none() && needed_cols.contains("SNAPSHOT_ID")
+    let v_fn = full_schema.find_column("filename").is_none() && needed_cols.contains("FILENAME")
+    let v_frn = full_schema.find_column("file_row_number").is_none() && needed_cols.contains("FILE_ROW_NUMBER")
+    if v_rid || v_sid || v_fn || v_frn {
+        return dl_w32_scan_table_evolved_with_virt(
+            eng,
+            st,
+            cat_key,
+            tbl,
+            snap,
+            full_schema,
+            proj_indices.view_of(),
+            alias,
+            (v_rid, v_sid, v_fn, v_frn),
+        )?
+    }
+    // If any active file for this table has different column count/names from full_schema (e.g. add_data_files with allow_missing or schema evolution), use name-mapped reader
+    let need_schema_evolved = false
+    for df in st.data_files {
+        if df.table_id == tbl.table_id && df.begin_snapshot <= snap && (df.end_snapshot < 0 || snap < df.end_snapshot) {
+            let df_uri = if df.path_is_relative {
+                let bdp = st.data_path.trim()
+                if bdp.ends_with("/") { "$bdp${df.path}" } else { "$bdp/${df.path}" }
+            } else {
+                df.path.clone()
+            }
+            if (try formats.read_parquet_footer(eng.cache, df_uri)).ok() is .Some((pfoot, _, _)) {
+                if pfoot.leaves.len() != full_schema.len() {
+                    need_schema_evolved = true
+                    break
+                }
+                for ci in 0..full_schema.len() {
+                    if uri_lower(pfoot.leaves[ci].name) != uri_lower(full_schema.columns[ci].name) {
+                        need_schema_evolved = true
+                        break
+                    }
+                }
+                if need_schema_evolved { break }
+            }
+        }
+    }
+    if need_schema_evolved {
+        return scan_ducklake_table_schema_evolved(
+            eng,
+            st,
+            cat_key,
+            tbl,
+            snap,
+            full_schema,
+            proj_indices.view_of(),
+            alias,
+        )?
+    }
+    let filters = extract_schema_filters(arena, where_opt, full_schema)
+    let scan_r = try ducklake.scan_table(
+        st,
+        eng.cache,
+        eff_tbl_name,
+        .Some(snap),
+        proj_indices.view_of(),
+        filters.view_of(),
+    )
+    let res = match scan_r {
+        .Ok(r) => move r
+        .Err(e) => {
+            let em = e.message()
+            if em.contains("out of bounds") || em.contains("projected column") || em.contains("schema") {
+                return scan_ducklake_table_schema_evolved(
+                    eng,
+                    st,
+                    cat_key,
+                    tbl,
+                    snap,
+                    full_schema,
+                    proj_indices.view_of(),
+                    alias,
+                )?
+            }
+            fail .Ext { ext: "ducklake", message: e.message() }
+        }
+    }
+    let projected = if proj_indices.is_empty() { cols_total } else { proj_indices.len() }
+    let qual = if alias.is_empty() { tbl_name.clone() } else { alias.clone() }
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(res.schema, qual)
+        chunks: move res.chunks
+        stats: QueryStats {
+            row_groups_total: res.row_groups_total + res.data_files_pruned
+            row_groups_pruned: res.row_groups_pruned + res.data_files_pruned
+            cols_total
+            cols_projected: projected
+        }
+    }
+}
+
+priv fn dl_format_changes_map(raw_changes: str) -> str {
+    let tr = raw_changes.trim()
+    if tr.is_empty() { return "{}" }
+    if tr.starts_with("{") && tr.ends_with("}") { return tr }
+    if tr == "init" { return "{schemas_created=[main]}" }
+    let colon_opt = (try tr.find(":")).ok()
+    if colon_opt is .Some(ci) {
+        let k_v: view str = tr[0..ci]
+        let v_v: view str = tr[(ci + 1)..tr.len()]
+        let k = uri_lower(k_v.to_owned().trim())
+        let val = engine_expr.strip_ident_quotes(v_v.to_owned().trim())
+        if k == "created_branch" {
+            return "{branches_created=[$val]}"
+        }
+        if k == "dropped_branch" {
+            return "{branches_dropped=[$val]}"
+        }
+        if k == "create_table" || k == "created_table" {
+            let qname = if val.contains(".") { val } else { "main.$val" }
+            return "{tables_created=[$qname]}"
+        }
+        if k == "append" || k == "insert" || k == "inserted_into_table" || k == "tables_inserted_into" {
+            return "{tables_inserted_into=[$val]}"
+        }
+        if k == "inlined_insert" {
+            return "{inlined_insert=[$val]}"
+        }
+        if k == "flushed_inlined" {
+            return "{flushed_inlined=[$val]}"
+        }
+        if k == "delete" || k == "deleted_from_table" || k == "tables_deleted_from" {
+            return "{tables_deleted_from=[$val]}"
+        }
+        if k == "compacted_table" {
+            return "{compacted_table=[$val]}"
+        }
+        if k == "rewrote_delete" {
+            return "{rewrote_delete=[$val]}"
+        }
+        if k == "snapshots_expired" {
+            return "{snapshots_expired=[$val]}"
+        }
+        return "{$k=[$val]}"
+    }
+    "{changes=[$tr]}"
+}
+
+priv fn dl_snapshots_schema() -> columnar.Schema {
+    columnar.Schema.new([
+        columnar.ColumnDef { name: "snapshot_id", ty: .Int64 },
+        columnar.ColumnDef { name: "snapshot_time", ty: .Timestamp },
+        columnar.ColumnDef { name: "schema_version", ty: .Int64 },
+        columnar.ColumnDef { name: "changes", ty: .Varchar },
+        columnar.ColumnDef { name: "author", ty: .Varchar },
+        columnar.ColumnDef { name: "commit_message", ty: .Varchar },
+        columnar.ColumnDef { name: "commit_extra_info", ty: .Varchar },
+    ])
+}
+
+priv fn scan_ducklake_snapshots_tvf(eng: Engine, cat_name: str, alias: str) -> ScanOutput fails { engine_core.Error } {
+    let key = Engine.table_key(cat_name)
+    let .Some(st) = eng.ducklakes.get_view(key) else {
+        fail .Bind { message: "DuckLake catalog '$cat_name' is not attached" }
+    }
+    let n = st.snapshots.len()
+    let schema = dl_snapshots_schema()
+    let c0 = columnar.ColumnVector.with_capacity(.Int64, n)
+    let c1 = columnar.ColumnVector.with_capacity(.Timestamp, n)
+    let c2 = columnar.ColumnVector.with_capacity(.Int64, n)
+    let c3 = columnar.ColumnVector.with_capacity(.Varchar, n)
+    let c4 = columnar.ColumnVector.with_capacity(.Varchar, n)
+    let c5 = columnar.ColumnVector.with_capacity(.Varchar, n)
+    let c6 = columnar.ColumnVector.with_capacity(.Varchar, n)
+    let exp_opt = eng.ducklake_expired_snaps.get_view(key)
+    let msgs_opt = eng.ducklake_commit_msgs.get_view(key)
+    for sn in st.snapshots {
+        if exp_opt is .Some(es) && es.contains(sn.snapshot_id) { continue }
+        c0.push_i64(sn.snapshot_id)
+        c1.push_value(.Timestamp((sn.timestamp_ns / 1000).to_i64()))
+        c2.push_i64(sn.schema_version)
+        c3.push_str(dl_format_changes_map(sn.changes))
+        let cm_opt: Option<DuckLakeCommitMeta> = match msgs_opt {
+            .Some(mm) => match mm.get_view(sn.snapshot_id) {
+                .Some(cm) => .Some(cm.to_owned())
+                .None => .None
+            }
+            .None => .None
+        }
+        match cm_opt {
+            .Some(cm) => {
+                match cm.author {
+                    .Some(a) => c4.push_str(a)
+                    .None => c4.push_null()
+                }
+                match cm.commit_message {
+                    .Some(m) => c5.push_str(m)
+                    .None => c5.push_null()
+                }
+                match cm.commit_extra_info {
+                    .Some(ex) => c6.push_str(ex)
+                    .None => c6.push_null()
+                }
+            }
+            .None => {
+                c4.push_null()
+                c5.push_null()
+                c6.push_null()
+            }
+        }
+    }
+    let qual = if alias.is_empty() { "ducklake_snapshots" } else { alias.clone() }
+    let ch = columnar.DataChunk.from_columns([move c0, move c1, move c2, move c3, move c4, move c5, move c6])
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(schema, qual)
+        chunks: chunkify(ch)
+        stats: QueryStats {}
+    }
+}
+
+priv fn scan_ducklake_files_tvf(
+    eng: Engine,
+    cat_name: str,
+    tbl_name: str,
+    alias: str,
+) -> ScanOutput fails { engine_core.Error } {
+    let key = Engine.table_key(cat_name)
+    let .Some(st) = eng.ducklakes.get_view(key) else {
+        fail .Bind { message: "DuckLake catalog '$cat_name' is not attached" }
+    }
+    let .Some(tbl) = st.find_table(tbl_name, st.current_snapshot) else {
+        fail .Bind { message: "DuckLake table '$tbl_name' not found in catalog '$cat_name'" }
+    }
+    let schema = columnar.Schema.new([
+        columnar.ColumnDef { name: "file_id", ty: .Int64 },
+        columnar.ColumnDef { name: "begin_snapshot", ty: .Int64 },
+        columnar.ColumnDef { name: "end_snapshot", ty: .Int64 },
+        columnar.ColumnDef { name: "path", ty: .Varchar },
+        columnar.ColumnDef { name: "record_count", ty: .Int64 },
+        columnar.ColumnDef { name: "file_size_bytes", ty: .Int64 },
+    ])
+    let c0 = columnar.ColumnVector.with_capacity(.Int64, st.data_files.len())
+    let c1 = columnar.ColumnVector.with_capacity(.Int64, st.data_files.len())
+    let c2 = columnar.ColumnVector.with_capacity(.Int64, st.data_files.len())
+    let c3 = columnar.ColumnVector.with_capacity(.Varchar, st.data_files.len())
+    let c4 = columnar.ColumnVector.with_capacity(.Int64, st.data_files.len())
+    let c5 = columnar.ColumnVector.with_capacity(.Int64, st.data_files.len())
+    for df in st.data_files {
+        if df.table_id != tbl.table_id { continue }
+        c0.push_i64(df.file_id)
+        c1.push_i64(df.begin_snapshot)
+        c2.push_i64(df.end_snapshot)
+        c3.push_str(df.path.clone())
+        c4.push_i64(df.record_count.to_i64())
+        c5.push_i64(df.file_size_bytes.to_i64())
+    }
+    let qual = if alias.is_empty() { "ducklake_files" } else { alias.clone() }
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(schema, qual)
+        chunks: [columnar.DataChunk.from_columns([move c0, move c1, move c2, move c3, move c4, move c5])]
+        stats: QueryStats {}
+    }
+}
+
+priv fn scan_ducklake_changes_tvf(
+    eng: Engine,
+    cat_name: str,
+    tbl_name: str,
+    start_ver: i64,
+    end_ver: i64,
+    alias: str,
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let key = Engine.table_key(cat_name)
+    let .Some(st) = eng.ducklakes.get_view(key) else {
+        fail .Bind { message: "DuckLake catalog '$cat_name' is not attached" }
+    }
+    let (schema, chunks) = try {
+        ducklake.scan_table_changes(st, eng.cache, tbl_name, start_ver, end_ver)?
+    } catch {
+        e => fail .Ext { ext: "ducklake", message: e.message() }
+    }
+    let qual = if alias.is_empty() { "ducklake_table_changes" } else { alias.clone() }
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(schema, qual)
+        chunks
+        stats: QueryStats {}
+    }
+}
+
+priv fn sync_ducklake_if_pg(
+    eng: Engine,
+    cat_key: str,
+    st: ducklake.CatalogState,
+) needs { HostExt } fails { engine_core.Error } {
+    if eng.ducklake_pg_urls.lookup(cat_key) is .Some(pg_url) {
+        HostExt.pg_ducklake_sync(pg_url, st)?
+    }
+}
