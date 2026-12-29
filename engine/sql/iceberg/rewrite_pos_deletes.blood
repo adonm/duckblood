@@ -1,0 +1,580 @@
+namespace duckblood.engine
+
+priv struct IcePosDelFileInfo {
+    file_path: str
+    file_size: i64
+    record_count: i64
+    spec_id: i64
+    seq: i64
+    part_sig: str
+    part_vals: Vec<columnar.Value>
+    ref_data_file: Option<str>
+}
+
+/// Real implementation of `iceberg_rewrite_position_delete_files(table_name, ...)`.
+/// Compacts eligible position-delete files per partition, drops dangling deletes targeting
+/// non-live data files, deduplicates & sorts `(file_path, pos)`, and commits a `replace` snapshot.
+priv fn exec_iceberg_rewrite_position_delete_files_tvf(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    args: [sqlparser.ExprId],
+    named_args: [(str, sqlparser.ExprId)],
+    outer_vals: Map<str, columnar.Value>,
+    alias: str,
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    if eng.iceberg.in_describe {
+        let empty_s = columnar.Schema.new([
+            columnar.ColumnDef { name: "rewritten_delete_files_count", ty: .Int64 },
+            columnar.ColumnDef { name: "added_delete_files_count", ty: .Int64 },
+            columnar.ColumnDef { name: "rewritten_bytes_count", ty: .Int64 },
+            columnar.ColumnDef { name: "added_bytes_count", ty: .Int64 },
+        ])
+        let qual = if alias.is_empty() { "iceberg_rewrite_position_delete_files" } else { alias }
+        return ScanOutput { scope: engine_expr.EvalScope.from_schema(empty_s, qual), chunks: [], stats: QueryStats {} }
+    }
+    if args.is_empty() {
+        fail .Bind { message: "Invalid Input Error: iceberg_rewrite_position_delete_files: 'table_name' cannot be NULL" }
+    }
+    let raw_v = eval_arg_val_outer(mut eng, arena, args[0], outer_vals)?
+    if raw_v is .Null {
+        fail .Bind { message: "Invalid Input Error: iceberg_rewrite_position_delete_files: 'table_name' cannot be NULL" }
+    }
+    let raw_tbl = extract_iceberg_table_arg(mut eng, arena, args[0], outer_vals)?
+
+    let target_file_size_bytes: i64 = 536870912i64
+    let min_file_size_opt: Option<i64> = .None
+    let max_file_size_opt: Option<i64> = .None
+    let max_group_size_bytes: i64 = 107374182400i64
+    let min_input_files: i64 = 5i64
+    let rewrite_all = false
+    let dry_run = false
+    for na in named_args {
+        let ku = sqlparser.to_upper_ascii(na.0.trim())
+        let v = eval_arg_val_outer(mut eng, arena, na.1, outer_vals)?
+        if v is .Null {
+            fail .Bind { message: "Invalid Input Error: iceberg_rewrite_position_delete_files: '${engine_expr.to_lower_ascii(ku)}' cannot be NULL" }
+        }
+        if ku == "TARGET_FILE_SIZE_BYTES" {
+            let n = if v is .Varchar(s) {
+                ice_cat_parse_byte_size_str(s, "target_file_size_bytes")?
+            } else {
+                engine_expr.val_to_i64_opt(v) ?? 0i64
+            }
+            if n <= 0 { fail .Bind { message: "Invalid Input Error: iceberg_rewrite_position_delete_files: 'target_file_size_bytes' must be > 0 bytes, got $n" } }
+            target_file_size_bytes = n
+        } else if ku == "MAX_FILE_SIZE_BYTES" {
+            let n = if v is .Varchar(s) {
+                ice_cat_parse_byte_size_str(s, "max_file_size_bytes")?
+            } else {
+                engine_expr.val_to_i64_opt(v) ?? 0i64
+            }
+            if n <= 0 { fail .Bind { message: "Invalid Input Error: iceberg_rewrite_position_delete_files: 'max_file_size_bytes' must be > 0 bytes, got $n" } }
+            max_file_size_opt = .Some(n)
+        } else if ku == "MAX_FILE_GROUP_SIZE_BYTES" {
+            let n = if v is .Varchar(s) {
+                ice_cat_parse_byte_size_str(s, "max_file_group_size_bytes")?
+            } else {
+                engine_expr.val_to_i64_opt(v) ?? 0i64
+            }
+            if n <= 0 { fail .Bind { message: "Invalid Input Error: iceberg_rewrite_position_delete_files: 'max_file_group_size_bytes' must be > 0 bytes, got $n" } }
+            max_group_size_bytes = n
+        } else if ku == "MIN_FILE_SIZE_BYTES" {
+            let n = if v is .Varchar(s) {
+                if s.trim() == "0" || s.trim() == "0B" { 0i64 } else { ice_cat_parse_byte_size_str(s, "min_file_size_bytes")? }
+            } else {
+                engine_expr.val_to_i64_opt(v) ?? -1i64
+            }
+            if n < 0 { fail .Bind { message: "Invalid Input Error: iceberg_rewrite_position_delete_files: 'min_file_size_bytes' must be >= 0 bytes, got $n" } }
+            min_file_size_opt = .Some(n)
+        } else if ku == "MIN_INPUT_FILES" {
+            if engine_expr.val_to_i64_opt(v) is .Some(n) {
+                if n < 1 { fail .Bind { message: "Invalid Input Error: iceberg_rewrite_position_delete_files: 'min_input_files' must be >= 1, got $n" } }
+                min_input_files = n
+            }
+        } else if ku == "REWRITE_ALL" {
+            if v is .Bool(b) { rewrite_all = b }
+        } else if ku == "DRY_RUN" {
+            if v is .Bool(b) { dry_run = b }
+        }
+    }
+    let def_min_sz = (target_file_size_bytes / 4i64) * 3i64 + ((target_file_size_bytes % 4i64) * 3i64) / 4i64
+    let def_max_sz = if target_file_size_bytes > 5124095576030431000i64 {
+        9223372036854775807i64
+    } else {
+        (target_file_size_bytes / 5i64) * 9i64 + ((target_file_size_bytes % 5i64) * 9i64) / 5i64
+    }
+    let min_file_size_bytes: i64 = min_file_size_opt ?? def_min_sz
+    let max_file_size_bytes: i64 = max_file_size_opt ?? def_max_sz
+    if min_file_size_bytes >= target_file_size_bytes || target_file_size_bytes >= max_file_size_bytes {
+        fail .Bind { message: "Invalid Input Error: iceberg_rewrite_position_delete_files: require min_file_size_bytes < target_file_size_bytes < max_file_size_bytes" }
+    }
+
+    let (cref, client, mock) = ice_tvf_require_catalog_table(eng, raw_tbl, "iceberg_rewrite_position_delete_files")?
+    let ltr = match (try client.load_table_mock(mut mock, cref.ns_parts.view_of(), cref.tbl_name)) {
+        .Ok(r) => move r
+        .Err(e) => fail .Exec { message: e.message() }
+    }
+    let meta_j = match (try iceberg.RJson.parse(ltr.metadata_json)) {
+        .Ok(j) => move j
+        .Err(e) => fail .Exec { message: e.message() }
+    }
+    ice_cat_validate_table_metadata(meta_j)?
+    let man_codec = ice_cat_resolve_manifest_codec(meta_j)?
+    let loc = match meta_j.get("location") { .Some(.Str(s)) => s, _ => "" }
+    let fver: i64 = match meta_j.get("format-version") { .Some(.Int(v)) => v, _ => 2i64 }
+    let last_seq: i64 = match meta_j.get("last-sequence-number") { .Some(.Int(v)) => v, _ => 0i64 }
+    let next_seq = last_seq + 1i64
+    let cur_snap_id: Option<i64> = match meta_j.get("current-snapshot-id") {
+        .Some(.Int(v)) if v >= 0 => .Some(v)
+        _ => .None
+    }
+    let cur_schema_id: i64 = match meta_j.get("current-schema-id") { .Some(.Int(v)) => v, _ => 0i64 }
+    let def_spec_id: i64 = match meta_j.get("default-spec-id") { .Some(.Int(v)) => v, _ => 0i64 }
+
+    let cur_schema_json = "{}"
+    let id_to_path: Map<i64, Vec<str>> = Map.new()
+    let id_to_ty: Map<i64, str> = Map.new()
+    if meta_j.get("schemas") is .Some(.Arr(schs)) {
+        for sc in schs {
+            if sc.get("schema-id") == .Some(.Int(cur_schema_id)) {
+                cur_schema_json = sc.encode()
+                let (ip, it) = ice_cat_schema_id_maps(sc)
+                id_to_path = move ip
+                id_to_ty = move it
+                break
+            }
+        }
+    }
+    let (pfields, part_spec_json) = ice_cat_extract_active_part_fields(meta_j, def_spec_id, id_to_path, id_to_ty)
+    let del_codec = "ZSTD"
+    if meta_j.get("properties") is .Some(.Obj(ppairs)) {
+        for pp in ppairs {
+            if pp.0 == "write.delete.parquet.compression-codec" && pp.1 is .Str(ds) {
+                del_codec = sqlparser.to_upper_ascii(ds.trim())
+            } else if pp.0 == "write.parquet.compression-codec" && pp.1 is .Str(cs) && del_codec == "ZSTD" {
+                del_codec = sqlparser.to_upper_ascii(cs.trim())
+            }
+        }
+    }
+
+    // Collect live data file paths and live position-delete files from current snapshot
+    let prev_manifests = ice_cat_collect_prev_manifests(eng, meta_j, cur_snap_id, false)
+    let live_data_paths: Set<str> = Set.new()
+    let live_data_bytes: i64 = 0
+    let live_data_rows: i64 = 0
+    let live_data_files: i64 = 0
+    let pos_del_files: Vec<IcePosDelFileInfo> = []
+    let eq_del_files: i64 = 0
+    let eq_del_rows: i64 = 0
+
+    for pm in prev_manifests {
+        let .Some(mbytes) = (try eng.cache.read_all(pm.manifest_path)).ok() else { continue }
+        let .Some(entries) = (try iceberg.read_avro_ocf(mbytes.view_of())).ok() else { continue }
+        for ent in entries {
+            let st = if ent.field("status") is .Some(v) { v.as_i64() ?? 1 } else { 1 }
+            if st == 2 { continue }
+            let .Some(df) = ent.field("data_file") else { continue }
+            let ct = if df.field("content") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+            let fp = if df.field("file_path") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let rc = if df.field("record_count") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+            let fsz = if df.field("file_size_in_bytes") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+            if ct == 0 && pm.content == 0 {
+                let _ = live_data_paths.insert(fp.clone())
+                live_data_files += 1
+                live_data_rows += rc
+                live_data_bytes += fsz
+            } else if ct == 1 {
+                let e_seq = if ent.field("sequence_number") is .Some(v) { v.as_i64() ?? pm.seq } else { pm.seq }
+                let psig = w28_iceberg_part_sig(df)
+                let pvs: Vec<columnar.Value> = Vec.with_capacity(pfields.len())
+                let prec_opt = df.field("partition")
+                for pf in pfields {
+                    let pv = match prec_opt {
+                        .Some(pr) => match pr.field(pf.name) {
+                            .Some(av) => ice_cat_avro_part_val_to_col(av, pf)
+                            .None => columnar.Value.Null
+                        }
+                        .None => columnar.Value.Null
+                    }
+                    pvs.push(move pv)
+                }
+                let rdf_opt: Option<str> = match df.field("referenced_data_file") {
+                    .Some(rv) => rv.as_str()
+                    .None => .None
+                }
+                pos_del_files.push(IcePosDelFileInfo {
+                    file_path: move fp
+                    file_size: fsz
+                    record_count: rc
+                    spec_id: pm.spec_id
+                    seq: e_seq
+                    part_sig: move psig
+                    part_vals: move pvs
+                    ref_data_file: move rdf_opt
+                })
+            } else if ct == 2 {
+                eq_del_files += 1
+                eq_del_rows += rc
+            }
+        }
+    }
+
+    // Group position delete files by (spec_id, part_sig)
+    let grp_keys: Vec<str> = []
+    let grp_idxs: Vec<Vec<u64>> = []
+    let grp_map: Map<str, u64> = Map.new()
+    for i in 0..pos_del_files.len() {
+        let gk = "${pos_del_files[i].spec_id}:${pos_del_files[i].part_sig}"
+        if grp_map.lookup(gk) is .Some(gi) {
+            grp_idxs[gi].push(i)
+        } else {
+            let gi = grp_idxs.len()
+            grp_map.insert(gk.clone(), gi)
+            grp_keys.push(move gk)
+            grp_idxs.push([i])
+        }
+    }
+
+    // Select eligible groups and files to rewrite
+    let rew_paths: Set<str> = Set.new()
+    let rew_files_cnt: i64 = 0
+    let rew_bytes_cnt: i64 = 0
+    let rew_rows_cnt: i64 = 0
+    let rew_groups: Vec<Vec<u64>> = []
+    for gi in 0..grp_idxs.len() {
+        let g = grp_idxs[gi]
+        let elig: Vec<u64> = []
+        let elig_bytes: i64 = 0
+        let has_over = false
+        let has_dangling = false
+        for fi in g {
+            let f = pos_del_files[fi]
+            let is_dang = match f.ref_data_file {
+                .Some(rdf) if !rdf.is_empty() && !live_data_paths.contains(rdf) => true
+                _ => false
+            }
+            let is_over = f.file_size > max_file_size_bytes
+            let is_under = f.file_size < min_file_size_bytes
+            if rewrite_all || is_dang || is_over || is_under {
+                elig.push(fi)
+                elig_bytes += f.file_size
+                if is_over { has_over = true }
+                if is_dang { has_dangling = true }
+            }
+        }
+        let qualify = if rewrite_all {
+            !elig.is_empty()
+        } else if has_dangling || has_over {
+            !elig.is_empty()
+        } else {
+            (elig.len().to_i64() >= min_input_files) || (!elig.is_empty() && elig_bytes >= target_file_size_bytes)
+        }
+        if qualify {
+            let sub_cur: Vec<u64> = []
+            let sub_bytes: i64 = 0
+            for fi in elig {
+                let fsz_i = pos_del_files[fi].file_size
+                let _ = rew_paths.insert(pos_del_files[fi].file_path.clone())
+                rew_files_cnt += 1
+                rew_bytes_cnt += fsz_i
+                rew_rows_cnt += pos_del_files[fi].record_count
+                if !sub_cur.is_empty() && (sub_bytes + fsz_i) > max_group_size_bytes {
+                    rew_groups.push(move sub_cur)
+                    sub_cur = [fi]
+                    sub_bytes = fsz_i
+                } else {
+                    sub_cur.push(fi)
+                    sub_bytes += fsz_i
+                }
+            }
+            if !sub_cur.is_empty() { rew_groups.push(move sub_cur) }
+        }
+    }
+
+    let add_files_cnt: i64 = 0
+    let add_bytes_cnt: i64 = 0
+    let add_rows_cnt: i64 = 0
+
+    if rew_files_cnt > 0 && !dry_run {
+        let snap_id: i64 = 10000i64 + next_seq * 1000i64 + (eng.tables.len().to_i64() % 997i64)
+        let wall_ns = std.sys.Clock.wall().ns
+        let ts_ms: i64 = if wall_ns > 0 { wall_ns / 1_000_000 } else { 1704067200000i64 + next_seq * 1000i64 }
+        let del_schema = columnar.Schema.new([
+            columnar.ColumnDef { name: "file_path", ty: .Varchar },
+            columnar.ColumnDef { name: "pos", ty: .Int64 },
+        ])
+        let del_fid_map: Map<str, i32> = Map.new()
+        del_fid_map.insert("file_path", 2147483546i32)
+        del_fid_map.insert("pos", 2147483545i32)
+
+        let ml_blk = std.bytes.Bytes.new()
+        let ml_count: u64 = 0
+        let kept_pos_files: i64 = 0
+        let kept_pos_rows: i64 = 0
+        let kept_del_bytes: i64 = 0
+        let tomb_blk = std.bytes.Bytes.new()
+        let tomb_cnt: u64 = 0
+
+        // Preserve all data manifests and non-rewritten delete entries; emit DELETED tombstones for rewritten delete files
+        for pm in prev_manifests {
+            if pm.content == 0 {
+                ice_cat_write_manifest_list_entry(
+                    mut ml_blk, pm.manifest_path, pm.manifest_len, pm.spec_id, pm.content,
+                    pm.seq, pm.added_snap_id, pm.added_files, pm.added_rows, pm.part_summaries.clone(),
+                )
+                ml_count += 1
+                continue
+            }
+            let .Some(mbytes) = (try eng.cache.read_all(pm.manifest_path)).ok() else { continue }
+            let .Some(entries) = (try iceberg.read_avro_ocf(mbytes.view_of())).ok() else { continue }
+            let km_blk = std.bytes.Bytes.new()
+            let km_cnt: u64 = 0
+            let km_rows: i64 = 0
+            for ent in entries {
+                let st = if ent.field("status") is .Some(v) { v.as_i64() ?? 1 } else { 1 }
+                if st == 2 { continue }
+                let .Some(df) = ent.field("data_file") else { continue }
+                let fp = if df.field("file_path") is .Some(v) { v.as_str() ?? "" } else { "" }
+                let rc = if df.field("record_count") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+                let fsz = if df.field("file_size_in_bytes") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+                let ct = if df.field("content") is .Some(v) { v.as_i64() ?? 1 } else { 1 }
+                let e_snap = if ent.field("snapshot_id") is .Some(v) { v.as_i64() ?? pm.added_snap_id } else { pm.added_snap_id }
+                let e_seq = if ent.field("sequence_number") is .Some(v) { v.as_i64() ?? pm.seq } else { pm.seq }
+                if ct == 1 && rew_paths.contains(fp) {
+                    ice_cat_reemit_avro_manifest_entry(mut tomb_blk, 2i64, snap_id, e_seq, df, pfields.view_of())
+                    tomb_cnt += 1
+                } else {
+                    ice_cat_reemit_avro_manifest_entry(mut km_blk, 0i64, e_snap, e_seq, df, pfields.view_of())
+                    km_cnt += 1
+                    km_rows += rc
+                    kept_del_bytes += fsz
+                    if ct == 1 { kept_pos_files += 1; kept_pos_rows += rc }
+                }
+            }
+            if km_cnt > 0 {
+                let km_schema = ice_cat_build_manifest_entry_schema(pfields.view_of())
+                let km_meta: Vec<(str, str)> = [
+                    ("schema", cur_schema_json.clone()),
+                    ("schema-id", "$cur_schema_id"),
+                    ("partition-spec", part_spec_json.clone()),
+                    ("partition-spec-id", "$def_spec_id"),
+                    ("format-version", "$fver"),
+                    ("content", "deletes"),
+                ]
+                let km_ocf = ice_cat_build_avro_ocf_codec(km_schema, km_meta.view_of(), km_cnt, km_blk.view_of(), man_codec)
+                let km_uri = "$loc/metadata/mdk-${snap_id}-${ml_count}.avro"
+                let _ = try { eng.cache.put(km_uri, km_ocf.view_of())? } catch { e => fail .Vfs(e) }
+                ice_cat_write_manifest_list_entry(
+                    mut ml_blk, km_uri, km_ocf.len().to_i64(), def_spec_id, 1i64, pm.seq, pm.added_snap_id,
+                    km_cnt.to_i64(), km_rows, .None,
+                )
+                ml_count += 1
+            }
+        }
+        if tomb_cnt > 0 {
+            let tm_schema = ice_cat_build_manifest_entry_schema(pfields.view_of())
+            let tm_meta: Vec<(str, str)> = [
+                ("schema", cur_schema_json.clone()),
+                ("schema-id", "$cur_schema_id"),
+                ("partition-spec", part_spec_json.clone()),
+                ("partition-spec-id", "$def_spec_id"),
+                ("format-version", "$fver"),
+                ("content", "deletes"),
+            ]
+            let tm_ocf = ice_cat_build_avro_ocf_codec(tm_schema, tm_meta.view_of(), tomb_cnt, tomb_blk.view_of(), man_codec)
+            let tm_uri = "$loc/metadata/mdt-${snap_id}.avro"
+            let _ = try { eng.cache.put(tm_uri, tm_ocf.view_of())? } catch { e => fail .Vfs(e) }
+            ice_cat_write_manifest_list_entry(
+                mut ml_blk, tm_uri, tm_ocf.len().to_i64(), def_spec_id, 1i64, next_seq, snap_id,
+                0i64, 0i64, .None,
+            )
+            ml_count += 1
+        }
+
+        // Write compacted position-delete files per rewritten group
+        let add_blk = std.bytes.Bytes.new()
+        let add_cnt: u64 = 0
+        for gi in 0..rew_groups.len() {
+            let elig = rew_groups[gi]
+            if elig.is_empty() { continue }
+            let pvs = pos_del_files[elig[0]].part_vals.clone()
+            let pairs: Vec<(str, i64)> = []
+            let seen_pair: Set<str> = Set.new()
+            for fi in elig {
+                let dfp = pos_del_files[fi].file_path
+                if (try formats.read_parquet_ranged(eng.cache, dfp, [], [])).ok() is .Some(dpq) {
+                    for ch in dpq.chunks {
+                        if ch.columns.len() < 2 { continue }
+                        for r in 0..ch.row_count {
+                            let fp_v = ch.columns[0].get_value(r)
+                            let pos_v = ch.columns[1].get_value(r)
+                            if fp_v is .Varchar(target_fp) && pos_v is .Int64(pos_i) {
+                                if !live_data_paths.is_empty() && !live_data_paths.contains(target_fp) {
+                                    continue
+                                }
+                                let pk = "$target_fp\x1f$pos_i"
+                                if seen_pair.insert(move pk) {
+                                    pairs.push((target_fp.clone(), pos_i))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if pairs.is_empty() { continue }
+            // Sort by (file_path, pos)
+            for a in 0..pairs.len() {
+                let best = a
+                for b in (a + 1)..pairs.len() {
+                    let lt = if pairs[b].0 != pairs[best].0 { pairs[b].0 < pairs[best].0 } else { pairs[b].1 < pairs[best].1 }
+                    if lt { best = b }
+                }
+                if best != a {
+                    let tmp = pairs[a].clone()
+                    pairs[a] = pairs[best].clone()
+                    pairs[best] = move tmp
+                }
+            }
+            // Check if all positions reference a single data file
+            let single_ref: Option<str> = .Some(pairs[0].0.clone())
+            for pr in pairs {
+                if single_ref is .Some(sr) && pr.0 != sr {
+                    single_ref = .None
+                    break
+                }
+            }
+            let c_fp = columnar.ColumnVector.with_capacity(.Varchar, pairs.len())
+            let c_pos = columnar.ColumnVector.with_capacity(.Int64, pairs.len())
+            for pr in pairs {
+                c_fp.push_str(pr.0.clone())
+                c_pos.push_i64(pr.1)
+            }
+            let max_in_seq: i64 = 0i64
+            for fi in elig {
+                if pos_del_files[fi].seq > max_in_seq { max_in_seq = pos_del_files[fi].seq }
+            }
+            let eff_data_seq = if max_in_seq > 0i64 { max_in_seq } else { next_seq }
+            let dch = columnar.DataChunk.from_columns([move c_fp, move c_pos])
+            let dch_for_stats = dch.clone()
+            let pq_bytes = ice_cat_write_parquet_with_fids(del_schema, [move dch], del_codec, 122880u64, del_fid_map)?
+            let dsz = pq_bytes.len().to_i64()
+            let drc = pairs.len().to_i64()
+            let sub_parts: Vec<str> = []
+            for pi in 0..pfields.len() {
+                if pi < pvs.len() {
+                    sub_parts.push("${pfields[pi].name}=${ice_cat_part_val_path_str(pvs[pi], pfields[pi].transform)}")
+                }
+            }
+            let sub_dir = std.text.join(sub_parts, "/")
+            let del_uri = if sub_dir.is_empty() {
+                "$loc/data/part-${snap_id}-pd${gi}-deletes.parquet"
+            } else {
+                "$loc/data/$sub_dir/part-${snap_id}-pd${gi}-deletes.parquet"
+            }
+            let _ = try { eng.cache.put(del_uri, pq_bytes.view_of())? } catch { e => fail .Vfs(e) }
+            add_files_cnt += 1
+            add_bytes_cnt += dsz
+            add_rows_cnt += drc
+            ice_cat_write_manifest_entry(
+                mut add_blk, 1i64, snap_id, eff_data_seq, 1i64, del_uri, drc, dsz,
+                del_schema, [move dch_for_stats], [2147483546i32, 2147483545i32],
+                pfields.view_of(), pvs.view_of(), .None, single_ref, [],
+                .None, [], .None, .Some(next_seq),
+            )
+            add_cnt += 1
+        }
+        if add_cnt > 0 {
+            let am_schema = ice_cat_build_manifest_entry_schema(pfields.view_of())
+            let am_meta: Vec<(str, str)> = [
+                ("schema", cur_schema_json),
+                ("schema-id", "$cur_schema_id"),
+                ("partition-spec", part_spec_json),
+                ("partition-spec-id", "$def_spec_id"),
+                ("format-version", "$fver"),
+                ("content", "deletes"),
+            ]
+            let am_ocf = ice_cat_build_avro_ocf_codec(am_schema, am_meta.view_of(), add_cnt, add_blk.view_of(), man_codec)
+            let am_uri = "$loc/metadata/mda-${snap_id}.avro"
+            let _ = try { eng.cache.put(am_uri, am_ocf.view_of())? } catch { e => fail .Vfs(e) }
+            ice_cat_write_manifest_list_entry(
+                mut ml_blk, am_uri, am_ocf.len().to_i64(), def_spec_id, 1i64, next_seq, snap_id,
+                add_files_cnt, add_rows_cnt, .None,
+            )
+            ml_count += 1
+        }
+        let ml_meta: Vec<(str, str)> = [
+            ("snapshot-id", "$snap_id"),
+            ("sequence-number", "$next_seq"),
+            ("format-version", "$fver"),
+        ]
+        let ml_ocf = ice_cat_build_avro_ocf_codec(ICE_CAT_MANIFEST_LIST_SCHEMA, ml_meta.view_of(), ml_count, ml_blk.view_of(), man_codec)
+        let ml_uri = "$loc/metadata/snap-${snap_id}.avro"
+        let _ = try { eng.cache.put(ml_uri, ml_ocf.view_of())? } catch { e => fail .Vfs(e) }
+
+        let summary_j = iceberg.RJson.Obj([
+            ("operation", .Str("replace")),
+            ("added-delete-files", .Str("$add_files_cnt")),
+            ("added-position-delete-files", .Str("$add_files_cnt")),
+            ("added-position-deletes", .Str("$add_rows_cnt")),
+            ("removed-delete-files", .Str("$rew_files_cnt")),
+            ("removed-position-delete-files", .Str("$rew_files_cnt")),
+            ("removed-position-deletes", .Str("$rew_rows_cnt")),
+            ("added-files-size", .Str("$add_bytes_cnt")),
+            ("removed-files-size", .Str("$rew_bytes_cnt")),
+            ("total-data-files", .Str("$live_data_files")),
+            ("total-records", .Str("$live_data_rows")),
+            ("total-files-size", .Str("${live_data_bytes + kept_del_bytes + add_bytes_cnt}")),
+            ("total-delete-files", .Str("${kept_pos_files + add_files_cnt + eq_del_files}")),
+            ("total-position-deletes", .Str("${kept_pos_rows + add_rows_cnt}")),
+            ("total-equality-deletes", .Str("$eq_del_rows")),
+        ])
+        let snap_pairs: Vec<(str, iceberg.RJson)> = [
+            ("snapshot-id", .Int(snap_id)),
+            ("sequence-number", .Int(next_seq)),
+            ("timestamp-ms", .Int(ts_ms)),
+            ("manifest-list", .Str(ml_uri)),
+            ("summary", move summary_j),
+            ("schema-id", .Int(cur_schema_id)),
+        ]
+        if cur_snap_id is .Some(psid) { snap_pairs.push(("parent-snapshot-id", .Int(psid))) }
+        let commit_body = iceberg.RJson.Obj([
+            ("requirements", .Arr([])),
+            ("updates", .Arr([
+                .Obj([("action", .Str("add-snapshot")), ("snapshot", .Obj(move snap_pairs))]),
+                .Obj([
+                    ("action", .Str("set-snapshot-ref")),
+                    ("ref-name", .Str("main")),
+                    ("type", .Str("branch")),
+                    ("snapshot-id", .Int(snap_id)),
+                ]),
+            ])),
+        ]).encode()
+        if (try client.commit_table_mock(mut mock, cref.ns_parts.view_of(), cref.tbl_name, commit_body)).ok() is .Some(new_ltr) {
+            ice_cat_cache_put_metadata_json(mut eng, new_ltr.metadata_location, new_ltr.metadata_json)
+        }
+        flush_iceberg_http_logs(mut eng, mut client)
+        save_mock_catalog_to_eng(mut eng, mock)
+        save_rest_client_to_eng(mut eng, cref.cat_key, client)
+    }
+
+    let c1 = columnar.ColumnVector.with_capacity(.Int64, 1); c1.push_i64(rew_files_cnt)
+    let c2 = columnar.ColumnVector.with_capacity(.Int64, 1); c2.push_i64(add_files_cnt)
+    let c3 = columnar.ColumnVector.with_capacity(.Int64, 1); c3.push_i64(rew_bytes_cnt)
+    let c4 = columnar.ColumnVector.with_capacity(.Int64, 1); c4.push_i64(add_bytes_cnt)
+    let schema = columnar.Schema.new([
+        columnar.ColumnDef { name: "rewritten_delete_files_count", ty: .Int64 },
+        columnar.ColumnDef { name: "added_delete_files_count", ty: .Int64 },
+        columnar.ColumnDef { name: "rewritten_bytes_count", ty: .Int64 },
+        columnar.ColumnDef { name: "added_bytes_count", ty: .Int64 },
+    ])
+    let qual = if alias.is_empty() { "iceberg_rewrite_position_delete_files" } else { alias }
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(schema, qual)
+        chunks: chunkify(columnar.DataChunk.from_columns([move c1, move c2, move c3, move c4]))
+        stats: QueryStats {}
+    }
+}

@@ -1,0 +1,891 @@
+namespace duckblood.engine
+
+priv fn ice_cat_load_file_rows(eng: Engine, tbl_key: str) -> Vec<(str, u64)> {
+    if eng.iceberg.file_rows.get_view(tbl_key) is .Some(v) {
+        let out: Vec<(str, u64)> = Vec.with_capacity(v.len())
+        for i in 0..v.len() { out.push((v[i].0.clone(), v[i].1)) }
+        return out
+    }
+    []
+}
+
+priv fn ice_cat_save_file_rows(mut eng: Engine, tbl_key: str, files: [(str, u64)]) {
+    let copy: Vec<(str, u64)> = Vec.with_capacity(files.len())
+    for f in files { copy.push((f.0.clone(), f.1)) }
+    eng.iceberg.file_rows.insert(tbl_key.clone(), move copy)
+}
+
+/// Extract the parenthesized inner text after a keyword sequence (e.g. ["SET", "SORTED", "BY"]
+/// or ["SET", "PARTITIONED", "BY"] or ["SET"] or ["RESET"]) in an ALTER TABLE statement.
+priv fn ice_cat_extract_alter_paren_spec(sql_raw: str, kw_seq: [str]) -> str {
+    let trimmed = sql_raw.trim()
+    let b: [u8] = trimmed
+    let n = b.len()
+    let cur: u64 = 0
+    while cur < n {
+        if b[cur] == '\'' || b[cur] == '"' {
+            let q = b[cur]
+            cur += 1
+            while cur < n {
+                if b[cur] == q {
+                    if cur + 1 < n && b[cur + 1] == q { cur += 2; continue }
+                    cur += 1
+                    break
+                }
+                cur += 1
+            }
+            continue
+        }
+        let pos = cur
+        let matched_all = true
+        for kw in kw_seq {
+            pos = sql_skip_ws_and_comments(b, pos)
+            if sql_match_kw_at(trimmed, b, pos, kw) is .Some(nxt) {
+                pos = nxt
+            } else {
+                matched_all = false
+                break
+            }
+        }
+        if matched_all {
+            let p_lp = sql_skip_ws_and_comments(b, pos)
+            if p_lp < n && b[p_lp] == '(' {
+                if sql_skip_paren_group(b, p_lp) is .Some(p_end) && p_end >= p_lp + 2 {
+                    let iv: view str = trimmed[(p_lp + 1)..(p_end - 1)]
+                    return iv.to_owned().trim()
+                }
+            }
+        }
+        cur += 1
+    }
+    ""
+}
+
+/// Snapshot Iceberg mock catalog / REST client / table layout state on BEGIN.
+priv fn ice_cat_on_begin_tx(mut eng: Engine) {
+    eng.iceberg.tx_cached_delete_urls = Set.new()
+    eng.iceberg.tx_snap = .Some(IcebergTxSnap {
+        mock_catalog_state: eng.iceberg.mock_catalog_state.clone()
+        rest_clients: eng.iceberg.rest_clients.clone()
+        file_rows: eng.iceberg.file_rows.clone()
+        table_partitioned_by: eng.iceberg.table_partitioned_by.clone()
+        table_sorted_by: eng.iceberg.table_sorted_by.clone()
+        table_coltypes: eng.iceberg.table_coltypes.clone()
+        file_deleted_pos: eng.iceberg.file_deleted_pos.clone()
+    })
+}
+
+/// Discard Iceberg transaction snapshots on COMMIT.
+priv fn ice_cat_on_commit_tx(mut eng: Engine) {
+    eng.iceberg.tx_snap = .None
+    eng.iceberg.tx_cached_delete_urls = Set.new()
+}
+
+/// Restore Iceberg catalog state on ROLLBACK.
+priv fn ice_cat_on_rollback_tx(mut eng: Engine) {
+    let .Some(snap) = eng.iceberg.tx_snap.clone() else { return }
+    eng.iceberg.mock_catalog_state = move snap.mock_catalog_state
+    eng.iceberg.rest_clients = move snap.rest_clients
+    eng.iceberg.file_rows = move snap.file_rows
+    eng.iceberg.table_partitioned_by = move snap.table_partitioned_by
+    eng.iceberg.table_sorted_by = move snap.table_sorted_by
+    eng.iceberg.table_coltypes = move snap.table_coltypes
+    eng.iceberg.file_deleted_pos = move snap.file_deleted_pos
+    eng.iceberg.tx_snap = .None
+    eng.iceberg.tx_cached_delete_urls = Set.new()
+}
+
+priv fn ice_cat_commit_partial_rewrite(
+    mut eng: Engine,
+    tbl_key: str,
+    cat_key: str,
+    ns_parts: [str],
+    tbl_name: str,
+    schema: columnar.Schema,
+    rew_chunks: [columnar.DataChunk],
+    keep_frows: [(str, u64)],
+    target_file_bytes: i64,
+    rew_files_cnt: i64,
+    rew_rows_cnt: i64,
+    rew_bytes_cnt: i64,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let .Some(client) = load_rest_client_from_eng(eng, cat_key) else { return }
+    let .Some(mock) = load_mock_catalog_from_eng(eng) else { return }
+    let ltr = match (try client.load_table_mock(mut mock, ns_parts, tbl_name)) {
+        .Ok(r) => move r
+        .Err(_) => return
+    }
+    let meta_j = match (try iceberg.RJson.parse(ltr.metadata_json)) {
+        .Ok(j) => move j
+        .Err(_) => return
+    }
+    let loc = match meta_j.get("location") { .Some(.Str(s)) => s, _ => return }
+    let fver: i64 = match meta_j.get("format-version") { .Some(.Int(v)) => v, _ => 2i64 }
+    let last_seq: i64 = match meta_j.get("last-sequence-number") { .Some(.Int(v)) => v, _ => 0i64 }
+    let next_seq = last_seq + 1i64
+    let cur_snap_id: Option<i64> = match meta_j.get("current-snapshot-id") {
+        .Some(.Int(v)) if v >= 0 => .Some(v)
+        _ => .None
+    }
+    let cur_schema_id: i64 = match meta_j.get("current-schema-id") { .Some(.Int(v)) => v, _ => 0i64 }
+    let def_spec_id: i64 = match meta_j.get("default-spec-id") { .Some(.Int(v)) => v, _ => 0i64 }
+    let snap_id: i64 = 10000i64 + next_seq * 1000i64 + (eng.tables.len().to_i64() % 997i64)
+    let wall_ns = std.sys.Clock.wall().ns
+    let ts_ms: i64 = if wall_ns > 0 { wall_ns / 1_000_000 } else { 1704067200000i64 + next_seq * 1000i64 }
+
+    let field_ids: Vec<i32> = []
+    let cur_schema_json = "{}"
+    let id_to_path: Map<i64, Vec<str>> = Map.new()
+    let id_to_ty: Map<i64, str> = Map.new()
+    if meta_j.get("schemas") is .Some(.Arr(schs)) {
+        for sc in schs {
+            if sc.get("schema-id") == .Some(.Int(cur_schema_id)) {
+                cur_schema_json = sc.encode()
+                let (ip, it) = ice_cat_schema_id_maps(sc)
+                id_to_path = move ip
+                id_to_ty = move it
+                if sc.get("fields") is .Some(.Arr(fs)) {
+                    for f in fs {
+                        let fid = match f.get("id") { .Some(.Int(id)) => id.to_i32(), _ => 1i32 }
+                        field_ids.push(fid)
+                    }
+                }
+                break
+            }
+        }
+    }
+    let (pfields, part_spec_json) = ice_cat_extract_active_part_fields(meta_j, def_spec_id, id_to_path, id_to_ty)
+    let data_fid_map: Map<str, i32> = Map.new()
+    for ci in 0..schema.len() {
+        let fid: i32 = if ci < field_ids.len() { field_ids[ci] } else { (ci + 1).to_i32() }
+        data_fid_map.insert(schema.columns[ci].name.clone(), fid)
+    }
+
+    let keep_set: Set<str> = Set.new()
+    for kf in keep_frows { let _ = keep_set.insert(kf.0.clone()) }
+
+    let prev_manifests = ice_cat_collect_prev_manifests(eng, meta_j, cur_snap_id, false)
+    let ml_blk = std.bytes.Bytes.new()
+    let ml_count: u64 = 0
+    let kept_file_count: i64 = 0
+    let kept_row_count: i64 = 0
+    let kept_byte_count: i64 = 0
+    let del_entries_blk = std.bytes.Bytes.new()
+    let del_entries_cnt: u64 = 0
+    let del_rows_cnt: i64 = 0
+    // Re-emit kept entries as EXISTING (0) and replaced entries as DELETED (2) tombstones
+    for pm in prev_manifests {
+        if pm.content != 0 { continue }
+        let .Some(mbytes) = (try eng.cache.read_all(pm.manifest_path)).ok() else { continue }
+        let .Some(entries) = (try iceberg.read_avro_ocf(mbytes.view_of())).ok() else { continue }
+        let km_blk = std.bytes.Bytes.new()
+        let km_entries: u64 = 0
+        let km_rows: i64 = 0
+        for ent in entries {
+            let st = if ent.field("status") is .Some(v) { v.as_i64() ?? 1 } else { 1 }
+            if st == 2 { continue }
+            let .Some(df) = ent.field("data_file") else { continue }
+            let fp = if df.field("file_path") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let rc = if df.field("record_count") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+            let fsz = if df.field("file_size_in_bytes") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+            let e_snap = if ent.field("snapshot_id") is .Some(v) { v.as_i64() ?? pm.added_snap_id } else { pm.added_snap_id }
+            let e_seq = if ent.field("sequence_number") is .Some(v) { v.as_i64() ?? pm.seq } else { pm.seq }
+            let entry_pvs: Vec<columnar.Value> = Vec.with_capacity(pfields.len())
+            let prec_opt = df.field("partition")
+            for pf in pfields {
+                let pv = match prec_opt {
+                    .Some(pr) => match pr.field(pf.name) {
+                        .Some(av) => ice_cat_avro_part_val_to_col(av, pf)
+                        .None => columnar.Value.Null
+                    }
+                    .None => columnar.Value.Null
+                }
+                entry_pvs.push(move pv)
+            }
+            if keep_set.contains(fp) {
+                ice_cat_write_manifest_entry(
+                    mut km_blk, 0i64, e_snap, e_seq, 0i64, fp, rc, fsz,
+                    schema, [], field_ids.view_of(), pfields.view_of(), entry_pvs.view_of(), .None, .None,
+                )
+                km_entries += 1
+                km_rows += rc
+                kept_file_count += 1
+                kept_row_count += rc
+                kept_byte_count += fsz
+            } else {
+                ice_cat_write_manifest_entry(
+                    mut del_entries_blk, 2i64, snap_id, e_seq, 0i64, fp, rc, fsz,
+                    schema, [], field_ids.view_of(), pfields.view_of(), entry_pvs.view_of(), .None, .None,
+                )
+                del_entries_cnt += 1
+                del_rows_cnt += rc
+            }
+        }
+        if km_entries > 0 {
+            let km_schema = ice_cat_build_manifest_entry_schema(pfields.view_of())
+            let km_meta: Vec<(str, str)> = [
+                ("schema", cur_schema_json.clone()),
+                ("schema-id", "$cur_schema_id"),
+                ("partition-spec", part_spec_json.clone()),
+                ("partition-spec-id", "$def_spec_id"),
+                ("format-version", "$fver"),
+                ("content", "data"),
+            ]
+            let km_ocf = iceberg.build_avro_ocf_with_meta(km_schema, km_meta.view_of(), km_entries, km_blk.view_of())
+            let km_uri = "$loc/metadata/mk-${snap_id}-${ml_count}.avro"
+            let _ = try { eng.cache.put(km_uri, km_ocf.view_of())? } catch { e => fail .Vfs(e) }
+            ice_cat_write_manifest_list_entry(
+                mut ml_blk, km_uri, km_ocf.len().to_i64(), def_spec_id, 0i64, pm.seq, pm.added_snap_id,
+                km_entries.to_i64(), km_rows, .None,
+            )
+            ml_count += 1
+        }
+    }
+    if del_entries_cnt > 0 {
+        let dm_schema = ice_cat_build_manifest_entry_schema(pfields.view_of())
+        let dm_meta: Vec<(str, str)> = [
+            ("schema", cur_schema_json.clone()),
+            ("schema-id", "$cur_schema_id"),
+            ("partition-spec", part_spec_json.clone()),
+            ("partition-spec-id", "$def_spec_id"),
+            ("format-version", "$fver"),
+            ("content", "data"),
+        ]
+        let dm_ocf = iceberg.build_avro_ocf_with_meta(dm_schema, dm_meta.view_of(), del_entries_cnt, del_entries_blk.view_of())
+        let dm_uri = "$loc/metadata/mdel-${snap_id}.avro"
+        let _ = try { eng.cache.put(dm_uri, dm_ocf.view_of())? } catch { e => fail .Vfs(e) }
+        ice_cat_write_manifest_list_entry(
+            mut ml_blk, dm_uri, dm_ocf.len().to_i64(), def_spec_id, 0i64, next_seq, snap_id,
+            0i64, 0i64, .None,
+        )
+        ml_count += 1
+    }
+
+    // Write the newly compacted data file(s), preserving partition directory structure!
+    let new_frows: Vec<(str, u64)> = []
+    let prw_wf_staged: Vec<(str, i64, i64, str)> = []
+    let added_files: i64 = 0
+    let added_rows: i64 = 0
+    let added_bytes: i64 = 0
+    let tot_rew_rows: u64 = 0
+    for c in rew_chunks { tot_rew_rows += c.row_count }
+    if tot_rew_rows > 0 {
+        let nm_blk = std.bytes.Bytes.new()
+        let nm_entries: u64 = 0
+        if pfields.is_empty() {
+            let data_uri = "$loc/data/part-${snap_id}-rw0.parquet"
+            let pq_bytes = ice_cat_write_parquet_with_fids(schema, rew_chunks, "ZSTD", 122880u64, data_fid_map)?
+            let fsz = pq_bytes.len().to_i64()
+            let _ = try { eng.cache.put(data_uri, pq_bytes.view_of())? } catch { e => fail .Vfs(e) }
+            added_files = 1
+            added_rows = tot_rew_rows.to_i64()
+            added_bytes = fsz
+            new_frows.push((data_uri.clone(), tot_rew_rows))
+            prw_wf_staged.push((data_uri.clone(), added_rows, fsz, "REWRITE_DATA_FILES"))
+            ice_cat_write_manifest_entry(
+                mut nm_blk, 1i64, snap_id, next_seq, 0i64, data_uri, added_rows, fsz,
+                schema, rew_chunks, field_ids.view_of(), [], [], .None, .None,
+            )
+            nm_entries = 1
+        } else {
+            let all_rw_rows = chunks_to_rows(schema, rew_chunks)
+            let group_keys: Vec<str> = []
+            let group_pvals: Vec<Vec<columnar.Value>> = []
+            let group_rows: Vec<Vec<Vec<columnar.Value>>> = []
+            let key_to_idx: Map<str, u64> = Map.new()
+            for row in all_rw_rows {
+                let kparts: Vec<str> = Vec.with_capacity(pfields.len())
+                let pvs: Vec<columnar.Value> = Vec.with_capacity(pfields.len())
+                for pf in pfields {
+                    let raw_v = ice_cat_extract_row_path_val(schema, row.view_of(), pf.path_parts.view_of())
+                    let tv = ice_cat_eval_sort_transform(raw_v, pf.transform)
+                    kparts.push("${pf.name}=${ice_cat_part_val_path_str(tv, pf.transform)}")
+                    pvs.push(move tv)
+                }
+                let gkey = std.text.join(kparts, "/")
+                if key_to_idx.lookup(gkey) is .Some(gi) {
+                    group_rows[gi].push(row.clone())
+                } else {
+                    let gi = group_rows.len()
+                    key_to_idx.insert(gkey.clone(), gi)
+                    group_keys.push(move gkey)
+                    group_pvals.push(move pvs)
+                    group_rows.push([row.clone()])
+                }
+            }
+            for gi in 0..group_rows.len() {
+                let grows = group_rows[gi].clone()
+                if grows.is_empty() { continue }
+                let g_chunks = rows_to_chunks(schema, grows.view_of())
+                let g_rc = grows.len().to_i64()
+                let sub_dir = group_keys[gi]
+                let data_uri = if sub_dir.is_empty() {
+                    "$loc/data/part-${snap_id}-rw${gi}.parquet"
+                } else {
+                    "$loc/data/$sub_dir/part-${snap_id}-rw${gi}.parquet"
+                }
+                let pq_bytes = ice_cat_write_parquet_with_fids(schema, g_chunks.view_of(), "ZSTD", 122880u64, data_fid_map)?
+                let fsz = pq_bytes.len().to_i64()
+                let _ = try { eng.cache.put(data_uri, pq_bytes.view_of())? } catch { e => fail .Vfs(e) }
+                added_files += 1
+                added_rows += g_rc
+                added_bytes += fsz
+                new_frows.push((data_uri.clone(), grows.len()))
+                prw_wf_staged.push((data_uri.clone(), g_rc, fsz, "REWRITE_DATA_FILES"))
+                ice_cat_write_manifest_entry(
+                    mut nm_blk, 1i64, snap_id, next_seq, 0i64, data_uri, g_rc, fsz,
+                    schema, g_chunks.view_of(), field_ids.view_of(),
+                    pfields.view_of(), group_pvals[gi].view_of(), .None, .None,
+                )
+                nm_entries += 1
+            }
+        }
+        if nm_entries > 0 {
+            let nm_schema = ice_cat_build_manifest_entry_schema(pfields.view_of())
+            let nm_meta: Vec<(str, str)> = [
+                ("schema", cur_schema_json),
+                ("schema-id", "$cur_schema_id"),
+                ("partition-spec", part_spec_json),
+                ("partition-spec-id", "$def_spec_id"),
+                ("format-version", "$fver"),
+                ("content", "data"),
+            ]
+            let nm_ocf = iceberg.build_avro_ocf_with_meta(nm_schema, nm_meta.view_of(), nm_entries, nm_blk.view_of())
+            let nm_uri = "$loc/metadata/m-${snap_id}.avro"
+            let _ = try { eng.cache.put(nm_uri, nm_ocf.view_of())? } catch { e => fail .Vfs(e) }
+            ice_cat_write_manifest_list_entry(
+                mut ml_blk, nm_uri, nm_ocf.len().to_i64(), def_spec_id, 0i64, next_seq, snap_id,
+                added_files, added_rows, .None,
+            )
+            ml_count += 1
+        }
+    }
+    for kf in keep_frows { new_frows.push(kf.clone()) }
+    let _ = eng.iceberg.file_deleted_pos.remove(tbl_key)
+    ice_cat_save_file_rows(mut eng, tbl_key, new_frows.view_of())
+    let disp_prw = iceberg_display_table_name(cat_key, ns_parts, tbl_name)
+    iceberg_record_written_files(mut eng, disp_prw, prw_wf_staged.view_of(), "REWRITE_DATA_FILES")?
+    let ml_meta: Vec<(str, str)> = [
+        ("snapshot-id", "$snap_id"),
+        ("sequence-number", "$next_seq"),
+        ("format-version", "$fver"),
+    ]
+    let ml_ocf = iceberg.build_avro_ocf_with_meta(ICE_CAT_MANIFEST_LIST_SCHEMA, ml_meta.view_of(), ml_count, ml_blk.view_of())
+    let ml_uri = "$loc/metadata/snap-${snap_id}.avro"
+    let _ = try { eng.cache.put(ml_uri, ml_ocf.view_of())? } catch { e => fail .Vfs(e) }
+
+    let summary_j = iceberg.RJson.Obj([
+        ("operation", .Str("replace")),
+        ("added-data-files", .Str("$added_files")),
+        ("added-records", .Str("$added_rows")),
+        ("added-files-size", .Str("$added_bytes")),
+        ("deleted-data-files", .Str("$rew_files_cnt")),
+        ("deleted-records", .Str("$rew_rows_cnt")),
+        ("removed-files-size", .Str("$rew_bytes_cnt")),
+        ("total-data-files", .Str("${kept_file_count + added_files}")),
+        ("total-records", .Str("${kept_row_count + added_rows}")),
+        ("total-files-size", .Str("${kept_byte_count + added_bytes}")),
+        ("total-delete-files", .Str("0")),
+        ("total-position-deletes", .Str("0")),
+        ("total-equality-deletes", .Str("0")),
+    ])
+    let snap_pairs: Vec<(str, iceberg.RJson)> = [
+        ("snapshot-id", .Int(snap_id)),
+        ("sequence-number", .Int(next_seq)),
+        ("timestamp-ms", .Int(ts_ms)),
+        ("manifest-list", .Str(ml_uri)),
+        ("summary", move summary_j),
+        ("schema-id", .Int(cur_schema_id)),
+    ]
+    if cur_snap_id is .Some(psid) { snap_pairs.push(("parent-snapshot-id", .Int(psid))) }
+    let commit_body = iceberg.RJson.Obj([
+        ("requirements", .Arr([])),
+        ("updates", .Arr([
+            .Obj([("action", .Str("add-snapshot")), ("snapshot", .Obj(move snap_pairs))]),
+            .Obj([
+                ("action", .Str("set-snapshot-ref")),
+                ("ref-name", .Str("main")),
+                ("type", .Str("branch")),
+                ("snapshot-id", .Int(snap_id)),
+            ]),
+        ])),
+    ]).encode()
+    if (try client.commit_table_mock(mut mock, ns_parts, tbl_name, commit_body)).ok() is .Some(new_ltr) {
+        ice_cat_cache_put_metadata_json(mut eng, new_ltr.metadata_location, new_ltr.metadata_json)
+    }
+    flush_iceberg_http_logs(mut eng, mut client)
+    save_mock_catalog_to_eng(mut eng, mock)
+    save_rest_client_to_eng(mut eng, cat_key, client)
+}
+
+
+priv struct IceEqDeleteSpec {
+    col_idxs: Vec<u64>
+    tuples: Vec<Vec<columnar.Value>>
+}
+
+priv fn ice_eq_val_key(v: columnar.Value) -> str {
+    match v {
+        .Null => "N"
+        .Bool(b) => if b { "B:1" } else { "B:0" }
+        .Int64(x) => "I:$x"
+        .Float64(f) => "F:${std.f64.to_bits(f)}"
+        .Date(d) => "D:$d"
+        .Timestamp(ts) => "T:$ts"
+        .Varchar(s) => "S:${s.len()}:$s"
+        .Blob(bs) => "X:${bs.len()}:${columnar.format_blob_display(bs.view_of())}"
+    }
+}
+
+priv fn ice_eq_tuple_key(t: [columnar.Value]) -> str {
+    let parts: Vec<str> = Vec.with_capacity(t.len())
+    for v in t { parts.push(ice_eq_val_key(v)) }
+    std.text.join(parts, "\x1f")
+}
+
+priv fn ice_eq_coerce_val(v: columnar.Value, target_ty: columnar.LogicalType) -> columnar.Value {
+    if v is .Null { return .Null }
+    match target_ty {
+        .Bool => match v {
+            .Bool(_) => v
+            .Int64(x) => .Bool(x != 0)
+            .Varchar(s) => .Bool(engine_expr.to_lower_ascii(s.trim()) == "true")
+            _ => v
+        }
+        .Int64 => match v {
+            .Int64(_) => v
+            .Float64(f) => .Int64(f.to_i64())
+            .Varchar(s) => match (try std.num.parse_i64(s.trim())).ok() { .Some(i) => .Int64(i), .None => v }
+            _ => v
+        }
+        .Float64 => match v {
+            .Float64(_) => v
+            .Int64(x) => .Float64(x.to_f64())
+            .Varchar(s) => match (try std.num.parse_f64(s.trim())).ok() { .Some(f) => .Float64(f), .None => v }
+            _ => v
+        }
+        .Date => match v {
+            .Date(_) => v
+            .Varchar(s) => match ice_cat_parse_date_or_ts_str(s) { .Some((d, _, _)) => .Date(d), .None => v }
+            _ => v
+        }
+        .Timestamp => match v {
+            .Timestamp(_) => v
+            .Date(d) => .Timestamp(d * 86_400_000_000i64)
+            .Varchar(s) => match ice_cat_parse_date_or_ts_str(s) { .Some((_, us, _)) => .Timestamp(us), .None => v }
+            _ => v
+        }
+        .Blob => match v {
+            .Blob(_) => v
+            .Varchar(s) => .Blob(std.bytes.of_str(s))
+            _ => v
+        }
+        .Varchar => match v {
+            .Varchar(_) => v
+            _ => .Varchar(v.to_display_str())
+        }
+        .Null => v
+    }
+}
+
+priv fn ice_eq_expr_col_idx(arena: sqlparser.AstArena, eid: sqlparser.ExprId, schema: columnar.Schema) -> Option<u64> {
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { name, .. } => schema.find_column(name)
+        .Cast { expr, .. } => ice_eq_expr_col_idx(arena, expr, schema)
+        _ => .None
+    }
+}
+
+priv fn ice_eq_expr_has_col(arena: sqlparser.AstArena, eid: sqlparser.ExprId, depth: u32) -> bool {
+    if depth >= 32u32 { return true }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { .. } | .Subquery(_) | .Exists { .. } | .InSubquery { .. } => true
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .Collate { expr, .. } | .FieldAccess { expr, .. } =>
+            ice_eq_expr_has_col(arena, expr, nd)
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } =>
+            ice_eq_expr_has_col(arena, left, nd) || ice_eq_expr_has_col(arena, right, nd)
+        .FuncCall { args, named_args, .. } => {
+            for a in args { if ice_eq_expr_has_col(arena, a, nd) { return true } }
+            for na in named_args { if ice_eq_expr_has_col(arena, na.1, nd) { return true } }
+            false
+        }
+        .InList { expr, items, .. } => {
+            if ice_eq_expr_has_col(arena, expr, nd) { return true }
+            for it in items { if ice_eq_expr_has_col(arena, it, nd) { return true } }
+            false
+        }
+        .Between { expr, lo, hi, .. } =>
+            ice_eq_expr_has_col(arena, expr, nd) || ice_eq_expr_has_col(arena, lo, nd) || ice_eq_expr_has_col(arena, hi, nd)
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(o) && ice_eq_expr_has_col(arena, o, nd) { return true }
+            for w in whens {
+                if ice_eq_expr_has_col(arena, w.0, nd) || ice_eq_expr_has_col(arena, w.1, nd) { return true }
+            }
+            if else_expr is .Some(el) && ice_eq_expr_has_col(arena, el, nd) { return true }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn ice_eq_eval_const(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+) -> Option<columnar.Value> needs { std.sys.Clock } {
+    if ice_eq_expr_has_col(arena, eid, 0u32) { return .None }
+    (try eval_arg_val_outer(mut eng, arena, eid, Map.new())).ok()
+}
+
+priv fn ice_cat_extract_eq_delete_spec(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    schema: columnar.Schema,
+    depth: u32,
+) -> Option<IceEqDeleteSpec> needs { std.sys.Clock } {
+    if depth >= 32u32 { return .None }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .Unary { op: .IsNull, expr } => {
+            let .Some(ci) = ice_eq_expr_col_idx(arena, expr, schema) else { return .None }
+            .Some(IceEqDeleteSpec { col_idxs: [ci], tuples: [[columnar.Value.Null]] })
+        }
+        .InList { expr, items, negated } if !negated => {
+            let .Some(ci) = ice_eq_expr_col_idx(arena, expr, schema) else { return .None }
+            let ty = schema.columns[ci].ty
+            let tuples: Vec<Vec<columnar.Value>> = []
+            let seen: Set<str> = Set.new()
+            for it in items {
+                let .Some(v) = ice_eq_eval_const(mut eng, arena, it) else { return .None }
+                if v is .Null { continue }
+                let cv = ice_eq_coerce_val(v, ty)
+                let k = ice_eq_val_key(cv)
+                if seen.insert(k) { tuples.push([cv]) }
+            }
+            if tuples.is_empty() { return .None }
+            .Some(IceEqDeleteSpec { col_idxs: [ci], tuples: move tuples })
+        }
+        .Binary { op, left, right } => {
+            if op is .Eq || op is .IsNotDistinctFrom {
+                let allow_null = op is .IsNotDistinctFrom
+                if ice_eq_expr_col_idx(arena, left, schema) is .Some(ci) {
+                    if ice_eq_eval_const(mut eng, arena, right) is .Some(v) {
+                        if v is .Null && !allow_null { return .None }
+                        let cv = ice_eq_coerce_val(v, schema.columns[ci].ty)
+                        return .Some(IceEqDeleteSpec { col_idxs: [ci], tuples: [[cv]] })
+                    }
+                }
+                if ice_eq_expr_col_idx(arena, right, schema) is .Some(ci) {
+                    if ice_eq_eval_const(mut eng, arena, left) is .Some(v) {
+                        if v is .Null && !allow_null { return .None }
+                        let cv = ice_eq_coerce_val(v, schema.columns[ci].ty)
+                        return .Some(IceEqDeleteSpec { col_idxs: [ci], tuples: [[cv]] })
+                    }
+                }
+                return .None
+            }
+            if op is .Or {
+                let .Some(s1) = ice_cat_extract_eq_delete_spec(mut eng, arena, left, schema, nd) else { return .None }
+                let .Some(s2) = ice_cat_extract_eq_delete_spec(mut eng, arena, right, schema, nd) else { return .None }
+                if s1.col_idxs.len() != s2.col_idxs.len() { return .None }
+                // Map each col in s1 to its index in s2
+                let perm: Vec<u64> = Vec.with_capacity(s1.col_idxs.len())
+                for c1 in s1.col_idxs {
+                    let found: Option<u64> = .None
+                    for j in 0..s2.col_idxs.len() {
+                        if s2.col_idxs[j] == c1 { found = .Some(j); break }
+                    }
+                    let .Some(j2) = found else { return .None }
+                    perm.push(j2)
+                }
+                let out_tuples: Vec<Vec<columnar.Value>> = []
+                let seen: Set<str> = Set.new()
+                for t in s1.tuples {
+                    let k = ice_eq_tuple_key(t.view_of())
+                    if seen.insert(k) { out_tuples.push(t.clone()) }
+                }
+                for t in s2.tuples {
+                    let rt: Vec<columnar.Value> = Vec.with_capacity(perm.len())
+                    for p in perm { rt.push(t[p].clone()) }
+                    let k = ice_eq_tuple_key(rt.view_of())
+                    if seen.insert(k) { out_tuples.push(move rt) }
+                }
+                return .Some(IceEqDeleteSpec { col_idxs: s1.col_idxs.clone(), tuples: move out_tuples })
+            }
+            if op is .And {
+                let .Some(s1) = ice_cat_extract_eq_delete_spec(mut eng, arena, left, schema, nd) else { return .None }
+                let .Some(s2) = ice_cat_extract_eq_delete_spec(mut eng, arena, right, schema, nd) else { return .None }
+                // Require disjoint column sets so Cartesian product is well-defined
+                for c1 in s1.col_idxs {
+                    for c2 in s2.col_idxs {
+                        if c1 == c2 { return .None }
+                    }
+                }
+                if s1.tuples.len() * s2.tuples.len() > 100000u64 { return .None }
+                let cols: Vec<u64> = Vec.with_capacity(s1.col_idxs.len() + s2.col_idxs.len())
+                for c1 in s1.col_idxs { cols.push(c1) }
+                for c2 in s2.col_idxs { cols.push(c2) }
+                let out_tuples: Vec<Vec<columnar.Value>> = Vec.with_capacity(s1.tuples.len() * s2.tuples.len())
+                for t1 in s1.tuples {
+                    for t2 in s2.tuples {
+                        let row: Vec<columnar.Value> = Vec.with_capacity(cols.len())
+                        for v1 in t1 { row.push(v1.clone()) }
+                        for v2 in t2 { row.push(v2.clone()) }
+                        out_tuples.push(move row)
+                    }
+                }
+                return .Some(IceEqDeleteSpec { col_idxs: move cols, tuples: move out_tuples })
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn iceberg_eq_deletes_enabled(eng: Engine) -> bool {
+    let raw = eng.settings.lookup("__ICEBERG_UNSAFE_ENABLE_EQUALITY_DELETES") ?? ""
+    let lo = engine_expr.to_lower_ascii(raw.trim())
+    lo == "true" || lo == "1" || lo == "on"
+}
+
+/// Try to commit an Iceberg v2 equality delete file when `__iceberg_unsafe_enable_equality_deletes = true`.
+/// Returns `true` if handled as an equality delete commit; `false` to fall back to positional/COW delete.
+priv fn iceberg_try_commit_eq_delete(
+    mut eng: Engine,
+    tbl_key: str,
+    raw_name: str,
+    schema: columnar.Schema,
+    arena: sqlparser.AstArena,
+    where_id: sqlparser.ExprId,
+    deleted_row_idxs: [u64],
+) -> bool needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    if !iceberg_eq_deletes_enabled(eng) { return false }
+    let .Some(cref) = iceberg_resolve_catalog_ref(eng, raw_name) else { return false }
+    let .Some(spec) = ice_cat_extract_eq_delete_spec(mut eng, arena, where_id, schema, 0u32) else { return false }
+    if spec.col_idxs.is_empty() || spec.tuples.is_empty() { return false }
+
+    let .Some(client) = load_rest_client_from_eng(eng, cref.cat_key) else { return false }
+    let .Some(mock) = load_mock_catalog_from_eng(eng) else { return false }
+    let ltr = match (try client.load_table_mock(mut mock, cref.ns_parts.view_of(), cref.tbl_name)) {
+        .Ok(r) => move r
+        .Err(_) => return false
+    }
+    let meta_j = match (try iceberg.RJson.parse(ltr.metadata_json)) {
+        .Ok(j) => move j
+        .Err(_) => return false
+    }
+    ice_cat_validate_table_metadata(meta_j)?
+
+    let fver: i64 = match meta_j.get("format-version") { .Some(.Int(v)) => v, _ => 2i64 }
+    if fver < 2i64 { return false }
+
+    let write_mode = "merge-on-read"
+    let pq_codec_name = "ZSTD"
+    let del_codec_opt: Option<str> = .None
+    let pq_rg_rows: u64 = 122880
+    if meta_j.get("properties") is .Some(.Obj(ppairs)) {
+        for pp in ppairs {
+            if pp.0 == "write.delete.mode" && pp.1 is .Str(ms) {
+                write_mode = engine_expr.to_lower_ascii(ms.trim())
+            } else if pp.0 == "write.parquet.compression-codec" && pp.1 is .Str(cs) {
+                pq_codec_name = sqlparser.to_upper_ascii(cs.trim())
+            } else if pp.0 == "write.delete.parquet.compression-codec" && pp.1 is .Str(ds) {
+                del_codec_opt = .Some(sqlparser.to_upper_ascii(ds.trim()))
+            }
+        }
+    }
+    if write_mode == "copy-on-write" { return false }
+    let del_codec = del_codec_opt ?? pq_codec_name.clone()
+
+    let loc = match meta_j.get("location") { .Some(.Str(s)) => s, _ => ltr.metadata_location }
+    let last_seq: i64 = match meta_j.get("last-sequence-number") { .Some(.Int(v)) => v, _ => 0i64 }
+    let next_seq = last_seq + 1i64
+    let cur_snap_id: Option<i64> = match meta_j.get("current-snapshot-id") { .Some(.Int(v)) if v >= 0 => .Some(v), _ => .None }
+    let cur_schema_id: i64 = match meta_j.get("current-schema-id") { .Some(.Int(v)) => v, _ => 0i64 }
+    let def_spec_id: i64 = match meta_j.get("default-spec-id") { .Some(.Int(v)) => v, _ => 0i64 }
+    let snap_id: i64 = 10000i64 + next_seq * 1000i64 + (eng.tables.len().to_i64() % 997i64)
+    let wall_ns = std.sys.Clock.wall().ns
+    let ts_ms: i64 = if wall_ns > 0 { wall_ns / 1_000_000 } else { 1704067200000i64 + next_seq * 1000i64 }
+
+    let cur_schema_json = "{}"
+    let nmap: Map<str, i64> = Map.new()
+    let id_to_path: Map<i64, Vec<str>> = Map.new()
+    let id_to_ty: Map<i64, str> = Map.new()
+    if meta_j.get("schemas") is .Some(.Arr(schs)) {
+        for sc in schs {
+            if sc.get("schema-id") == .Some(.Int(cur_schema_id)) {
+                cur_schema_json = sc.encode()
+                nmap = ice_cat_schema_name_to_id(sc)
+                let (ip, it) = ice_cat_schema_id_maps(sc)
+                id_to_path = move ip
+                id_to_ty = move it
+                break
+            }
+        }
+    }
+    let (pfields, part_spec_json) = ice_cat_extract_active_part_fields(meta_j, def_spec_id, id_to_path, id_to_ty)
+
+    // Build equality-delete sub-schema and Iceberg field IDs
+    let eq_defs: Vec<columnar.ColumnDef> = Vec.with_capacity(spec.col_idxs.len())
+    let eq_fids: Vec<i32> = Vec.with_capacity(spec.col_idxs.len())
+    let eq_fid_map: Map<str, i32> = Map.new()
+    for ci in spec.col_idxs {
+        let cdef = schema.columns[ci].clone()
+        let fid_i = (nmap.lookup(sqlparser.to_upper_ascii(cdef.name)) ?? (ci.to_i64() + 1i64)).to_i32()
+        eq_fid_map.insert(cdef.name.clone(), fid_i)
+        eq_fids.push(fid_i)
+        eq_defs.push(move cdef)
+    }
+    let eq_schema = columnar.Schema.new(move eq_defs)
+    let eq_chunks = rows_to_chunks(eq_schema, spec.tuples.view_of())
+    let eq_rc = spec.tuples.len().to_i64()
+    let eq_pq = ice_cat_write_parquet_with_fids(eq_schema, eq_chunks.view_of(), del_codec, pq_rg_rows, eq_fid_map)?
+    let eq_fsz = eq_pq.len().to_i64()
+    let eq_uri = "$loc/data/eq-${snap_id}-0.parquet"
+    let _ = try { eng.cache.put(eq_uri, eq_pq.view_of())? } catch { e => fail .Vfs(e) }
+
+    // Preserve previous manifests and read previous summary counters
+    let prev_manifests = ice_cat_collect_prev_manifests(eng, meta_j, cur_snap_id, false)
+    let ml_blk = std.bytes.Bytes.new()
+    let ml_count: u64 = 0
+    let tot_del_files: i64 = 0
+    for pm in prev_manifests {
+        if pm.content == 1 { tot_del_files += pm.added_files }
+        ice_cat_write_manifest_list_entry(
+            mut ml_blk, pm.manifest_path, pm.manifest_len, pm.spec_id, pm.content,
+            pm.seq, pm.added_snap_id, pm.added_files, pm.added_rows, pm.part_summaries.clone(),
+        )
+        ml_count += 1
+    }
+    let prev_total_files_size: i64 = 0
+    let prev_pos_dels: i64 = 0
+    let prev_eq_dels: i64 = 0
+    if cur_snap_id is .Some(psid_sz) && meta_j.get("snapshots") is .Some(.Arr(snaps_sz)) {
+        for sn_sz in snaps_sz {
+            if sn_sz.get("snapshot-id") == .Some(.Int(psid_sz)) {
+                if sn_sz.get("summary") is .Some(sm_sz) {
+                    if sm_sz.get("total-files-size") is .Some(.Str(s)) { prev_total_files_size = (try std.num.parse_i64(s.trim())).ok() ?? 0i64 }
+                    if sm_sz.get("total-position-deletes") is .Some(.Str(s)) { prev_pos_dels = (try std.num.parse_i64(s.trim())).ok() ?? 0i64 }
+                    if sm_sz.get("total-equality-deletes") is .Some(.Str(s)) { prev_eq_dels = (try std.num.parse_i64(s.trim())).ok() ?? 0i64 }
+                }
+                break
+            }
+        }
+    }
+
+    // Write delete manifest entry with content = 2 (EQUALITY_DELETES) and equality_ids
+    let empty_pvs: Vec<columnar.Value> = Vec.with_capacity(pfields.len())
+    for _pf in pfields { empty_pvs.push(.Null) }
+    let dm_blk = std.bytes.Bytes.new()
+    ice_cat_write_manifest_entry(
+        mut dm_blk, 1i64, snap_id, next_seq, 2i64, eq_uri, eq_rc, eq_fsz,
+        eq_schema, eq_chunks.view_of(), eq_fids.view_of(),
+        pfields.view_of(), empty_pvs.view_of(), .None, .None, eq_fids.view_of(),
+    )
+    let dm_schema = ice_cat_build_manifest_entry_schema(pfields.view_of())
+    let dm_meta: Vec<(str, str)> = [
+        ("schema", cur_schema_json),
+        ("schema-id", "$cur_schema_id"),
+        ("partition-spec", part_spec_json),
+        ("partition-spec-id", "$def_spec_id"),
+        ("format-version", "$fver"),
+        ("content", "deletes"),
+    ]
+    let dm_ocf = iceberg.build_avro_ocf_with_meta(dm_schema, dm_meta.view_of(), 1u64, dm_blk.view_of())
+    let dm_uri = "$loc/metadata/meq-${snap_id}.avro"
+    let _ = try { eng.cache.put(dm_uri, dm_ocf.view_of())? } catch { e => fail .Vfs(e) }
+    ice_cat_write_manifest_list_entry(
+        mut ml_blk, dm_uri, dm_ocf.len().to_i64(), def_spec_id, 1i64, next_seq, snap_id,
+        1i64, eq_rc, .None,
+    )
+    ml_count += 1
+
+    let ml_meta: Vec<(str, str)> = [
+        ("snapshot-id", "$snap_id"),
+        ("sequence-number", "$next_seq"),
+        ("format-version", "$fver"),
+    ]
+    let ml_ocf = iceberg.build_avro_ocf_with_meta(ICE_CAT_MANIFEST_LIST_SCHEMA, ml_meta.view_of(), ml_count, ml_blk.view_of())
+    let ml_uri = "$loc/metadata/snap-${snap_id}.avro"
+    let _ = try { eng.cache.put(ml_uri, ml_ocf.view_of())? } catch { e => fail .Vfs(e) }
+
+    // Update file_rows counts to stay aligned with surviving rows in eng.tables
+    let frows = ice_cat_load_file_rows(eng, tbl_key)
+    if !frows.is_empty() && !deleted_row_idxs.is_empty() {
+        let del_per_f: Vec<u64> = Vec.with_capacity(frows.len())
+        for _f in frows { del_per_f.push(0u64) }
+        for dr in deleted_row_idxs {
+            let rem = dr
+            for fi in 0..frows.len() {
+                if rem < frows[fi].1 { del_per_f[fi] += 1u64; break }
+                rem -= frows[fi].1
+            }
+        }
+        let upd_frows: Vec<(str, u64)> = Vec.with_capacity(frows.len())
+        for fi in 0..frows.len() {
+            let kept_c = if frows[fi].1 > del_per_f[fi] { frows[fi].1 - del_per_f[fi] } else { 0u64 }
+            upd_frows.push((frows[fi].0.clone(), kept_c))
+        }
+        ice_cat_save_file_rows(mut eng, tbl_key, upd_frows.view_of())
+    }
+    let cur_frows = ice_cat_load_file_rows(eng, tbl_key)
+    let tot_rows_all: i64 = 0
+    for pf in cur_frows { tot_rows_all += pf.1.to_i64() }
+
+    let summary_j = iceberg.RJson.Obj([
+        ("operation", .Str("delete")),
+        ("added-delete-files", .Str("1")),
+        ("added-equality-delete-files", .Str("1")),
+        ("added-equality-deletes", .Str("$eq_rc")),
+        ("added-files-size", .Str("$eq_fsz")),
+        ("total-data-files", .Str("${cur_frows.len()}")),
+        ("total-records", .Str("$tot_rows_all")),
+        ("total-files-size", .Str("${prev_total_files_size + eq_fsz}")),
+        ("total-delete-files", .Str("${tot_del_files + 1}")),
+        ("total-position-deletes", .Str("$prev_pos_dels")),
+        ("total-equality-deletes", .Str("${prev_eq_dels + eq_rc}")),
+    ])
+    let snap_pairs: Vec<(str, iceberg.RJson)> = [
+        ("snapshot-id", .Int(snap_id)),
+        ("sequence-number", .Int(next_seq)),
+        ("timestamp-ms", .Int(ts_ms)),
+        ("manifest-list", .Str(ml_uri)),
+        ("summary", move summary_j),
+        ("schema-id", .Int(cur_schema_id)),
+    ]
+    if cur_snap_id is .Some(psid) { snap_pairs.push(("parent-snapshot-id", .Int(psid))) }
+    if fver >= 3i64 {
+        let cur_next_rid: i64 = match meta_j.get("next-row-id") { .Some(.Int(v)) => v, _ => 0i64 }
+        snap_pairs.push(("first-row-id", .Int(cur_next_rid)))
+        snap_pairs.push(("added-rows", .Int(0i64)))
+    }
+    let commit_body = iceberg.RJson.Obj([
+        ("requirements", .Arr([])),
+        ("updates", .Arr([
+            .Obj([("action", .Str("add-snapshot")), ("snapshot", .Obj(move snap_pairs))]),
+            .Obj([
+                ("action", .Str("set-snapshot-ref")),
+                ("ref-name", .Str("main")),
+                ("type", .Str("branch")),
+                ("snapshot-id", .Int(snap_id)),
+            ]),
+        ])),
+    ]).encode()
+    if (try client.commit_table_mock(mut mock, cref.ns_parts.view_of(), cref.tbl_name, commit_body)).ok() is .Some(new_ltr) {
+        ice_cat_cache_put_metadata_json(mut eng, new_ltr.metadata_location, new_ltr.metadata_json)
+    }
+    flush_iceberg_http_logs(mut eng, mut client)
+    save_mock_catalog_to_eng(mut eng, mock)
+    save_rest_client_to_eng(mut eng, cref.cat_key, client)
+    true
+}
