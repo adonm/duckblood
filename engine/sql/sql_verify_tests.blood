@@ -1,0 +1,850 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave A12 — Native `pkg/verify` State-Machine, Conformance, Differential,
+// Property, Mutation-Gate, and `@budget` Suite for `engine/sql`
+//
+// Runs purely in-memory on `std.tasks.Tasks.Deterministic` + `std.sys.Clock.Fixed`
+// + `s3fifo.ObjectStore.Memory` so the entire suite executes in the ultra-fast
+// `BLOOD_TEST_VM=1` lane.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 1. Transactional SQL Finite-State Model (`BEGIN` / `INSERT` / `UPDATE` /
+//    `SAVEPOINT` / `ROLLBACK TO` / `RELEASE SAVEPOINT` / `COMMIT` / `ROLLBACK`)
+// ----------------------------------------------------------------------------
+
+/// Compact snapshot of a 1-or-2-key table `tx_kv(k INTEGER, v INTEGER)`:
+/// - nibble 0 (`bits 0..3`): key 1 state (`0` = absent, `1` = 10, `2` = 20)
+/// - nibble 1 (`bits 4..7`): key 2 state (`0` = absent, `1` = 10, `2` = 20)
+priv fn tx_tbl_get(tbl: u8, key: u8) -> u8 {
+    let shift: u8 = (key - 1u8) * 4u8
+    (tbl >> shift) & 0xfu8
+}
+
+priv fn tx_tbl_set(tbl: u8, key: u8, code: u8) -> u8 {
+    let shift: u8 = (key - 1u8) * 4u8
+    (tbl & ~(0xfu8 << shift)) | ((code & 0xfu8) << shift)
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct TxModelState {
+    tx_active: bool
+    live_tbl: u8
+    base_tbl: u8
+    sp_depth: u8
+    sp1_tbl: u8
+    sp2_tbl: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum TxAction {
+    Begin
+    Insert { key: u8 }
+    Update { key: u8 }
+    Savepoint { slot: u8 }
+    RollbackTo { slot: u8 }
+    Release { slot: u8 }
+    Commit
+    Rollback
+}
+
+priv fn tx_action_name_str(a: TxAction) -> str {
+    match a {
+        .Begin => "BEGIN"
+        .Insert { key } => "INSERT($key)"
+        .Update { key } => "UPDATE($key)"
+        .Savepoint { slot } => "SAVEPOINT(sp$slot)"
+        .RollbackTo { slot } => "ROLLBACK_TO(sp$slot)"
+        .Release { slot } => "RELEASE(sp$slot)"
+        .Commit => "COMMIT"
+        .Rollback => "ROLLBACK"
+    }
+}
+
+priv fn tx_model_init_state() -> TxModelState {
+    TxModelState {
+        tx_active: false
+        live_tbl: 0u8
+        base_tbl: 0u8
+        sp_depth: 0u8
+        sp1_tbl: 0u8
+        sp2_tbl: 0u8
+    }
+}
+
+priv fn tx_model_actions_for(max_keys: u8, max_sp: u8, s: TxModelState, mut out: Vec<TxAction>) {
+    for k: u8 in 1u8..(max_keys + 1u8) {
+        let cur = tx_tbl_get(s.live_tbl, k)
+        if cur == 0u8 {
+            out.push(.Insert { key: k })
+        } else if cur == 1u8 {
+            out.push(.Update { key: k })
+        }
+    }
+    if !s.tx_active {
+        out.push(.Begin)
+        return
+    }
+    if s.sp_depth < max_sp {
+        out.push(.Savepoint { slot: s.sp_depth + 1u8 })
+    }
+    if s.sp_depth >= 1u8 {
+        out.push(.RollbackTo { slot: 1u8 })
+        out.push(.Release { slot: 1u8 })
+    }
+    if s.sp_depth >= 2u8 {
+        out.push(.RollbackTo { slot: 2u8 })
+        out.push(.Release { slot: 2u8 })
+    }
+    out.push(.Commit)
+    out.push(.Rollback)
+}
+
+priv fn tx_model_step_dml(s: TxModelState, next_live: u8) -> TxModelState {
+    let next_base = if s.tx_active { s.base_tbl } else { next_live }
+    TxModelState {
+        tx_active: s.tx_active
+        live_tbl: next_live
+        base_tbl: next_base
+        sp_depth: s.sp_depth
+        sp1_tbl: s.sp1_tbl
+        sp2_tbl: s.sp2_tbl
+    }
+}
+
+priv fn tx_model_step_savepoint(s: TxModelState, max_sp: u8, slot: u8) -> Option<TxModelState> {
+    if !s.tx_active || s.sp_depth >= max_sp || slot != s.sp_depth + 1u8 {
+        return .None
+    }
+    if slot == 1u8 {
+        .Some(TxModelState {
+            tx_active: true
+            live_tbl: s.live_tbl
+            base_tbl: s.base_tbl
+            sp_depth: 1u8
+            sp1_tbl: s.live_tbl
+            sp2_tbl: 0u8
+        })
+    } else {
+        .Some(TxModelState {
+            tx_active: true
+            live_tbl: s.live_tbl
+            base_tbl: s.base_tbl
+            sp_depth: 2u8
+            sp1_tbl: s.sp1_tbl
+            sp2_tbl: s.live_tbl
+        })
+    }
+}
+
+priv fn tx_model_step_rollback_to(s: TxModelState, slot: u8) -> Option<TxModelState> {
+    if !s.tx_active || slot == 0u8 || slot > s.sp_depth {
+        return .None
+    }
+    if slot == 1u8 {
+        // SQL standard: ROLLBACK TO sp1 keeps sp1 and discards newer savepoints (sp2).
+        .Some(TxModelState {
+            tx_active: true
+            live_tbl: s.sp1_tbl
+            base_tbl: s.base_tbl
+            sp_depth: 1u8
+            sp1_tbl: s.sp1_tbl
+            sp2_tbl: 0u8
+        })
+    } else {
+        .Some(TxModelState {
+            tx_active: true
+            live_tbl: s.sp2_tbl
+            base_tbl: s.base_tbl
+            sp_depth: 2u8
+            sp1_tbl: s.sp1_tbl
+            sp2_tbl: s.sp2_tbl
+        })
+    }
+}
+
+priv fn tx_model_step_release(s: TxModelState, slot: u8) -> Option<TxModelState> {
+    if !s.tx_active || slot == 0u8 || slot > s.sp_depth {
+        return .None
+    }
+    if slot == 1u8 {
+        .Some(TxModelState {
+            tx_active: true
+            live_tbl: s.live_tbl
+            base_tbl: s.base_tbl
+            sp_depth: 0u8
+            sp1_tbl: 0u8
+            sp2_tbl: 0u8
+        })
+    } else {
+        .Some(TxModelState {
+            tx_active: true
+            live_tbl: s.live_tbl
+            base_tbl: s.base_tbl
+            sp_depth: 1u8
+            sp1_tbl: s.sp1_tbl
+            sp2_tbl: 0u8
+        })
+    }
+}
+
+priv fn tx_model_step_core(max_keys: u8, max_sp: u8, s: TxModelState, a: TxAction) -> Option<TxModelState> {
+    match a {
+        .Begin => {
+            if s.tx_active { return .None }
+            .Some(TxModelState {
+                tx_active: true
+                live_tbl: s.live_tbl
+                base_tbl: s.live_tbl
+                sp_depth: 0u8
+                sp1_tbl: 0u8
+                sp2_tbl: 0u8
+            })
+        }
+        .Insert { key } => {
+            if key == 0u8 || key > max_keys || tx_tbl_get(s.live_tbl, key) != 0u8 { return .None }
+            .Some(tx_model_step_dml(s, tx_tbl_set(s.live_tbl, key, 1u8)))
+        }
+        .Update { key } => {
+            if key == 0u8 || key > max_keys || tx_tbl_get(s.live_tbl, key) != 1u8 { return .None }
+            .Some(tx_model_step_dml(s, tx_tbl_set(s.live_tbl, key, 2u8)))
+        }
+        .Savepoint { slot } => tx_model_step_savepoint(s, max_sp, slot)
+        .RollbackTo { slot } => tx_model_step_rollback_to(s, slot)
+        .Release { slot } => tx_model_step_release(s, slot)
+        .Commit => {
+            if !s.tx_active { return .None }
+            .Some(TxModelState {
+                tx_active: false
+                live_tbl: s.live_tbl
+                base_tbl: s.live_tbl
+                sp_depth: 0u8
+                sp1_tbl: 0u8
+                sp2_tbl: 0u8
+            })
+        }
+        .Rollback => {
+            if !s.tx_active { return .None }
+            .Some(TxModelState {
+                tx_active: false
+                live_tbl: s.base_tbl
+                base_tbl: s.base_tbl
+                sp_depth: 0u8
+                sp1_tbl: 0u8
+                sp2_tbl: 0u8
+            })
+        }
+    }
+}
+
+priv fn tx_model_check_invariants(max_sp: u8, s: TxModelState, mut broken: Vec<verify.FailureId>) {
+    if !s.tx_active && s.live_tbl != s.base_tbl {
+        broken.push(verify.FailureId.invariant("tx_idle_consistency", .Custom("uncommitted_leak")))
+    }
+    if !s.tx_active && s.sp_depth != 0u8 {
+        broken.push(verify.FailureId.invariant("tx_idle_savepoints", .Custom("dangling_savepoint")))
+    }
+    if s.sp_depth > max_sp {
+        broken.push(verify.FailureId.invariant("tx_sp_bound", .Custom("savepoint_overflow")))
+    }
+    if s.sp_depth == 0u8 && (s.sp1_tbl != 0u8 || s.sp2_tbl != 0u8) {
+        broken.push(verify.FailureId.invariant("tx_sp_clear", .Custom("stale_savepoint_slot")))
+    }
+}
+
+@derive(Copy)
+priv struct TxModel {
+    max_keys: u8
+    max_sp: u8
+}
+
+impl verify.Named<TxAction> for TxModel {
+    fn action_name(_m: Self, a: TxAction) -> str { tx_action_name_str(a) }
+}
+
+impl verify.Model<TxModelState, TxAction> for TxModel {
+    fn init(_m: Self, mut out: Vec<TxModelState>) {
+        out.push(tx_model_init_state())
+    }
+    fn actions(m: Self, s: TxModelState, mut out: Vec<TxAction>) {
+        tx_model_actions_for(m.max_keys, m.max_sp, s, mut out)
+    }
+    fn step(m: Self, s: TxModelState, a: TxAction) -> Option<TxModelState> {
+        tx_model_step_core(m.max_keys, m.max_sp, s, a)
+    }
+    fn check(m: Self, s: TxModelState, mut broken: Vec<verify.FailureId>) {
+        tx_model_check_invariants(m.max_sp, s, mut broken)
+    }
+}
+
+/// Mutant model: `ROLLBACK` forgets to restore `live_tbl = base_tbl`.
+@derive(Copy)
+priv struct MutantForgotRollbackModel {
+    max_keys: u8
+    max_sp: u8
+}
+
+impl verify.Named<TxAction> for MutantForgotRollbackModel {
+    fn action_name(_m: Self, a: TxAction) -> str { tx_action_name_str(a) }
+}
+
+impl verify.Model<TxModelState, TxAction> for MutantForgotRollbackModel {
+    fn init(_m: Self, mut out: Vec<TxModelState>) {
+        out.push(tx_model_init_state())
+    }
+    fn actions(m: Self, s: TxModelState, mut out: Vec<TxAction>) {
+        tx_model_actions_for(m.max_keys, m.max_sp, s, mut out)
+    }
+    fn step(m: Self, s: TxModelState, a: TxAction) -> Option<TxModelState> {
+        if a is .Rollback {
+            if !s.tx_active { return .None }
+            return .Some(TxModelState {
+                tx_active: false
+                live_tbl: s.live_tbl
+                base_tbl: s.base_tbl
+                sp_depth: 0u8
+                sp1_tbl: 0u8
+                sp2_tbl: 0u8
+            })
+        }
+        tx_model_step_core(m.max_keys, m.max_sp, s, a)
+    }
+    fn check(m: Self, s: TxModelState, mut broken: Vec<verify.FailureId>) {
+        tx_model_check_invariants(m.max_sp, s, mut broken)
+    }
+}
+
+priv fn decode_tx_kv_from_tables(tables: Map<str, TableData>) -> u8 {
+    let key = Engine.table_key("tx_kv")
+    let .Some(td) = tables.get_view(key) else { return 0u8 }
+    let mask: u8 = 0u8
+    for ci in 0..td.chunks.len() {
+        let ch = td.chunks[ci]
+        for r in 0..ch.row_count {
+            let kv = ch.columns[0].get_value(r)
+            let vv = ch.columns[1].get_value(r)
+            if kv is .Int64(k) && vv is .Int64(v) && (k == 1 || k == 2) {
+                let code: u8 = if v == 10 { 1u8 } else if v == 20 { 2u8 } else { 3u8 }
+                mask = tx_tbl_set(mask, k.to_u8(), code)
+            }
+        }
+    }
+    mask
+}
+
+priv fn decode_tx_kv_from_result(res: QueryResult) -> u8 {
+    let mask: u8 = 0u8
+    for r in 0..res.row_count() {
+        let kv = res.get_cell(r, 0)
+        let vv = res.get_cell(r, 1)
+        if kv is .Int64(k) && vv is .Int64(v) && (k == 1 || k == 2) {
+            let code: u8 = if v == 10 { 1u8 } else if v == 20 { 2u8 } else { 3u8 }
+            mask = tx_tbl_set(mask, k.to_u8(), code)
+        }
+    }
+    mask
+}
+
+priv fn tx_action_to_sql(a: TxAction) -> str {
+    match a {
+        .Begin => "BEGIN"
+        .Insert { key } => "INSERT INTO tx_kv VALUES ($key, 10)"
+        .Update { key } => "UPDATE tx_kv SET v = 20 WHERE k = $key"
+        .Savepoint { slot } => "SAVEPOINT sp$slot"
+        .RollbackTo { slot } => "ROLLBACK TO SAVEPOINT sp$slot"
+        .Release { slot } => "RELEASE SAVEPOINT sp$slot"
+        .Commit => "COMMIT"
+        .Rollback => "ROLLBACK"
+    }
+}
+
+priv fn run_tx_history_on_engine(
+    history: [TxAction],
+    bug_drop_sp_on_rollback_to: bool,
+) -> Option<TxModelState> {
+    let mem = s3fifo.MemoryStoreHandle.new()
+    defer s3fifo.MemoryStoreHandle.release(move mem)
+    let eng = Engine.new(s3fifo.CacheConfig.default())
+    defer Engine.release(move eng)
+
+    provide {
+        s3fifo.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+        LocalHostExt,
+    } {
+        if (try eng.execute_sql_host("CREATE TABLE tx_kv (k INTEGER, v INTEGER)")).is_err() {
+            return .None
+        }
+        for i in 0..history.len() {
+            let act = history[i]
+            let sql = tx_action_to_sql(act)
+            if (try eng.execute_sql_host(sql)).is_err() {
+                return .None
+            }
+            if bug_drop_sp_on_rollback_to && act is .RollbackTo { slot } {
+                let _ = try eng.execute_sql_host("RELEASE SAVEPOINT sp$slot")
+            }
+        }
+        let .Ok(qres) = try eng.execute_sql_host("SELECT k, v FROM tx_kv ORDER BY k") else {
+            return .None
+        }
+        let live_sql = decode_tx_kv_from_result(qres)
+        let live_map = decode_tx_kv_from_tables(eng.tables)
+        if live_sql != live_map {
+            return .None
+        }
+        let base_tbl = if eng.tx_active {
+            decode_tx_kv_from_tables(eng.tx_tables_snap)
+        } else {
+            live_sql
+        }
+        let sp_depth: u8 = 0u8
+        let sp1_tbl: u8 = 0u8
+        let sp2_tbl: u8 = 0u8
+        for si in 0..eng.savepoints.len() {
+            if eng.savepoints[si].0.starts_with("__TX_ID__:") { continue }
+            sp_depth = sp_depth + 1u8
+            let decoded = decode_tx_kv_from_tables(eng.savepoints[si].1)
+            if sp_depth == 1u8 {
+                sp1_tbl = decoded
+            } else if sp_depth == 2u8 {
+                sp2_tbl = decoded
+            }
+        }
+        .Some(TxModelState {
+            tx_active: eng.tx_active
+            live_tbl: live_sql
+            base_tbl
+            sp_depth
+            sp1_tbl
+            sp2_tbl
+        })
+    }
+}
+
+/// Real DuckBlood `Engine` SUT conforming to `TxModel` via `verify.Spec.conform`.
+priv struct TxSqlSut {
+    history: Vec<TxAction>
+    observed: TxModelState
+    bug_drop_sp_on_rollback_to: bool
+}
+
+impl verify.Sut<TxModelState, TxAction> for TxSqlSut {
+    fn reset(mut sut: Self) {
+        sut.history.clear()
+        sut.observed = tx_model_init_state()
+    }
+    fn apply(mut sut: Self, a: TxAction) fails { verify.Refused } {
+        sut.history.push(a)
+        let .Some(st) = run_tx_history_on_engine(sut.history.view_of(), sut.bug_drop_sp_on_rollback_to) else {
+            let _ = try sut.history.pop()
+            fail verify.Refused {}
+        }
+        sut.observed = st
+    }
+    fn observe(sut: Self) -> TxModelState {
+        sut.observed
+    }
+}
+
+test "sql_verify: transactional SQL state machine explore + Engine conformance (pkg/verify)" {
+    // 1. Exhaustive BFS safety proof on 2-key, 2-nested-savepoint transaction model
+    let sp2 = verify.spec<TxModel, TxModelState, TxAction>(TxModel { max_keys: 2u8, max_sp: 2u8 })
+    let space2 = sp2.explore(.{ name: "sql_tx_2key_2sp", deadlock: true })
+    assert space2.is_exhausted()
+    assert space2.states_len() >= 100u64
+
+    // 2. Exhaustive conformance of REAL DuckBlood Engine SQL execution on every reachable edge
+    let sp1 = verify.spec<TxModel, TxModelState, TxAction>(TxModel { max_keys: 1u8, max_sp: 2u8 })
+    let space1 = sp1.explore(.{ name: "sql_tx_1key_2sp", deadlock: true })
+    assert space1.is_exhausted()
+    let sut = TxSqlSut {
+        history: []
+        observed: tx_model_init_state()
+        bug_drop_sp_on_rollback_to: false
+    }
+    sp1.conform(space1, mut sut, .{ name: "sql_tx_engine_conform" })
+}
+
+// ----------------------------------------------------------------------------
+// 2. Differential Equivalence (`verify.compare`) + Algebraic Laws (`verify.property`)
+// ----------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct DiffAggRow {
+    grp: i64
+    cnt_all: i64
+    cnt_v: i64
+    sum_v: Option<i64>
+    min_v: Option<i64>
+    max_v: Option<i64>
+}
+
+@derive(Show)
+priv struct DiffAggInput {
+    grps: Vec<i64>
+    vals: Vec<Option<i64>>
+    thresh: i64
+    desc: bool
+    lim: u64
+}
+
+priv fn gen_diff_agg_input(mut t: std.Tape) -> DiffAggInput from {} {
+    let n = 1u64 + t.pick(18u64)
+    let grps: Vec<i64> = Vec.with_capacity(n)
+    let vals: Vec<Option<i64>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        grps.push(t.pick(5u64).to_i64())
+        if t.pick(5u64) == 0u64 {
+            vals.push(.None)
+        } else {
+            vals.push(.Some(t.pick(41u64).to_i64() - 20i64))
+        }
+    }
+    let thresh = t.pick(31u64).to_i64() - 15i64
+    let desc = t.pick(2u64) == 1u64
+    let lim = 1u64 + t.pick(6u64)
+    DiffAggInput { grps: move grps, vals: move vals, thresh, desc, lim }
+}
+
+priv fn diff_sql_insert_rows(mut eng: Engine, inp: DiffAggInput) -> bool needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} {
+    if (try eng.execute_sql_host("CREATE TABLE d_t (g BIGINT, v BIGINT)")).is_err() {
+        return false
+    }
+    for i in 0..inp.grps.len() {
+        let g = inp.grps[i]
+        let vs = match inp.vals[i] {
+            .Some(v) => "$v"
+            .None => "NULL"
+        }
+        if (try eng.execute_sql_host("INSERT INTO d_t VALUES ($g, $vs)")).is_err() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn value_opt_i64(v: columnar.Value) -> Option<i64> {
+    match v {
+        .Null => .None
+        .Int64(x) => .Some(x)
+        .Float64(f) => .Some(f.to_i64())
+        _ => .None
+    }
+}
+
+priv fn eval_sql_agg_impl(inp: DiffAggInput, drop_null_branch: bool) -> Result<Vec<DiffAggRow>, str> from {} {
+    let mem = s3fifo.MemoryStoreHandle.new()
+    defer s3fifo.MemoryStoreHandle.release(move mem)
+    let eng = Engine.new(s3fifo.CacheConfig.default())
+    defer Engine.release(move eng)
+
+    provide {
+        s3fifo.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+        LocalHostExt,
+    } {
+        if !diff_sql_insert_rows(mut eng, inp) {
+            return .Err("setup failed")
+        }
+        let dir = if inp.desc { "DESC" } else { "ASC" }
+        let pred = if drop_null_branch {
+            "v >= ${inp.thresh}"
+        } else {
+            "v >= ${inp.thresh} OR v IS NULL"
+        }
+        let sql = "SELECT g, COUNT(*), COUNT(v), SUM(v), MIN(v), MAX(v) FROM d_t WHERE $pred GROUP BY g ORDER BY g $dir LIMIT ${inp.lim}"
+        let .Ok(res) = try eng.execute_sql_host(sql) else {
+            return .Err("query failed")
+        }
+        let out: Vec<DiffAggRow> = Vec.with_capacity(res.row_count())
+        for r in 0..res.row_count() {
+            let grp = value_opt_i64(res.get_cell(r, 0)) ?? -999i64
+            let cnt_all = value_opt_i64(res.get_cell(r, 1)) ?? -1i64
+            let cnt_v = value_opt_i64(res.get_cell(r, 2)) ?? -1i64
+            let sum_v = value_opt_i64(res.get_cell(r, 3))
+            let min_v = value_opt_i64(res.get_cell(r, 4))
+            let max_v = value_opt_i64(res.get_cell(r, 5))
+            out.push(DiffAggRow { grp, cnt_all, cnt_v, sum_v, min_v, max_v })
+        }
+        .Ok(move out)
+    }
+}
+
+priv fn eval_naive_agg_group(inp: DiffAggInput, g_target: i64) -> Option<DiffAggRow> from {} {
+    let cnt_all: i64 = 0
+    let cnt_v: i64 = 0
+    let sum_acc: i64 = 0
+    let min_v: Option<i64> = .None
+    let max_v: Option<i64> = .None
+    for i in 0..inp.grps.len() {
+        if inp.grps[i] != g_target { continue }
+        match inp.vals[i] {
+            .None => {
+                cnt_all += 1
+            }
+            .Some(v) => {
+                if v < inp.thresh { continue }
+                cnt_all += 1
+                cnt_v += 1
+                sum_acc += v
+                min_v = match min_v { .None => .Some(v), .Some(m) => .Some(if v < m { v } else { m }) }
+                max_v = match max_v { .None => .Some(v), .Some(m) => .Some(if v > m { v } else { m }) }
+            }
+        }
+    }
+    if cnt_all == 0 { return .None }
+    let sum_v: Option<i64> = if cnt_v > 0 { .Some(sum_acc) } else { .None }
+    .Some(DiffAggRow { grp: g_target, cnt_all, cnt_v, sum_v, min_v, max_v })
+}
+
+priv fn eval_naive_agg(inp: DiffAggInput) -> Result<Vec<DiffAggRow>, str> from {} {
+    let out: Vec<DiffAggRow> = []
+    for step in 0u64..5u64 {
+        let g = if inp.desc { (4u64 - step).to_i64() } else { step.to_i64() }
+        if eval_naive_agg_group(inp, g) is .Some(row) {
+            out.push(move row)
+            if out.len() >= inp.lim { break }
+        }
+    }
+    .Ok(move out)
+}
+
+test "sql_verify: filter/group/agg/order/limit matches naive oracle (verify.compare)" {
+    verify.compare<DiffAggInput, Result<Vec<DiffAggRow>, str>>(
+        .{ seed: 1201u64, trials: 40u64, name: "sql_filter_agg_order_limit" },
+        |mut t| gen_diff_agg_input(mut t),
+        |x| eval_sql_agg_impl(x, false),
+        |x| eval_naive_agg(x),
+    )
+}
+
+test "sql_verify: mutation gate catches broken tx model, broken savepoint SUT, and broken SQL oracle" {
+    // Mutant 1: tx model forgets to restore committed table on ROLLBACK
+    let sp_bad_model = verify.spec<MutantForgotRollbackModel, TxModelState, TxAction>(
+        MutantForgotRollbackModel { max_keys: 1u8, max_sp: 1u8 },
+    )
+    let exp_bad = sp_bad_model.try_explore(.{ name: "mutant_forgot_rollback" })
+
+    // Mutant 2: SQL SUT drops savepoint on ROLLBACK TO SAVEPOINT (violating SQL standard)
+    let sp_good = verify.spec<TxModel, TxModelState, TxAction>(TxModel { max_keys: 1u8, max_sp: 2u8 })
+    let space_good = sp_good.explore(.{ name: "sql_tx_mut_base", deadlock: true })
+    let bad_sut = TxSqlSut {
+        history: []
+        observed: tx_model_init_state()
+        bug_drop_sp_on_rollback_to: true
+    }
+    let conf_bad = sp_good.try_conform(space_good, mut bad_sut, .{ name: "mutant_drop_savepoint" })
+
+    // Mutant 3: SQL filter omits `OR v IS NULL` -> differential compare diverges
+    let diff_bad = verify.check_compare<DiffAggInput, Result<Vec<DiffAggRow>, str>>(
+        .{ seed: 1202u64, trials: 40u64, name: "mutant_drop_null_pred" },
+        |mut t| gen_diff_agg_input(mut t),
+        |x| eval_sql_agg_impl(x, true),
+        |x| eval_naive_agg(x),
+    )
+
+    verify.assert_all_break([
+        verify.breaks("tx_model_forgot_rollback", exp_bad.verdict, .{}),
+        verify.breaks("tx_sut_drops_savepoint_on_rollback_to", conf_bad, .{}),
+        verify.breaks("sql_where_drops_null_branch", diff_bad, .{}),
+    ])
+}
+
+priv fn make_test_i64_chunk(vals: [i64]) -> (columnar.Schema, columnar.DataChunk) {
+    let schema = columnar.Schema.new([
+        columnar.ColumnDef { name: "id", ty: .Int64 },
+        columnar.ColumnDef { name: "val", ty: .Int64 },
+    ])
+    let c0 = columnar.ColumnVector.with_capacity(.Int64, vals.len())
+    let c1 = columnar.ColumnVector.with_capacity(.Int64, vals.len())
+    for i in 0..vals.len() {
+        c0.push_i64(i.to_i64())
+        c1.push_i64(vals[i])
+    }
+    let ch = columnar.DataChunk { columns: [move c0, move c1], row_count: vals.len() }
+    (move schema, move ch)
+}
+
+test "sql_verify: algebraic SQL filter/order/limit and chunk/bloom/parser laws (verify.property)" {
+    // 1. Live SQL algebraic laws: WHERE conjunction commutativity/idempotence, ORDER reversal, LIMIT/OFFSET partition
+    verify.property(.{ seed: 1203u64, trials: 25u64, name: "sql_algebraic_laws" }) { mut t =>
+        let mem = s3fifo.MemoryStoreHandle.new()
+        defer s3fifo.MemoryStoreHandle.release(move mem)
+        let eng = Engine.new(s3fifo.CacheConfig.default())
+        defer Engine.release(move eng)
+
+        let n = 3u64 + t.pick(12u64)
+        let lo = t.pick(20u64).to_i64() - 10i64
+        let hi = lo + t.pick(15u64).to_i64()
+        let split_k = t.pick(n + 1u64)
+
+        provide {
+            s3fifo.ObjectStore.Memory(move mem.inner.share()),
+            std.sys.Clock.Fixed,
+            std.tasks.Tasks.Deterministic,
+            LocalHostExt,
+        } {
+            if (try eng.execute_sql_host("CREATE TABLE alg_t (k BIGINT, v BIGINT)")).is_err() {
+                return false
+            }
+            for i in 0..n {
+                let v = t.pick(31u64).to_i64() - 15i64
+                if (try eng.execute_sql_host("INSERT INTO alg_t VALUES ($i, $v)")).is_err() {
+                    return false
+                }
+            }
+            let .Ok(r_ab) = try eng.execute_sql_host("SELECT k FROM alg_t WHERE v >= $lo AND v <= $hi ORDER BY k") else { return false }
+            let .Ok(r_ba) = try eng.execute_sql_host("SELECT k FROM alg_t WHERE v <= $hi AND v >= $lo ORDER BY k") else { return false }
+            let .Ok(r_id) = try eng.execute_sql_host("SELECT k FROM alg_t WHERE (v >= $lo AND v <= $hi) AND (v >= $lo AND v <= $hi) ORDER BY k") else { return false }
+            if r_ab.row_count() != r_ba.row_count() || r_ab.row_count() != r_id.row_count() {
+                return false
+            }
+            for r in 0..r_ab.row_count() {
+                if !r_ab.get_cell(r, 0).key_eq(r_ba.get_cell(r, 0)) || !r_ab.get_cell(r, 0).key_eq(r_id.get_cell(r, 0)) {
+                    return false
+                }
+            }
+            let .Ok(r_asc) = try eng.execute_sql_host("SELECT k FROM alg_t ORDER BY k ASC") else { return false }
+            let .Ok(r_desc) = try eng.execute_sql_host("SELECT k FROM alg_t ORDER BY k DESC") else { return false }
+            if r_asc.row_count() != n || r_desc.row_count() != n { return false }
+            for r in 0..n {
+                if !r_asc.get_cell(r, 0).key_eq(r_desc.get_cell(n - 1u64 - r, 0)) { return false }
+            }
+            let .Ok(r_head) = try eng.execute_sql_host("SELECT k FROM alg_t ORDER BY k LIMIT $split_k") else { return false }
+            let .Ok(r_tail) = try eng.execute_sql_host("SELECT k FROM alg_t ORDER BY k LIMIT $n OFFSET $split_k") else { return false }
+            r_head.row_count() + r_tail.row_count() == n
+        }
+    }
+
+    // 2. Pure columnar flatten_chunks/chunkify, JoinBlockedBloom zero-FN, and fast_parse_i64_slice laws
+    verify.property(.{ seed: 1204u64, trials: 120u64, name: "sql_helpers_laws" }) { mut t =>
+        let n = 1u64 + t.pick(24u64)
+        let vals: Vec<i64> = Vec.with_capacity(n)
+        for _ in 0..n {
+            vals.push(t.pick(2000u64).to_i64() - 1000i64)
+        }
+        let (schema, ch) = make_test_i64_chunk(vals.view_of())
+        let cut = t.pick(n + 1u64)
+        let parts: Vec<columnar.DataChunk> = [ch.slice_rows(0u64, cut), ch.slice_rows(cut, n - cut)]
+        let flat = flatten_chunks(schema, parts.view_of())
+        if flat.row_count != n { return false }
+        for r in 0..n {
+            if !flat.columns[1].get_value(r).key_eq(.Int64(vals[r])) { return false }
+        }
+        let re_chunks = chunkify(flat)
+        if re_chunks.len() != 1u64 || re_chunks[0].row_count != n { return false }
+
+        // FastI64JoinIndex + I64RuntimeFilter (exact bitset & blocked bloom) zero false negatives
+        let rf_col = columnar.ColumnVector.with_capacity(.Int64, 4u64)
+        let k1 = (t.pick(1_000_000u64).to_i64() - 500_000i64) * 1000i64
+        let k2 = k1 + 1_000_000i64
+        rf_col.push_i64(k1)
+        rf_col.push_i64(k2)
+        let rf_ht = fast_i64_index_build(rf_col, false, false)
+        if !fast_i64_rf_check(rf_ht.rf, k1) || !fast_i64_rf_check(rf_ht.rf, k2) { return false }
+        if fast_i64_index_lookup(rf_ht, k1).0 != 0u32 || fast_i64_index_lookup(rf_ht, k2).0 != 1u32 { return false }
+
+        let x = t.pick(1_000_000u64).to_i64() - 500_000i64
+        let xs = "$x"
+        let xb: [u8] = xs
+        fast_parse_i64_slice(xb) == .Some(x)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. `@budget(...)` Hot-Helper Allocation & Copy Contracts
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 4, max_buffer_copies: 4)
+priv fn budget_table_key_normalize(raw: str) -> u64 {
+    let k = Engine.table_key(raw)
+    k.len()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_fast_scan_zero_alloc_parsers(
+    gz_hdr: [u8],
+    zst_hdr: [u8],
+    num_bytes: [u8],
+    bool_bytes: [u8],
+) -> i64 {
+    let is_gz = scan_fast_is_gzip_magic(gz_hdr)
+    let is_zst = scan_fast_is_zstd_magic(zst_hdr)
+    let u16v = scan_fast_u16_le(gz_hdr, 0u64)
+    let u32v = scan_fast_u32_le(zst_hdr, 0u64)
+    let parsed_i = fast_parse_i64_slice(num_bytes) ?? 0i64
+    let sniff_i = fast_parse_i64_auto_sniff(num_bytes) ?? 0i64
+    let parsed_b = fast_parse_bool_slice(bool_bytes) ?? false
+    if is_gz && is_zst && parsed_b && u16v > 0u64 && u32v > 0u64 && parsed_i == sniff_i {
+        parsed_i
+    } else {
+        -1i64
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_join_rf_and_lookup_hot(ht: FastI64JoinIndex, k: i64, h: u64) -> bool {
+    let _wi = join_bloom_word_idx(h, ht.rf.bloom.word_mask)
+    let _bm = join_bloom_bit_mask(h)
+    fast_i64_rf_check(ht.rf, k) && fast_i64_index_lookup(ht, k).0 != JOIN_HT_EMPTY
+}
+
+@budget(max_heap_allocs: 8, max_buffer_copies: 8)
+priv fn budget_fast_scan_dispatch(uri: str, data: [u8], copts: formats.CsvOptions) -> bool {
+    let codec = scan_fast_infer_compression(uri, "auto")
+    let needs_d = scan_fast_needs_decomp(data, uri, "auto")
+    let fast_ok = csv_fast_eligible(data.len(), copts)
+    codec == "gzip" && needs_d && !fast_ok
+}
+
+@budget(max_heap_allocs: 32, max_buffer_copies: 32)
+priv fn budget_chunk_flatten_and_slice(schema: columnar.Schema, chunks: [columnar.DataChunk]) -> u64 {
+    let flat = flatten_chunks(schema, chunks)
+    let sub = flat.slice_rows(1u64, 4u64)
+    let re = chunkify(sub)
+    if re.len() == 1u64 { re[0].row_count } else { 0u64 }
+}
+
+test "sql_verify: @budget allocation and copy contracts on SQL hot helpers" {
+    // 1. Engine.table_key normalization
+    assert budget_table_key_normalize("  orders_2026  ") == 11u64
+
+    // 2. Zero-allocation byte parsers and compression magic checks
+    let gz_hdr: Vec<u8> = [0x1Fu8, 0x8Bu8, 0x08u8, 0x00u8]
+    let zst_hdr: Vec<u8> = [0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8]
+    let num_s = "-42195"
+    let num_b: [u8] = num_s
+    let bool_s = "true"
+    let bool_b: [u8] = bool_s
+    assert budget_fast_scan_zero_alloc_parsers(gz_hdr.view_of(), zst_hdr.view_of(), num_b, bool_b) == -42195i64
+
+    // 3. Zero-allocation runtime filter (blocked Bloom) + hash index probe
+    let rf_col = columnar.ColumnVector.with_capacity(.Int64, 4u64)
+    rf_col.push_i64(0i64)
+    rf_col.push_i64(1_000_000i64)
+    let rf_ht = fast_i64_index_build(rf_col, false, false)
+    assert !rf_ht.rf.use_exact_bitset && rf_ht.rf.bloom.enabled
+    let h = 0x9E37_79B9_7F4A_7C15u64
+    assert budget_join_rf_and_lookup_hot(rf_ht, 1_000_000i64, h)
+
+    // 4. Fast scan compression + CSV eligibility dispatch
+    let copts = formats.CsvOptions { delimiter: ',', has_header: true, delim_specified: true }
+    assert budget_fast_scan_dispatch("mem://events.csv.gz.tmp", gz_hdr.view_of(), copts)
+
+    // 5. Chunk flatten + slice_rows + chunkify bounded budget
+    let vals_a: Vec<i64> = [10, 20, 30, 40]
+    let vals_b: Vec<i64> = [50, 60, 70, 80]
+    let (schema, ch_a) = make_test_i64_chunk(vals_a.view_of())
+    let (_, ch_b) = make_test_i64_chunk(vals_b.view_of())
+    let pair: Vec<columnar.DataChunk> = [move ch_a, move ch_b]
+    assert budget_chunk_flatten_and_slice(schema, pair.view_of()) == 4u64
+}
