@@ -1,0 +1,556 @@
+namespace duckblood.engine
+
+priv fn extract_in_lhs_tuple_exprs(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    want_k: u64,
+) -> Option<Vec<sqlparser.ExprId>> {
+    if want_k <= 1 {
+        match arena.exprs[eid.raw.to_u64()] {
+            .TupleLit(es) if es.len() == 1 => return .Some([es[0]])
+            .FuncCall { name, args, .. } if name == "ROW" && args.len() == 1 => return .Some([args[0]])
+            _ => return .Some([eid])
+        }
+    }
+    match arena.exprs[eid.raw.to_u64()] {
+        .TupleLit(es) => if es.len() == want_k { .Some(es.clone()) } else { .None }
+        .FuncCall { name, args, .. } => if name == "ROW" && args.len() == want_k { .Some(args.clone()) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn eval_in_val_eq(a: columnar.Value, b: columnar.Value, nocase: bool) -> bool {
+    if nocase && a is .Varchar(sa) && b is .Varchar(sb) {
+        return sqlparser.to_upper_ascii(sa) == sqlparser.to_upper_ascii(sb)
+    }
+    if a is .Date(da) && b is .Timestamp(tb) {
+        return da * 86_400_000_000i64 == tb
+    }
+    if a is .Timestamp(ta) && b is .Date(db) {
+        return ta == db * 86_400_000_000i64
+    }
+    engine_expr.eq_value_deep(a, b)
+}
+
+/// Pre-evaluate uncorrelated multi-column, large, or `COLLATE nocase` `IN (SELECT ...)` expressions
+/// in `O(N + M)` time using a hash table + exact multi-column 3VL NULL refinement, storing each result
+/// in a hidden `__in_sq_<id>` column on `scan`!
+priv fn precompute_uncorr_in_subqueries(
+    mut eng: Engine,
+    mut arena: sqlparser.AstArena,
+    root_eid: sqlparser.ExprId,
+    mut scan: ScanOutput,
+    sq_cache: engine_expr.SubqueryCache,
+    corr_queries: Set<sqlparser.QueryId>,
+    in_results: Map<sqlparser.QueryId, QueryResult>,
+) fails { engine_core.Error } {
+    let stack: Vec<sqlparser.ExprId> = [root_eid]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        let idx = cur.raw.to_u64()
+        match arena.exprs[idx].clone() {
+            .InSubquery { expr, query, negated } => {
+                if corr_queries.contains(query) {
+                    stack.push(expr)
+                    continue
+                }
+                let is_nocase = arena.exprs[expr.raw.to_u64()] is .Collate { collation, .. }
+                    && sqlparser.to_upper_ascii(collation) == "NOCASE"
+                if !is_nocase {
+                    let c_in = lookup_col_collation(eng, scan.scope, expr, arena)
+                    if !c_in.is_empty() && c_in != "C" && c_in != "BINARY" && c_in != "POSIX" {
+                        is_nocase = true
+                    }
+                }
+                let has_full = in_results.contains(query)
+                let large_single = if !has_full {
+                    match sq_cache.lists.get_view(query) {
+                        .Some(vl) => vl.len() > 16
+                        .None => false
+                    }
+                } else {
+                    false
+                }
+                if !has_full && !is_nocase && !large_single {
+                    // Still handle single-column `ROW(x) IN (SELECT y ...)` and mismatched tuple arity!
+                    let lhs_is_row_or_tuple = match arena.exprs[expr.raw.to_u64()] {
+                        .TupleLit(_) => true
+                        .FuncCall { name, .. } => name == "ROW"
+                        _ => false
+                    }
+                    if !lhs_is_row_or_tuple {
+                        stack.push(expr)
+                        continue
+                    }
+                }
+                let lrefs = collect_expr_subquery_refs(arena, expr)
+                if engine_expr.exec_expr_has_aggregate(arena, expr)
+                    || engine_expr.expr_has_window(arena, expr)
+                    || has_any_corr(lrefs, corr_queries)
+                {
+                    stack.push(expr)
+                    continue
+                }
+                let rhs_flat: columnar.DataChunk = if in_results.get_view(query) is .Some(qres) {
+                    flatten_chunks(qres.schema, qres.chunks.view_of())
+                } else {
+                    let vlist = sq_cache.lists.lookup(query) ?? []
+                    let inf_ty: columnar.LogicalType = .Null
+                    for vv in vlist {
+                        if !(vv is .Null) { inf_ty = promote_logical_type(inf_ty, vv.ty()) }
+                    }
+                    let col_ty: columnar.LogicalType = if inf_ty is .Null { .Varchar } else { inf_ty }
+                    let c0 = engine_expr.values_to_column(vlist.view_of(), col_ty)
+                    columnar.DataChunk.from_columns([move c0])
+                }
+                let k = rhs_flat.columns.len()
+                let rn = rhs_flat.row_count
+                let hidden_name = "__in_sq_$idx"
+                // Reject tuple arity mismatch when LHS is a tuple of length L >= 2 and RHS is a 1-column tuple of length R != L
+                if k == 1 && rn > 0 {
+                    let lhs_arity: u64 = match arena.exprs[expr.raw.to_u64()] {
+                        .TupleLit(es) => es.len()
+                        .FuncCall { name, args, .. } if name == "ROW" => args.len()
+                        _ => 0
+                    }
+                    if lhs_arity >= 2 {
+                        for rr in 0..rn {
+                            if rhs_flat.columns[0].get_value(rr) is .Varchar(rs) {
+                                let rtr = rs.trim()
+                                if rtr.starts_with("[") && rtr.ends_with("]") {
+                                    if engine_expr.parse_json_list(rtr) is .Some(rxs) && rxs.len() != lhs_arity {
+                                        fail .Bind {
+                                            message: "Binder Error: Cannot compare values of type STRUCT (arity $lhs_arity) and STRUCT (arity ${rxs.len()})"
+                                        }
+                                    }
+                                    break
+                                } else if rtr.starts_with("{") && rtr.ends_with("}") {
+                                    if engine_expr.parse_json_object(rtr) is .Some(rent) && rent.len() != lhs_arity {
+                                        fail .Bind {
+                                            message: "Binder Error: Cannot compare values of type STRUCT (arity $lhs_arity) and STRUCT (arity ${rent.len()})"
+                                        }
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                if rn == 0 || k == 0 {
+                    arena.exprs[idx] = .LiteralBool(negated)
+                    continue
+                }
+                let .Some(lhs_exprs) = extract_in_lhs_tuple_exprs(arena, expr, k) else {
+                    stack.push(expr)
+                    continue
+                }
+                let clean_rows: Vec<u64> = []
+                let null_rows: Vec<u64> = []
+                for r in 0..rn {
+                    let has_null = for c in 0..k {
+                        if !rhs_flat.columns[c].validity.is_valid(r) { break true }
+                    } else {
+                        false
+                    }
+                    if has_null { null_rows.push(r) } else { clean_rows.push(r) }
+                }
+                let hash_r_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(k)
+                for c in 0..k {
+                    if is_nocase && rhs_flat.columns[c].ty is .Varchar {
+                        let up_c = columnar.ColumnVector.with_capacity(.Varchar, rn)
+                        for r in 0..rn {
+                            match rhs_flat.columns[c].get_value(r) {
+                                .Varchar(s) => up_c.push_str(sqlparser.to_upper_ascii(s))
+                                .Null => up_c.push_null()
+                                other => up_c.push_value(other)
+                            }
+                        }
+                        hash_r_cols.push(move up_c)
+                    } else {
+                        hash_r_cols.push(rhs_flat.columns[c].clone())
+                    }
+                }
+                let rhashes: Vec<u64> = []
+                for c in 0..k {
+                    columnar.hash_column_into(hash_r_cols[c], mut rhashes, c > 0)
+                }
+                let clean_ht: Map<u64, Vec<u64>> = Map.new()
+                for ci in 0..clean_rows.len() {
+                    let r = clean_rows[ci]
+                    let h = rhashes[r]
+                    if clean_ht.get_view(h) is .Some(_) {
+                        let b = clean_ht.remove(h) ?? []
+                        b.push(r)
+                        clean_ht.insert(h, move b)
+                    } else {
+                        clean_ht.insert(h, [r])
+                    }
+                }
+                for chi in 0..scan.chunks.len() {
+                    let ch = scan.chunks[chi]
+                    let pn = ch.row_count
+                    let p_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(k)
+                    let hash_p_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(k)
+                    let can_use_ht = true
+                    for c in 0..k {
+                        let pc = eval_expr_chunk_seq_safe(mut eng, arena, lhs_exprs[c], scan.scope, ch, sq_cache)?
+                        if pc.ty != hash_r_cols[c].ty { can_use_ht = false }
+                        if is_nocase && pc.ty is .Varchar {
+                            let up_p = columnar.ColumnVector.with_capacity(.Varchar, pn)
+                            for r in 0..pn {
+                                match pc.get_value(r) {
+                                    .Varchar(s) => up_p.push_str(sqlparser.to_upper_ascii(s))
+                                    .Null => up_p.push_null()
+                                    other => up_p.push_value(other)
+                                }
+                            }
+                            hash_p_cols.push(move up_p)
+                        } else {
+                            hash_p_cols.push(pc.clone())
+                        }
+                        p_cols.push(move pc)
+                    }
+                    let phashes: Vec<u64> = []
+                    if can_use_ht {
+                        for c in 0..k {
+                            columnar.hash_column_into(hash_p_cols[c], mut phashes, c > 0)
+                        }
+                    }
+                    let out_col = columnar.ColumnVector.with_capacity(.Bool, pn)
+                    for r in 0..pn {
+                        let p_vals: Vec<columnar.Value> = Vec.with_capacity(k)
+                        let p_null_cnt: u64 = 0
+                        for c in 0..k {
+                            let pv = p_cols[c].get_value(r)
+                            if pv is .Null { p_null_cnt += 1 }
+                            p_vals.push(move pv)
+                        }
+                        if p_null_cnt == k {
+                            out_col.push_null()
+                            continue
+                        }
+                        if p_null_cnt == 0 {
+                            let matched = false
+                            if can_use_ht {
+                                if clean_ht.get_view(phashes[r]) is .Some(bucket) {
+                                    for bi in 0..bucket.len() {
+                                        let rr = bucket[bi]
+                                        let eq_all = for c in 0..k {
+                                            if !eval_in_val_eq(p_vals[c], rhs_flat.columns[c].get_value(rr), is_nocase) {
+                                                break false
+                                            }
+                                        } else {
+                                            true
+                                        }
+                                        if eq_all {
+                                            matched = true
+                                            break
+                                        }
+                                    }
+                                }
+                            } else {
+                                for ci in 0..clean_rows.len() {
+                                    let rr = clean_rows[ci]
+                                    let eq_all = for c in 0..k {
+                                        if !eval_in_val_eq(p_vals[c], rhs_flat.columns[c].get_value(rr), is_nocase) {
+                                            break false
+                                        }
+                                    } else {
+                                        true
+                                    }
+                                    if eq_all {
+                                        matched = true
+                                        break
+                                    }
+                                }
+                            }
+                            if matched {
+                                out_col.push_bool(!negated)
+                                continue
+                            }
+                            let saw_unknown = for ni in 0..null_rows.len() {
+                                let rr = null_rows[ni]
+                                let decisive_neq = for c in 0..k {
+                                    let rv = rhs_flat.columns[c].get_value(rr)
+                                    if !(rv is .Null) && !eval_in_val_eq(p_vals[c], rv, is_nocase) {
+                                        break true
+                                    }
+                                } else {
+                                    false
+                                }
+                                if !decisive_neq { break true }
+                            } else {
+                                false
+                            }
+                            if saw_unknown { out_col.push_null() } else { out_col.push_bool(negated) }
+                        } else {
+                            let saw_unknown = for rr in 0..rn {
+                                let decisive_neq = for c in 0..k {
+                                    if p_vals[c] is .Null { continue }
+                                    let rv = rhs_flat.columns[c].get_value(rr)
+                                    if !(rv is .Null) && !eval_in_val_eq(p_vals[c], rv, is_nocase) {
+                                        break true
+                                    }
+                                } else {
+                                    false
+                                }
+                                if !decisive_neq { break true }
+                            } else {
+                                false
+                            }
+                            if saw_unknown { out_col.push_null() } else { out_col.push_bool(negated) }
+                        }
+                    }
+                    scan.chunks[chi].columns.push(move out_col)
+                }
+                scan.scope.schema.columns.push(columnar.ColumnDef { name: hidden_name.clone(), ty: .Bool })
+                scan.scope.qualifiers.push("")
+                arena.exprs[idx] = .ColumnRef { table: "", name: hidden_name }
+            }
+            _ => engine_expr.push_expr_children_full(arena, cur, mut stack)
+        }
+    }
+}
+
+priv fn classify_corr_expr_scope(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    inner_scope: engine_expr.EvalScope,
+    outer_scope: engine_expr.EvalScope,
+    allow_agg: bool,
+    depth: u32,
+) -> u8 {
+    if depth >= 32u32 { return 4u8 }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralNull | .LiteralBool(_) | .LiteralInt(_) | .LiteralFloat(_) | .LiteralStr(_)
+            | .LiteralDate(_) | .LiteralTimestamp(_) | .LiteralInterval { .. } => 0u8
+        .ColumnRef { table, name } => {
+            if scope_resolve_strict(inner_scope, table, name).is_some() {
+                1u8
+            } else if !table.is_empty() && scope_has_qualifier(inner_scope, table) {
+                4u8
+            } else if scope_resolve_strict(outer_scope, table, name).is_some() {
+                2u8
+            } else {
+                4u8
+            }
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .Collate { expr, .. } | .FieldAccess { expr, .. } =>
+            classify_corr_expr_scope(arena, expr, inner_scope, outer_scope, allow_agg, nd)
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+            let l = classify_corr_expr_scope(arena, left, inner_scope, outer_scope, allow_agg, nd)
+            let r = classify_corr_expr_scope(arena, right, inner_scope, outer_scope, allow_agg, nd)
+            l | r
+        }
+        .Between { expr, lo, hi, .. } => {
+            let a = classify_corr_expr_scope(arena, expr, inner_scope, outer_scope, allow_agg, nd)
+            let b = classify_corr_expr_scope(arena, lo, inner_scope, outer_scope, allow_agg, nd)
+            let c = classify_corr_expr_scope(arena, hi, inner_scope, outer_scope, allow_agg, nd)
+            a | b | c
+        }
+        .InList { expr, items, .. } => {
+            let acc = classify_corr_expr_scope(arena, expr, inner_scope, outer_scope, allow_agg, nd)
+            for it in items {
+                acc = acc | classify_corr_expr_scope(arena, it, inner_scope, outer_scope, allow_agg, nd)
+            }
+            acc
+        }
+        .Case { operand, whens, else_expr } => {
+            let acc: u8 = 0u8
+            if operand is .Some(o) {
+                acc = acc | classify_corr_expr_scope(arena, o, inner_scope, outer_scope, allow_agg, nd)
+            }
+            for w in whens {
+                acc = acc | classify_corr_expr_scope(arena, w.0, inner_scope, outer_scope, allow_agg, nd)
+                acc = acc | classify_corr_expr_scope(arena, w.1, inner_scope, outer_scope, allow_agg, nd)
+            }
+            if else_expr is .Some(el) {
+                acc = acc | classify_corr_expr_scope(arena, el, inner_scope, outer_scope, allow_agg, nd)
+            }
+            acc
+        }
+        .FuncCall { name, args, named_args, star_arg, filter, order_by, .. } => {
+            if name == "RANDOM" || name == "UUID" || name == "GEN_RANDOM_UUID"
+                || name == "NEXTVAL" || name == "CURRVAL" || name == "SETVAL"
+            {
+                return 4u8
+            }
+            if !allow_agg && (engine_expr.exec_is_aggregate_name(name) || star_arg) {
+                return 4u8
+            }
+            let acc: u8 = if star_arg { 1u8 } else { 0u8 }
+            for a in args {
+                acc = acc | classify_corr_expr_scope(arena, a, inner_scope, outer_scope, allow_agg, nd)
+            }
+            for na in named_args {
+                acc = acc | classify_corr_expr_scope(arena, na.1, inner_scope, outer_scope, allow_agg, nd)
+            }
+            if filter is .Some(f) {
+                acc = acc | classify_corr_expr_scope(arena, f, inner_scope, outer_scope, allow_agg, nd)
+            }
+            for o in order_by {
+                acc = acc | classify_corr_expr_scope(arena, o.expr, inner_scope, outer_scope, allow_agg, nd)
+            }
+            acc
+        }
+        .ListLit(xs) | .TupleLit(xs) => {
+            let acc: u8 = 0u8
+            for x in xs {
+                acc = acc | classify_corr_expr_scope(arena, x, inner_scope, outer_scope, allow_agg, nd)
+            }
+            acc
+        }
+        _ => 4u8
+    }
+}
+
+priv fn flip_corr_cmp_op(op: sqlparser.BinaryOp) -> Option<sqlparser.BinaryOp> {
+    match op {
+        .Eq => .Some(.Eq)
+        .Ne => .Some(.Ne)
+        .Lt => .Some(.Gt)
+        .Le => .Some(.Ge)
+        .Gt => .Some(.Lt)
+        .Ge => .Some(.Le)
+        .IsNotDistinctFrom => .Some(.IsNotDistinctFrom)
+        .IsDistinctFrom => .Some(.IsDistinctFrom)
+        _ => .None
+    }
+}
+
+priv fn corr_cmp_vals(op: sqlparser.BinaryOp, a: columnar.Value, b: columnar.Value) -> bool {
+    match op {
+        .IsNotDistinctFrom => {
+            if a is .Null && b is .Null { return true }
+            if a is .Null || b is .Null { return false }
+            engine_expr.eq_value_deep(a, b)
+        }
+        .IsDistinctFrom => {
+            if a is .Null && b is .Null { return false }
+            if a is .Null || b is .Null { return true }
+            !engine_expr.eq_value_deep(a, b)
+        }
+        _ => {
+            if a is .Null || b is .Null { return false }
+            match op {
+                .Eq => engine_expr.eq_value_deep(a, b)
+                .Ne => !engine_expr.eq_value_deep(a, b)
+                .Lt => a.cmp_sql(b) is .Less
+                .Le => !(a.cmp_sql(b) is .Greater)
+                .Gt => a.cmp_sql(b) is .Greater
+                .Ge => !(a.cmp_sql(b) is .Less)
+                _ => false
+            }
+        }
+    }
+}
+
+priv fn corr_cmp_col_row(
+    op: sqlparser.BinaryOp,
+    in_col: columnar.ColumnVector,
+    in_row: u64,
+    out_val: columnar.Value,
+    out_i64_fast: bool,
+    out_i64: i64,
+) -> bool {
+    if out_i64_fast && in_col.ty is .Int64 {
+        if !in_col.validity.is_valid(in_row) {
+            return op is .IsDistinctFrom
+        }
+        let iv = in_col.ints[in_row]
+        return match op {
+            .Eq | .IsNotDistinctFrom => iv == out_i64
+            .Ne | .IsDistinctFrom => iv != out_i64
+            .Lt => iv < out_i64
+            .Le => iv <= out_i64
+            .Gt => iv > out_i64
+            .Ge => iv >= out_i64
+            _ => false
+        }
+    }
+    corr_cmp_vals(op, in_col.get_value(in_row), out_val)
+}
+
+priv fn corr_exists_items_are_safe(arena: sqlparser.AstArena, items: [sqlparser.SelectItem]) -> bool {
+    for it in items {
+        if engine_expr.exec_expr_has_aggregate(arena, it.expr) || engine_expr.expr_has_window(arena, it.expr) {
+            return false
+        }
+        match arena.exprs[it.expr.raw.to_u64()] {
+            .LiteralNull | .LiteralBool(_) | .LiteralInt(_) | .LiteralFloat(_) | .LiteralStr(_)
+                | .ColumnRef { .. } | .Star { .. } => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn partition_corr_where_conjuncts(
+    arena: sqlparser.AstArena,
+    where_eid: sqlparser.ExprId,
+    inner_scope: engine_expr.EvalScope,
+    outer_scope: engine_expr.EvalScope,
+    mut inner_only: Vec<sqlparser.ExprId>,
+    mut equi_pairs: Vec<(sqlparser.ExprId, sqlparser.ExprId, bool)>,
+    mut res_cmps: Vec<(sqlparser.BinaryOp, sqlparser.ExprId, sqlparser.ExprId)>,
+) -> bool {
+    let conjs: Vec<sqlparser.ExprId> = []
+    flatten_and_conjuncts(arena, where_eid, mut conjs)
+    for cj in conjs {
+        let bits = classify_corr_expr_scope(arena, cj, inner_scope, outer_scope, false, 0u32)
+        if bits >= 4u8 { return false }
+        if bits <= 1u8 {
+            inner_only.push(cj)
+            continue
+        }
+        if arena.exprs[cj.raw.to_u64()] is .Binary { op, left, right } {
+            let lb = classify_corr_expr_scope(arena, left, inner_scope, outer_scope, false, 0u32)
+            let rb = classify_corr_expr_scope(arena, right, inner_scope, outer_scope, false, 0u32)
+            if lb >= 4u8 || rb >= 4u8 { return false }
+            let is_eq = op is .Eq
+            let is_ndf = op is .IsNotDistinctFrom
+            if (is_eq || is_ndf) && lb == 1u8 && rb == 2u8 {
+                equi_pairs.push((left, right, is_ndf))
+                continue
+            }
+            if (is_eq || is_ndf) && lb == 2u8 && rb == 1u8 {
+                equi_pairs.push((right, left, is_ndf))
+                continue
+            }
+            if flip_corr_cmp_op(op) is .Some(flipped) {
+                if lb == 1u8 && rb == 2u8 {
+                    res_cmps.push((op, left, right))
+                    continue
+                }
+                if lb == 2u8 && rb == 1u8 {
+                    res_cmps.push((flipped, right, left))
+                    continue
+                }
+            }
+        }
+        return false
+    }
+    !equi_pairs.is_empty()
+}
+
+priv fn table_ref_has_table_func_or_lateral(
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+) -> bool {
+    let stack: Vec<sqlparser.TableRefId> = [tr_id]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        match arena.table_refs[cur.raw.to_u64()] {
+            .TableFunc { .. } => return true
+            .Subquery { lateral, .. } => if lateral { return true }
+            .Join { left, right, .. } => {
+                stack.push(right)
+                stack.push(left)
+            }
+            .Sample { source, .. } | .Pivot { source, .. } | .Unpivot { source, .. } => stack.push(source)
+            _ => {}
+        }
+    }
+    false
+}

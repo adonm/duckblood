@@ -1,0 +1,804 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Fast Vectorized & Parallel Join Kernels:
+//   1. Runtime Min-Max + Exact Bitset / L1-Resident Blocked Bloom Filters
+//   2. Multi-Threaded Chunked Hash Probe (INNER, LEFT, SEMI, ANTI, MARK)
+//   3. Runtime-Filtered Single-Threaded Hash Probe (RIGHT, FULL, small probe)
+//   4. Sorted Piecewise / Binary-Search Range Join (`IE_JOIN`) & BETWEEN Split
+// ============================================================================
+
+priv const PAR_JOIN_PROBE_ROW_THRESHOLD: u64 = 32768
+priv const RANGE_JOIN_CARTESIAN_THRESHOLD: u64 = 50000
+priv const PAR_RANGE_JOIN_LEFT_THRESHOLD: u64 = 2048
+priv const JOIN_BLOOM_MAX_WORDS: u64 = 65536
+priv const JOIN_EXACT_BITSET_MAX_SPAN: u64 = 524288
+
+// ----------------------------------------------------------------------------
+// 1. Runtime Filters: Blocked 64-bit Bloom Filter & Typed Min-Max Filters
+// ----------------------------------------------------------------------------
+
+/// Single-word 3-bit blocked Bloom filter: checks 3 bits in one 64-bit load.
+priv struct JoinBlockedBloom {
+    words: Vec<u64>
+    word_mask: u64
+    enabled: bool
+}
+
+priv fn join_bloom_pow2_words(expected_keys: u64) -> u64 {
+    if expected_keys == 0 { return 0 }
+    // ~16-24 bits per key => <0.5% FP rate while staying L1/L2 cache-resident.
+    let target = std.num.max(16u64, (expected_keys + 2) / 3)
+    let w: u64 = 16
+    while w < target && w < JOIN_BLOOM_MAX_WORDS {
+        w = w * 2
+    }
+    w
+}
+
+priv fn JoinBlockedBloom.new(expected_keys: u64) -> JoinBlockedBloom {
+    let n_words = join_bloom_pow2_words(expected_keys)
+    if n_words == 0 {
+        return JoinBlockedBloom { words: [], word_mask: 0, enabled: false }
+    }
+    let words: Vec<u64> = Vec.with_capacity(n_words)
+    for _i in 0..n_words { words.push(0u64) }
+    JoinBlockedBloom { words: move words, word_mask: n_words - 1, enabled: true }
+}
+
+@overflow(wrap)
+priv fn join_bloom_word_idx(h: u64, word_mask: u64) -> u64 {
+    ((h >> 18) ^ (h >> 36)) & word_mask
+}
+
+@overflow(wrap)
+priv fn join_bloom_bit_mask(h: u64) -> u64 {
+    (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63)) | (1u64 << ((h >> 12) & 63))
+}
+
+priv fn JoinBlockedBloom.insert_hash(mut b: JoinBlockedBloom, h: u64) {
+    if !b.enabled { return }
+    let wi = join_bloom_word_idx(h, b.word_mask)
+    b.words[wi] = b.words[wi] | join_bloom_bit_mask(h)
+}
+
+priv fn JoinBlockedBloom.might_contain_hash(b: JoinBlockedBloom, h: u64) -> bool {
+    if !b.enabled { return true }
+    let wi = join_bloom_word_idx(h, b.word_mask)
+    let m = join_bloom_bit_mask(h)
+    (b.words[wi] & m) == m
+}
+
+/// Runtime min-max + exact dense bitset (or blocked Bloom filter) for i64/Date/Timestamp keys.
+priv struct I64RuntimeFilter {
+    non_null_count: u64
+    min_key: i64
+    max_key: i64
+    use_exact_bitset: bool
+    exact_bits: Vec<u64>
+    bloom: JoinBlockedBloom
+}
+
+priv fn I64RuntimeFilter.empty() -> I64RuntimeFilter {
+    I64RuntimeFilter {
+        non_null_count: 0
+        min_key: 0i64
+        max_key: 0i64
+        use_exact_bitset: false
+        exact_bits: []
+        bloom: JoinBlockedBloom { words: [], word_mask: 0, enabled: false }
+    }
+}
+
+priv fn I64RuntimeFilter.might_contain_with_hash(rf: I64RuntimeFilter, k: i64, h: u64) -> bool {
+    if rf.non_null_count == 0 || k < rf.min_key || k > rf.max_key {
+        return false
+    }
+    if rf.use_exact_bitset {
+        let off = i64_u64_diff(k, rf.min_key)
+        return ((rf.exact_bits[off >> 6] >> (off & 63)) & 1u64) != 0u64
+    }
+    rf.bloom.might_contain_hash(h)
+}
+
+/// Runtime min-max + blocked Bloom filter for Float64 keys (preserves -0.0 == 0.0 and NaN == NaN).
+priv struct F64RuntimeFilter {
+    non_null_count: u64
+    has_num: bool
+    has_nan: bool
+    min_val: f64
+    max_val: f64
+    bloom: JoinBlockedBloom
+}
+
+priv fn F64RuntimeFilter.empty() -> F64RuntimeFilter {
+    F64RuntimeFilter {
+        non_null_count: 0
+        has_num: false
+        has_nan: false
+        min_val: 0.0
+        max_val: 0.0
+        bloom: JoinBlockedBloom { words: [], word_mask: 0, enabled: false }
+    }
+}
+
+/// Runtime length-bounds + hash-Bloom filter for Varchar keys.
+priv struct StrRuntimeFilter {
+    non_null_count: u64
+    min_len: u64
+    max_len: u64
+    bloom: JoinBlockedBloom
+}
+
+priv fn StrRuntimeFilter.empty() -> StrRuntimeFilter {
+    StrRuntimeFilter {
+        non_null_count: 0
+        min_len: 0
+        max_len: 0
+        bloom: JoinBlockedBloom { words: [], word_mask: 0, enabled: false }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2. Compact Runtime-Filtered Hash Join Indexes (i64, f64, Varchar)
+// ----------------------------------------------------------------------------
+
+/// Compact open-addressed / direct-array i64 hash index with runtime min-max + bitset/bloom filter.
+priv struct FastI64JoinIndex {
+    rf: I64RuntimeFilter
+    use_rf: bool = true
+    weak_hash: bool = false
+    use_direct: bool
+    direct_head: Vec<u32>
+    slots: Vec<I64Slot>
+    mask: u64
+    chain_next: Vec<u32>
+    has_dups: bool
+    null_rows: Vec<u32>
+    has_any_null: bool
+}
+
+priv fn FastI64JoinIndex.build(
+    col: columnar.ColumnVector,
+    null_safe: bool,
+    dedup: bool,
+) -> FastI64JoinIndex {
+    FastI64JoinIndex.build_opts(col, null_safe, dedup, true, false)
+}
+
+priv fn FastI64JoinIndex.build_opts(
+    col: columnar.ColumnVector,
+    null_safe: bool,
+    dedup: bool,
+    use_rf: bool,
+    weak_hash: bool,
+) -> FastI64JoinIndex {
+    let n = col.len
+    let ints = col.ints.view_of()
+    let all_v = col.validity.all_valid
+    let min_k: i64 = 0
+    let max_k: i64 = 0
+    let non_null_count: u64 = 0
+    let null_rows: Vec<u32> = []
+    let has_any_null = false
+
+    if all_v {
+        if n > 0 {
+            min_k = ints[0]
+            max_k = ints[0]
+            for r in 1..n {
+                let v = ints[r]
+                if v < min_k { min_k = v }
+                if v > max_k { max_k = v }
+            }
+            non_null_count = n
+        }
+    } else {
+        for r in 0..n {
+            if col.validity.is_valid(r) {
+                let v = ints[r]
+                if non_null_count == 0 {
+                    min_k = v
+                    max_k = v
+                } else {
+                    if v < min_k { min_k = v }
+                    if v > max_k { max_k = v }
+                }
+                non_null_count += 1
+            } else {
+                has_any_null = true
+                if null_safe && (!dedup || null_rows.is_empty()) {
+                    null_rows.push(r.to_u32())
+                }
+            }
+        }
+    }
+
+    if non_null_count == 0 {
+        return FastI64JoinIndex {
+            rf: I64RuntimeFilter.empty()
+            use_direct: false
+            direct_head: []
+            slots: []
+            mask: 0
+            chain_next: []
+            has_dups: false
+            null_rows: move null_rows
+            has_any_null
+        }
+    }
+
+    let diff = i64_u64_diff(max_k, min_k)
+    let span_limit = std.num.max(non_null_count * 16, 65536u64)
+    let use_direct = !weak_hash && diff < 1048576u64 && (diff + 1) <= span_limit
+    let use_exact_bitset = use_rf && diff < JOIN_EXACT_BITSET_MAX_SPAN && (!use_direct || dedup || diff >= non_null_count * 2)
+
+    let exact_bits: Vec<u64> = []
+    if use_exact_bitset {
+        let bw = (diff + 64) / 64
+        exact_bits = Vec.with_capacity(bw)
+        for _w in 0..bw { exact_bits.push(0u64) }
+    }
+    let bloom = if use_rf && !use_exact_bitset && !use_direct {
+        JoinBlockedBloom.new(non_null_count)
+    } else {
+        JoinBlockedBloom { words: [], word_mask: 0, enabled: false }
+    }
+
+    let chain_next: Vec<u32> = []
+    let has_dups = false
+
+    if use_direct {
+        let span = diff + 1
+        let direct_head: Vec<u32> = Vec.with_capacity(span)
+        for _i in 0..span { direct_head.push(JOIN_HT_EMPTY) }
+        let r_i = n
+        while r_i > 0 {
+            r_i -= 1
+            if !all_v && !col.validity.is_valid(r_i) { continue }
+            let off = i64_u64_diff(ints[r_i], min_k)
+            if use_exact_bitset {
+                exact_bits[off >> 6] = exact_bits[off >> 6] | (1u64 << (off & 63))
+            }
+            let prev = direct_head[off]
+            if prev == JOIN_HT_EMPTY {
+                direct_head[off] = r_i.to_u32()
+            } else if !dedup {
+                if !has_dups {
+                    has_dups = true
+                    chain_next = Vec.with_capacity(n)
+                    for _j in 0..n { chain_next.push(JOIN_HT_EMPTY) }
+                }
+                chain_next[r_i] = prev
+                direct_head[off] = r_i.to_u32()
+            }
+        }
+        return FastI64JoinIndex {
+            rf: I64RuntimeFilter {
+                non_null_count
+                min_key: min_k
+                max_key: max_k
+                use_exact_bitset
+                exact_bits: move exact_bits
+                bloom: move bloom
+            }
+            use_rf
+            weak_hash
+            use_direct: true
+            direct_head: move direct_head
+            slots: []
+            mask: 0
+            chain_next: move chain_next
+            has_dups
+            null_rows: move null_rows
+            has_any_null
+        }
+    }
+
+    let cap = next_pow2_min16(non_null_count)
+    let mask = cap - 1
+    let empty_slot = I64Slot { key: 0i64, head: JOIN_HT_EMPTY, next: JOIN_HT_EMPTY }
+    let slots: Vec<I64Slot> = Vec.with_capacity(cap)
+    for _i in 0..cap { slots.push(empty_slot) }
+    let r_i = n
+    while r_i > 0 {
+        r_i -= 1
+        if !all_v && !col.validity.is_valid(r_i) { continue }
+        let k = ints[r_i]
+        let h = engine_core.weak_hash_tag(weak_hash, join_hash_i64_fast(k))
+        if use_exact_bitset {
+            let off = i64_u64_diff(k, min_k)
+            exact_bits[off >> 6] = exact_bits[off >> 6] | (1u64 << (off & 63))
+        } else if bloom.enabled {
+            bloom.insert_hash(h)
+        }
+        let s = h & mask
+        while true {
+            let cur_h = slots[s].head
+            if cur_h == JOIN_HT_EMPTY {
+                slots[s] = I64Slot { key: k, head: r_i.to_u32(), next: JOIN_HT_EMPTY }
+                break
+            }
+            if slots[s].key == k {
+                if !dedup {
+                    if !has_dups {
+                        has_dups = true
+                        chain_next = Vec.with_capacity(n)
+                        for _j in 0..n { chain_next.push(JOIN_HT_EMPTY) }
+                    }
+                    let old_next = slots[s].next
+                    if old_next != JOIN_HT_EMPTY {
+                        chain_next[cur_h.to_u64()] = old_next
+                    }
+                    slots[s].next = cur_h
+                    slots[s].head = r_i.to_u32()
+                }
+                break
+            }
+            s = (s + 1) & mask
+        }
+    }
+    FastI64JoinIndex {
+        rf: I64RuntimeFilter {
+            non_null_count
+            min_key: min_k
+            max_key: max_k
+            use_exact_bitset
+            exact_bits: move exact_bits
+            bloom: move bloom
+        }
+        use_rf
+        weak_hash
+        use_direct: false
+        direct_head: []
+        slots: move slots
+        mask
+        chain_next: move chain_next
+        has_dups
+        null_rows: move null_rows
+        has_any_null
+    }
+}
+
+priv fn FastI64JoinIndex.lookup_head_next(ht: FastI64JoinIndex, k: i64) -> (u32, u32) {
+    if ht.rf.non_null_count == 0 || (ht.use_rf && (k < ht.rf.min_key || k > ht.rf.max_key)) {
+        return (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+    }
+    if ht.rf.use_exact_bitset {
+        let off = i64_u64_diff(k, ht.rf.min_key)
+        if ((ht.rf.exact_bits[off >> 6] >> (off & 63)) & 1u64) == 0u64 {
+            return (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+        }
+    }
+    if ht.use_direct {
+        if k < ht.rf.min_key || k > ht.rf.max_key {
+            return (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+        }
+        let h = ht.direct_head[i64_u64_diff(k, ht.rf.min_key)]
+        if h == JOIN_HT_EMPTY {
+            return (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+        }
+        let nx = if ht.has_dups { ht.chain_next[h.to_u64()] } else { JOIN_HT_EMPTY }
+        return (h, nx)
+    }
+    let h = engine_core.weak_hash_tag(ht.weak_hash, join_hash_i64_fast(k))
+    if ht.rf.bloom.enabled && !ht.rf.bloom.might_contain_hash(h) {
+        return (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+    }
+    let mask = ht.mask
+    let s = h & mask
+    while true {
+        let sl = ht.slots[s]
+        if sl.head == JOIN_HT_EMPTY {
+            return (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+        }
+        if sl.key == k {
+            return (sl.head, sl.next)
+        }
+        s = (s + 1) & mask
+    }
+    (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+}
+
+@derive(Copy)
+priv struct F64Slot {
+    bits: u64
+    head: u32
+    next: u32
+}
+
+priv struct FastF64JoinIndex {
+    rf: F64RuntimeFilter
+    use_rf: bool = true
+    weak_hash: bool = false
+    slots: Vec<F64Slot>
+    mask: u64
+    chain_next: Vec<u32>
+    has_dups: bool
+    null_rows: Vec<u32>
+    has_any_null: bool
+}
+
+priv fn FastF64JoinIndex.build(
+    col: columnar.ColumnVector,
+    null_safe: bool,
+    dedup: bool,
+) -> FastF64JoinIndex {
+    FastF64JoinIndex.build_opts(col, null_safe, dedup, true, false)
+}
+
+priv fn FastF64JoinIndex.build_opts(
+    col: columnar.ColumnVector,
+    null_safe: bool,
+    dedup: bool,
+    use_rf: bool,
+    weak_hash: bool,
+) -> FastF64JoinIndex {
+    let n = col.len
+    let floats = col.floats.view_of()
+    let all_v = col.validity.all_valid
+    let has_num = false
+    let has_nan = false
+    let min_v: f64 = 0.0
+    let max_v: f64 = 0.0
+    let non_null_count: u64 = 0
+    let null_rows: Vec<u32> = []
+    let has_any_null = false
+
+    for r in 0..n {
+        if all_v || col.validity.is_valid(r) {
+            let v = floats[r]
+            if std.f64.is_nan(v) {
+                has_nan = true
+            } else if !has_num {
+                has_num = true
+                min_v = v
+                max_v = v
+            } else {
+                if v < min_v { min_v = v }
+                if v > max_v { max_v = v }
+            }
+            non_null_count += 1
+        } else {
+            has_any_null = true
+            if null_safe && (!dedup || null_rows.is_empty()) {
+                null_rows.push(r.to_u32())
+            }
+        }
+    }
+
+    if non_null_count == 0 {
+        return FastF64JoinIndex {
+            rf: F64RuntimeFilter.empty()
+            slots: []
+            mask: 0
+            chain_next: []
+            has_dups: false
+            null_rows: move null_rows
+            has_any_null
+        }
+    }
+
+    let bloom = if use_rf {
+        JoinBlockedBloom.new(non_null_count)
+    } else {
+        JoinBlockedBloom { words: [], word_mask: 0, enabled: false }
+    }
+    let cap = next_pow2_min16(non_null_count)
+    let mask = cap - 1
+    let empty_slot = F64Slot { bits: 0u64, head: JOIN_HT_EMPTY, next: JOIN_HT_EMPTY }
+    let slots: Vec<F64Slot> = Vec.with_capacity(cap)
+    for _i in 0..cap { slots.push(empty_slot) }
+    let chain_next: Vec<u32> = []
+    let has_dups = false
+
+    let r_i = n
+    while r_i > 0 {
+        r_i -= 1
+        if !all_v && !col.validity.is_valid(r_i) { continue }
+        let bits = columnar.canonical_f64_bits(floats[r_i])
+        let h = engine_core.weak_hash_tag(weak_hash, join_hash_u64(bits))
+        if bloom.enabled { bloom.insert_hash(h) }
+        let s = h & mask
+        while true {
+            let cur_h = slots[s].head
+            if cur_h == JOIN_HT_EMPTY {
+                slots[s] = F64Slot { bits, head: r_i.to_u32(), next: JOIN_HT_EMPTY }
+                break
+            }
+            if slots[s].bits == bits {
+                if !dedup {
+                    if !has_dups {
+                        has_dups = true
+                        chain_next = Vec.with_capacity(n)
+                        for _j in 0..n { chain_next.push(JOIN_HT_EMPTY) }
+                    }
+                    let old_next = slots[s].next
+                    if old_next != JOIN_HT_EMPTY {
+                        chain_next[cur_h.to_u64()] = old_next
+                    }
+                    slots[s].next = cur_h
+                    slots[s].head = r_i.to_u32()
+                }
+                break
+            }
+            s = (s + 1) & mask
+        }
+    }
+
+    FastF64JoinIndex {
+        rf: F64RuntimeFilter {
+            non_null_count
+            has_num
+            has_nan
+            min_val: min_v
+            max_val: max_v
+            bloom: move bloom
+        }
+        use_rf
+        weak_hash
+        slots: move slots
+        mask
+        chain_next: move chain_next
+        has_dups
+        null_rows: move null_rows
+        has_any_null
+    }
+}
+
+priv fn FastF64JoinIndex.lookup_head_next(ht: FastF64JoinIndex, v: f64) -> (u32, u32) {
+    if ht.rf.non_null_count == 0 {
+        return (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+    }
+    if ht.use_rf {
+        if std.f64.is_nan(v) {
+            if !ht.rf.has_nan { return (JOIN_HT_EMPTY, JOIN_HT_EMPTY) }
+        } else if !ht.rf.has_num || v < ht.rf.min_val || v > ht.rf.max_val {
+            return (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+        }
+    }
+    let bits = columnar.canonical_f64_bits(v)
+    let h = engine_core.weak_hash_tag(ht.weak_hash, join_hash_u64(bits))
+    if ht.rf.bloom.enabled && !ht.rf.bloom.might_contain_hash(h) {
+        return (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+    }
+    let mask = ht.mask
+    let s = h & mask
+    while true {
+        let sl = ht.slots[s]
+        if sl.head == JOIN_HT_EMPTY {
+            return (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+        }
+        if sl.bits == bits {
+            return (sl.head, sl.next)
+        }
+        s = (s + 1) & mask
+    }
+    (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+}
+
+@derive(Copy)
+priv struct StrSlot {
+    hash: u64
+    head: u32
+    next: u32
+}
+
+priv struct FastStrJoinIndex {
+    rf: StrRuntimeFilter
+    use_rf: bool = true
+    weak_hash: bool = false
+    slots: Vec<StrSlot>
+    mask: u64
+    chain_next: Vec<u32>
+    has_dups: bool
+    null_rows: Vec<u32>
+    has_any_null: bool
+}
+
+priv fn FastStrJoinIndex.build(
+    col: columnar.ColumnVector,
+    null_safe: bool,
+    dedup: bool,
+) -> FastStrJoinIndex {
+    FastStrJoinIndex.build_opts(col, null_safe, dedup, true, false)
+}
+
+priv fn FastStrJoinIndex.build_opts(
+    col: columnar.ColumnVector,
+    null_safe: bool,
+    dedup: bool,
+    use_rf: bool,
+    weak_hash: bool,
+) -> FastStrJoinIndex {
+    let n = col.len
+    let strs = col.strs.view_of()
+    let all_v = col.validity.all_valid
+    let min_len: u64 = std.u64.MAX
+    let max_len: u64 = 0
+    let non_null_count: u64 = 0
+    let null_rows: Vec<u32> = []
+    let has_any_null = false
+
+    for r in 0..n {
+        if all_v || col.validity.is_valid(r) {
+            let sl = strs[r].len()
+            if sl < min_len { min_len = sl }
+            if sl > max_len { max_len = sl }
+            non_null_count += 1
+        } else {
+            has_any_null = true
+            if null_safe && (!dedup || null_rows.is_empty()) {
+                null_rows.push(r.to_u32())
+            }
+        }
+    }
+
+    if non_null_count == 0 {
+        return FastStrJoinIndex {
+            rf: StrRuntimeFilter.empty()
+            slots: []
+            mask: 0
+            chain_next: []
+            has_dups: false
+            null_rows: move null_rows
+            has_any_null
+        }
+    }
+
+    let bloom = if use_rf {
+        JoinBlockedBloom.new(non_null_count)
+    } else {
+        JoinBlockedBloom { words: [], word_mask: 0, enabled: false }
+    }
+    let cap = next_pow2_min16(non_null_count)
+    let mask = cap - 1
+    let empty_slot = StrSlot { hash: 0u64, head: JOIN_HT_EMPTY, next: JOIN_HT_EMPTY }
+    let slots: Vec<StrSlot> = Vec.with_capacity(cap)
+    for _i in 0..cap { slots.push(empty_slot) }
+    let chain_next: Vec<u32> = []
+    let has_dups = false
+
+    let r_i = n
+    while r_i > 0 {
+        r_i -= 1
+        if !all_v && !col.validity.is_valid(r_i) { continue }
+        let rs = strs[r_i]
+        let rb: [u8] = rs
+        let h = engine_core.weak_hash_tag(weak_hash, join_hash_bytes(rb))
+        if bloom.enabled { bloom.insert_hash(h) }
+        let s = (h ^ (h >> 32)) & mask
+        while true {
+            let cur_h = slots[s].head
+            if cur_h == JOIN_HT_EMPTY {
+                slots[s] = StrSlot { hash: h, head: r_i.to_u32(), next: JOIN_HT_EMPTY }
+                break
+            }
+            if slots[s].hash == h && strs[cur_h.to_u64()] == rs {
+                if !dedup {
+                    if !has_dups {
+                        has_dups = true
+                        chain_next = Vec.with_capacity(n)
+                        for _j in 0..n { chain_next.push(JOIN_HT_EMPTY) }
+                    }
+                    let old_next = slots[s].next
+                    if old_next != JOIN_HT_EMPTY {
+                        chain_next[cur_h.to_u64()] = old_next
+                    }
+                    slots[s].next = cur_h
+                    slots[s].head = r_i.to_u32()
+                }
+                break
+            }
+            s = (s + 1) & mask
+        }
+    }
+
+    FastStrJoinIndex {
+        rf: StrRuntimeFilter {
+            non_null_count
+            min_len
+            max_len
+            bloom: move bloom
+        }
+        use_rf
+        weak_hash
+        slots: move slots
+        mask
+        chain_next: move chain_next
+        has_dups
+        null_rows: move null_rows
+        has_any_null
+    }
+}
+
+priv fn FastStrJoinIndex.lookup_head_next(
+    ht: FastStrJoinIndex,
+    build_strs: [str],
+    probe_s: str,
+) -> (u32, u32) {
+    if ht.rf.non_null_count == 0 {
+        return (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+    }
+    if ht.use_rf {
+        let slen = probe_s.len()
+        if slen < ht.rf.min_len || slen > ht.rf.max_len {
+            return (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+        }
+    }
+    let pb: [u8] = probe_s
+    let h = engine_core.weak_hash_tag(ht.weak_hash, join_hash_bytes(pb))
+    if ht.rf.bloom.enabled && !ht.rf.bloom.might_contain_hash(h) {
+        return (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+    }
+    let mask = ht.mask
+    let s = (h ^ (h >> 32)) & mask
+    while true {
+        let sl = ht.slots[s]
+        if sl.head == JOIN_HT_EMPTY {
+            return (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+        }
+        if sl.hash == h && build_strs[sl.head.to_u64()] == probe_s {
+            return (sl.head, sl.next)
+        }
+        s = (s + 1) & mask
+    }
+    (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
+}
+
+// ----------------------------------------------------------------------------
+// 3. Chunk Helpers & Output Materialization for Parallel / Chunked Probe
+// ----------------------------------------------------------------------------
+
+// Namespace-scoped helpers for unit tests
+priv fn fast_i64_index_build(col: columnar.ColumnVector, null_safe: bool, dedup: bool) -> FastI64JoinIndex {
+    FastI64JoinIndex.build(col, null_safe, dedup)
+}
+
+priv fn fast_i64_index_lookup(ht: FastI64JoinIndex, k: i64) -> (u32, u32) {
+    ht.lookup_head_next(k)
+}
+
+priv fn fast_i64_rf_check(rf: I64RuntimeFilter, k: i64) -> bool {
+    rf.might_contain_with_hash(k, join_hash_i64_fast(k))
+}
+
+priv fn fast_f64_index_build(col: columnar.ColumnVector, null_safe: bool, dedup: bool) -> FastF64JoinIndex {
+    FastF64JoinIndex.build(col, null_safe, dedup)
+}
+
+priv fn fast_f64_index_lookup(ht: FastF64JoinIndex, v: f64) -> (u32, u32) {
+    ht.lookup_head_next(v)
+}
+
+priv fn fast_str_index_build(col: columnar.ColumnVector, null_safe: bool, dedup: bool) -> FastStrJoinIndex {
+    FastStrJoinIndex.build(col, null_safe, dedup)
+}
+
+priv fn fast_str_index_lookup(ht: FastStrJoinIndex, build_strs: [str], probe_s: str) -> (u32, u32) {
+    ht.lookup_head_next(build_strs, probe_s)
+}
+
+priv fn fast_i64_index_build_opts(col: columnar.ColumnVector, null_safe: bool, dedup: bool, use_rf: bool, weak_hash: bool) -> FastI64JoinIndex {
+    if use_rf && !weak_hash {
+        fast_i64_index_build(col, null_safe, dedup)
+    } else {
+        FastI64JoinIndex.build_opts(col, null_safe, dedup, use_rf, weak_hash)
+    }
+}
+
+priv fn fast_f64_index_build_opts(col: columnar.ColumnVector, null_safe: bool, dedup: bool, use_rf: bool, weak_hash: bool) -> FastF64JoinIndex {
+    if use_rf && !weak_hash {
+        fast_f64_index_build(col, null_safe, dedup)
+    } else {
+        FastF64JoinIndex.build_opts(col, null_safe, dedup, use_rf, weak_hash)
+    }
+}
+
+priv fn fast_str_index_build_opts(col: columnar.ColumnVector, null_safe: bool, dedup: bool, use_rf: bool, weak_hash: bool) -> FastStrJoinIndex {
+    if use_rf && !weak_hash {
+        fast_str_index_build(col, null_safe, dedup)
+    } else {
+        FastStrJoinIndex.build_opts(col, null_safe, dedup, use_rf, weak_hash)
+    }
+}

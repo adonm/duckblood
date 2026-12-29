@@ -1,0 +1,884 @@
+namespace duckblood.engine
+
+priv struct JoinPrepSides {
+    l_scope: engine_expr.EvalScope
+    r_scope: engine_expr.EvalScope
+    ln: u64
+    rn: u64
+    on_vol_cross: bool
+    residuals_have_throwing_guard: bool
+}
+
+priv struct JoinResidualPlan {
+    always_false: bool = false
+    has_l_mask: bool = false
+    l_mask: Vec<bool> = []
+    has_r_mask: bool = false
+    r_mask: Vec<bool> = []
+    fast_cmps: Vec<FastCmpPred> = []
+}
+
+priv struct JoinMatchOut {
+    l_match_rows: Vec<u32>
+    r_match_rows: Vec<u32>
+    l_has_nulls: bool = false
+    r_has_nulls: bool = false
+}
+
+priv struct JoinBranchCtx {
+    work_arena: sqlparser.AstArena
+    eff_kind: sqlparser.JoinKind
+    ln: u64
+    rn: u64
+    has_l_mask: bool
+    l_mask: Vec<bool>
+    has_r_mask: bool
+    r_mask: Vec<bool>
+    residuals: Vec<sqlparser.ExprId>
+    fast_cmps: Vec<FastCmpPred>
+    full_scope: engine_expr.EvalScope
+    ctes: Map<str, TableData>
+    outer_vals: Map<str, columnar.Value>
+    join_corr: Set<sqlparser.QueryId>
+}
+
+priv struct JoinMatSpec {
+    out_ncols: u64
+    ln: u64
+    rn: u64
+    is_semi_anti: bool
+    coalesce_using: bool
+    using_l_to_r: Map<u64, u64>
+    skip_right_cols: Set<u64>
+    l_match_rows: Vec<u32>
+    r_match_rows: Vec<u32>
+    l_has_nulls: bool
+    r_has_nulls: bool
+    l_new_pq: Vec<str>
+    r_new_pq: Vec<str>
+}
+
+priv fn join_record_match_pair(
+    eff_kind: sqlparser.JoinKind,
+    track_right: bool,
+    lu: u32,
+    ru: u32,
+    mut right_matched: Vec<bool>,
+    mut out: JoinMatchOut,
+) -> bool {
+    if track_right { right_matched[ru.to_u64()] = true }
+    if eff_kind is .Semi {
+        out.l_match_rows.push(lu)
+        return true
+    }
+    if eff_kind is .Anti { return true }
+    out.l_match_rows.push(lu)
+    out.r_match_rows.push(ru)
+    false
+}
+
+priv fn join_emit_unmatched_left(eff_kind: sqlparser.JoinKind, lu: u32, mut out: JoinMatchOut) {
+    if eff_kind is .Anti {
+        out.l_match_rows.push(lu)
+    } else if eff_kind is .Left || eff_kind is .Full {
+        out.l_match_rows.push(lu)
+        out.r_match_rows.push(JOIN_NO_ROW)
+        out.r_has_nulls = true
+    }
+}
+
+priv fn join_emit_unmatched_right(track_right: bool, rn: u64, right_matched: [bool], mut out: JoinMatchOut) {
+    if !track_right { return }
+    for r in 0..rn {
+        if !right_matched[r] {
+            out.l_match_rows.push(JOIN_NO_ROW)
+            out.r_match_rows.push(r.to_u32())
+            out.l_has_nulls = true
+        }
+    }
+}
+
+priv fn join_materialize_residual_subqueries(
+    mut eng: Engine,
+    work_arena: sqlparser.AstArena,
+    residuals: [sqlparser.ExprId],
+    full_scope: engine_expr.EvalScope,
+    ctes: Map<str, TableData>,
+    outer_vals: Map<str, columnar.Value>,
+    mut join_sq: engine_expr.SubqueryCache,
+) -> Set<sqlparser.QueryId> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let join_corr: Set<sqlparser.QueryId> = Set.new()
+    if residuals.is_empty() { return join_corr }
+    let jq: Set<str> = Set.new()
+    for q in full_scope.qualifiers {
+        if !q.is_empty() { let _ = jq.insert(sqlparser.to_upper_ascii(q)) }
+    }
+    let jc: Set<str> = Set.new()
+    for c in full_scope.schema.columns {
+        let _ = jc.insert(sqlparser.to_upper_ascii(c.name))
+    }
+    let _ = jc.insert("ROWID")
+    let ov_ks = outer_vals.keys_view()
+    for ok in ov_ks {
+        let _ = jc.insert(ok.clone())
+        if (try ok.find(".")).ok() is .Some(dot) && dot > 0 {
+            let _ = jq.insert(ok[0..dot].clone())
+        }
+    }
+    for rid in residuals {
+        materialize_expr_subqueries_ext(mut eng, work_arena, rid, ctes, jq, jc, mut join_sq, mut join_corr)?
+    }
+    join_corr
+}
+
+priv fn join_try_promote_one_equijoin(
+    eng: Engine,
+    work_arena: sqlparser.AstArena,
+    rid: sqlparser.ExprId,
+    l_scope: engine_expr.EvalScope,
+    r_scope: engine_expr.EvalScope,
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    join_sq: engine_expr.SubqueryCache,
+    mut expr_lkey_cols: Vec<columnar.ColumnVector>,
+    mut expr_rkey_cols: Vec<columnar.ColumnVector>,
+    mut expr_rkey_eids: Vec<sqlparser.ExprId>,
+    mut expr_null_safe: Vec<bool>,
+) -> bool {
+    let .Binary { op, left: el, right: er } = work_arena.exprs[rid.raw.to_u64()] else { return false }
+    if !(op is .Eq || op is .IsNotDistinctFrom) || expr_has_collate(work_arena, rid) { return false }
+    let r_refs = collect_expr_subquery_refs(work_arena, rid)
+    if !r_refs.scalars.is_empty() || !r_refs.lists.is_empty() || !r_refs.exists.is_empty()
+        || engine_expr.expr_has_volatile_call(work_arena, rid, 0u32)
+    {
+        return false
+    }
+    let el_ref_l = join_expr_refs_scope_excl(work_arena, el, l_scope, r_scope)
+    let el_ref_r = join_expr_refs_scope_excl(work_arena, el, r_scope, l_scope)
+    let er_ref_l = join_expr_refs_scope_excl(work_arena, er, l_scope, r_scope)
+    let er_ref_r = join_expr_refs_scope_excl(work_arena, er, r_scope, l_scope)
+    let l_on_l = el_ref_l && !el_ref_r && join_expr_belongs_strictly_to_scope(work_arena, el, l_scope, r_scope, 0u32)
+    let r_on_r = er_ref_r && !er_ref_l && join_expr_belongs_strictly_to_scope(work_arena, er, r_scope, l_scope, 0u32)
+    let l_on_r = !l_on_l && el_ref_r && !el_ref_l && join_expr_belongs_strictly_to_scope(work_arena, el, r_scope, l_scope, 0u32)
+    let r_on_l = !r_on_r && er_ref_l && !er_ref_r && join_expr_belongs_strictly_to_scope(work_arena, er, l_scope, r_scope, 0u32)
+    if !((l_on_l && r_on_r) || (l_on_r && r_on_l)) { return false }
+    let (le_side, re_side) = if l_on_l && r_on_r { (el, er) } else { (er, el) }
+    let .Some(lc) = (try engine_expr.eval_expr_chunk_full(work_arena, le_side, l_scope, lchunk, eng.fts_indexes, join_sq)).ok() else { return false }
+    let .Some(rc) = (try engine_expr.eval_expr_chunk_full(work_arena, re_side, r_scope, rchunk, eng.fts_indexes, join_sq)).ok() else { return false }
+    if !types_hash_compat(lc.ty, rc.ty) { return false }
+    expr_lkey_cols.push(move lc)
+    expr_rkey_cols.push(move rc)
+    expr_rkey_eids.push(re_side)
+    expr_null_safe.push(op is .IsNotDistinctFrom)
+    true
+}
+
+priv fn join_promote_expr_equijoins(
+    eng: Engine,
+    work_arena: sqlparser.AstArena,
+    sides: JoinPrepSides,
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    join_sq: engine_expr.SubqueryCache,
+    mut residuals: Vec<sqlparser.ExprId>,
+) -> (Vec<columnar.ColumnVector>, Vec<columnar.ColumnVector>, Vec<sqlparser.ExprId>, Vec<bool>) {
+    let expr_lkey_cols: Vec<columnar.ColumnVector> = []
+    let expr_rkey_cols: Vec<columnar.ColumnVector> = []
+    let expr_rkey_eids: Vec<sqlparser.ExprId> = []
+    let expr_null_safe: Vec<bool> = []
+    if residuals.is_empty() || sides.ln == 0 || sides.rn == 0 || sides.on_vol_cross {
+        return (move expr_lkey_cols, move expr_rkey_cols, move expr_rkey_eids, move expr_null_safe)
+    }
+    let kept_res: Vec<sqlparser.ExprId> = []
+    for rid in residuals {
+        if sides.residuals_have_throwing_guard && w23_pushdown_expr_may_throw(work_arena, rid, 0u32) {
+            kept_res.push(rid)
+            continue
+        }
+        let promoted = join_try_promote_one_equijoin(
+            eng, work_arena, rid, sides.l_scope, sides.r_scope, lchunk, rchunk, join_sq,
+            mut expr_lkey_cols, mut expr_rkey_cols, mut expr_rkey_eids, mut expr_null_safe,
+        )
+        if !promoted { kept_res.push(rid) }
+    }
+    if !expr_lkey_cols.is_empty() {
+        residuals = move kept_res
+    }
+    (move expr_lkey_cols, move expr_rkey_cols, move expr_rkey_eids, move expr_null_safe)
+}
+
+priv fn join_apply_side_mask(col: columnar.ColumnVector, n: u64, mut has_mask: bool, mut mask: Vec<bool>) {
+    if !has_mask {
+        has_mask = true
+        mask = Vec.with_capacity(n)
+        for i in 0..n { mask.push(join_val_is_truthy(col.get_value(i))) }
+    } else {
+        for i in 0..n {
+            if mask[i] && !join_val_is_truthy(col.get_value(i)) { mask[i] = false }
+        }
+    }
+}
+
+priv fn join_try_eval_const_residual(
+    eng: Engine,
+    work_arena: sqlparser.AstArena,
+    rid: sqlparser.ExprId,
+    join_sq: engine_expr.SubqueryCache,
+) -> Option<bool> {
+    let dummy = columnar.DataChunk.from_columns([columnar.ColumnVector.constant(.Int64(0), 1)])
+    let dummy_scope = engine_expr.EvalScope {
+        schema: columnar.Schema.new([columnar.ColumnDef { name: "__dummy", ty: .Int64 }])
+        qualifiers: [""]
+    }
+    let .Some(cv) = (try engine_expr.eval_expr_chunk_full(work_arena, rid, dummy_scope, dummy, eng.fts_indexes, join_sq)).ok() else {
+        return .None
+    }
+    .Some(join_val_is_truthy(cv.get_value(0)))
+}
+
+priv fn join_classify_pure_residual(
+    eng: Engine,
+    work_arena: sqlparser.AstArena,
+    rid: sqlparser.ExprId,
+    l_scope: engine_expr.EvalScope,
+    r_scope: engine_expr.EvalScope,
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    join_sq: engine_expr.SubqueryCache,
+    ln: u64,
+    rn: u64,
+    non_empty: bool,
+    mut plan: JoinResidualPlan,
+) -> bool fails { engine_core.Error } {
+    let ref_l = join_expr_refs_scope(work_arena, rid, l_scope)
+    let ref_r = join_expr_refs_scope(work_arena, rid, r_scope)
+    if !ref_l && !ref_r {
+        if join_try_eval_const_residual(eng, work_arena, rid, join_sq) is .Some(truthy) {
+            if !truthy { plan.always_false = true }
+            return true
+        }
+        return false
+    }
+    if ref_l && !ref_r && join_expr_belongs_strictly_to_scope(work_arena, rid, l_scope, r_scope, 0u32) {
+        if (try engine_expr.eval_expr_chunk_full(work_arena, rid, l_scope, lchunk, eng.fts_indexes, join_sq)).ok() is .Some(lv) {
+            join_apply_side_mask(lv, ln, mut plan.has_l_mask, mut plan.l_mask)
+            return true
+        }
+    }
+    if !ref_l && ref_r && join_expr_belongs_strictly_to_scope(work_arena, rid, r_scope, l_scope, 0u32) {
+        if (try engine_expr.eval_expr_chunk_full(work_arena, rid, r_scope, rchunk, eng.fts_indexes, join_sq)).ok() is .Some(rv) {
+            join_apply_side_mask(rv, rn, mut plan.has_r_mask, mut plan.r_mask)
+            return true
+        }
+    }
+    if split_join_comparison(work_arena, rid, l_scope, r_scope) is .Some((le, re, op)) {
+        if (try engine_expr.eval_expr_chunk_full(work_arena, le, l_scope, lchunk, eng.fts_indexes, join_sq)).ok() is .Some(lc)
+            && (try engine_expr.eval_expr_chunk_full(work_arena, re, r_scope, rchunk, eng.fts_indexes, join_sq)).ok() is .Some(rc)
+        {
+            validate_join_cmp_types(lc.ty, rc.ty, non_empty)?
+            plan.fast_cmps.push(FastCmpPred { lcol: move lc, rcol: move rc, op })
+            return true
+        }
+    }
+    try_extract_between_fast_cmps(
+        work_arena, rid, l_scope, r_scope, lchunk, rchunk, eng.fts_indexes, join_sq, non_empty, mut plan.fast_cmps,
+    )?
+}
+
+priv fn join_classify_residuals(
+    mut eng: Engine,
+    work_arena: sqlparser.AstArena,
+    sides: JoinPrepSides,
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    join_sq: engine_expr.SubqueryCache,
+    join_corr: Set<sqlparser.QueryId>,
+    non_empty: bool,
+    precompute_join_sequences: bool,
+    mut residuals: Vec<sqlparser.ExprId>,
+) -> JoinResidualPlan fails { engine_core.Error } {
+    let plan = JoinResidualPlan {}
+    if residuals.is_empty() || sides.ln == 0 || sides.rn == 0 || !join_corr.is_empty() || (sides.on_vol_cross && !precompute_join_sequences) {
+        return plan
+    }
+    let kept_res: Vec<sqlparser.ExprId> = []
+    let seen_volatile_res = false
+    for rid in residuals {
+        let r_refs = collect_expr_subquery_refs(work_arena, rid)
+        let no_subq = r_refs.scalars.is_empty() && r_refs.lists.is_empty() && r_refs.exists.is_empty()
+        let has_sequence = expr_has_seq_call_iter(work_arena, rid)
+        let has_collation = expr_has_collate(work_arena, rid)
+        if precompute_join_sequences && has_sequence && no_subq && !has_collation
+            && join_expr_refs_scope(work_arena, rid, sides.l_scope) && join_expr_refs_scope(work_arena, rid, sides.r_scope)
+            && split_join_comparison(work_arena, rid, sides.l_scope, sides.r_scope) is .Some((le, re, op))
+        {
+            let rc = eval_expr_chunk_seq_safe(mut eng, work_arena, re, sides.r_scope, rchunk, join_sq)?
+            let lc = eval_expr_chunk_seq_safe(mut eng, work_arena, le, sides.l_scope, lchunk, join_sq)?
+            validate_join_cmp_types(lc.ty, rc.ty, non_empty)?
+            plan.fast_cmps.push(FastCmpPred { lcol: move lc, rcol: move rc, op })
+            continue
+        }
+        let is_pure = !sides.on_vol_cross && no_subq && !has_sequence && !has_collation
+            && !engine_expr.expr_has_volatile_call(work_arena, rid, 0u32)
+        if !is_pure || seen_volatile_res {
+            if !is_pure { seen_volatile_res = true }
+            kept_res.push(rid)
+            continue
+        }
+        if sides.residuals_have_throwing_guard && w23_pushdown_expr_may_throw(work_arena, rid, 0u32) {
+            kept_res.push(rid)
+            continue
+        }
+        let handled = join_classify_pure_residual(
+            eng, work_arena, rid, sides.l_scope, sides.r_scope, lchunk, rchunk, join_sq, sides.ln, sides.rn, non_empty, mut plan,
+        )?
+        if plan.always_false { break }
+        if !handled { kept_res.push(rid) }
+    }
+    residuals = move kept_res
+    plan
+}
+
+priv fn join_pair_passes_residuals(
+    mut eng: Engine,
+    ctx: JoinBranchCtx,
+    residuals: [sqlparser.ExprId],
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    l: u64,
+    r: u64,
+    mut join_sq: engine_expr.SubqueryCache,
+) -> bool needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    if !ctx.fast_cmps.is_empty() && !eval_all_fast_cmps(ctx.fast_cmps.view_of(), l, r) { return false }
+    if residuals.is_empty() { return true }
+    eval_join_residuals_pair_ext(
+        mut eng, ctx.work_arena, residuals, ctx.full_scope, lchunk, rchunk, l, r,
+        ctx.ctes, ctx.outer_vals, mut join_sq, ctx.join_corr,
+    )?
+}
+
+priv fn join_try_match_pair(
+    mut eng: Engine,
+    ctx: JoinBranchCtx,
+    track_right: bool,
+    l: u64,
+    r: u64,
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    mut join_sq: engine_expr.SubqueryCache,
+    mut right_matched: Vec<bool>,
+    mut matched: bool,
+    mut out: JoinMatchOut,
+) -> bool needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    if !join_pair_passes_residuals(mut eng, ctx, ctx.residuals.view_of(), lchunk, rchunk, l, r, mut join_sq)? {
+        return false
+    }
+    matched = true
+    join_record_match_pair(ctx.eff_kind, track_right, l.to_u32(), r.to_u32(), mut right_matched, mut out)
+}
+
+priv fn join_spatial_probe_row(
+    mut eng: Engine,
+    ctx: JoinBranchCtx,
+    sp: SpatialJoinSpec,
+    tree: geo.RTree,
+    track_right: bool,
+    l: u64,
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    mut join_sq: engine_expr.SubqueryCache,
+    mut right_matched: Vec<bool>,
+    mut out: JoinMatchOut,
+) -> bool needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let .Some(lb) = engine_expr.value_to_bbox(lchunk.columns[sp.l_col].get_value(l)) else { return false }
+    if bbox_has_nan(lb) { return false }
+    let qbox = if sp.pad > 0.0 {
+        geo.BBox.new(lb.min_x - sp.pad, lb.min_y - sp.pad, lb.max_x + sp.pad, lb.max_y + sp.pad)
+    } else {
+        lb
+    }
+    let cands = tree.query_bbox(qbox)
+    if cands.len() > 1 { cands.sort() }
+    let matched = false
+    for ci in 0..cands.len() {
+        if join_try_match_pair(mut eng, ctx, track_right, l, cands[ci], lchunk, rchunk, mut join_sq, mut right_matched, mut matched, mut out)? {
+            break
+        }
+    }
+    matched
+}
+
+priv fn join_exec_spatial_rtree(
+    mut eng: Engine,
+    ctx: JoinBranchCtx,
+    sp: SpatialJoinSpec,
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    mut join_sq: engine_expr.SubqueryCache,
+    mut out: JoinMatchOut,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let track_right = ctx.eff_kind is .Right || ctx.eff_kind is .Full
+    let right_matched = Vec.filled(if track_right { ctx.rn } else { 0 }, false)
+    let r_items: Vec<(u64, geo.BBox)> = Vec.with_capacity(ctx.rn)
+    for r in 0..ctx.rn {
+        if ctx.has_r_mask && !ctx.r_mask[r] { continue }
+        if engine_expr.value_to_bbox(rchunk.columns[sp.r_col].get_value(r)) is .Some(rb) && !bbox_has_nan(rb) {
+            r_items.push((r, rb))
+        }
+    }
+    let tree = geo.RTree.build(r_items.view_of())
+    for l in 0..ctx.ln {
+        let matched = if !ctx.has_l_mask || ctx.l_mask[l] {
+            join_spatial_probe_row(mut eng, ctx, sp, tree, track_right, l, lchunk, rchunk, mut join_sq, mut right_matched, mut out)?
+        } else {
+            false
+        }
+        if !matched { join_emit_unmatched_left(ctx.eff_kind, l.to_u32(), mut out) }
+    }
+    join_emit_unmatched_right(track_right, ctx.rn, right_matched.view_of(), mut out)
+}
+
+priv fn join_build_disjunct_hts(
+    disj_branches: [DisjunctEqBranch],
+    rn: u64,
+    has_r_mask: bool,
+    r_mask: [bool],
+) -> (Vec<FlatHashTable>, Vec<Vec<u64>>) {
+    let k = disj_branches.len()
+    let hts: Vec<FlatHashTable> = Vec.with_capacity(k)
+    let all_lhashes: Vec<Vec<u64>> = Vec.with_capacity(k)
+    for d in 0..k {
+        let l_as_f64 = disj_branches[d].rcol.ty is .Float64 && disj_branches[d].lcol.ty is .Int64
+        let r_as_f64 = disj_branches[d].lcol.ty is .Float64 && disj_branches[d].rcol.ty is .Int64
+        let lhd: Vec<u64> = []
+        let rhd: Vec<u64> = []
+        hash_join_col_into(disj_branches[d].lcol, l_as_f64, mut lhd, false)
+        hash_join_col_into(disj_branches[d].rcol, r_as_f64, mut rhd, false)
+        let htd = flat_ht_new_empty(rn, move rhd)
+        let r_i = rn
+        while r_i > 0 {
+            r_i -= 1
+            if has_r_mask && !r_mask[r_i] { continue }
+            if !disj_branches[d].null_safe
+                && !disj_branches[d].rcol.validity.all_valid
+                && !disj_branches[d].rcol.validity.is_valid(r_i)
+            {
+                continue
+            }
+            flat_ht_insert_row(mut htd, r_i)
+        }
+        hts.push(move htd)
+        all_lhashes.push(move lhd)
+    }
+    (move hts, move all_lhashes)
+}
+
+priv fn join_probe_disjunct_branch(
+    mut eng: Engine,
+    ctx: JoinBranchCtx,
+    br: DisjunctEqBranch,
+    ht: FlatHashTable,
+    lh: u64,
+    l: u64,
+    gen: u32,
+    track_right: bool,
+    other_res: [sqlparser.ExprId],
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    mut join_sq: engine_expr.SubqueryCache,
+    mut seen_r: Vec<u32>,
+    mut right_matched: Vec<bool>,
+    mut matched: bool,
+    mut out: JoinMatchOut,
+) -> bool needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    if !br.null_safe && !br.lcol.validity.all_valid && !br.lcol.validity.is_valid(l) {
+        return false
+    }
+    let cur = ht.head[flat_ht_slot(ht, lh)]
+    while cur != JOIN_HT_EMPTY {
+        let r = cur.to_u64()
+        if seen_r[r] != gen && ht.hashes[r] == lh && col_rows_key_eq(br.lcol, l, br.rcol, r) {
+            seen_r[r] = gen
+            if join_pair_passes_residuals(mut eng, ctx, other_res, lchunk, rchunk, l, r, mut join_sq)? {
+                matched = true
+                if join_record_match_pair(ctx.eff_kind, track_right, l.to_u32(), cur, mut right_matched, mut out) {
+                    return true
+                }
+            }
+        }
+        cur = ht.next[r]
+    }
+    false
+}
+
+priv fn join_exec_disjunct_or_hash(
+    mut eng: Engine,
+    ctx: JoinBranchCtx,
+    or_res_idx: u64,
+    disj_branches: [DisjunctEqBranch],
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    mut join_sq: engine_expr.SubqueryCache,
+    mut out: JoinMatchOut,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let k = disj_branches.len()
+    let (hts, all_lhashes) = join_build_disjunct_hts(disj_branches, ctx.rn, ctx.has_r_mask, ctx.r_mask.view_of())
+    let other_res: Vec<sqlparser.ExprId> = []
+    for ri in 0..ctx.residuals.len() {
+        if ri != or_res_idx { other_res.push(ctx.residuals[ri]) }
+    }
+    let track_right = ctx.eff_kind is .Right || ctx.eff_kind is .Full
+    let right_matched = Vec.filled(if track_right { ctx.rn } else { 0 }, false)
+    let seen_r = Vec.filled(ctx.rn, 0u32)
+    let gen: u32 = 0u32
+    for l in 0..ctx.ln {
+        let matched = false
+        if !ctx.has_l_mask || ctx.l_mask[l] {
+            gen += 1
+            if gen == 0u32 {
+                for si in 0..ctx.rn { seen_r[si] = 0u32 }
+                gen = 1u32
+            }
+            for d in 0..k {
+                let stop_l = join_probe_disjunct_branch(
+                    mut eng, ctx, disj_branches[d], hts[d], all_lhashes[d][l], l, gen,
+                    track_right, other_res.view_of(), lchunk, rchunk, mut join_sq,
+                    mut seen_r, mut right_matched, mut matched, mut out,
+                )?
+                if stop_l { break }
+            }
+        }
+        if !matched { join_emit_unmatched_left(ctx.eff_kind, l.to_u32(), mut out) }
+    }
+    join_emit_unmatched_right(track_right, ctx.rn, right_matched.view_of(), mut out)
+}
+
+priv fn join_nlj_inner_cross(
+    mut eng: Engine,
+    ctx: JoinBranchCtx,
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    mut join_sq: engine_expr.SubqueryCache,
+    mut out: JoinMatchOut,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    for r in 0..ctx.rn {
+        if ctx.has_r_mask && !ctx.r_mask[r] { continue }
+        let ru = r.to_u32()
+        for l in 0..ctx.ln {
+            if ctx.has_l_mask && !ctx.l_mask[l] { continue }
+            if !join_pair_passes_residuals(mut eng, ctx, ctx.residuals.view_of(), lchunk, rchunk, l, r, mut join_sq)? {
+                continue
+            }
+            out.l_match_rows.push(l.to_u32())
+            out.r_match_rows.push(ru)
+        }
+    }
+}
+
+priv fn join_nlj_probe_left_row(
+    mut eng: Engine,
+    ctx: JoinBranchCtx,
+    l: u64,
+    track_right: bool,
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    mut join_sq: engine_expr.SubqueryCache,
+    mut right_matched: Vec<bool>,
+    mut out: JoinMatchOut,
+) -> bool needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let matched = false
+    for r in 0..ctx.rn {
+        if ctx.has_r_mask && !ctx.r_mask[r] { continue }
+        if join_try_match_pair(mut eng, ctx, track_right, l, r, lchunk, rchunk, mut join_sq, mut right_matched, mut matched, mut out)? {
+            break
+        }
+    }
+    matched
+}
+
+priv fn join_exec_nested_loop(
+    mut eng: Engine,
+    ctx: JoinBranchCtx,
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    mut join_sq: engine_expr.SubqueryCache,
+    mut out: JoinMatchOut,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    if ctx.eff_kind is .Inner || ctx.eff_kind is .Cross {
+        join_nlj_inner_cross(mut eng, ctx, lchunk, rchunk, mut join_sq, mut out)?
+        return
+    }
+    let track_right = ctx.eff_kind is .Right || ctx.eff_kind is .Full
+    let right_matched = Vec.filled(if track_right { ctx.rn } else { 0 }, false)
+    for l in 0..ctx.ln {
+        let matched = if !ctx.has_l_mask || ctx.l_mask[l] {
+            join_nlj_probe_left_row(mut eng, ctx, l, track_right, lchunk, rchunk, mut join_sq, mut right_matched, mut out)?
+        } else {
+            false
+        }
+        if !matched { join_emit_unmatched_left(ctx.eff_kind, l.to_u32(), mut out) }
+    }
+    join_emit_unmatched_right(track_right, ctx.rn, right_matched.view_of(), mut out)
+}
+
+priv fn join_log_multi_key_rf(
+    mut eng: Engine,
+    eff_kind: sqlparser.JoinKind,
+    cond_str: str,
+    n_hk: u64,
+    rkeys: [u64],
+    rchunk: columnar.DataChunk,
+    expr_rkey_cols: [columnar.ColumnVector],
+) {
+    let jt_s_mk = w23_format_join_type(eff_kind, false)
+    let params_mk = engine_expr.format_json_object_nested([
+        ("Join Type", .Varchar(jt_s_mk)),
+        ("Conditions", .Varchar(cond_str.clone())),
+    ])
+    let mem_lim_mk = agg_get_memory_limit_bytes(eng) ?? 536870912u64
+    let per_key_budget_bits = std.num.max(mem_lim_mk / (n_hk * 4u64), 65536u64) * 8u64
+    let per_key_max_span = std.num.min(per_key_budget_bits, 16777216u64)
+    for ki in 0..n_hk {
+        let bcol_mk: columnar.ColumnVector = if ki < rkeys.len() {
+            rchunk.columns[rkeys[ki]]
+        } else {
+            expr_rkey_cols[ki - rkeys.len()]
+        }
+        let is_prefix = if bcol_mk.ty is .Int64 {
+            let dom = w23_analyze_i64_domain(bcol_mk)
+            dom.has_non_null && dom.span_fits_u64 && (dom.diff + 1u64) <= per_key_max_span
+        } else {
+            false
+        }
+        let kind_s = if is_prefix { "PREFIX_RANGE" } else { "BLOOM_FILTER" }
+        let rf_info_mk = engine_expr.format_json_object_nested([
+            ("kind", .Varchar(kind_s)),
+            ("input_expression", .Varchar("#0")),
+        ])
+        emit_physical_operator_log(mut eng, PhysicalOpLogRecord {
+            op_type: "HASH_JOIN", op_name: "HASH_JOIN", class_name: "PhysicalHashJoin",
+            event_name: "PublishRuntimeFilter", info_json: rf_info_mk, params_json: params_mk.clone(),
+        })
+    }
+    let rf_info_comp = engine_expr.format_json_object_nested([
+        ("kind", .Varchar("composite_bloom")),
+        ("input_expression", .Varchar("#0")),
+    ])
+    emit_physical_operator_log(mut eng, PhysicalOpLogRecord {
+        op_type: "HASH_JOIN", op_name: "HASH_JOIN", class_name: "PhysicalHashJoin",
+        event_name: "PublishRuntimeFilter", info_json: rf_info_comp, params_json: params_mk.clone(),
+    })
+}
+
+priv fn join_log_hash_phys_op(
+    mut eng: Engine,
+    work_arena: sqlparser.AstArena,
+    on: Option<sqlparser.ExprId>,
+    eff_using_cols: [str],
+    l_scope: engine_expr.EvalScope,
+    r_scope: engine_expr.EvalScope,
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    eff_kind: sqlparser.JoinKind,
+    is_semi_anti: bool,
+    lkeys: [u64],
+    rkeys: [u64],
+    expr_lkey_cols: [columnar.ColumnVector],
+    expr_rkey_cols: [columnar.ColumnVector],
+    expr_rkey_eids: [sqlparser.ExprId],
+    all_null_safe: [bool],
+    has_extra_log: bool,
+    ln: u64,
+    rn: u64,
+    n_hk: u64,
+    l_match_rows: [u32],
+    r_match_rows: [u32],
+) {
+    let total_out = l_match_rows.len()
+    let probe_matches: u64 = if is_semi_anti || eff_kind is .Inner {
+        total_out
+    } else {
+        let pm: u64 = 0
+        for mi in 0..total_out {
+            if l_match_rows[mi] != JOIN_NO_ROW && r_match_rows[mi] != JOIN_NO_ROW { pm += 1 }
+        }
+        pm
+    }
+    let cond_str = w23_format_join_cond_str(
+        work_arena, on, eff_using_cols, l_scope, r_scope, lkeys, rkeys, all_null_safe,
+    )
+    w23_log_general_hash_join_result(
+        mut eng, work_arena, l_scope, r_scope, lchunk, rchunk, eff_kind,
+        lkeys, rkeys, expr_lkey_cols, expr_rkey_cols, expr_rkey_eids,
+        all_null_safe, has_extra_log, ln, rn, probe_matches, cond_str,
+    )
+    if n_hk < 2 || w23_optimizer_disabled(eng, "join_filter_pushdown") || w23_is_force_external(eng) {
+        return
+    }
+    if eff_kind is .Left && rn * 20 >= ln {
+        let jt_s_lbf = w23_format_join_type(eff_kind, false)
+        let params_lbf = engine_expr.format_json_object_nested([
+            ("Join Type", .Varchar(jt_s_lbf)),
+            ("Conditions", .Varchar(cond_str.clone())),
+        ])
+        let lbf_info = engine_expr.format_json_object_nested([
+            ("probe_filter", .Varchar("BLOOM_FILTER")),
+        ])
+        emit_physical_operator_log(mut eng, PhysicalOpLogRecord {
+            op_type: "HASH_JOIN", op_name: "HASH_JOIN", class_name: "JoinHashTable",
+            event_name: "Build", info_json: lbf_info, params_json: params_lbf,
+        })
+    }
+    if eff_kind is .Inner || eff_kind is .Semi || eff_kind is .Right {
+        join_log_multi_key_rf(mut eng, eff_kind, cond_str, n_hk, rkeys, rchunk, expr_rkey_cols)
+    }
+}
+
+priv fn join_is_identity_rows(rows: [u32], n: u64) -> bool {
+    if rows.len() != n { return false }
+    for k in 0..n {
+        if rows[k] != k.to_u32() { return false }
+    }
+    true
+}
+
+priv fn join_materialize_one_slice(
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    spec: JoinMatSpec,
+    off: u64,
+    take: u64,
+) -> columnar.DataChunk {
+    let lm = spec.l_match_rows.view_of()
+    let rm = spec.r_match_rows.view_of()
+    let mat_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(spec.out_ncols)
+    for ci in 0..lchunk.columns.len() {
+        if spec.coalesce_using && spec.using_l_to_r.lookup(ci) is .Some(ri) {
+            mat_cols.push(gather_coalesce_using_column_range(lchunk.columns[ci], rchunk.columns[ri], lm, rm, off, take))
+        } else {
+            mat_cols.push(gather_join_column_range(lchunk.columns[ci], lm, off, take, spec.l_has_nulls))
+        }
+    }
+    if !spec.is_semi_anti {
+        for ci in 0..rchunk.columns.len() {
+            if spec.skip_right_cols.contains(ci) { continue }
+            mat_cols.push(gather_join_column_range(rchunk.columns[ci], rm, off, take, spec.r_has_nulls))
+        }
+    }
+    for _lq in spec.l_new_pq { mat_cols.push(build_present_col_range(lm, off, take, spec.l_has_nulls)) }
+    for _rq in spec.r_new_pq { mat_cols.push(build_present_col_range(rm, off, take, spec.r_has_nulls)) }
+    columnar.DataChunk.from_columns(move mat_cols)
+}
+
+priv fn join_materialize_small_chunk(
+    mut lchunk: columnar.DataChunk,
+    mut rchunk: columnar.DataChunk,
+    spec: JoinMatSpec,
+) -> columnar.DataChunk {
+    let lm = spec.l_match_rows.view_of()
+    let rm = spec.r_match_rows.view_of()
+    let total_out = lm.len()
+    let l_is_identity = !spec.coalesce_using && !spec.l_has_nulls && join_is_identity_rows(lm, spec.ln)
+    let r_is_identity = !spec.is_semi_anti && !spec.coalesce_using && !spec.r_has_nulls && join_is_identity_rows(rm, spec.rn)
+    if !l_is_identity && !r_is_identity {
+        return join_materialize_one_slice(lchunk, rchunk, spec, 0, total_out)
+    }
+    let mat_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(spec.out_ncols)
+    for ci in 0..lchunk.columns.len() {
+        if l_is_identity {
+            let moved = (try lchunk.columns.replace(ci, columnar.ColumnVector.with_capacity(.Null, 0))).ok()
+                ?? gather_join_column_range(lchunk.columns[ci], lm, 0, total_out, spec.l_has_nulls)
+            mat_cols.push(move moved)
+        } else {
+            mat_cols.push(gather_join_column_range(lchunk.columns[ci], lm, 0, total_out, spec.l_has_nulls))
+        }
+    }
+    if !spec.is_semi_anti {
+        for ci in 0..rchunk.columns.len() {
+            if spec.skip_right_cols.contains(ci) { continue }
+            if r_is_identity {
+                let moved = (try rchunk.columns.replace(ci, columnar.ColumnVector.with_capacity(.Null, 0))).ok()
+                    ?? gather_join_column_range(rchunk.columns[ci], rm, 0, total_out, spec.r_has_nulls)
+                mat_cols.push(move moved)
+            } else {
+                mat_cols.push(gather_join_column_range(rchunk.columns[ci], rm, 0, total_out, spec.r_has_nulls))
+            }
+        }
+    }
+    for _lq in spec.l_new_pq { mat_cols.push(build_present_col_range(lm, 0, total_out, spec.l_has_nulls)) }
+    for _rq in spec.r_new_pq { mat_cols.push(build_present_col_range(rm, 0, total_out, spec.r_has_nulls)) }
+    columnar.DataChunk.from_columns(move mat_cols)
+}
+
+priv fn join_materialize_output_chunks(
+    mut lchunk: columnar.DataChunk,
+    mut rchunk: columnar.DataChunk,
+    spec: JoinMatSpec,
+) -> Vec<columnar.DataChunk> {
+    let total_out = spec.l_match_rows.len()
+    let chunks: Vec<columnar.DataChunk> = []
+    if total_out == 0 { return chunks }
+    if total_out <= columnar.STANDARD_VECTOR_SIZE {
+        chunks.push(join_materialize_small_chunk(mut lchunk, mut rchunk, spec))
+        return chunks
+    }
+    let n_chunks = (total_out + columnar.STANDARD_VECTOR_SIZE - 1) / columnar.STANDARD_VECTOR_SIZE
+    chunks.reserve(n_chunks)
+    let off: u64 = 0
+    while off < total_out {
+        let take = std.num.min(columnar.STANDARD_VECTOR_SIZE, total_out - off)
+        chunks.push(join_materialize_one_slice(lchunk, rchunk, spec, off, take))
+        off += take
+    }
+    chunks
+}

@@ -1,0 +1,754 @@
+namespace duckblood.engine
+
+priv fn try_exec_fast_grouped_agg(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    stmt: sqlparser.SelectStmt,
+    scope: engine_expr.EvalScope,
+    chunks: [columnar.DataChunk],
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: engine_expr.SubqueryCache,
+    eff_group_by: [sqlparser.ExprId],
+    all_group_exprs: [sqlparser.ExprId],
+    agg_specs: [engine_expr.AggSpec],
+    mask_all_items: Set<u64>,
+    active_items: Set<u64>,
+    named_gb_aliases: Set<str>,
+    collect_ord_rows: bool,
+    apply_sort_now: bool,
+    any_group_coll: bool,
+    mem_limit_opt: Option<u64>,
+    corr_queries: Set<sqlparser.QueryId>,
+) -> Option<(columnar.Schema, Vec<columnar.DataChunk>, Vec<Vec<columnar.Value>>)> needs {
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    if any_group_coll || !corr_queries.is_empty() || !sq_cache.outer_vals.is_empty() || chunks.is_empty() {
+        return .None
+    }
+    let ngroups = eff_group_by.len()
+    let naggs = agg_specs.len()
+    if ngroups == 0 { return .None }
+    let total_rows: u64 = 0
+    let first_ci: u64 = chunks.len()
+    for ci in 0..chunks.len() {
+        let rc = chunks[ci].row_count
+        if rc > 0 && first_ci == chunks.len() { first_ci = ci }
+        total_rows += rc
+    }
+    if total_rows == 0 || first_ci == chunks.len() { return .None }
+
+    // Pre-check candidate eligibility & expression purity before evaluating any chunk
+    let has_any_filter = false
+    for ai in 0..naggs {
+        if agg_specs[ai].filter_expr.is_some() { has_any_filter = true }
+    }
+    if has_any_filter && !engine_core.shortcut_enabled(eng.settings, "case_filter") { return .None }
+    for ai in 0..naggs {
+        if has_any_filter {
+            if !fast_agg_spec_is_global_par_candidate(agg_specs[ai]) { return .None }
+            if agg_specs[ai].filter_expr is .Some(fe) && !fast_agg_expr_is_pure(eng.settings, arena, fe) {
+                return .None
+            }
+        } else if !fast_agg_spec_is_candidate(agg_specs[ai]) {
+            return .None
+        }
+        if !agg_specs[ai].star_arg {
+            let .Some(ae) = agg_specs[ai].arg_expr else { return .None }
+            if !fast_agg_expr_is_pure(eng.settings, arena, ae) { return .None }
+        }
+    }
+    for gi in 0..ngroups {
+        if !fast_agg_expr_is_pure(eng.settings, arena, eff_group_by[gi]) { return .None }
+    }
+
+    // Evaluate first non-empty chunk to discover exact key and argument column types
+    let first_ch = chunks[first_ci]
+    let first_kcs: Vec<columnar.ColumnVector> = Vec.with_capacity(ngroups)
+    let key_tys: Vec<columnar.LogicalType> = Vec.with_capacity(ngroups)
+    for gi in 0..ngroups {
+        let kc = engine_expr.eval_expr_chunk_full(arena, eff_group_by[gi], scope, first_ch, fts_indexes, sq_cache)?
+        if kc.ty is .Null || kc.ty is .Blob { return .None }
+        key_tys.push(kc.ty)
+        first_kcs.push(move kc)
+    }
+    let key_mode: u8 = if ngroups == 1 {
+        match key_tys[0] {
+            .Int64 | .Date | .Timestamp => FAST_KEY_I64
+            .Float64 => FAST_KEY_F64
+            .Varchar => FAST_KEY_STR
+            .Bool => FAST_KEY_MULTI
+            _ => return .None
+        }
+    } else if ngroups == 2
+        && (key_tys[0] is .Int64 || key_tys[0] is .Date || key_tys[0] is .Timestamp)
+        && (key_tys[1] is .Int64 || key_tys[1] is .Date || key_tys[1] is .Timestamp)
+    {
+        FAST_KEY_I64_2
+    } else {
+        FAST_KEY_MULTI
+    }
+
+    let first_acs: Vec<Option<columnar.ColumnVector>> = Vec.with_capacity(naggs)
+    let agg_kinds: Vec<u8> = Vec.with_capacity(naggs)
+    let agg_out_tys: Vec<columnar.LogicalType> = Vec.with_capacity(naggs)
+    let arg_tys: Vec<Option<columnar.LogicalType>> = Vec.with_capacity(naggs)
+    let arg_exprs: Vec<Option<sqlparser.ExprId>> = Vec.with_capacity(naggs)
+    for ai in 0..naggs {
+        let sp = agg_specs[ai]
+        if sp.star_arg || (has_any_filter && sp.name == "COUNT" && sp.arg_expr is .Some(ae_lit) && w24_expr_is_non_null_literal(arena, ae_lit)) {
+            agg_kinds.push(FAST_AGG_COUNT_STAR)
+            agg_out_tys.push(.Int64)
+            arg_tys.push(.None)
+            arg_exprs.push(.None)
+            first_acs.push(.None)
+        } else {
+            let .Some(ae) = sp.arg_expr else { return .None }
+            let ac = engine_expr.eval_expr_chunk_full(arena, ae, scope, first_ch, fts_indexes, sq_cache)?
+            let sp_cls = if has_any_filter {
+                let s2 = sp.clone()
+                s2.filter_expr = .None
+                s2
+            } else { sp }
+            let .Some((fk, oty)) = fast_agg_classify_spec(sp_cls, .Some(ac.ty)) else { return .None }
+            agg_kinds.push(fk)
+            agg_out_tys.push(oty)
+            arg_tys.push(.Some(ac.ty))
+            arg_exprs.push(.Some(ae))
+            first_acs.push(.Some(move ac))
+        }
+    }
+
+    // Build group hash table(s): shared-filter, dense direct-array, adaptive key_runs, or parallel
+    let weak_hash = engine_core.weak_hash_tags_enabled(eng.settings)
+    let n_threads = std.tasks.Tasks.width()
+    let use_par = engine_core.shortcut_enabled(eng.settings, "parallel_scan")
+        && total_rows >= PAR_HASH_AGG_ROW_THRESHOLD && chunks.len() >= 2 && n_threads > 1
+    let key_runs_on = engine_core.shortcut_enabled(eng.settings, "key_runs")
+    let parts: Vec<FastGroupTable> = []
+    let ran_dense = false
+    if has_any_filter {
+        let .Some(f_parts) = w24_try_exec_shared_filter_grouped_parts(
+            eng.settings, arena, scope, chunks, fts_indexes, sq_cache,
+            eff_group_by, key_mode, key_tys.view_of(), agg_specs,
+            agg_kinds.view_of(), agg_out_tys.view_of(), arg_tys.view_of(), arg_exprs.view_of(),
+            first_kcs[0], total_rows,
+        )? else { return .None }
+        parts = move f_parts
+        ran_dense = true
+    } else if key_mode == FAST_KEY_I64 && ngroups == 1 && total_rows >= 4096u64
+        && engine_core.shortcut_enabled(eng.settings, "dense_agg") && !weak_hash
+    {
+        if try_exec_dense_i64_grouped_agg(
+            eng.settings,
+            arena, scope, chunks, fts_indexes, sq_cache,
+            eff_group_by[0], key_tys[0],
+            agg_kinds.view_of(), agg_out_tys.view_of(),
+            arg_tys.view_of(), arg_exprs.view_of(),
+            total_rows,
+        ) is .Some(dense_parts) {
+            parts = move dense_parts
+            ran_dense = true
+        }
+    }
+    // Pre-resolve direct column indices so single-key Varchar/Float64/Int64 HashAgg skips cloning ColumnVectors per chunk!
+    let direct_key_ci: Option<u64> = if ngroups == 1 && key_mode != FAST_KEY_MULTI && !(key_runs_on && key_mode == FAST_KEY_I64) {
+        dense_resolve_direct_col_idx(arena, scope, eff_group_by[0])
+    } else {
+        .None
+    }
+    let direct_arg_cis: Vec<Option<u64>> = Vec.with_capacity(naggs)
+    for ai in 0..naggs {
+        if arg_exprs[ai] is .Some(ae) {
+            direct_arg_cis.push(dense_resolve_direct_col_idx(arena, scope, ae))
+        } else {
+            direct_arg_cis.push(.None)
+        }
+    }
+    if !ran_dense && !use_par {
+        let init_cap = if key_runs_on {
+            w24_estimate_group_capacity(first_kcs[0], total_rows, 1u64)
+        } else {
+            agg_next_pow2(std.num.min(std.num.max(total_rows / 4, 64), 65536))
+        }
+        let tbl = fast_gt_new(key_mode, key_tys.view_of(), agg_kinds.view_of(), agg_out_tys.view_of(), init_cap)
+        tbl.weak_hash = weak_hash
+        let row_gids: Vec<u64> = Vec.filled(columnar.STANDARD_VECTOR_SIZE, 0u64)
+        let scratch_hashes: Vec<u64> = []
+        w24_ingest_chunk_adaptive(key_runs_on, mut tbl, first_kcs.view_of(), first_acs.view_of(), first_ch.row_count, mut row_gids, mut scratch_hashes)
+        if direct_key_ci is .Some(kci) {
+            for ci in (first_ci + 1)..chunks.len() {
+                let ch = chunks[ci]
+                if ch.row_count == 0 { continue }
+                if kci >= ch.columns.len() || ch.columns[kci].ty != key_tys[0] { return .None }
+                fast_gt_probe_single_col(mut tbl, ch.columns[kci], ch.row_count, mut row_gids)
+                for ai in 0..naggs {
+                    if tbl.aggs[ai].kind == FAST_AGG_COUNT_STAR {
+                        fast_agg_scatter_chunk(mut tbl.aggs[ai], row_gids.view_of(), .None)
+                    } else if direct_arg_cis[ai] is .Some(aci) {
+                        if aci >= ch.columns.len() { return .None }
+                        if arg_tys[ai] is .Some(exp_ty) && ch.columns[aci].ty != exp_ty { return .None }
+                        dense_scatter_col_direct(mut tbl.aggs[ai], row_gids.view_of(), ch.columns[aci])
+                    } else if arg_exprs[ai] is .Some(ae) {
+                        let ac = engine_expr.eval_expr_chunk_full(arena, ae, scope, ch, fts_indexes, sq_cache)?
+                        if arg_tys[ai] is .Some(exp_ty) && ac.ty != exp_ty { return .None }
+                        dense_scatter_col_direct(mut tbl.aggs[ai], row_gids.view_of(), ac)
+                    }
+                }
+            }
+        } else {
+            for ci in (first_ci + 1)..chunks.len() {
+                let ch = chunks[ci]
+                if ch.row_count == 0 { continue }
+                let kcs: Vec<columnar.ColumnVector> = Vec.with_capacity(ngroups)
+                for gi in 0..ngroups {
+                    let kc = engine_expr.eval_expr_chunk_full(arena, eff_group_by[gi], scope, ch, fts_indexes, sq_cache)?
+                    if kc.ty != key_tys[gi] { return .None }
+                    kcs.push(move kc)
+                }
+                let acs: Vec<Option<columnar.ColumnVector>> = Vec.with_capacity(naggs)
+                for ai in 0..naggs {
+                    if arg_exprs[ai] is .Some(ae) {
+                        let ac = engine_expr.eval_expr_chunk_full(arena, ae, scope, ch, fts_indexes, sq_cache)?
+                        if arg_tys[ai] is .Some(exp_ty) && ac.ty != exp_ty { return .None }
+                        acs.push(.Some(move ac))
+                    } else {
+                        acs.push(.None)
+                    }
+                }
+                w24_ingest_chunk_adaptive(key_runs_on, mut tbl, kcs.view_of(), acs.view_of(), ch.row_count, mut row_gids, mut scratch_hashes)
+                if (ci & 7u64) == 0u64 { fast_gt_check_mem_limit(tbl, mem_limit_opt)? }
+            }
+        }
+        fast_gt_check_mem_limit(tbl, mem_limit_opt)?
+        parts.push(move tbl)
+    } else if !ran_dense {
+        let n_chunks = chunks.len()
+        let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
+        let morsel_sz = std.num.max(n_chunks / (n_workers * 4u64), 1u64)
+        let disp = engine_core.MorselDispatcher.new(n_chunks, morsel_sz)
+        let w_init_cap = if key_runs_on {
+            w24_estimate_group_capacity(first_kcs[0], total_rows, n_workers)
+        } else {
+            agg_next_pow2(std.num.min(std.num.max(total_rows / (n_workers * 4), 64), 32768))
+        }
+        let gb_exprs_vec: Vec<sqlparser.ExprId> = Vec.with_capacity(ngroups)
+        for gi in 0..ngroups { gb_exprs_vec.push(eff_group_by[gi]) }
+
+        let w_results: Vec<FastGroupWorkerRes> = std.tasks.run_workers(
+            n_workers,
+            { _wid =>
+                let tbl = fast_gt_new(key_mode, key_tys.view_of(), agg_kinds.view_of(), agg_out_tys.view_of(), w_init_cap)
+                tbl.weak_hash = weak_hash
+                let row_gids: Vec<u64> = Vec.filled(columnar.STANDARD_VECTOR_SIZE, 0u64)
+                let scratch_hashes: Vec<u64> = []
+                let status: u8 = 0u8
+                let err_opt: Option<engine_core.Error> = .None
+                while disp.next_morsel() is .Some(mr) {
+                    let c_start = mr.start
+                    let c_end = mr.end
+                    if direct_key_ci is .Some(kci) {
+                    for ci in c_start..c_end {
+                        let ch = chunks[ci]
+                        if ch.row_count == 0 { continue }
+                        if kci >= ch.columns.len() || ch.columns[kci].ty != key_tys[0] {
+                            status = 1u8
+                            break
+                        }
+                        fast_gt_probe_single_col(mut tbl, ch.columns[kci], ch.row_count, mut row_gids)
+                        for ai in 0..naggs {
+                            if tbl.aggs[ai].kind == FAST_AGG_COUNT_STAR {
+                                fast_agg_scatter_chunk(mut tbl.aggs[ai], row_gids.view_of(), .None)
+                            } else if direct_arg_cis[ai] is .Some(aci) {
+                                if aci >= ch.columns.len() {
+                                    status = 1u8
+                                    break
+                                }
+                                if arg_tys[ai] is .Some(exp_ty) && ch.columns[aci].ty != exp_ty {
+                                    status = 1u8
+                                    break
+                                }
+                                dense_scatter_col_direct(mut tbl.aggs[ai], row_gids.view_of(), ch.columns[aci])
+                            } else if arg_exprs[ai] is .Some(ae) {
+                                match try engine_expr.eval_expr_chunk_full(arena, ae, scope, ch, fts_indexes, sq_cache) {
+                                    .Ok(ac) => {
+                                        if arg_tys[ai] is .Some(exp_ty) && ac.ty != exp_ty {
+                                            status = 1u8
+                                            break
+                                        }
+                                        dense_scatter_col_direct(mut tbl.aggs[ai], row_gids.view_of(), ac)
+                                    }
+                                    .Err(e) => {
+                                        status = 2u8
+                                        err_opt = .Some(move e)
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if status != 0u8 { break }
+                    }
+                } else {
+                    for ci in c_start..c_end {
+                        let ch = chunks[ci]
+                        if ch.row_count == 0 { continue }
+                        let kcs: Vec<columnar.ColumnVector> = Vec.with_capacity(ngroups)
+                        for gi in 0..ngroups {
+                            match try engine_expr.eval_expr_chunk_full(arena, gb_exprs_vec[gi], scope, ch, fts_indexes, sq_cache) {
+                                .Ok(kc) => {
+                                    if kc.ty != key_tys[gi] {
+                                        status = 1u8
+                                        break
+                                    }
+                                    kcs.push(move kc)
+                                }
+                                .Err(e) => {
+                                    status = 2u8
+                                    err_opt = .Some(move e)
+                                    break
+                                }
+                            }
+                        }
+                        if status != 0u8 { break }
+                        let acs: Vec<Option<columnar.ColumnVector>> = Vec.with_capacity(naggs)
+                        for ai in 0..naggs {
+                            if arg_exprs[ai] is .Some(ae) {
+                                match try engine_expr.eval_expr_chunk_full(arena, ae, scope, ch, fts_indexes, sq_cache) {
+                                    .Ok(ac) => {
+                                        if arg_tys[ai] is .Some(exp_ty) && ac.ty != exp_ty {
+                                            status = 1u8
+                                            break
+                                        }
+                                        acs.push(.Some(move ac))
+                                    }
+                                    .Err(e) => {
+                                        status = 2u8
+                                        err_opt = .Some(move e)
+                                        break
+                                    }
+                                }
+                            } else {
+                                acs.push(.None)
+                            }
+                        }
+                        if status != 0u8 { break }
+                        w24_ingest_chunk_adaptive(key_runs_on, mut tbl, kcs.view_of(), acs.view_of(), ch.row_count, mut row_gids, mut scratch_hashes)
+                    }
+                }
+                disp.complete_rows(mr.len())
+                if status != 0u8 { break }
+                if mem_limit_opt is .Some(lim) && fast_gt_est_bytes(tbl) > lim {
+                    status = 2u8
+                    err_opt = .Some(.Exec { message: "Out of Memory Error: memory_limit exceeded" })
+                    break
+                }
+                }
+                if status == 1u8 {
+                    FastGroupWorkerRes.TypeMismatch
+                } else if status == 2u8 {
+                    let .Some(e) = err_opt else { return FastGroupWorkerRes.TypeMismatch }
+                    FastGroupWorkerRes.Err(move e)
+                } else {
+                    FastGroupWorkerRes.Ok(move tbl)
+                }
+            },
+        )
+        let local_tables: Vec<FastGroupTable> = Vec.with_capacity(n_workers)
+        let sum_local_groups: u64 = 0
+        for w_res in move w_results {
+            match move w_res {
+                .Err(e) => fail e
+                .TypeMismatch => return .None
+                .Ok(t) => {
+                    if t.n_groups > 0 {
+                        sum_local_groups += t.n_groups
+                        local_tables.push(move t)
+                    }
+                }
+            }
+        }
+        if local_tables.is_empty() { return .None }
+        if local_tables.len() == 1 {
+            parts = move local_tables
+        } else if sum_local_groups < 8192u64 {
+            let .Ok(merged) = try local_tables.pop() else { return .None }
+            for wi in 0..local_tables.len() {
+                fast_gt_merge_into(mut merged, local_tables[wi], 0u64, 1u64)
+            }
+            parts.push(move merged)
+        } else {
+            let n_parts: u64 = 1
+            while n_parts * 2 <= n_workers { n_parts = n_parts * 2 }
+            let part_cap = agg_next_pow2(std.num.max((sum_local_groups / n_parts) * 2, 64))
+            parts = std.tasks.run_workers(
+                n_parts,
+                { pid =>
+                    let ptbl = fast_gt_new(key_mode, key_tys.view_of(), agg_kinds.view_of(), agg_out_tys.view_of(), part_cap)
+                    ptbl.weak_hash = weak_hash
+                    for wi in 0..local_tables.len() {
+                        fast_gt_merge_into(mut ptbl, local_tables[wi], pid, n_parts)
+                    }
+                    ptbl
+                },
+            )
+        }
+    }
+
+    let total_groups: u64 = 0
+    let total_fgt_bytes: u64 = 0
+    for pi in 0..parts.len() {
+        total_groups += parts[pi].n_groups
+        if mem_limit_opt.is_some() { total_fgt_bytes = total_fgt_bytes.saturating_add(fast_gt_est_bytes(parts[pi])) }
+    }
+    engine_expr.strict_w22_check_agg_memory_limit(total_fgt_bytes, mem_limit_opt)?
+
+    // Detect if any SUM(Int64) group overflowed i64 into HUGEINT decimal string
+    let agg_ovf_str: Vec<bool> = Vec.with_capacity(naggs)
+    for ai in 0..naggs {
+        let ovf = false
+        if agg_kinds[ai] == FAST_AGG_SUM_I64 {
+            for pi in 0..parts.len() {
+                let acc = parts[pi].aggs[ai]
+                if acc.i128_active {
+                    for g in 0..parts[pi].n_groups {
+                        if acc.has_val[g] != 0u8 && !fast_agg_i128_fits_i64(acc.i128_hi[g], acc.i64_v[g].to_u64()) {
+                            ovf = true
+                            break
+                        }
+                    }
+                }
+                if ovf { break }
+            }
+        }
+        agg_ovf_str.push(ovf)
+    }
+
+    // Classify SELECT items: 0=direct agg, 1=direct group key, 2=general post-agg expr
+    let nitems = stmt.items.len()
+    let item_kind: Vec<u8> = Vec.with_capacity(nitems)
+    let item_ref: Vec<u64> = Vec.with_capacity(nitems)
+    let all_items_direct = true
+    for i in 0..nitems {
+        let ie = stmt.items[i].expr
+        let agg_hit: Option<u64> = for ai in 0..naggs {
+            if agg_specs[ai].expr_id == ie { break .Some(ai) }
+        } else {
+            .None
+        }
+        if agg_hit is .Some(ai) {
+            item_kind.push(0u8)
+            item_ref.push(ai)
+            continue
+        }
+        let gb_hit: Option<u64> = for gi in 0..ngroups {
+            if fast_agg_expr_matches_gb(arena, scope, eff_group_by[gi], ie) { break .Some(gi) }
+        } else {
+            .None
+        }
+        if gb_hit is .Some(gi) {
+            item_kind.push(1u8)
+            item_ref.push(gi)
+            continue
+        }
+        item_kind.push(2u8)
+        item_ref.push(0u64)
+        all_items_direct = false
+    }
+
+    // Build output schema (preserving exact DuckBlood column naming rules)
+    let out_defs: Vec<columnar.ColumnDef> = Vec.with_capacity(nitems)
+    let seen_out_names: Set<str> = Set.new()
+    for i in 0..nitems {
+        let it = stmt.items[i]
+        let cname = if it.alias.is_empty() {
+            let base = expr_default_name(arena, it.expr, i)
+            let low = engine_expr.to_lower_ascii(base)
+            if !seen_out_names.contains(low) {
+                let _ = seen_out_names.insert(move low)
+                base
+            } else {
+                let suf: u64 = 1
+                loop {
+                    let cand = "${base}_$suf"
+                    let clow = engine_expr.to_lower_ascii(cand)
+                    if !seen_out_names.contains(clow) {
+                        let _ = seen_out_names.insert(move clow)
+                        break cand
+                    }
+                    suf += 1
+                }
+            }
+        } else {
+            let _ = seen_out_names.insert(engine_expr.to_lower_ascii(it.alias))
+            it.alias.clone()
+        }
+        let ty = match item_kind[i] {
+            0u8 => {
+                let ai = item_ref[i]
+                if agg_ovf_str[ai] { columnar.LogicalType.Varchar } else { agg_out_tys[ai] }
+            }
+            1u8 => key_tys[item_ref[i]]
+            _ => infer_agg_expr_type(arena, it.expr, scope)
+        }
+        out_defs.push(columnar.ColumnDef { name: move cname, ty })
+    }
+
+    let resolved_ob = engine_expr.resolve_order_items(sq_cache.settings, stmt.order_by.view_of())
+    let do_sort_here = collect_ord_rows && !resolved_ob.is_empty()
+
+    // Fast Path A: Direct chunked columnar emission (no HAVING, no ORDER BY, direct items, no masks)
+    if stmt.having.is_none() && mask_all_items.is_empty() && all_items_direct && !do_sort_here {
+        let out_chunks: Vec<columnar.DataChunk> = []
+        for pi in 0..parts.len() {
+            let p = parts[pi]
+            let off: u64 = 0
+            while off < p.n_groups {
+                let take = std.num.min(columnar.STANDARD_VECTOR_SIZE, p.n_groups - off)
+                let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(nitems)
+                for i in 0..nitems {
+                    let col = columnar.ColumnVector.with_capacity(out_defs[i].ty, take)
+                    if item_kind[i] == 0u8 {
+                        let ai = item_ref[i]
+                        fast_agg_push_col_range(p.aggs[ai], agg_ovf_str[ai], off, off + take, mut col)
+                    } else {
+                        fast_gt_push_key_col_range(p, item_ref[i], off, off + take, mut col)
+                    }
+                    cols.push(move col)
+                }
+                out_chunks.push(columnar.DataChunk.from_columns(move cols))
+                off += take
+            }
+        }
+        return .Some((columnar.Schema.new(move out_defs), out_chunks, []))
+    }
+
+    // Fast Path B: Direct columnar emission + unboxed typed ORDER BY (no HAVING, direct items, numeric/date/ts/bool sort keys)
+    if stmt.having.is_none() && mask_all_items.is_empty() && all_items_direct && do_sort_here && apply_sort_now {
+        let ob_col_idxs: Vec<u64> = Vec.with_capacity(resolved_ob.len())
+        let can_direct_sort = for oi in 0..resolved_ob.len() {
+            let oe = resolved_ob[oi].expr
+            let matched_col: Option<u64> = if arena.exprs[oe.raw.to_u64()] is .LiteralInt(pos1)
+                && pos1 >= 1 && pos1.to_u64() <= nitems
+            {
+                .Some((pos1 - 1).to_u64())
+            } else if arena.exprs[oe.raw.to_u64()] is .PositionalCol(pos1)
+                && pos1 >= 1 && pos1 <= nitems
+            {
+                .Some(pos1 - 1)
+            } else {
+                let hit: Option<u64> = if arena.exprs[oe.raw.to_u64()] is .ColumnRef { table: ot, name: on } && ot.is_empty() {
+                    find_select_alias_idx_last(stmt.items.view_of(), on)
+                } else {
+                    .None
+                }
+                if hit.is_none() {
+                    hit = for ii in 0..nitems {
+                        if fast_agg_expr_matches_gb(arena, scope, stmt.items[ii].expr, oe) { break .Some(ii) }
+                    } else {
+                        .None
+                    }
+                }
+                hit
+            }
+            if matched_col is .Some(ci) {
+                let cty = out_defs[ci].ty
+                if cty is .Int64 || cty is .Date || cty is .Timestamp || cty is .Float64 || cty is .Bool {
+                    ob_col_idxs.push(ci)
+                } else {
+                    break false
+                }
+            } else {
+                break false
+            }
+        } else {
+            true
+        }
+        if can_direct_sort {
+            let out_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(nitems)
+            for i in 0..nitems {
+                let col = columnar.ColumnVector.with_capacity(out_defs[i].ty, total_groups)
+                for pi in 0..parts.len() {
+                    let p = parts[pi]
+                    if p.n_groups == 0 { continue }
+                    if item_kind[i] == 0u8 {
+                        let ai = item_ref[i]
+                        fast_agg_push_col_range(p.aggs[ai], agg_ovf_str[ai], 0, p.n_groups, mut col)
+                    } else {
+                        fast_gt_push_key_col_range(p, item_ref[i], 0, p.n_groups, mut col)
+                    }
+                }
+                out_cols.push(move col)
+            }
+            let flat = columnar.DataChunk.from_columns(move out_cols)
+            if flat.row_count > 1 {
+                let idx: Vec<u64> = Vec.with_capacity(flat.row_count)
+                for r in 0..flat.row_count { idx.push(r) }
+                if ob_col_idxs.len() == 1 {
+                    let c0 = ob_col_idxs[0]
+                    let d0 = resolved_ob[0].desc
+                    let nf0 = resolved_ob[0].nulls_first
+                    idx.sort_by { a, b => fast_agg_cmp_col_rows(flat.columns[c0], a, b, d0, nf0) }
+                } else {
+                    idx.sort_by { a, b =>
+                        for oi in 0..ob_col_idxs.len() {
+                            let c = fast_agg_cmp_col_rows(
+                                flat.columns[ob_col_idxs[oi]],
+                                a,
+                                b,
+                                resolved_ob[oi].desc,
+                                resolved_ob[oi].nulls_first,
+                            )
+                            if !(c is .Equal) { return c }
+                        }
+                        .Equal
+                    }
+                }
+                let sel = columnar.SelectionVector.with_capacity(flat.row_count)
+                for r in idx { sel.indices.push(r.to_u32()) }
+                flat = flat.apply_selection(sel)
+            }
+            return .Some((columnar.Schema.new(move out_defs), chunkify(flat), []))
+        }
+    }
+
+    // Path C: General post-agg projection (HAVING, compound SELECT expressions, Varchar/complex ORDER BY, or grouping-set masks)
+    let out_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(nitems)
+    let col_typed: Vec<bool> = Vec.with_capacity(nitems)
+    for i in 0..nitems {
+        out_cols.push(columnar.ColumnVector.with_capacity(out_defs[i].ty, total_groups))
+        col_typed.push(false)
+    }
+    let ord_rows: Vec<Vec<columnar.Value>> = []
+    let post_alias_colls: Map<str, str> = Map.new()
+    if stmt.from is .Some(ftr) {
+        collect_from_alias_colls(eng, arena, ftr, mut post_alias_colls, 0u32)
+    }
+    let post_meta = PostAggMeta {
+        scope: scope.clone()
+        alias_colls: post_alias_colls
+        named_gb_aliases: named_gb_aliases.clone()
+        allow_all_gb_aliases: stmt.group_by_all
+    }
+    let global_gid: u64 = 0u64
+    for pi in 0..parts.len() {
+        let p = parts[pi]
+        for gid in 0..p.n_groups {
+            post_meta.group_row_idx = global_gid
+            global_gid += 1u64
+            let gkeys = fast_gt_group_keys_vals(p, gid)
+            let fin_aggs: Vec<columnar.Value> = Vec.with_capacity(naggs)
+            for ai in 0..naggs {
+                fin_aggs.push(fast_agg_finalize_val(p.aggs[ai], gid))
+            }
+            if stmt.having is .Some(hav_id) {
+                let hv = eval_post_agg_expr(
+                    mut eng,
+                    arena,
+                    hav_id,
+                    stmt.items.view_of(),
+                    eff_group_by,
+                    all_group_exprs,
+                    gkeys.view_of(),
+                    agg_specs,
+                    fin_aggs.view_of(),
+                    sq_cache,
+                    post_meta,
+                )?
+                if !agg_val_is_truthy(hv) { continue }
+            }
+            let proj_vals: Vec<columnar.Value> = Vec.with_capacity(nitems)
+            for i in 0..nitems {
+                let v: columnar.Value = if !mask_all_items.is_empty() && mask_all_items.contains(i) && !active_items.contains(i) {
+                    .Null
+                } else if item_kind[i] == 0u8 {
+                    fin_aggs[item_ref[i]].clone()
+                } else if item_kind[i] == 1u8 {
+                    gkeys[item_ref[i]].clone()
+                } else {
+                    eval_post_agg_expr(
+                        mut eng,
+                        arena,
+                        stmt.items[i].expr,
+                        stmt.items.view_of(),
+                        eff_group_by,
+                        all_group_exprs,
+                        gkeys.view_of(),
+                        agg_specs,
+                        fin_aggs.view_of(),
+                        sq_cache,
+                        post_meta,
+                    )?
+                }
+                if !col_typed[i] && !(v is .Null) {
+                    col_typed[i] = true
+                    if v.ty() != out_defs[i].ty {
+                        let prev_len = out_cols[i].len
+                        out_defs[i].ty = v.ty()
+                        let rebuilt = columnar.ColumnVector.with_capacity(v.ty(), total_groups)
+                        for _k in 0..prev_len { rebuilt.push_null() }
+                        out_cols[i] = move rebuilt
+                    }
+                } else if col_typed[i] && !(v is .Null) && v.ty() != out_defs[i].ty {
+                    let pty = promote_logical_type(out_defs[i].ty, v.ty())
+                    if pty != out_defs[i].ty {
+                        let prev_len = out_cols[i].len
+                        let rebuilt = columnar.ColumnVector.with_capacity(pty, total_groups)
+                        for pk in 0..prev_len { rebuilt.push_value(out_cols[i].get_value(pk)) }
+                        out_defs[i].ty = pty
+                        out_cols[i] = move rebuilt
+                    }
+                }
+                out_cols[i].push_value(v)
+                proj_vals.push(move v)
+            }
+            if do_sort_here {
+                let ov: Vec<columnar.Value> = Vec.with_capacity(resolved_ob.len())
+                for oi in 0..resolved_ob.len() {
+                    let oe = resolved_ob[oi].expr
+                    if arena.exprs[oe.raw.to_u64()] is .LiteralInt(pos1)
+                        && pos1 >= 1 && pos1.to_u64() <= nitems
+                    {
+                        ov.push(proj_vals[(pos1 - 1).to_u64()].clone())
+                    } else if arena.exprs[oe.raw.to_u64()] is .PositionalCol(pos1)
+                        && pos1 >= 1 && pos1 <= nitems
+                    {
+                        ov.push(proj_vals[pos1 - 1].clone())
+                    } else if arena.exprs[oe.raw.to_u64()] is .ColumnRef { table: ot, name: on }
+                        && ot.is_empty()
+                        && find_select_alias_idx_last(stmt.items.view_of(), on) is .Some(ak)
+                    {
+                        ov.push(proj_vals[ak].clone())
+                    } else {
+                        let ob_v = eval_post_agg_expr(
+                            mut eng,
+                            arena,
+                            oe,
+                            stmt.items.view_of(),
+                            eff_group_by,
+                            all_group_exprs,
+                            gkeys.view_of(),
+                            agg_specs,
+                            fin_aggs.view_of(),
+                            sq_cache,
+                            post_meta,
+                        )?
+                        ov.push(move ob_v)
+                    }
+                }
+                ord_rows.push(move ov)
+            }
+        }
+    }
+    let out_schema = columnar.Schema.new(move out_defs)
+    let flat = columnar.DataChunk.from_columns(move out_cols)
+    if apply_sort_now && do_sort_here && flat.row_count > 1 {
+        let order_types = agg_order_sql_types(sq_cache.settings, arena, resolved_ob.view_of(), scope, stmt.items.view_of())
+        agg_apply_enum_ord_keys(sq_cache.settings, arena, resolved_ob.view_of(), scope, stmt.items.view_of(), mut ord_rows)
+        let idx: Vec<u64> = Vec.with_capacity(flat.row_count)
+        for r in 0..flat.row_count { idx.push(r) }
+        idx.sort_by { a, b => engine_expr.cmp_value_rows_typed(ord_rows[a].view_of(), ord_rows[b].view_of(), resolved_ob.view_of(), order_types.view_of()) }
+        let sel = columnar.SelectionVector.with_capacity(flat.row_count)
+        for r in idx { sel.indices.push(r.to_u32()) }
+        flat = flat.apply_selection(sel)
+    }
+    .Some((out_schema, chunkify(flat), ord_rows))
+}
