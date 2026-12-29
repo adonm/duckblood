@@ -795,3 +795,324 @@ pub fn dec128_col_sum(col: Decimal128Col) -> Option<engine_types.Decimal128> fai
         .Err(e) => fail type_err_to_core(e)
     }
 }
+
+// ----------------------------------------------------------------------------
+// 6. Production Expression Wiring: Vectorized DECIMAL Cast, Arith & Compare
+// ----------------------------------------------------------------------------
+
+priv fn dec128_col_all_null(col: Decimal128Col) -> bool {
+    !col.validity.all_valid && col.validity.count_valid(col.len()) == 0u64
+}
+
+priv fn dec128_col_fits_width(col: Decimal128Col, max_w: u32) -> bool {
+    if max_w >= col.width { return true }
+    let src = col.vals.view_of()
+    let all_v = col.validity.all_valid
+    for r in 0..col.len() {
+        if (all_v || col.validity.is_valid(r)) && !engine_types.Decimal128.fits_width_i128(src[r], max_w) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dec128_col_materialize_for_mode(col: Decimal128Col, preserve_sv: bool) -> columnar.ColumnVector {
+    if preserve_sv { col.to_column_vector() } else { col.to_flat_column_vector() }
+}
+
+priv fn dec128_col_is_sv_native(col: columnar.ColumnVector) -> bool {
+    col.ty is .Varchar && col.strs.is_empty() && col.str_views.is_some()
+}
+
+priv fn dec128_int_sql_width(sql_ty: str) -> Option<u64> {
+    if sql_ty.is_empty() { return .Some(19u64) }
+    int_type_decimal_width(canonicalize_typeof_sql_str(sql_ty))
+}
+
+priv fn dec128_is_ascii_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+priv fn dec128_trim_ascii_ws(b: [u8]) -> (u64, u64) {
+    let lo: u64 = 0u64
+    let hi = b.len()
+    while lo < hi && dec128_is_ascii_ws(b[lo]) { lo += 1u64 }
+    while hi > lo && dec128_is_ascii_ws(b[hi - 1u64]) { hi -= 1u64 }
+    (lo, hi)
+}
+
+/// Verify plain ASCII decimal syntax with no exponent/rounding:
+/// when `exact_scale` is true, requires exact fractional digit count `== scale` (for trailing-zero parity);
+/// otherwise requires `<= scale` (never silently rounds extra fractional digits).
+priv fn dec128_bytes_fit_plain_scale(b: [u8], scale: u32, exact_scale: bool) -> bool {
+    let (lo, hi) = dec128_trim_ascii_ws(b)
+    if lo == hi { return false }
+    let i = lo
+    if b[i] == '-' || (!exact_scale && b[i] == '+') {
+        i += 1u64
+        if i >= hi { return false }
+    }
+    let seen_digit = false
+    let seen_dot = false
+    let frac: u32 = 0u32
+    for k in i..hi {
+        let c = b[k]
+        if c >= '0' && c <= '9' {
+            seen_digit = true
+            if seen_dot { frac += 1u32 }
+        } else if c == '.' && !seen_dot {
+            seen_dot = true
+        } else {
+            return false
+        }
+    }
+    if !seen_digit || (seen_dot && frac == 0u32) { return false }
+    if exact_scale { frac == scale } else { frac <= scale }
+}
+
+priv fn dec128_parse_bytes_exact(
+    b: [u8],
+    width: u32,
+    scale: u32,
+    exact_scale: bool,
+) -> Option<engine_types.Decimal128> {
+    if !dec128_bytes_fit_plain_scale(b, scale, exact_scale) { return .None }
+    engine_types.Decimal128.parse_bytes(b, width, scale, .HalfAwayFromZero).ok()
+}
+
+priv fn dec128_parse_sv_exact(
+    arena: columnar.StringArena,
+    v: columnar.StringView,
+    width: u32,
+    scale: u32,
+    exact_scale: bool,
+) -> Option<engine_types.Decimal128> {
+    if v.is_inline() {
+        let buf: [u8; 12] = [0u8; 12]
+        let n = v.len.to_u64()
+        for i in 0..n { buf[i] = v.inline_byte_at(i) }
+        return dec128_parse_bytes_exact(buf[0u64..n], width, scale, exact_scale)
+    }
+    dec128_parse_bytes_exact(arena.out_of_line_bytes(v), width, scale, exact_scale)
+}
+
+priv fn dec128_value_exact(
+    v: columnar.Value,
+    width: u32,
+    scale: u32,
+    exact_scale: bool,
+) -> Option<Option<engine_types.Decimal128>> {
+    match v {
+        .Null => .Some(.None)
+        .Int64(x) => match engine_types.Decimal128.from_i64(x, width, scale) {
+            .Ok(d) => .Some(.Some(d))
+            .Err(_) => .None
+        }
+        .Varchar(s) => {
+            let sb: [u8] = s
+            match dec128_parse_bytes_exact(sb, width, scale, exact_scale) {
+                .Some(d) => .Some(.Some(d))
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn dec128_from_sv_col_exact(
+    sv: columnar.StringViewCol,
+    width: u32,
+    scale: u32,
+    exact_scale: bool,
+) -> Option<Decimal128Col> {
+    let n = sv.len()
+    let out = Decimal128Col.with_capacity(width, scale, n)
+    let vs = sv.views.view_of()
+    let all_v = sv.validity.all_valid
+    for r in 0..n {
+        if !all_v && !sv.validity.is_valid(r) {
+            out.push_null()
+            continue
+        }
+        let .Some(d) = dec128_parse_sv_exact(sv.arena, vs[r], width, scale, exact_scale) else {
+            return .None
+        }
+        out.push_decimal128(d)
+    }
+    .Some(move out)
+}
+
+priv fn dec128_from_flat_str_col_exact(
+    col: columnar.ColumnVector,
+    width: u32,
+    scale: u32,
+    exact_scale: bool,
+) -> Option<Decimal128Col> {
+    let n = col.len
+    let out = Decimal128Col.with_capacity(width, scale, n)
+    let ss = col.strs.view_of()
+    let all_v = col.validity.all_valid
+    for r in 0..n {
+        if !all_v && !col.validity.is_valid(r) {
+            out.push_null()
+            continue
+        }
+        let sb: [u8] = ss[r]
+        let .Some(d) = dec128_parse_bytes_exact(sb, width, scale, exact_scale) else {
+            return .None
+        }
+        out.push_decimal128(d)
+    }
+    .Some(move out)
+}
+
+priv fn dec128_col_from_col_exact(
+    col: columnar.ColumnVector,
+    width: u32,
+    scale: u32,
+    exact_scale: bool,
+) -> Option<Decimal128Col> {
+    if width == 0u32 || width > 38u32 || scale > width { return .None }
+    if col.ty is .Null { return .Some(Decimal128Col.all_null(width, scale, col.len)) }
+    if col.is_const && col.const_val is .Some(cv) {
+        return match dec128_value_exact(cv, width, scale, exact_scale) {
+            .Some(.None) => .Some(Decimal128Col.all_null(width, scale, col.len))
+            .Some(.Some(d)) => .Some(Decimal128Col.constant(d, col.len))
+            .None => .None
+        }
+    }
+    if col.ty is .Varchar {
+        if col.str_views is .Some(sv) {
+            return dec128_from_sv_col_exact(sv, width, scale, exact_scale)
+        }
+        return dec128_from_flat_str_col_exact(col, width, scale, exact_scale)
+    }
+    if col.ty is .Int64 {
+        return (try dec128_from_i64_col(col, width, scale, false)).ok()
+    }
+    .None
+}
+
+/// Vectorized `CAST(expr AS DECIMAL(p, s))` via unboxed `Decimal128Col` and `datum_cast_to_decimal128`.
+/// Returns `.None` when input requires arbitrary-precision (>38 digits), underscore parsing, or exact error fallback.
+pub fn try_vec_eval_decimal128_cast(
+    inner: columnar.ColumnVector,
+    target_dec_ps: Option<(u64, u64)>,
+    src_sql_ty: str,
+    skip_special: bool,
+    chunk: columnar.DataChunk,
+) -> Option<columnar.ColumnVector> {
+    if skip_special || src_sql_ty == "VARIANT" || src_sql_ty.starts_with("UNION(") {
+        return .None
+    }
+    let .Some((dp, ds)) = target_dec_ps else { return .None }
+    if dp == 0u64 || dp > 38u64 || ds > dp { return .None }
+    let i64_ok = dp <= 15u64
+        && inner.ty is .Int64
+        && (dec128_int_sql_width(src_sql_ty).is_some() || parse_decimal_prec_scale_local(src_sql_ty).is_some())
+    if !(inner.ty is .Varchar) && !i64_ok { return .None }
+    let .Ok(d_res) = try datum_cast_to_decimal128(
+        .Column(inner.clone()),
+        chunk,
+        dp.to_u32(),
+        ds.to_u32(),
+        .HalfAwayFromZero,
+        false,
+    ) else {
+        return .None
+    }
+    let .Decimal128(dc) = d_res else { return .None }
+    if dp <= 15u64 {
+        return .Some(dc.to_f64_column_vector())
+    }
+    if dec128_col_all_null(dc) { return .None }
+    .Some(dec128_col_materialize_for_mode(dc, dec128_col_is_sv_native(inner)))
+}
+
+priv fn dec128_resolve_operand_ps(sql_ty: str, col: columnar.ColumnVector) -> Option<(u32, u32)> {
+    if parse_decimal_prec_scale_local(sql_ty) is .Some((p, s)) {
+        if p >= 1u64 && p <= 38u64 && s <= p {
+            return .Some((p.to_u32(), s.to_u32()))
+        }
+        return .None
+    }
+    if col.ty is .Int64 {
+        if dec128_int_sql_width(sql_ty) is .Some(w) && w >= 1u64 && w <= 38u64 {
+            return .Some((w.to_u32(), 0u32))
+        }
+    }
+    .None
+}
+
+priv fn dec128_resolve_binop_operands(
+    lv: columnar.ColumnVector,
+    rv: columnar.ColumnVector,
+    l_sql_ty: str,
+    r_sql_ty: str,
+) -> Option<(u32, u32, u32, u32)> {
+    let ok_tys = (lv.ty is .Varchar && rv.ty is .Varchar)
+        || (lv.ty is .Varchar && rv.ty is .Int64)
+        || (lv.ty is .Int64 && rv.ty is .Varchar)
+    if !ok_tys { return .None }
+    let .Some((lw, ls)) = dec128_resolve_operand_ps(l_sql_ty, lv) else { return .None }
+    let .Some((rw, rs)) = dec128_resolve_operand_ps(r_sql_ty, rv) else { return .None }
+    .Some((lw, ls, rw, rs))
+}
+
+/// Vectorized unboxed `Decimal128Col` binary arithmetic (`+`, `-`, `*`) for wide `DECIMAL(p, s)` columns.
+/// Uses strict exact-scale zero-rounding ingestion so non-canonical strings, overflows, or >38-digit inputs
+/// fall back (`.None`) to exact scalar bigdec semantics and DuckDB error messages.
+pub fn try_vec_eval_decimal128_binop(
+    op: sqlparser.BinaryOp,
+    lv: columnar.ColumnVector,
+    rv: columnar.ColumnVector,
+    l_sql_ty: str,
+    r_sql_ty: str,
+    max_fixed_w: u64,
+) -> Option<columnar.ColumnVector> {
+    if !(op is .Add || op is .Sub || op is .Mul) { return .None }
+    if max_fixed_w == 0u64 || max_fixed_w > 38u64 { return .None }
+    let .Some((lw, ls, rw, rs)) = dec128_resolve_binop_operands(lv, rv, l_sql_ty, r_sql_ty) else { return .None }
+    if op is .Mul && (ls + rs) > 38u32 { return .None }
+    let preserve_sv = (lv.ty is .Int64 || dec128_col_is_sv_native(lv))
+        && (rv.ty is .Int64 || dec128_col_is_sv_native(rv))
+    let .Some(ldc) = dec128_col_from_col_exact(lv, lw, ls, true) else { return .None }
+    let .Some(rdc) = dec128_col_from_col_exact(rv, rw, rs, true) else { return .None }
+    let .Ok(out_dc) = try dec128_col_binop(ldc, rdc, op, .HalfAwayFromZero) else { return .None }
+    if !dec128_col_fits_width(out_dc, max_fixed_w.to_u32()) || dec128_col_all_null(out_dc) {
+        return .None
+    }
+    .Some(dec128_col_materialize_for_mode(out_dc, preserve_sv))
+}
+
+/// Vectorized unboxed 128-bit comparison for `DECIMAL(p, s)` columns (zero per-row string cloning,
+/// never silently rounds extra fractional digits).
+pub fn try_vec_eval_decimal128_cmp(
+    op: sqlparser.BinaryOp,
+    lv: columnar.ColumnVector,
+    rv: columnar.ColumnVector,
+    l_sql_ty: str,
+    r_sql_ty: str,
+) -> Option<columnar.ColumnVector> {
+    if parse_decimal_prec_scale_local(l_sql_ty).is_none() && parse_decimal_prec_scale_local(r_sql_ty).is_none() {
+        return .None
+    }
+    let .Some((lw, ls, rw, rs)) = dec128_resolve_binop_operands(lv, rv, l_sql_ty, r_sql_ty) else { return .None }
+    if rv.is_const && rv.const_val is .Some(rcv) && !(rcv is .Null) {
+        if dec128_value_exact(rcv, rw, rs, false) is .Some(.Some(sc)) {
+            if dec128_col_from_col_exact(lv, lw, ls, false) is .Some(ldc) {
+                return .Some(dec128_col_cmp_scalar(ldc, sc, op))
+            }
+        }
+    }
+    if lv.is_const && lv.const_val is .Some(lcv) && !(lcv is .Null) {
+        if dec128_value_exact(lcv, lw, ls, false) is .Some(.Some(sc)) {
+            if dec128_col_from_col_exact(rv, rw, rs, false) is .Some(rdc) {
+                return .Some(dec128_col_cmp_scalar(rdc, sc, datum_flip_cmp_op(op)))
+            }
+        }
+    }
+    let .Some(ldc) = dec128_col_from_col_exact(lv, lw, ls, false) else { return .None }
+    let .Some(rdc) = dec128_col_from_col_exact(rv, rw, rs, false) else { return .None }
+    .Some(dec128_col_cmp_cols(ldc, rdc, op))
+}

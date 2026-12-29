@@ -306,6 +306,25 @@ priv fn sv_pred_view_pair(
     sv_pred_view_bytes(la, lv, rb, rv.prefix, kind)
 }
 
+/// Convert a 64-bit word bitmask (NULLs cleared) + `ValidityBitmap` into a 3VL Bool `ColumnVector`.
+priv fn sv_mask_to_bool_col(
+    mask: [u64],
+    validity: columnar.ValidityBitmap,
+    n: u64,
+    negated: bool,
+) -> columnar.ColumnVector {
+    let bs: Vec<u8> = Vec.filled(n, 0u8)
+    let dst = bs.slice_mut(0u64, n)
+    for r in 0..n {
+        let hit = ((mask[r >> 6u64] >> (r & 63u64)) & 1u64) != 0u64
+        dst[r] = if (if negated { !hit } else { hit }) { 1u8 } else { 0u8 }
+    }
+    if validity.all_valid {
+        return columnar.ColumnVector.from_bool(move bs)
+    }
+    datum_col_with_bool(move bs, validity.to_validity_mask())
+}
+
 /// Vectorized 3VL `starts_with` (0), `ends_with` (1), or `contains` (2) against a constant string.
 pub fn sv_pred_const_bool_col(
     sv: columnar.StringViewCol,
@@ -313,26 +332,14 @@ pub fn sv_pred_const_bool_col(
     kind: u8,
 ) -> columnar.ColumnVector {
     let n = sv.len()
-    let vs = sv.views.view_of()
-    let nb: [u8] = needle
-    let np = columnar.sv_pack4(nb, 0u64)
-    if sv.validity.all_valid {
-        let bs: Vec<u8> = Vec.filled(n, 0u8)
-        let dst = bs.slice_mut(0u64, n)
-        for r in 0..n {
-            dst[r] = if sv_pred_view_bytes(sv.arena, vs[r], nb, np, kind) { 1u8 } else { 0u8 }
-        }
-        return columnar.ColumnVector.from_bool(move bs)
+    let mask = if kind == 0u8 {
+        sv.starts_with_mask(needle)
+    } else if kind == 1u8 {
+        sv.ends_with_mask(needle)
+    } else {
+        sv.contains_mask(needle)
     }
-    let out = columnar.ColumnVector.with_capacity(.Bool, n)
-    for r in 0..n {
-        if !sv.validity.is_valid(r) {
-            out.push_null()
-        } else {
-            out.push_bool(sv_pred_view_bytes(sv.arena, vs[r], nb, np, kind))
-        }
-    }
-    out
+    sv_mask_to_bool_col(mask.view_of(), sv.validity, n, false)
 }
 
 /// Vectorized 3VL `starts_with` (0), `ends_with` (1), or `contains` (2) across two `StringViewCol`s.
@@ -429,6 +436,11 @@ pub fn sv_like_const_bool_col(
     let negated = mode is .NotLike || mode is .NotILike
     let plan = VecLikePlan.compile(pat, escape, ci)?
     let n = sv.len()
+    if !ci {
+        if sv_try_fast_like_mask(sv, plan) is .Some(mask) {
+            return sv_mask_to_bool_col(mask.view_of(), sv.validity, n, negated)
+        }
+    }
     let vs = sv.views.view_of()
     if sv.validity.all_valid {
         let bs: Vec<u8> = Vec.filled(n, 0u8)
@@ -652,4 +664,206 @@ pub fn sv_concat_const(
 /// Vectorized ASCII `LOWER`/`UPPER` directly over `StringViewCol`.
 pub fn sv_ascii_case(sv: columnar.StringViewCol, to_upper: bool) -> Option<columnar.StringViewCol> {
     sv.ascii_case(to_upper)
+}
+
+/// Register-only scan checking that every valid view in `sv` is plain VARCHAR (no arena deref).
+priv fn sv_all_valid_plain(sv: columnar.StringViewCol) -> bool {
+    let vs = sv.views.view_of()
+    let all_v = sv.validity.all_valid
+    for r in 0..vs.len() {
+        if (all_v || sv.validity.is_valid(r)) && !sv_is_plain_varchar_view(vs[r]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Register-only scan checking if any valid view starts with `[`, ` `, or `\t` (potential JSON list concat).
+priv fn sv_col_has_list_prefix(sv: columnar.StringViewCol) -> bool {
+    let vs = sv.views.view_of()
+    let all_v = sv.validity.all_valid
+    for r in 0..vs.len() {
+        if (all_v || sv.validity.is_valid(r)) && vs[r].len > 0u32 {
+            let c = (vs[r].prefix & 0xFFu32).to_u8()
+            if c == '[' || c == ' ' || c == '\t' { return true }
+        }
+    }
+    false
+}
+
+/// Register-only scan checking if any valid view starts with JSON container/whitespace bytes.
+priv fn sv_col_has_json_len_prefix(sv: columnar.StringViewCol) -> bool {
+    let vs = sv.views.view_of()
+    let all_v = sv.validity.all_valid
+    for r in 0..vs.len() {
+        if (all_v || sv.validity.is_valid(r)) && vs[r].len > 0u32 {
+            let c = (vs[r].prefix & 0xFFu32).to_u8()
+            if c == '[' || c == '{' || c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@inline(always)
+priv fn sv_cmp_const_sel_hit(
+    sv: columnar.StringViewCol,
+    v: columnar.StringView,
+    r: u64,
+    needle: str,
+    nb: [u8],
+    np: u32,
+    op: sqlparser.BinaryOp,
+    needle_plain: bool,
+    all_v: bool,
+    is_dist: bool,
+) -> bool {
+    if !all_v && !sv.validity.is_valid(r) { return is_dist }
+    sv_eval_const_cmp_row(sv.arena, v, needle, nb, np, op, false, needle_plain)
+}
+
+/// Zero-alloc `SelectionVector` filter for `StringViewCol <op> needle` (active-list & NULL-safe).
+priv fn sv_cmp_const_sel(
+    sv: columnar.StringViewCol,
+    needle: str,
+    op: sqlparser.BinaryOp,
+    active_opt: Option<[u32]>,
+    act_len: u64,
+) -> columnar.SelectionVector {
+    let n = sv.len()
+    let vs = sv.views.view_of()
+    let nb: [u8] = needle
+    let np = columnar.sv_pack4(nb, 0u64)
+    let needle_plain = vec_is_plain_varchar(needle)
+    let all_v = sv.validity.all_valid
+    let is_dist = op is .IsDistinctFrom
+    let sel = columnar.SelectionVector.with_capacity(act_len)
+    if active_opt is .Some(a) {
+        for r_u32 in a {
+            let r = r_u32.to_u64()
+            if sv_cmp_const_sel_hit(sv, vs[r], r, needle, nb, np, op, needle_plain, all_v, is_dist) {
+                sel.indices.push(r_u32)
+            }
+        }
+        return sel
+    }
+    for r in 0..n {
+        if sv_cmp_const_sel_hit(sv, vs[r], r, needle, nb, np, op, needle_plain, all_v, is_dist) {
+            sel.indices.push(r.to_u32())
+        }
+    }
+    sel
+}
+
+priv fn sv_like_bytes_pair(
+    lb: [u8],
+    rb: [u8],
+    la: columnar.StringArena,
+    lv: columnar.StringView,
+    ra: columnar.StringArena,
+    rv: columnar.StringView,
+    ci: bool,
+) -> bool {
+    if vec_is_ascii_bytes(lb) && vec_is_ascii_bytes(rb) {
+        return (try vec_ascii_like_general(lb, rb, false, 0u8, ci)).ok() ?? false
+    }
+    sql_like_match(la.to_str(lv), ra.to_str(rv), ci)
+}
+
+priv fn sv_like_view_pair(
+    la: columnar.StringArena,
+    lv: columnar.StringView,
+    ra: columnar.StringArena,
+    rv: columnar.StringView,
+    ci: bool,
+) -> bool {
+    if lv.is_inline() && rv.is_inline() {
+        let lbuf: [u8; 12] = [0u8; 12]
+        let rbuf: [u8; 12] = [0u8; 12]
+        let ln = sv_copy_inline_bytes(lv, mut lbuf)
+        let rn = sv_copy_inline_bytes(rv, mut rbuf)
+        return sv_like_bytes_pair(lbuf[0u64..ln], rbuf[0u64..rn], la, lv, ra, rv, ci)
+    }
+    if lv.is_inline() {
+        let lbuf: [u8; 12] = [0u8; 12]
+        let ln = sv_copy_inline_bytes(lv, mut lbuf)
+        return sv_like_bytes_pair(lbuf[0u64..ln], ra.out_of_line_bytes(rv), la, lv, ra, rv, ci)
+    }
+    if rv.is_inline() {
+        let rbuf: [u8; 12] = [0u8; 12]
+        let rn = sv_copy_inline_bytes(rv, mut rbuf)
+        return sv_like_bytes_pair(la.out_of_line_bytes(lv), rbuf[0u64..rn], la, lv, ra, rv, ci)
+    }
+    sv_like_bytes_pair(la.out_of_line_bytes(lv), ra.out_of_line_bytes(rv), la, lv, ra, rv, ci)
+}
+
+/// Vectorized 3VL `lhs LIKE/ILIKE rhs` directly over two `StringViewCol`s (zero heap alloc for ASCII).
+priv fn sv_like_cols_bool_col(
+    lhs: columnar.StringViewCol,
+    rhs: columnar.StringViewCol,
+    ci: bool,
+) -> columnar.ColumnVector {
+    let n = std.num.min(lhs.len(), rhs.len())
+    let lvs = lhs.views.view_of()
+    let rvs = rhs.views.view_of()
+    let bs: Vec<u8> = Vec.filled(n, 0u8)
+    let dst = bs.slice_mut(0u64, n)
+    if lhs.validity.all_valid && rhs.validity.all_valid {
+        for r in 0..n {
+            dst[r] = if sv_like_view_pair(lhs.arena, lvs[r], rhs.arena, rvs[r], ci) { 1u8 } else { 0u8 }
+        }
+        return columnar.ColumnVector.from_bool(move bs)
+    }
+    let val = columnar.ValidityBitmap.and(lhs.validity, rhs.validity, n)
+    for r in 0..n {
+        if val.is_valid(r) {
+            dst[r] = if sv_like_view_pair(lhs.arena, lvs[r], rhs.arena, rvs[r], ci) { 1u8 } else { 0u8 }
+        }
+    }
+    datum_col_with_bool(move bs, val.to_validity_mask())
+}
+
+/// Check if any valid row in a `Varchar` `ColumnVector` starts with the UNION JSON tag prefix.
+/// Safe on both `StringViewCol`-backed and flat `Vec<str>`-backed columns.
+priv fn col_has_union_tag_prefix(col: columnar.ColumnVector, n: u64) -> bool {
+    let tag = "{\"__union_tag\":"
+    if col.str_views is .Some(sv) {
+        let tb: [u8] = tag
+        let tp = columnar.sv_pack4(tb, 0u64)
+        let vs = sv.views.view_of()
+        let all_v = sv.validity.all_valid
+        for r in 0..n {
+            if (all_v || sv.validity.is_valid(r)) && sv.arena.starts_with(vs[r], tb, tp) {
+                return true
+            }
+        }
+        return false
+    }
+    let ss = col.strs.view_of()
+    let all_v = col.validity.all_valid
+    for r in 0..n {
+        if (all_v || col.validity.is_valid(r)) && ss[r].starts_with(tag) {
+            return true
+        }
+    }
+    false
+}
+
+/// Ensure a `Varchar` `ColumnVector` has populated flat `strs` (zero-copy clone when already flat).
+priv fn col_ensure_flat_strs(col: columnar.ColumnVector) -> columnar.ColumnVector {
+    if col.strs.is_empty() && col.str_views.is_some() {
+        return col.materialize_flat()
+    }
+    col.clone()
+}
+
+/// Read row `r` of a `Varchar` `ColumnVector` safely across both `StringViewCol` and flat `strs`.
+priv fn col_str_row(col: columnar.ColumnVector, r: u64) -> str {
+    if col.strs.is_empty() {
+        if col.str_views is .Some(sv) {
+            return sv.get_str(r)
+        }
+    }
+    col.strs[r].clone()
 }
