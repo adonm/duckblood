@@ -1,0 +1,800 @@
+namespace duckblood.slt
+
+// ============================================================================
+// Multi-Connection MVCC Commit, Validation & Session Mount/Unmount
+// ============================================================================
+
+priv fn mvcc_try_commit(
+    mut eng: duckblood.engine.Engine,
+    mut mounted: MountedTx,
+    mut mvcc: SltMvccState,
+    mut commit_epoch: u64,
+    commit_stmt: str,
+) -> Option<str> needs {
+    s3fifo.ObjectStore,
+    duckblood.engine.HostExt,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    if !eng.tx_active || eng.tx_aborted { return .None }
+    // 1. Check DDL / dropped / altered table conflicts
+    let check_tables: Set<str> = Set.new()
+    for t in mounted.modified_tables.items_view() { let _ = check_tables.insert(t.clone()) }
+    for t in mounted.ddl_tables.items_view() { let _ = check_tables.insert(t.clone()) }
+    for t in check_tables.items_view() {
+        if mounted.snap_table_gen.lookup(t) is .Some(snap_g) {
+            let cur_g = mvcc.table_gen.lookup(t) ?? 0
+            let existed_at_snap = eng.tx_tables_snap.contains(t)
+            if cur_g != snap_g || (existed_at_snap && !mounted.saved_committed.contains(t)) {
+                mvcc_restore_committed_state(mut eng, mut mounted)
+                return .Some("TransactionContext Error: Failed to commit: another transaction has dropped this table")
+            }
+        }
+    }
+
+    // 2. Prepare candidate merged catalog (indexes, pks, uniques, not_nulls)
+    let merged_indexes = mounted.saved_committed_indexes.clone()
+    let cur_idx_keys = eng.indexes.keys_view()
+    for ii in 0..cur_idx_keys.len() {
+        let ik = cur_idx_keys[ii]
+        if eng.indexes.get_view(ik) is .Some(ix) {
+            let changed = match mounted.tx_indexes_snap.get_view(ik) {
+                .Some(old_ix) => old_ix != ix
+                .None => true
+            }
+            if changed { merged_indexes.insert(ik.clone(), ix.to_owned()) }
+        }
+    }
+    let snap_idx_keys = mounted.tx_indexes_snap.keys_view()
+    for ii in 0..snap_idx_keys.len() {
+        let ik = snap_idx_keys[ii]
+        if !eng.indexes.contains(ik) {
+            let _ = merged_indexes.remove(ik)
+        }
+    }
+
+    let merged_pks = mounted.saved_committed_pks.clone()
+    let merged_uniques = mounted.saved_committed_uniques.clone()
+    let merged_not_nulls = mounted.saved_committed_not_nulls.clone()
+    for t in mounted.ddl_tables.items_view() {
+        if eng.table_pks.get_view(t) is .Some(v) { merged_pks.insert(t.clone(), v.to_owned()) } else { let _ = merged_pks.remove(t) }
+        if eng.table_uniques.get_view(t) is .Some(v) { merged_uniques.insert(t.clone(), v.to_owned()) } else { let _ = merged_uniques.remove(t) }
+        if eng.table_not_nulls.get_view(t) is .Some(v) { merged_not_nulls.insert(t.clone(), v.to_owned()) } else { let _ = merged_not_nulls.remove(t) }
+    }
+    for pk in eng.table_pks.keys_view() {
+        if eng.table_pks.get_view(pk) is .Some(v) {
+            let ch = match mounted.tx_pks_snap.get_view(pk) { .Some(ov) => ov != v, .None => true }
+            if ch { merged_pks.insert(pk.clone(), v.to_owned()) }
+        }
+    }
+    for pk in mounted.tx_pks_snap.keys_view() {
+        if !eng.table_pks.contains(pk) { let _ = merged_pks.remove(pk) }
+    }
+    for uk in eng.table_uniques.keys_view() {
+        if eng.table_uniques.get_view(uk) is .Some(v) {
+            let ch = match mounted.tx_uniques_snap.get_view(uk) { .Some(ov) => ov != v, .None => true }
+            if ch { merged_uniques.insert(uk.clone(), v.to_owned()) }
+        }
+    }
+    for uk in mounted.tx_uniques_snap.keys_view() {
+        if !eng.table_uniques.contains(uk) { let _ = merged_uniques.remove(uk) }
+    }
+    for nk in eng.table_not_nulls.keys_view() {
+        if eng.table_not_nulls.get_view(nk) is .Some(v) {
+            let ch = match mounted.tx_not_nulls_snap.get_view(nk) { .Some(ov) => ov != v, .None => true }
+            if ch { merged_not_nulls.insert(nk.clone(), v.to_owned()) }
+        }
+    }
+    for nk in mounted.tx_not_nulls_snap.keys_view() {
+        if !eng.table_not_nulls.contains(nk) { let _ = merged_not_nulls.remove(nk) }
+    }
+
+    // 3. Build candidate merged tables & row uids, checking PK/UNIQUE constraints
+    // Ensure tables created/renamed-to or dropped/renamed-from inside this tx are tracked in ddl_tables!
+    for tk in eng.tables.keys_view() {
+        if !mounted.saved_committed.contains(tk) && !eng.tx_tables_snap.contains(tk) {
+            let _ = mounted.ddl_tables.insert(tk.clone())
+        }
+    }
+    for tk in eng.tx_tables_snap.keys_view() {
+        if !eng.tables.contains(tk) {
+            let _ = mounted.ddl_tables.insert(tk.clone())
+        }
+    }
+    let new_tbl_updates: Map<str, duckblood.engine.TableData> = Map.new()
+    let new_uid_updates: Map<str, Vec<u64>> = Map.new()
+    let dropped_tables: Vec<str> = []
+
+    for t in mounted.ddl_tables.items_view() {
+        if eng.tables.get_view(t) is .Some(tf) {
+            let rc = tf.row_count()
+            let uids: Vec<u64> = Vec.with_capacity(rc)
+            for _r in 0..rc {
+                uids.push(mvcc.next_row_uid)
+                mvcc.next_row_uid += 1
+            }
+            new_tbl_updates.insert(t.clone(), tf.to_owned())
+            new_uid_updates.insert(t.clone(), move uids)
+        } else {
+            dropped_tables.push(t.clone())
+        }
+    }
+
+    for t in mounted.modified_tables.items_view() {
+        if mounted.ddl_tables.contains(t) { continue }
+        let .Some(tx_tbl) = eng.tables.get_view(t) else { continue }
+        let .Some(base_tbl) = mounted.saved_committed.get_view(t) else {
+            // Table created earlier or not in saved_committed
+            let rc = tx_tbl.row_count()
+            let uids: Vec<u64> = Vec.with_capacity(rc)
+            for _r in 0..rc {
+                uids.push(mvcc.next_row_uid)
+                mvcc.next_row_uid += 1
+            }
+            new_tbl_updates.insert(t.clone(), tx_tbl.to_owned())
+            new_uid_updates.insert(t.clone(), move uids)
+            continue
+        }
+        let base_uids = mvcc.committed_row_uids.lookup(t) ?? []
+        let tx_uids = mounted.local_row_uids.lookup(t) ?? []
+        let del_set = mounted.deleted_rows.lookup(t) ?? Set.new()
+        let upd_map = mounted.updated_rows.lookup(t) ?? Map.new()
+        let ins_set = mounted.inserted_uids.lookup(t) ?? Set.new()
+
+        let out_rows: Vec<Vec<columnar.Value>> = []
+        let out_uids: Vec<u64> = []
+
+        // 3a. Surviving committed rows (with our updates applied & our deletes omitted)
+        let (bci, bri) = mvcc_init_cursor(base_tbl.chunks.view_of())
+        let b_idx: u64 = 0
+        let b_total = base_tbl.row_count()
+        while b_idx < b_total && bci < base_tbl.chunks.len() {
+            let uid = if b_idx < base_uids.len() { base_uids[b_idx] } else { 0 }
+            if !del_set.contains(uid) {
+                if upd_map.get_view(uid) is .Some(new_r) {
+                    out_rows.push(new_r.to_owned())
+                } else {
+                    out_rows.push(mvcc_chunk_row_vals(base_tbl.chunks[bci], bri))
+                }
+                out_uids.push(uid)
+            }
+            mvcc_advance_cursor(base_tbl.chunks.view_of(), mut bci, mut bri)
+            b_idx += 1
+        }
+
+        // 3b. Append rows newly inserted by this transaction (and still alive in tx_tbl)
+        if !ins_set.is_empty() {
+            let (tci, tri) = mvcc_init_cursor(tx_tbl.chunks.view_of())
+            let t_idx: u64 = 0
+            let t_total = tx_tbl.row_count()
+            while t_idx < t_total && tci < tx_tbl.chunks.len() {
+                let uid = if t_idx < tx_uids.len() { tx_uids[t_idx] } else { 0 }
+                if ins_set.contains(uid) {
+                    out_rows.push(mvcc_chunk_row_vals(tx_tbl.chunks[tci], tri))
+                    out_uids.push(uid)
+                }
+                mvcc_advance_cursor(tx_tbl.chunks.view_of(), mut tci, mut tri)
+                t_idx += 1
+            }
+        }
+
+        // 3c. Validate PK / UNIQUE / unique index constraints on merged rows!
+        if (!ins_set.is_empty() || !upd_map.is_empty()) {
+            if !mvcc_check_unique_constraints(
+                t,
+                tx_tbl.schema,
+                out_rows.view_of(),
+                merged_pks,
+                merged_uniques,
+                merged_indexes,
+            ) {
+                mvcc_restore_committed_state(mut eng, mut mounted)
+                return .Some("TransactionContext Error: Failed to commit: Primary key/Unique constraint violation (duplicate key)")
+            }
+        }
+
+        let merged_td = mvcc_rows_to_table_data(tx_tbl.name, tx_tbl.schema, out_rows.view_of())
+        new_tbl_updates.insert(t.clone(), move merged_td)
+        new_uid_updates.insert(t.clone(), move out_uids)
+    }
+
+    // 4. All MVCC checks passed -> delegate actual COMMIT to engine (preserves debug_force_commit_failure,
+    //    WAL flush, deferred constraints, and __tx_dml_open__ cleanup!)
+    let saved_committed_backup = mounted.saved_committed.clone()
+    let final_tables = std.mem.replace(mut mounted.saved_committed, Map.new())
+    for dt in dropped_tables {
+        let _ = final_tables.remove(dt)
+    }
+    let up_keys = new_tbl_updates.keys_view()
+    for ui in 0..up_keys.len() {
+        let tk = up_keys[ui]
+        if new_tbl_updates.get_view(tk) is .Some(td) {
+            final_tables.insert(tk.clone(), td.to_owned())
+        }
+    }
+    eng.tables = move final_tables
+    eng.indexes = move merged_indexes
+    eng.table_pks = move merged_pks
+    eng.table_uniques = move merged_uniques
+    eng.table_not_nulls = move merged_not_nulls
+    eng.tx_tables_snap = move saved_committed_backup
+    let cm_res = try eng.execute_sql_host(commit_stmt)
+    match move cm_res {
+        .Err(e) => {
+            eng.indexes = std.mem.replace(mut mounted.saved_committed_indexes, Map.new())
+            eng.table_pks = std.mem.replace(mut mounted.saved_committed_pks, Map.new())
+            eng.table_uniques = std.mem.replace(mut mounted.saved_committed_uniques, Map.new())
+            eng.table_not_nulls = std.mem.replace(mut mounted.saved_committed_not_nulls, Map.new())
+            eng.tx_active = false
+            eng.tx_aborted = false
+            eng.tx_tables_snap = Map.new()
+            eng.savepoints = []
+            mvcc_cleanup_engine_tx_markers(mut eng)
+            mounted.mvcc_handled_end = true
+            return .Some(e.message())
+        }
+        .Ok(_) => {}
+    }
+    duckblood.engine.delta_w33_tx_finish(mut eng, true)
+
+    commit_epoch += 1
+    for dt in dropped_tables {
+        let _ = mvcc.committed_row_uids.remove(dt)
+        let old_g = mvcc.table_gen.lookup(dt) ?? 1
+        mvcc.table_gen.insert(dt.clone(), old_g + 1)
+    }
+    for ui in 0..up_keys.len() {
+        let tk = up_keys[ui]
+        if new_uid_updates.get_view(tk) is .Some(uids) {
+            mvcc.committed_row_uids.insert(tk.clone(), uids.to_owned())
+        }
+    }
+    for dt in mounted.ddl_tables.items_view() {
+        if eng.tables.contains(dt) {
+            let old_g = mvcc.table_gen.lookup(dt) ?? 0
+            mvcc.table_gen.insert(dt.clone(), old_g + 1)
+        }
+    }
+    for t in mounted.modified_tables.items_view() {
+        if mounted.deleted_rows.get_view(t) is .Some(dset) {
+            mvcc_record_commit_row_epochs(mut mvcc, t, dset.items_view(), commit_epoch, false)
+        }
+        if mounted.updated_rows.get_view(t) is .Some(umap) {
+            mvcc_record_commit_row_epochs(mut mvcc, t, umap.keys_view(), commit_epoch, true)
+        }
+    }
+    mounted.mvcc_handled_end = true
+    .None
+}
+
+priv fn mvcc_check_and_record_stmt(
+    mut eng: duckblood.engine.Engine,
+    conn_tx: Map<str, ConnTxState>,
+    mut mounted: MountedTx,
+    mut mvcc: SltMvccState,
+    mut commit_epoch: u64,
+    stmt: str,
+    target_opt: Option<str>,
+    move pre_tbl_opt: Option<duckblood.engine.TableData>,
+) -> Option<str> needs {
+    s3fifo.ObjectStore,
+    duckblood.engine.HostExt,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let kw = sql_first_keyword(stmt)
+    let is_dml = kw == "insert" || kw == "update" || kw == "delete" || kw == "truncate"
+    let is_ddl = kw == "create" || kw == "drop" || kw == "alter"
+    if !is_dml && !is_ddl { return .None }
+    let .Some(tkey) = target_opt else { return .None }
+
+    // Ensure committed uids exist for existing tables if needed
+    let in_tx = eng.tx_active
+
+    // Check if an active tx is writing to a table dropped or altered by another committed tx!
+    if in_tx {
+        if mounted.snap_table_gen.lookup(tkey) is .Some(snap_g) {
+            let cur_g = mvcc.table_gen.lookup(tkey) ?? 0
+            let existed_at_snap = eng.tx_tables_snap.contains(tkey)
+            if cur_g != snap_g || (existed_at_snap && !mounted.saved_committed.contains(tkey)) {
+                // Revert pre_tbl
+                if pre_tbl_opt is .Some(pt) {
+                    eng.tables.insert(tkey.clone(), move pt)
+                } else {
+                    let _ = eng.tables.remove(tkey)
+                }
+                eng.tx_aborted = true
+                return .Some("TransactionContext Error: Failed to write to table '$tkey': table has been dropped by a different transaction")
+            }
+        }
+    }
+
+    // Handle DDL (CREATE / DROP / ALTER)
+    if is_ddl {
+        if in_tx {
+            let _ = mounted.ddl_tables.insert(tkey.clone())
+            let _ = mounted.modified_tables.insert(tkey.clone())
+            if eng.tables.get_view(tkey) is .Some(nt) {
+                let rc = nt.row_count()
+                let uids: Vec<u64> = Vec.with_capacity(rc)
+                for _r in 0..rc {
+                    uids.push(mvcc.next_row_uid)
+                    mvcc.next_row_uid += 1
+                }
+                mounted.local_row_uids.insert(tkey.clone(), move uids)
+            } else {
+                let _ = mounted.local_row_uids.remove(tkey)
+            }
+        } else {
+            commit_epoch += 1
+            let old_g = mvcc.table_gen.lookup(tkey) ?? 0
+            mvcc.table_gen.insert(tkey.clone(), old_g + 1)
+            if eng.tables.get_view(tkey) is .Some(nt) {
+                let rc = nt.row_count()
+                let uids: Vec<u64> = Vec.with_capacity(rc)
+                for _r in 0..rc {
+                    uids.push(mvcc.next_row_uid)
+                    mvcc.next_row_uid += 1
+                }
+                mvcc.committed_row_uids.insert(tkey.clone(), move uids)
+            } else {
+                let _ = mvcc.committed_row_uids.remove(tkey)
+            }
+        }
+        return .None
+    }
+
+    // Handle DML (INSERT / UPDATE / DELETE / TRUNCATE)
+    let .Some(pre_tbl) = pre_tbl_opt else { return .None }
+    let .Some(post_tbl_v) = eng.tables.get_view(tkey) else { return .None }
+    let post_tbl = post_tbl_v.to_owned()
+    let pre_rc = pre_tbl.row_count()
+    let post_rc = post_tbl.row_count()
+
+    let pre_uids: Vec<u64> = if in_tx {
+        if mounted.local_row_uids.get_view(tkey) is .Some(u) && u.len() == pre_rc {
+            u.to_owned()
+        } else {
+            let u: Vec<u64> = Vec.with_capacity(pre_rc)
+            for _r in 0..pre_rc { u.push(mvcc.next_row_uid); mvcc.next_row_uid += 1 }
+            u
+        }
+    } else {
+        if mvcc.committed_row_uids.get_view(tkey) is .Some(u) && u.len() == pre_rc {
+            u.to_owned()
+        } else {
+            let u: Vec<u64> = Vec.with_capacity(pre_rc)
+            for _r in 0..pre_rc { u.push(mvcc.next_row_uid); mvcc.next_row_uid += 1 }
+            u
+        }
+    }
+
+    let post_uids: Vec<u64> = Vec.with_capacity(post_rc)
+    let del_uids: Vec<u64> = []
+    let upd_uids: Vec<u64> = []
+    let upd_vals: Vec<(u64, Vec<columnar.Value>)> = []
+    let ins_new_uids: Vec<u64> = []
+    let changed_cols: Set<u64> = Set.new()
+
+    if post_rc < pre_rc {
+        // DELETE / TRUNCATE: O(N) ordered subsequence match
+        let (ci1, ri1) = mvcc_init_cursor(pre_tbl.chunks.view_of())
+        let (ci2, ri2) = mvcc_init_cursor(post_tbl.chunks.view_of())
+        let i1: u64 = 0
+        let i2: u64 = 0
+        while i1 < pre_rc && ci1 < pre_tbl.chunks.len() {
+            let matched = i2 < post_rc && ci2 < post_tbl.chunks.len()
+                && mvcc_chunk_row_eq(pre_tbl.chunks[ci1], ri1, post_tbl.chunks[ci2], ri2)
+            if matched {
+                post_uids.push(pre_uids[i1])
+                mvcc_advance_cursor(post_tbl.chunks.view_of(), mut ci2, mut ri2)
+                i2 += 1
+            } else {
+                del_uids.push(pre_uids[i1])
+            }
+            mvcc_advance_cursor(pre_tbl.chunks.view_of(), mut ci1, mut ri1)
+            i1 += 1
+        }
+    } else if post_rc > pre_rc {
+        // INSERT (or INSERT ... ON CONFLICT DO UPDATE)
+        let (ci1, ri1) = mvcc_init_cursor(pre_tbl.chunks.view_of())
+        let (ci2, ri2) = mvcc_init_cursor(post_tbl.chunks.view_of())
+        let i1: u64 = 0
+        while i1 < pre_rc && ci1 < pre_tbl.chunks.len() && ci2 < post_tbl.chunks.len() {
+            let uid = pre_uids[i1]
+            post_uids.push(uid)
+            if !mvcc_chunk_row_eq(pre_tbl.chunks[ci1], ri1, post_tbl.chunks[ci2], ri2) {
+                upd_uids.push(uid)
+                upd_vals.push((uid, mvcc_chunk_row_vals(post_tbl.chunks[ci2], ri2)))
+            }
+            mvcc_advance_cursor(pre_tbl.chunks.view_of(), mut ci1, mut ri1)
+            mvcc_advance_cursor(post_tbl.chunks.view_of(), mut ci2, mut ri2)
+            i1 += 1
+        }
+        for _ni in pre_rc..post_rc {
+            let nuid = mvcc.next_row_uid
+            mvcc.next_row_uid += 1
+            post_uids.push(nuid)
+            ins_new_uids.push(nuid)
+        }
+    } else {
+        // Same row count: UPDATE or no-op
+        let (ci1, ri1) = mvcc_init_cursor(pre_tbl.chunks.view_of())
+        let (ci2, ri2) = mvcc_init_cursor(post_tbl.chunks.view_of())
+        let i1: u64 = 0
+        while i1 < pre_rc && ci1 < pre_tbl.chunks.len() && ci2 < post_tbl.chunks.len() {
+            let uid = pre_uids[i1]
+            post_uids.push(uid)
+            if !mvcc_chunk_row_eq(pre_tbl.chunks[ci1], ri1, post_tbl.chunks[ci2], ri2) {
+                upd_uids.push(uid)
+                let rv = mvcc_chunk_row_vals(post_tbl.chunks[ci2], ri2)
+                for col_i in 0..pre_tbl.chunks[ci1].columns.len() {
+                    if !value_eq(pre_tbl.chunks[ci1].columns[col_i].get_value(ri1), rv[col_i]) {
+                        let _ = changed_cols.insert(col_i)
+                    }
+                }
+                upd_vals.push((uid, move rv))
+            }
+            mvcc_advance_cursor(pre_tbl.chunks.view_of(), mut ci1, mut ri1)
+            mvcc_advance_cursor(post_tbl.chunks.view_of(), mut ci2, mut ri2)
+            i1 += 1
+        }
+        // Handle `UPDATE t SET a = a WHERE ...` (no values changed, but rows were still written!)
+        if kw == "update" && upd_uids.is_empty() && pre_rc > 0 {
+            let rids = mvcc_find_update_where_rowids(mut eng, stmt)
+            for rid in rids {
+                if rid < pre_uids.len() {
+                    upd_uids.push(pre_uids[rid])
+                }
+            }
+        }
+    }
+
+    // Check write-write conflicts on every touched base row!
+    let my_ins_set = if in_tx { mounted.inserted_uids.lookup(tkey) ?? Set.new() } else { Set.new() }
+    let conflict_del = false
+    let conflict_upd = false
+    for uid in del_uids {
+        if my_ins_set.contains(uid) { continue }
+        let c_commit = in_tx && mvcc_committed_conflict_on_row(mvcc, tkey, uid, mounted.base_epoch)
+        let c_uncommit = mvcc_other_conn_holds_row(conn_tx, tkey, uid)
+        if c_commit || c_uncommit {
+            conflict_del = true
+            break
+        }
+    }
+    if !conflict_del {
+        for uid in upd_uids {
+            if my_ins_set.contains(uid) { continue }
+            let c_commit = in_tx && mvcc_committed_conflict_on_row(mvcc, tkey, uid, mounted.base_epoch)
+            let c_uncommit = mvcc_other_conn_holds_row(conn_tx, tkey, uid)
+            if c_commit || c_uncommit {
+                if mvcc_update_uses_delete_insert(eng, tkey, pre_tbl, post_tbl, changed_cols) {
+                    conflict_del = true
+                } else {
+                    conflict_upd = true
+                }
+                break
+            }
+        }
+    }
+    if conflict_del || conflict_upd {
+        // Revert pre-statement table!
+        eng.tables.insert(tkey.clone(), move pre_tbl)
+        if in_tx { eng.tx_aborted = true }
+        if conflict_del {
+            return .Some("TransactionContext Error: Conflict on tuple deletion!")
+        }
+        return .Some("TransactionContext Error: Conflict on update!")
+    }
+
+    // Record successful writes
+    if in_tx {
+        mounted.local_row_uids.insert(tkey.clone(), move post_uids)
+        let _ = mounted.modified_tables.insert(tkey.clone())
+        if !del_uids.is_empty() || !upd_uids.is_empty() {
+            let tset = mounted.touched_rows.remove(tkey) ?? Set.new()
+            for uid in del_uids { if !my_ins_set.contains(uid) { let _ = tset.insert(uid) } }
+            for uid in upd_uids { if !my_ins_set.contains(uid) { let _ = tset.insert(uid) } }
+            mounted.touched_rows.insert(tkey.clone(), move tset)
+        }
+        if !del_uids.is_empty() {
+            let dset = mounted.deleted_rows.remove(tkey) ?? Set.new()
+            let iset = mounted.inserted_uids.remove(tkey) ?? Set.new()
+            for uid in del_uids {
+                if iset.contains(uid) {
+                    let _ = iset.remove(uid)
+                } else {
+                    let _ = dset.insert(uid)
+                }
+            }
+            mounted.deleted_rows.insert(tkey.clone(), move dset)
+            mounted.inserted_uids.insert(tkey.clone(), move iset)
+        }
+        if !upd_vals.is_empty() {
+            let umap = mounted.updated_rows.remove(tkey) ?? Map.new()
+            for uv in upd_vals {
+                if !my_ins_set.contains(uv.0) {
+                    umap.insert(uv.0, uv.1.clone())
+                }
+            }
+            mounted.updated_rows.insert(tkey.clone(), move umap)
+        }
+        if !ins_new_uids.is_empty() {
+            let iset = mounted.inserted_uids.remove(tkey) ?? Set.new()
+            for uid in ins_new_uids { let _ = iset.insert(uid) }
+            mounted.inserted_uids.insert(tkey.clone(), move iset)
+        }
+    } else {
+        // Autocommit statement while other transactions are open
+        mvcc.committed_row_uids.insert(tkey.clone(), move post_uids)
+        if !del_uids.is_empty() || !upd_uids.is_empty() || !ins_new_uids.is_empty() {
+            commit_epoch += 1
+            mvcc_record_commit_row_epochs(mut mvcc, tkey, del_uids.view_of(), commit_epoch, false)
+            mvcc_record_commit_row_epochs(mut mvcc, tkey, upd_uids.view_of(), commit_epoch, true)
+        }
+    }
+    .None
+}
+
+priv fn mount_conn_tx(
+    mut eng: duckblood.engine.Engine,
+    mut conn_tx: Map<str, ConnTxState>,
+    conn_name: str,
+    commit_epoch: u64,
+    might_commit: bool,
+) -> MountedTx {
+    if conn_tx.remove(conn_name) is .Some(st) {
+        let ConnTxState {
+            tx_active,
+            tx_aborted,
+            tx_tables_snap,
+            tx_local_tables,
+            tx_indexes_snap,
+            tx_local_indexes,
+            tx_pks_snap,
+            tx_local_pks,
+            tx_uniques_snap,
+            tx_local_uniques,
+            tx_not_nulls_snap,
+            tx_local_not_nulls,
+            savepoints,
+            base_epoch,
+            snap_table_gen,
+            local_row_uids,
+            touched_rows,
+            deleted_rows,
+            updated_rows,
+            inserted_uids,
+            modified_tables,
+            ddl_tables,
+        } = move st
+        if tx_active {
+            let has_orig_snap = might_commit && base_epoch != commit_epoch
+            let orig_snap = if has_orig_snap { tx_tables_snap.clone() } else { Map.new() }
+            eng.tx_active = true
+            eng.tx_aborted = tx_aborted
+            eng.tx_tables_snap = move tx_tables_snap
+            eng.savepoints = move savepoints
+            let saved_committed = std.mem.replace(mut eng.tables, move tx_local_tables)
+            let saved_committed_indexes = std.mem.replace(mut eng.indexes, move tx_local_indexes)
+            let saved_committed_pks = std.mem.replace(mut eng.table_pks, move tx_local_pks)
+            let saved_committed_uniques = std.mem.replace(mut eng.table_uniques, move tx_local_uniques)
+            let saved_committed_not_nulls = std.mem.replace(mut eng.table_not_nulls, move tx_local_not_nulls)
+            return MountedTx {
+                conn_name: conn_name.clone()
+                was_active: true
+                was_aborted: tx_aborted
+                base_epoch
+                saved_committed: move saved_committed
+                saved_committed_indexes: move saved_committed_indexes
+                saved_committed_pks: move saved_committed_pks
+                saved_committed_uniques: move saved_committed_uniques
+                saved_committed_not_nulls: move saved_committed_not_nulls
+                tx_indexes_snap: move tx_indexes_snap
+                tx_pks_snap: move tx_pks_snap
+                tx_uniques_snap: move tx_uniques_snap
+                tx_not_nulls_snap: move tx_not_nulls_snap
+                has_orig_snap
+                orig_snap: move orig_snap
+                snap_table_gen: move snap_table_gen
+                local_row_uids: move local_row_uids
+                touched_rows: move touched_rows
+                deleted_rows: move deleted_rows
+                updated_rows: move updated_rows
+                inserted_uids: move inserted_uids
+                modified_tables: move modified_tables
+                ddl_tables: move ddl_tables
+            }
+        }
+    }
+    eng.tx_active = false
+    eng.tx_aborted = false
+    eng.tx_tables_snap = Map.new()
+    eng.savepoints = []
+    MountedTx {
+        conn_name: conn_name.clone()
+        was_active: false
+        was_aborted: false
+        base_epoch: commit_epoch
+    }
+}
+
+priv fn unmount_conn_tx(
+    mut eng: duckblood.engine.Engine,
+    mut conn_tx: Map<str, ConnTxState>,
+    move mounted: MountedTx,
+    sql: str,
+    is_stmt: bool,
+    succeeded: bool,
+    mut commit_epoch: u64,
+    mut mvcc: SltMvccState,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let MountedTx {
+        conn_name,
+        was_active,
+        was_aborted,
+        base_epoch,
+        saved_committed,
+        saved_committed_indexes,
+        saved_committed_pks,
+        saved_committed_uniques,
+        saved_committed_not_nulls,
+        tx_indexes_snap,
+        tx_pks_snap,
+        tx_uniques_snap,
+        tx_not_nulls_snap,
+        has_orig_snap,
+        orig_snap,
+        snap_table_gen,
+        local_row_uids,
+        touched_rows,
+        deleted_rows,
+        updated_rows,
+        inserted_uids,
+        modified_tables,
+        ddl_tables,
+        mvcc_handled_end,
+    } = move mounted
+    if mvcc_handled_end {
+        if conn_tx.is_empty() && !eng.tx_active {
+            mvcc.committed_row_uids = Map.new()
+            mvcc.row_commit_epoch = Map.new()
+            mvcc.max_update_epoch = 0
+        }
+        return
+    }
+    if !was_active && !eng.tx_active {
+        if is_stmt && succeeded {
+            commit_epoch += 1
+        }
+        if conn_tx.is_empty() {
+            mvcc.committed_row_uids = Map.new()
+            mvcc.row_commit_epoch = Map.new()
+            mvcc.max_update_epoch = 0
+        }
+        return
+    }
+    if !was_active && eng.tx_active {
+        let committed = eng.tx_tables_snap.clone()
+        mvcc_ensure_uids_for_tables(committed, mut mvcc)
+        let local = std.mem.replace(mut eng.tables, move committed)
+        let snap = std.mem.replace(mut eng.tx_tables_snap, Map.new())
+        let sp = std.mem.replace(mut eng.savepoints, [])
+        let aborted = eng.tx_aborted
+        eng.tx_active = false
+        eng.tx_aborted = false
+        let idx_snap = eng.indexes.clone()
+        let pks_snap = eng.table_pks.clone()
+        let uqs_snap = eng.table_uniques.clone()
+        let nns_snap = eng.table_not_nulls.clone()
+        let eff_local_uids = mvcc.committed_row_uids.clone()
+        let lu_keys = local_row_uids.keys_view()
+        for lui in 0..lu_keys.len() {
+            let lk = lu_keys[lui]
+            if local_row_uids.get_view(lk) is .Some(uv) {
+                eff_local_uids.insert(lk.clone(), uv.to_owned())
+            }
+        }
+        let eff_snap_gen = if snap_table_gen.is_empty() { mvcc.table_gen.clone() } else { move snap_table_gen }
+        conn_tx.insert(
+            move conn_name,
+            ConnTxState {
+                tx_active: true
+                tx_aborted: aborted
+                tx_tables_snap: move snap
+                tx_local_tables: move local
+                tx_indexes_snap: idx_snap.clone()
+                tx_local_indexes: move idx_snap
+                tx_pks_snap: pks_snap.clone()
+                tx_local_pks: move pks_snap
+                tx_uniques_snap: uqs_snap.clone()
+                tx_local_uniques: move uqs_snap
+                tx_not_nulls_snap: nns_snap.clone()
+                tx_local_not_nulls: move nns_snap
+                savepoints: move sp
+                base_epoch: commit_epoch
+                snap_table_gen: move eff_snap_gen
+                local_row_uids: move eff_local_uids
+                touched_rows: move touched_rows
+                deleted_rows: move deleted_rows
+                updated_rows: move updated_rows
+                inserted_uids: move inserted_uids
+                modified_tables: move modified_tables
+                ddl_tables: move ddl_tables
+            },
+        )
+        return
+    }
+    if was_active && eng.tx_active {
+        let local = std.mem.replace(mut eng.tables, move saved_committed)
+        let local_idx = std.mem.replace(mut eng.indexes, move saved_committed_indexes)
+        let local_pks = std.mem.replace(mut eng.table_pks, move saved_committed_pks)
+        let local_uqs = std.mem.replace(mut eng.table_uniques, move saved_committed_uniques)
+        let local_nns = std.mem.replace(mut eng.table_not_nulls, move saved_committed_not_nulls)
+        let snap = std.mem.replace(mut eng.tx_tables_snap, Map.new())
+        let sp = std.mem.replace(mut eng.savepoints, [])
+        let aborted = eng.tx_aborted
+        eng.tx_active = false
+        eng.tx_aborted = false
+        conn_tx.insert(
+            move conn_name,
+            ConnTxState {
+                tx_active: true
+                tx_aborted: aborted
+                tx_tables_snap: move snap
+                tx_local_tables: move local
+                tx_indexes_snap: move tx_indexes_snap
+                tx_local_indexes: move local_idx
+                tx_pks_snap: move tx_pks_snap
+                tx_local_pks: move local_pks
+                tx_uniques_snap: move tx_uniques_snap
+                tx_local_uniques: move local_uqs
+                tx_not_nulls_snap: move tx_not_nulls_snap
+                tx_local_not_nulls: move local_nns
+                savepoints: move sp
+                base_epoch
+                snap_table_gen: move snap_table_gen
+                local_row_uids: move local_row_uids
+                touched_rows: move touched_rows
+                deleted_rows: move deleted_rows
+                updated_rows: move updated_rows
+                inserted_uids: move inserted_uids
+                modified_tables: move modified_tables
+                ddl_tables: move ddl_tables
+            },
+        )
+        return
+    }
+    // `was_active && !eng.tx_active`: transaction ended via COMMIT or ROLLBACK
+    let is_rb = was_aborted || sql_ends_with_rollback(sql)
+    if is_rb {
+        eng.tables = move saved_committed
+        eng.indexes = move saved_committed_indexes
+        eng.table_pks = move saved_committed_pks
+        eng.table_uniques = move saved_committed_uniques
+        eng.table_not_nulls = move saved_committed_not_nulls
+        duckblood.engine.delta_w33_tx_finish(mut eng, false)
+    } else {
+        if has_orig_snap {
+            let merged = merge_committed_tables(move saved_committed, orig_snap, eng.tables)
+            eng.tables = move merged
+        }
+        commit_epoch += 1
+        duckblood.engine.delta_w33_tx_finish(mut eng, true)
+    }
+    eng.tx_active = false
+    eng.tx_aborted = false
+    eng.tx_tables_snap = Map.new()
+    eng.savepoints = []
+    if conn_tx.is_empty() {
+        mvcc.committed_row_uids = Map.new()
+        mvcc.row_commit_epoch = Map.new()
+        mvcc.max_update_epoch = 0
+    }
+}
+
