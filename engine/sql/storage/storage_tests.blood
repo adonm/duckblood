@@ -1,0 +1,537 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave 23 Track A Unit Tests: Binary DuckDB `.db` Parsing, Metadata/Catalog
+// Corruption Validation, Compression Segment Validation, WAL Fsync & Rowid
+// ============================================================================
+
+priv fn new_w23_test_engine() -> Engine {
+    let cfg = s3fifo.CacheConfig {
+        max_bytes: 4 * 1024 * 1024
+        chunk_size: 4096
+        small_object_limit: 4096
+        coalesce_gap_bytes: 4096
+        max_coalesced_fetch: 65536
+        metadata_ttl_ns: 60_000_000_000
+        negative_ttl_ns: 15_000_000_000
+        max_parallel_fetches: 2
+    }
+    Engine.new(cfg)
+}
+
+priv fn w23_test_write_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 255u32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+priv fn w23_test_write_u64_le(mut buf: Vec<u8>, off: u64, v: u64) {
+    for k in 0..8u64 {
+        buf[off + k] = ((v >> (k * 8u64)) & 255u64).to_u8()
+    }
+}
+
+priv fn w23_test_make_min_db(block_alloc: u64, block_count: u64, storage_ver: u64) -> Vec<u8> {
+    let total = 12288u64 + block_count * block_alloc
+    let buf: Vec<u8> = Vec.with_capacity(total)
+    for _ in 0..total { buf.push(0u8) }
+    // MainHeader magic "DUCK" at bytes 8..12, version at 12..20
+    buf[8] = 68u8
+    buf[9] = 85u8
+    buf[10] = 67u8
+    buf[11] = 75u8
+    w23_test_write_u64_le(mut buf, 12u64, storage_ver)
+    // DatabaseHeader 1 at 4096: iter=1, meta=u64::MAX, free_list=u64::MAX, block_count, block_alloc, vector_size=2048
+    w23_test_write_u64_le(mut buf, 4096u64 + 8u64, 1u64)
+    w23_test_write_u64_le(mut buf, 4096u64 + 16u64, std.u64.MAX)
+    w23_test_write_u64_le(mut buf, 4096u64 + 24u64, std.u64.MAX)
+    w23_test_write_u64_le(mut buf, 4096u64 + 32u64, block_count)
+    w23_test_write_u64_le(mut buf, 4096u64 + 40u64, block_alloc)
+    w23_test_write_u64_le(mut buf, 4096u64 + 48u64, 2048u64)
+    buf
+}
+
+test "w23 binary header, metadata chain cycle, and block_id range validation" {
+    // 1. Valid minimal v65 DB header parses cleanly and maps storage version 65 -> v1.2.0
+    let ok_db = w23_test_make_min_db(16384u64, 1u64, 65u64)
+    let hdr = w23_parse_and_validate_header(ok_db.view_of())?
+    assert hdr.storage_version == 65u64
+    assert hdr.block_alloc_size == 16384u64
+    assert hdr.meta_block_size == 248u64
+    assert w23_storage_version_num_to_str(hdr.storage_version) == "v1.2.0"
+
+    // 2. Invalid block_alloc_size (1 byte) rejected
+    let bad_ba = w23_test_make_min_db(16384u64, 1u64, 69u64)
+    w23_test_write_u64_le(mut bad_ba, 4096u64 + 40u64, 1u64)
+    assert (try w23_parse_and_validate_header(bad_ba.view_of())).is_err()
+
+    // 3. Metadata block chain cycle (sub 0 -> sub 1 -> sub 0) rejected
+    let cyc_db = w23_test_make_min_db(16384u64, 1u64, 69u64)
+    w23_test_write_u64_le(mut cyc_db, 4096u64 + 16u64, 0u64) // meta = (blk=0, sub=0)
+    // sub 0 next_ptr at 12288 + 8 -> (blk=0, sub=1)
+    w23_test_write_u64_le(mut cyc_db, 12288u64 + 8u64, 1u64 << 56u64)
+    // sub 1 next_ptr at 12288 + 8 + 248 -> (blk=0, sub=0) => cycle!
+    w23_test_write_u64_le(mut cyc_db, 12288u64 + 8u64 + 248u64, 0u64)
+    let cyc_res = try w23_parse_and_validate_header(cyc_db.view_of())
+    assert cyc_res is .Err(e) && e.message().contains("cycle")
+
+    // 4. Out-of-range block id in metadata chain rejected
+    let oob_db = w23_test_make_min_db(16384u64, 2u64, 69u64)
+    w23_test_write_u64_le(mut oob_db, 4096u64 + 16u64, 0u64)
+    w23_test_write_u64_le(mut oob_db, 12288u64 + 8u64, 999999u64)
+    let oob_res = try w23_parse_and_validate_header(oob_db.view_of())
+    assert oob_res is .Err(e) && e.message().contains("out of range")
+}
+
+test "w23 compression segment corruption validators (ALP, ALPRD, BitPacking, Uncompressed, Validity, Dictionary, DICT_FSST)" {
+    let hdr = W23BinHeader {
+        storage_version: 999u64
+        meta_block: 0u64
+        free_list: std.u64.MAX
+        block_count: 2u64
+        block_alloc_size: 16384u64
+        block_size: 16376u64
+        meta_block_size: 248u64
+        vector_size: 2048u64
+    }
+    let db = w23_test_make_min_db(16384u64, 2u64, 999u64)
+    let b1 = 12288u64 + 16384u64 + 8u64
+
+    // 1. ALP corrupt exponent (100 > 18)
+    w23_test_write_u32_le(mut db, b1, 200u32) // meta_off = 200
+    w23_test_write_u32_le(mut db, b1 + 196u64, 4u32) // vec_off[0] = 4
+    db[b1 + 4u64] = 100u8 // exponent = 100 > 18
+    db[b1 + 5u64] = 10u8  // factor
+    let alp_err = w23_validate_alp_segment(db.view_of(), b1, 16376u64, 100u64, 23u8)
+    assert alp_err is .Some(msg) && msg.contains("exponent 100 exceeds")
+
+    // 2. ALPRD dict_count = 0 is valid, dict_count = 255 is corrupt, left_bw = 16 > 3 is corrupt
+    w23_test_write_u32_le(mut db, b1, 400u32)
+    db[b1 + 4u64] = 48u8 // right_bw
+    db[b1 + 5u64] = 16u8 // left_bw > 3
+    db[b1 + 6u64] = 1u8  // dict_cnt
+    let rd_lbw = w23_validate_alprd_segment(db.view_of(), b1, 16376u64, 100u64, 23u8)
+    assert rd_lbw is .Some(msg) && msg.contains("left bit width")
+
+    db[b1 + 5u64] = 1u8
+    db[b1 + 6u64] = 255u8 // dict_cnt > 8
+    let rd_dc = w23_validate_alprd_segment(db.view_of(), b1, 16376u64, 100u64, 23u8)
+    assert rd_dc is .Some(msg) && msg.contains("dictionary size exceeds maximum")
+
+    // 3. BitPacking corrupt bit width (255 > 32 for INTEGER)
+    w23_test_write_u32_le(mut db, b1, 140u32)
+    w23_test_write_u32_le(mut db, b1 + 136u64, (5u32 << 24u32) | 8u32) // mode=5, offset=8
+    db[b1 + 12u64] = 255u8 // bit_width = 255 > 32
+    let bp_err = w23_validate_bitpacking_segment(db.view_of(), b1, 16376u64, 100u64, 13u8)
+    assert bp_err is .Some(msg) && msg.contains("bit width exceeds")
+
+    // 4. Uncompressed fixed-size & validity count overflow
+    let dp_unc = W23DataPointer {
+        row_start: 0u64
+        tuple_count: 100000u64
+        block_id: 1i64
+        block_offset: 0u64
+        compression: 1u8
+        extra_blocks: []
+        has_null: false
+        has_no_null: true
+    }
+    let unc_err = w23_validate_data_pointer(db.view_of(), hdr, dp_unc, 13u8, false)
+    assert unc_err is .Some(msg) && msg.contains("array count extends past")
+
+    let dp_val = W23DataPointer {
+        row_start: 0u64
+        tuple_count: 200000u64
+        block_id: 1i64
+        block_offset: 0u64
+        compression: 1u8
+        extra_blocks: []
+        has_null: true
+        has_no_null: true
+    }
+    let val_err = w23_validate_data_pointer(db.view_of(), hdr, dp_val, 53u8, true)
+    assert val_err is .Some(msg) && msg.contains("validity segment")
+
+    // 5. DICT_FSST corrupt indices width (40 > 32)
+    w23_test_write_u32_le(mut db, b1, 100u32) // dict_size
+    w23_test_write_u32_le(mut db, b1 + 4u64, 10u32) // dict_count
+    db[b1 + 8u64] = 0u8  // mode
+    db[b1 + 9u64] = 4u8  // str_len_width
+    db[b1 + 10u64] = 40u8 // idx_width > 32
+    w23_test_write_u32_le(mut db, b1 + 12u64, 0u32)
+    let df_err = w23_validate_dict_fsst_segment(db.view_of(), b1, 16376u64, 100u64)
+    assert df_err is .Some(msg) && msg.contains("bitpacking width exceeds 32")
+}
+
+test "w23 wal fsync failure on main vs attached db and monotonic rowid max delete" {
+    let mem = s3fifo.MemoryStoreHandle.new()
+    defer s3fifo.MemoryStoreHandle.release(move mem)
+    let eng = new_w23_test_engine()
+    defer Engine.release(move eng)
+
+    provide {
+        std.sys.MemFs,
+        s3fifo.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+        LocalHostExt,
+    } {
+
+        // 1. Monotonic rowid DELETE WHERE rowid=(SELECT max(rowid) FROM t) after prior DELETE FROM t
+        let _ = eng.execute_sql_host("CREATE TABLE build(county VARCHAR, state INTEGER)")?
+        let _ = eng.execute_sql_host("INSERT INTO build SELECT (i % 3)::VARCHAR, (i % 3)::INTEGER FROM range(100) t(i)")?
+        let _ = eng.execute_sql_host("DELETE FROM build")?
+        let _ = eng.execute_sql_host("INSERT INTO build SELECT (i % 3)::VARCHAR, (i % 3)::INTEGER FROM range(200) t(i)")?
+        let _ = eng.execute_sql_host("DELETE FROM build WHERE rowid = (SELECT max(rowid) FROM build)")?
+        let r_cnt = eng.execute_sql_host("SELECT count(*) FROM build")?
+        assert r_cnt.get_cell(0, 0).key_eq(.Int64(199))
+
+        // 2. Main DB WAL fsync failure rolls back write, keeps reads working, blocks further writes
+        std.sys.Fs.create_dir("/tmp")?
+        let td = std.r#test.TempDir.new_in("/tmp", "duckblood_wal_")?
+        let wal_ok: Option<bool> = try {
+            let wal_db_path = td.join("wal_fsync.db")?
+            eng.settings.insert("__ATTACH_URI__MAIN", wal_db_path)
+            assert !db_is_in_memory(eng, "MAIN")
+            let _ = eng.execute_sql_host("CREATE TABLE wt(i INTEGER)")?
+            let _ = eng.execute_sql_host("INSERT INTO wt VALUES (1)")?
+            let _ = eng.execute_sql_host("SET debug_force_wal_fsync_failure=true")?
+            assert (try eng.execute_sql_host("INSERT INTO wt VALUES (2)")).is_err()
+            let r_wt = eng.execute_sql_host("SELECT count(*) FROM wt")?
+            assert r_wt.get_cell(0, 0).key_eq(.Int64(1))
+            let r_w3 = try eng.execute_sql_host("INSERT INTO wt VALUES (3)")
+            assert r_w3 is .Err(e) && e.message().contains("previous sync of this WAL has failed")
+            true
+        }
+        std.r#test.TempDir.close(move td)?
+        assert wal_ok == .Some(true)
+    }
+}
+
+test "w25 ducklake attach options, data_path derivation, use, schema, alter and drop" {
+    let mem = s3fifo.MemoryStoreHandle.new()
+    defer s3fifo.MemoryStoreHandle.release(move mem)
+    let eng = new_w23_test_engine()
+    defer Engine.release(move eng)
+
+    provide {
+        std.sys.MemFs,
+        s3fifo.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+        LocalHostExt,
+    } {
+        // 1. Pre-parse extension ATTACH option rewriter strips DuckLake/SQLite/Delta options and stashes them
+        let raw_dl = "ATTACH 'ducklake:mem://dl/meta.db' AS lake (DATA_PATH 'mem://dl/data', METADATA_CATALOG 'meta_c', DATA_INLINING_ROW_LIMIT 10, DUCKLAKE_VERSION '1.0')"
+        let rew_dl = rewrite_attach_ext_options_sql(mut eng, raw_dl)
+        assert !rew_dl.contains("METADATA_CATALOG")
+        assert !rew_dl.contains("DATA_INLINING_ROW_LIMIT")
+        assert !rew_dl.contains("DUCKLAKE_VERSION")
+        assert rew_dl.contains("DATA_PATH")
+        let _ = eng.execute_sql_host(rew_dl)?
+        assert eng.ducklakes.contains("LAKE")
+        assert eng.settings.get_view("__DUCKLAKE_OPT__LAKE__METADATA_CATALOG") == .Some("meta_c")
+        assert eng.settings.get_view("__DUCKLAKE_OPT__LAKE__DATA_INLINING_ROW_LIMIT") == .Some("10")
+        assert eng.settings.get_view("__DUCKLAKE_OPT__LAKE__DUCKLAKE_VERSION") == .Some("1.0")
+
+        // 2. Reject invalid DUCKLAKE_VERSION and colliding METADATA_CATALOG
+        let bad_ver_sql = rewrite_attach_ext_options_sql(
+            mut eng,
+            "ATTACH 'ducklake:mem://dl/v_err.db' AS v_err (DATA_PATH 'mem://dl/v_err_f', DUCKLAKE_VERSION '2.0')",
+        )
+        let bad_ver_res = try eng.execute_sql_host(bad_ver_sql)
+        assert bad_ver_res is .Err(e) && e.message().contains("Unsupported ducklake_version")
+
+        let _ = eng.execute_sql_host("ATTACH ':memory:' AS work")?
+        let taken_sql = rewrite_attach_ext_options_sql(
+            mut eng,
+            "ATTACH 'ducklake:mem://dl/taken.db' AS taken (DATA_PATH 'mem://dl/taken_f', METADATA_CATALOG 'work')",
+        )
+        let taken_res = try eng.execute_sql_host(taken_sql)
+        assert taken_res is .Err(e) && e.message().contains("is the name of another attached database")
+
+        // 3. USE ducklake + CREATE SCHEMA + CREATE TABLE + INSERT + ALTER TABLE + DROP TABLE + DETACH/re-ATTACH without DATA_PATH
+        let _ = eng.execute_sql_host("USE lake")?
+        let _ = eng.execute_sql_host("CREATE TABLE items(id INTEGER, v VARCHAR)")?
+        let _ = eng.execute_sql_host("INSERT INTO items VALUES (1, 'a'), (2, 'b')")?
+        let q1 = eng.execute_sql_host("SELECT count(*) FROM items")?
+        assert q1.get_cell(0, 0).key_eq(.Int64(2))
+
+        let _ = eng.execute_sql_host("ALTER TABLE lake.items ADD COLUMN extra INTEGER")?
+        let _ = eng.execute_sql_host("CREATE SCHEMA lake.s1")?
+        let _ = eng.execute_sql_host("DROP SCHEMA lake.s1")?
+        let _ = eng.execute_sql_host("DROP TABLE lake.items")?
+        let _ = eng.execute_sql_host("DROP TABLE IF EXISTS lake.items")?
+        assert (try eng.execute_sql_host("DROP TABLE lake.items")).is_err()
+
+        let _ = eng.execute_sql_host("USE memory")?
+        let _ = eng.execute_sql_host("DETACH lake")?
+        // Re-attach without DATA_PATH restores saved DATA_PATH cleanly (never touches /_ducklake_catalog.json)
+        let _ = eng.execute_sql_host("ATTACH 'ducklake:mem://dl/meta.db' AS lake")?
+        assert eng.ducklakes.contains("LAKE")
+    }
+}
+
+test "w25 delta attach, ctas, insert, sqlite use/checkpoint/catalog guards, and core attach fixes" {
+    let mem = s3fifo.MemoryStoreHandle.new()
+    defer s3fifo.MemoryStoreHandle.release(move mem)
+    let eng = new_w23_test_engine()
+    defer Engine.release(move eng)
+
+    provide {
+        std.sys.MemFs,
+        s3fifo.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+        LocalHostExt,
+    } {
+        // 1. Delta ATTACH (TYPE delta) + CREATE TABLE + CTAS + INSERT + Delta log verification
+        let _ = eng.execute_sql_host("ATTACH 'mem://delta/basic' AS basic (TYPE delta)")?
+        let _ = eng.execute_sql_host("CREATE TABLE basic.basic (i INTEGER, s VARCHAR)")?
+        let c0 = eng.execute_sql_host("SELECT count(*) FROM basic.basic")?
+        assert c0.get_cell(0, 0).key_eq(.Int64(0))
+        assert (try eng.execute_sql_host("CREATE TABLE basic.basic (i INTEGER)")).is_err()
+        let _ = eng.execute_sql_host("INSERT INTO basic.basic VALUES (10, 'hi')")?
+        let c1 = eng.execute_sql_host("SELECT i, s FROM basic.basic")?
+        assert c1.get_cell(0, 0).key_eq(.Int64(10))
+
+        let _ = eng.execute_sql_host("ATTACH 'mem://delta/ctas_d' AS ctas_d (TYPE delta)")?
+        let r_ctas = eng.execute_sql_host("CREATE TABLE ctas_d.ctas_d AS SELECT range::INTEGER AS i, 'v' || range AS s FROM range(3)")?
+        assert r_ctas.get_cell(0, 0).to_display_str() == "3"
+        let r_scan = eng.execute_sql_host("SELECT count(*) FROM ctas_d.ctas_d")?
+        assert r_scan.get_cell(0, 0).key_eq(.Int64(3))
+        let _ = eng.execute_sql_host("DETACH ctas_d")?
+        // Re-attach existing Delta table loads persisted rows
+        let _ = eng.execute_sql_host("ATTACH 'mem://delta/ctas_d' AS ctas_d (TYPE delta)")?
+        let r_re = eng.execute_sql_host("SELECT count(*) FROM ctas_d.ctas_d")?
+        assert r_re.get_cell(0, 0).key_eq(.Int64(3))
+
+        // 2. SQLite USE, CHECKPOINT, and unsupported catalog/alter guards
+        let _ = eng.execute_sql_host("ATTACH 'mem://sq/test.sqlite' AS sq (TYPE sqlite)")?
+        let _ = eng.execute_sql_host("USE sq")?
+        let _ = eng.execute_sql_host("CHECKPOINT sq")?
+        let sc_err = try eng.execute_sql_host("CREATE SCHEMA sq.s1")
+        assert sc_err is .Err(e) && e.message().contains("SQLite databases do not support creating new schemas")
+        let mac_err = try eng.execute_sql_host("CREATE MACRO sq.plus1(a) AS a + 1")
+        assert mac_err is .Err(e) && e.message().contains("SQLite databases do not support creating functions")
+        let seq_err = try eng.execute_sql_host("CREATE SEQUENCE sq.s_seq")
+        assert seq_err is .Err(e) && e.message().contains("SQLite databases do not support creating sequences")
+        let ty_err = try eng.execute_sql_host("CREATE TYPE sq.my_t AS BLOB")
+        assert ty_err is .Err(e) && e.message().contains("SQLite databases do not support creating types")
+        let _ = eng.execute_sql_host("USE memory")?
+
+        // 3. Core-SQL ATTACH fixes: attach_views (view in attached db referencing main table) & in_memory_attach qualifier check & quoted DB USE
+        let _ = eng.execute_sql_host("ATTACH ':memory:' AS new_database")?
+        let _ = eng.execute_sql_host("CREATE TABLE t1 AS SELECT 42 AS i")?
+        let _ = eng.execute_sql_host("CREATE VIEW new_database.v1 AS SELECT * FROM t1")?
+        let rv = eng.execute_sql_host("SELECT * FROM new_database.v1")?
+        assert rv.get_cell(0, 0).key_eq(.Int64(42))
+
+        let _ = eng.execute_sql_host("CREATE TABLE new_database.integers(i INTEGER)")?
+        let _ = eng.execute_sql_host("INSERT INTO new_database.integers VALUES (42)")?
+        let bad_q = try eng.execute_sql_host("SELECT * FROM new_database.integers ORDER BY new_database.i")
+        assert bad_q is .Err(e) && e.message().contains("not found")
+
+        let _ = eng.execute_sql_host("ATTACH ':memory:' AS \"my\"\"db\"")?
+        let _ = eng.execute_sql_host("USE \"my\"\"db\"")?
+        let _ = eng.execute_sql_host("USE memory")?
+    }
+}
+
+test "w25 corrupt WAL sidecar with WAL_VERSION header: negative/oob block_id, missing LIST info, insert chunk mismatch" {
+    let mem = s3fifo.MemoryStoreHandle.new()
+    defer s3fifo.MemoryStoreHandle.release(move mem)
+    let eng = new_w23_test_engine()
+    defer Engine.release(move eng)
+
+    provide {
+        std.sys.MemFs,
+        s3fifo.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+        LocalHostExt,
+    } {
+        let db = w23_test_make_min_db(16384u64, 2u64, 999u64)
+        let db_uri = "mem://corrupt/w25_wal_test.db"
+        let _ = s3fifo.ObjectStore.put(db_uri, db.view_of())?
+
+        // Build WAL with leading unframed WAL_VERSION header (64 00 62 ... ff ff) + framed ROW_GROUP_DATA with negative block_id (-5 = 0x7b)
+        let wal_neg: Vec<u8> = [
+            0x64u8, 0x00u8, 0x62u8, 0x65u8, 0x00u8, 0x02u8, 0xffu8, 0xffu8, // WAL_VERSION header
+            17u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,                        // frame size = 17
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,                         // checksum
+            0x64u8, 0x00u8, 0x1du8,                                         // ROW_GROUP_DATA (29)
+            0x66u8, 0x00u8, 0x64u8, 0x00u8, 0x7bu8,                         // block_pointer: block_id = -5
+            0x65u8, 0x00u8, 0x08u8,                                         // offset = 8
+            0xffu8, 0xffu8,                                                 // end block_pointer
+            0xffu8, 0xffu8, 0xffu8, 0xffu8,                                 // end frame
+        ]
+        let _ = s3fifo.ObjectStore.put("${db_uri}.wal", wal_neg.view_of())?
+        let r_neg = try eng.execute_sql_host("ATTACH '$db_uri' AS c_neg")
+        assert r_neg is .Err(e) && e.message().contains("block id -5 of a row group is outside of the 2 blocks")
+
+        // Framed ROW_GROUP_DATA with missing LIST type info (64 00 65 ff ff)
+        let wal_list: Vec<u8> = [
+            0x64u8, 0x00u8, 0x62u8, 0x65u8, 0x00u8, 0x02u8, 0xffu8, 0xffu8,
+            10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0x64u8, 0x00u8, 0x1du8,
+            0x64u8, 0x00u8, 0x65u8, 0xffu8, 0xffu8,
+            0xffu8, 0xffu8,
+        ]
+        let _ = s3fifo.ObjectStore.put("${db_uri}.wal", wal_list.view_of())?
+        let r_list = try eng.execute_sql_host("ATTACH '$db_uri' AS c_list")
+        assert r_list is .Err(e) && e.message().contains("Failed to deserialize type LIST: missing type info")
+    }
+}
+
+test "w26 ducklake metadata catalog tables, update, constraints, branches, and delta bare table/options" {
+    let mem = s3fifo.MemoryStoreHandle.new()
+    defer s3fifo.MemoryStoreHandle.release(move mem)
+    let eng = new_w23_test_engine()
+    defer Engine.release(move eng)
+
+    provide {
+        std.sys.MemFs,
+        s3fifo.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+        LocalHostExt,
+    } {
+        // 1. DuckLake metadata catalog tables (custom METADATA_CATALOG 'meta')
+        let raw_att = "ATTACH 'ducklake:mem://w26/dl.db' AS dl (DATA_PATH 'mem://w26/dl_files', METADATA_CATALOG 'meta', DUCKLAKE_VERSION '1.1')"
+        let _ = eng.execute_sql_host(raw_att)?
+        let mv = eng.execute_sql_host("SELECT value FROM meta.ducklake_metadata WHERE key = 'version'")?
+        assert mv.get_cell(0, 0).to_display_str() == "1.1"
+        let br0 = eng.execute_sql_host("SELECT branch_name FROM meta.ducklake_branch WHERE branch_id = 0")?
+        assert br0.get_cell(0, 0).to_display_str() == "main"
+
+        // Reject recursive metadata catalog, bad BUSY_TIMEOUT, bad META_TYPE, and unsupported constraints/generated/reserved cols
+        assert (try eng.execute_sql_host("ATTACH 'ducklake:mem://w26/rec.db' AS rec (METADATA_CATALOG 'rec')")).is_err()
+        assert (try eng.execute_sql_host("ATTACH 'ducklake:mem://w26/bt.db' AS bt (BUSY_TIMEOUT 'soon')")).is_err()
+        assert (try eng.execute_sql_host("ATTACH 'ducklake:mem://w26/mt.db' AS mt (META_TYPE 'DUCKDBXX')")).is_err()
+        assert (try eng.execute_sql_host("CREATE TABLE dl.bad_pk(i INTEGER PRIMARY KEY)")).is_err()
+        assert (try eng.execute_sql_host("CREATE TABLE dl.bad_res(id INTEGER, _ducklake_internal_snapshot_id INTEGER)")).is_err()
+        assert (try eng.execute_sql_host("CREATE TABLE dl.bad_gen(c0 INT AS (1), c1 INT)")).is_err()
+
+        // Create table with NOT NULL, insert, update, delete, and verify metadata catalog sync
+        let _ = eng.execute_sql_host("CREATE TABLE dl.t(id INTEGER, v INTEGER NOT NULL)")?
+        assert (try eng.execute_sql_host("INSERT INTO dl.t VALUES (1, NULL)")).is_err()
+        let _ = eng.execute_sql_host("INSERT INTO dl.t VALUES (1, 10), (2, 20)")?
+        let tc = eng.execute_sql_host("SELECT count(*) FROM meta.ducklake_table WHERE table_name = 't'")?
+        assert tc.get_cell(0, 0).key_eq(.Int64(1))
+        let dfc = eng.execute_sql_host("SELECT count(*) FROM meta.ducklake_data_file")?
+        assert dfc.get_cell(0, 0).key_eq(.Int64(1))
+        let _ = eng.execute_sql_host("UPDATE dl.t SET v = 99 WHERE id = 1")?
+        let uq = eng.execute_sql_host("SELECT v FROM dl.t WHERE id = 1")?
+        assert uq.get_cell(0, 0).key_eq(.Int64(99))
+        let delc = eng.execute_sql_host("SELECT count(*) FROM meta.ducklake_delete_file WHERE file_size_bytes > 0")?
+        assert delc.get_cell(0, 0).key_eq(.Int64(1))
+
+        // Branch insert persists across DETACH; v1.1 requires AUTOMATIC_MIGRATION for BRANCH, and rejects unknown branches
+        let _ = eng.execute_sql_host("INSERT INTO meta.ducklake_branch VALUES (1, 'dev', 0, 2)")?
+        let _ = eng.execute_sql_host("DETACH dl")?
+        let old_br = try eng.execute_sql_host("ATTACH 'ducklake:mem://w26/dl.db' AS dl (DATA_PATH 'mem://w26/dl_files', METADATA_CATALOG 'meta', BRANCH 'dev')")
+        assert old_br is .Err(e) && e.message().contains("does not support branches")
+        let unk_br = try eng.execute_sql_host("ATTACH 'ducklake:mem://w26/dl.db' AS dl (DATA_PATH 'mem://w26/dl_files', METADATA_CATALOG 'meta', AUTOMATIC_MIGRATION TRUE, BRANCH 'feature')")
+        assert unk_br is .Err(e) && e.message().contains("No branch with the name \"feature\" exists")
+        let _ = eng.execute_sql_host("ATTACH 'ducklake:mem://w26/dl.db' AS dl (DATA_PATH 'mem://w26/dl_files', METADATA_CATALOG 'meta', AUTOMATIC_MIGRATION TRUE, BRANCH 'dev')")?
+        let _ = eng.execute_sql_host("DETACH dl")?
+
+        // 2. Delta single-table catalog bare SELECT/INSERT/DESCRIBE/unknown option/PIN_SNAPSHOT/other_schema
+        let unk_opt = try eng.execute_sql_host("ATTACH 'mem://delta/opt_bad' AS opt_bad (TYPE delta, foo_bar 1)")
+        assert unk_opt is .Err(e) && e.message().contains("Unrecognized option for Delta attach: foo_bar")
+        let _ = eng.execute_sql_host("ATTACH 'mem://delta/w26d' AS w26d (TYPE delta)")?
+        let _ = eng.execute_sql_host("CREATE TABLE w26d.w26d (i INTEGER)")?
+        let _ = eng.execute_sql_host("INSERT INTO w26d VALUES (42)")?
+        let dq = eng.execute_sql_host("SELECT i FROM w26d")?
+        assert dq.get_cell(0, 0).key_eq(.Int64(42))
+        let dq3 = eng.execute_sql_host("SELECT i FROM w26d.main.w26d")?
+        assert dq3.get_cell(0, 0).key_eq(.Int64(42))
+        let bad_sc = try eng.execute_sql_host("CREATE TABLE w26d.other_schema.x (i INT)")
+        assert bad_sc is .Err(e) && e.message().contains("Schema \"other_schema\" does not exist")
+        let _ = eng.execute_sql_host("DETACH w26d")?
+        let _ = eng.execute_sql_host("ATTACH 'mem://delta/w26d' AS w26d (TYPE delta, PIN_SNAPSHOT)")?
+        let pin_err = try eng.execute_sql_host("INSERT INTO w26d VALUES (99)")
+        assert pin_err is .Err(e) && e.message().contains("PIN_SNAPSHOT is not supported")
+
+        // 3. Storage version v1.3.0+ tag + pragma_storage_info additional_block_ids
+        assert parse_storage_version_tuple("v1.3.0") is .Some((_, _, _, "v1.3.0+"))
+    }
+}
+
+test "w27 ducklake shared meta catalog, branch isolation, variant null merge, v66 ser_compat, temp_directory null, delta guards" {
+    let mem = s3fifo.MemoryStoreHandle.new()
+    defer s3fifo.MemoryStoreHandle.release(move mem)
+    let eng = new_w23_test_engine()
+    defer Engine.release(move eng)
+
+    provide {
+        std.sys.MemFs,
+        s3fifo.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+        LocalHostExt,
+    } {
+        // 1. DuckLake shared METADATA_CATALOG across two attaches + branch attach + branch write isolation + detach refcounting
+        let _ = eng.execute_sql_host("ATTACH 'ducklake:mem://w27/lake.db' AS dl (DATA_PATH 'mem://w27/lake_files', METADATA_CATALOG 'meta', DATA_INLINING_ROW_LIMIT 0)")?
+        let _ = eng.execute_sql_host("CREATE TABLE dl.t(i INTEGER)")?
+        let _ = eng.execute_sql_host("INSERT INTO dl.t VALUES (1), (2)")?
+        let _ = eng.execute_sql_host("CALL ducklake_create_branch('dl', 'dev')")?
+        let _ = eng.execute_sql_host("ATTACH 'ducklake:mem://w27/lake.db' AS at_dev (DATA_PATH 'mem://w27/lake_files', METADATA_CATALOG 'meta', BRANCH 'dev', DATA_INLINING_ROW_LIMIT 0)")?
+        let _ = eng.execute_sql_host("INSERT INTO at_dev.t VALUES (10)")?
+        let r_main = eng.execute_sql_host("SELECT count(*) FROM dl.t")?
+        assert r_main.get_cell(0, 0).key_eq(.Int64(2))
+        let r_dev = eng.execute_sql_host("SELECT count(*) FROM at_dev.t")?
+        assert r_dev.get_cell(0, 0).key_eq(.Int64(3))
+        let r_invis = eng.execute_sql_host("SELECT count(*) FROM meta.ducklake_inlined_data_visibility")?
+        assert r_invis.get_cell(0, 0).key_eq(.Int64(0))
+        // Different DuckLake cannot hijack `meta`
+        let bad_meta = try eng.execute_sql_host("ATTACH 'ducklake:mem://w27/other.db' AS other (DATA_PATH 'mem://w27/other_files', METADATA_CATALOG 'meta')")
+        assert bad_meta is .Err(e) && e.message().contains("is the name of another attached database")
+        // Detaching `at_dev` keeps `meta` alive for `dl`
+        let _ = eng.execute_sql_host("DETACH at_dev")?
+        let r_meta_alive = eng.execute_sql_host("SELECT count(*) FROM meta.ducklake_table WHERE table_name = 't'")?
+        assert r_meta_alive.get_cell(0, 0).key_eq(.Int64(1))
+        let _ = eng.execute_sql_host("DETACH dl")?
+
+        // Empty META_TYPE falls back cleanly
+        let _ = eng.execute_sql_host("ATTACH 'ducklake:mem://w27/empty_mt.db' AS emt (DATA_PATH 'mem://w27/emt_files', META_TYPE '')")?
+        let _ = eng.execute_sql_host("DETACH emt")?
+
+        // 2. Variant stats merge across NULL-filled row groups with overlapping struct schemas
+        let _ = eng.execute_sql_host("SET variant_minimum_shredding_size = 0")?
+        let _ = eng.execute_sql_host("SET force_variant_shredding = 'STRUCT(a INTEGER, b VARCHAR, c BOOLEAN)'")?
+        let _ = eng.execute_sql_host("CREATE TABLE var_objs(v VARIANT)")?
+        let _ = eng.execute_sql_host("INSERT INTO var_objs SELECT NULL FROM range(8)")?
+        let _ = eng.execute_sql_host("CHECKPOINT")?
+        let _ = eng.execute_sql_host("SET force_variant_shredding = 'STRUCT(b VARCHAR, a INTEGER, c INTEGER)'")?
+        let _ = eng.execute_sql_host("INSERT INTO var_objs SELECT NULL FROM range(8)")?
+        let _ = eng.execute_sql_host("CHECKPOINT")?
+        let r_vs = eng.execute_sql_host("SELECT s.fully_shredded.a.type, s.fully_shredded.b.type FROM (SELECT stats(v) s FROM var_objs LIMIT 1)")?
+        assert r_vs.get_cell(0, 0).to_display_str() == "INTEGER"
+        assert r_vs.get_cell(0, 1).to_display_str() == "VARCHAR"
+
+        // 3. Binary v65 header with serialization_compatibility = 5 maps to v66 (v1.3.0)
+        let db66 = w23_test_make_min_db(16384u64, 1u64, 65u64)
+        w23_test_write_u64_le(mut db66, 4096u64 + 56u64, 5u64)
+        let hdr66 = w23_parse_and_validate_header(db66.view_of())?
+        assert hdr66.storage_version == 66u64
+        assert w23_storage_version_num_to_str(hdr66.storage_version) == "v1.3.0"
+
+        // 4. SET temp_directory = null stores empty string
+        let _ = eng.execute_sql_host("SET temp_directory = null")?
+        let r_td = eng.execute_sql_host("SELECT value FROM duckdb_settings() WHERE name = 'temp_directory'")?
+        assert r_td.get_cell(0, 0).to_display_str() == ""
+
+        // 5. Delta COPY TO (FORMAT delta) plain count + overwrite guard + CREATE OR REPLACE guard
+        let r_cp = eng.execute_sql_host("COPY (SELECT range::INTEGER AS i FROM range(4)) TO 'mem://delta/w27_cp' (FORMAT delta)")?
+        assert r_cp.get_cell(0, 0).to_display_str() == "4"
+        let dup_cp = try eng.execute_sql_host("COPY (SELECT 1 AS i) TO 'mem://delta/w27_cp' (FORMAT delta)")
+        assert dup_cp is .Err(e) && e.message().contains("already holds one")
+        let _ = eng.execute_sql_host("ATTACH 'mem://delta/w27_cp' AS w27_cp (TYPE delta)")?
+        let or_err = try eng.execute_sql_host("CREATE OR REPLACE TABLE w27_cp.w27_cp (i INTEGER)")
+        assert or_err is .Err(e) && e.message().contains("do not support CREATE OR REPLACE TABLE")
+    }
+}

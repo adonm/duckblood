@@ -1,0 +1,487 @@
+namespace duckblood.engine
+
+priv fn stmt_check_wal_fsync_failure(
+    mut eng: Engine,
+    dbk: str,
+    dbd: str,
+) fails { engine_core.Error } {
+    if eng.tx_active { return }
+    if eng.settings.get_view("__WAL_FSYNC_FAILED__$dbk") == .Some("1") {
+        fail .Exec { message: "IO Error: a previous sync of this WAL has failed" }
+    }
+    if eng.settings.get_view("DEBUG_FORCE_WAL_FSYNC_FAILURE") != .Some("true") { return }
+    if eng.attached_dbs.contains(dbk) {
+        mark_db_invalidated(
+            mut eng,
+            dbk,
+            "IO Error: Database \"$dbd\" has been invalidated because syncing its WAL failed. Detach and reattach it.",
+        )
+    } else {
+        eng.settings.insert("__WAL_FSYNC_FAILED__$dbk", "1")
+    }
+    fail .Exec { message: "IO Error: injected WAL fsync failure" }
+}
+
+priv fn stmt_del_extract_rowid_range(
+    arena: sqlparser.AstArena,
+    pre_rc: u64,
+    del_cur_ranges: [(u64, u64)],
+    where_expr: Option<sqlparser.ExprId>,
+) -> Option<(u64, u64)> {
+    if pre_rc == 0 || !del_cur_ranges.is_empty() { return .None }
+    let .Some(wid_d) = where_expr else { return .None }
+    match arena.exprs[wid_d.raw.to_u64()] {
+        .Binary { op: .Lt, left, right } =>
+            if arena.exprs[left.raw.to_u64()] is .ColumnRef { name: cn, .. }
+                && sqlparser.to_upper_ascii(cn) == "ROWID"
+                && zm_try_const(arena, right) is .Some(.Int64(kv)) && kv > 0
+            {
+                .Some((0u64, std.num.min(pre_rc, kv.to_u64())))
+            } else {
+                .None
+            }
+        .Binary { op: .And, left: al, right: ar } => match (arena.exprs[al.raw.to_u64()], arena.exprs[ar.raw.to_u64()]) {
+            (.Binary { op: .Ge, left: _, right: r1 }, .Binary { op: .Lt, left: _, right: r2 }) =>
+                match (zm_try_const(arena, r1), zm_try_const(arena, r2)) {
+                    (.Some(.Int64(v1)), .Some(.Int64(v2))) if v1 >= 0 && v2 > v1 =>
+                        .Some((v1.to_u64(), (v2 - v1).to_u64()))
+                    _ => .None
+                }
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn stmt_del_sqlite_post_sync(
+    mut eng: Engine,
+    del_dbk: str,
+    del_tkey: str,
+    sq_del_pre_rows: [Vec<columnar.Value>],
+) needs { s3fifo.ObjectStore } {
+    if eng.tables.get_view(del_tkey) is .Some(t_post) {
+        let post_rows = chunks_to_rows(t_post.schema, t_post.chunks.view_of())
+        if post_rows.is_empty() {
+            let _ = eng.settings.remove("__ROWID_DEL_RANGES__$del_tkey")
+        } else if !sq_del_pre_rows.is_empty() && post_rows.len() < sq_del_pre_rows.len() {
+            let cur_del_sq = match eng.settings.get_view("__ROWID_DEL_RANGES__$del_tkey") {
+                .Some(rj) => decode_u64_pair_list(rj.to_owned())
+                .None => []
+            }
+            let added_sq: Vec<(u64, u64)> = []
+            let pi_sq: u64 = 0
+            for ri_sq in 0..sq_del_pre_rows.len() {
+                if pi_sq < post_rows.len() && w22_rows_equal(sq_del_pre_rows[ri_sq].view_of(), post_rows[pi_sq].view_of()) {
+                    pi_sq += 1
+                } else {
+                    let rid_sq = map_live_row_to_rowid(ri_sq, cur_del_sq.view_of())
+                    added_sq.push((rid_sq, 1u64))
+                }
+            }
+            if !added_sq.is_empty() {
+                let merged_sq = w22_merge_del_ranges(cur_del_sq.view_of(), added_sq.view_of())
+                eng.settings.insert("__ROWID_DEL_RANGES__$del_tkey", encode_u64_pair_list(merged_sq.view_of()))
+            }
+        }
+    }
+    w28_flush_sqlite_catalog_to_disk(eng, del_dbk, false)
+}
+
+priv fn exec_stmt_delete(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    raw_table: str,
+    alias: str,
+    where_expr: Option<sqlparser.ExprId>,
+    using_ref: Option<sqlparser.TableRefId>,
+    returning: [sqlparser.SelectItem],
+    ctes: [sqlparser.CteDef],
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let table = w25_ducklake_qualify_dml_table(eng, raw_table)
+    let (del_dbk, del_dbd) = table_target_db_key_and_disp(eng, table)
+    let del_tkey = resolve_table_key(eng, table)
+    let del_is_temp = eng.settings.contains("__TEMP_TBL__$del_tkey")
+    w25_delta_check_write_allowed(eng, (del_dbk.clone(), del_dbd.clone()))?
+    check_db_not_invalidated(eng, del_dbk)?
+    check_db_not_read_only(eng, del_dbk, del_is_temp)?
+    check_variant_index_enc_ver(eng, table)?
+    check_tx_single_db_write(mut eng, del_dbk, del_is_temp)?
+    stmt_check_wal_fsync_failure(mut eng, del_dbk, del_dbd)?
+    if using_ref.is_none() && ctes.is_empty() && where_expr is .Some(wid_rid) {
+        if try_exec_rowid_any_delete(mut eng, arena, table, wid_rid, returning)? is .Some(rid_del_r) {
+            return rid_del_r
+        }
+    }
+    if try_fast_delete_in_subquery(mut eng, arena, table, where_expr, using_ref, returning, ctes)? is .Some(fast_r) {
+        return fast_r
+    }
+    let pre_rc: u64 = match eng.tables.get_view(del_tkey) { .Some(t) => t.row_count(), .None => 0 }
+    let del_has_rowid_col = match eng.tables.get_view(del_tkey) { .Some(t) => t.schema.find_column("rowid").is_some(), .None => false }
+    let sq_del_pre_rows: Vec<Vec<columnar.Value>> = if eng.sqlite_catalogs.contains(del_dbk) {
+        if !returning.is_empty() {
+            fail .Exec { message: "Not implemented Error: DELETE ... RETURNING is not yet supported" }
+        }
+        w29_sqlite_check_dml_allowed(eng, del_tkey, table)?
+        match eng.tables.get_view(del_tkey) { .Some(t_pre) => chunks_to_rows(t_pre.schema, t_pre.chunks.view_of()), .None => [] }
+    } else {
+        []
+    }
+    let w22_del_snap = w22_rowid_pre_delete(eng, del_tkey, pre_rc)
+    let del_pre_fp = if w22_del_snap.active { w22_del_snap.pre_fp.clone() } else { w22_table_fingerprint_by_key(eng, del_tkey) }
+    let del_cur_ranges = w22_get_effective_del_ranges(eng, del_tkey, del_pre_fp)
+    let del_range_opt = stmt_del_extract_rowid_range(arena, pre_rc, del_cur_ranges.view_of(), where_expr)
+    let del_arena = arena.clone()
+    if !del_has_rowid_col && eng.sqlite_catalogs.contains(del_dbk) && where_expr is .Some(wid_rw) {
+        sqlite_shift_delete_rowid_w32(mut del_arena, wid_rw, 0u32)
+    }
+    if !del_has_rowid_col && !del_cur_ranges.is_empty() && where_expr is .Some(wid_rw) {
+        w22_rewrite_dml_rowid_expr(mut del_arena, wid_rw, del_cur_ranges.view_of(), 0u32)
+    }
+    for rit in returning { rewrite_dml_op_funcs_expr(mut del_arena, rit.expr, 0u32) }
+    let saved_m: Vec<(str, Option<str>)> = []
+    let non_m = split_dml_macro_ctes(mut eng, ctes, mut saved_m)
+    let had_trig = eng.settings.contains("__IN_DML_TRIGGER__")
+    eng.settings.insert("__IN_DML_TRIGGER__", "1")
+    let del_rid_saved = w22_tx_mount_query_rowids(mut eng)
+    let res = try exec_delete_ext(mut eng, del_arena, table, alias, where_expr, using_ref, returning, non_m.view_of())
+    w22_tx_restore_query_rowids(mut eng, move del_rid_saved)
+    if !had_trig { let _ = eng.settings.remove("__IN_DML_TRIGGER__") }
+    restore_scoped_macros(mut eng, saved_m)
+    let ok_r = res?
+    if w25_resolve_ducklake_target(eng, table) is .Some((dl_ckey, _, _)) {
+        w26_sync_ducklake_metadata_tables(mut eng, dl_ckey)
+        w27_restore_main_manifest_if_branch(eng, dl_ckey)
+    }
+    w22_rowid_post_delete(mut eng, del_tkey, pre_rc, move w22_del_snap, del_range_opt)
+    eng.settings.insert("__W22_DIRTY_CKPT__$del_tkey", "1")
+    record_wal_activity(mut eng, del_dbk, 128u64, 2u64, false)
+    if eng.sqlite_catalogs.contains(del_dbk) {
+        stmt_del_sqlite_post_sync(mut eng, del_dbk, del_tkey, sq_del_pre_rows.view_of())
+    }
+    if eng.settings.contains("__FTS_INC_TBL__$del_tkey") { w28_fts_refresh_incremental(mut eng, del_tkey) }
+    ok_r
+}
+
+priv fn stmt_upd_sqlite_resort_and_flush(mut eng: Engine, upd_dbk: str, upd_tkey_rw: str) needs { s3fifo.ObjectStore } {
+    stmt_upd_sqlite_resort_pk(mut eng, upd_tkey_rw)
+    w28_flush_sqlite_catalog_to_disk(eng, upd_dbk, false)
+}
+
+priv fn stmt_upd_sqlite_resort_pk(mut eng: Engine, upd_tkey_rw: str) {
+    let .Some(pks_sq) = eng.table_pks.get_view(upd_tkey_rw) else { return }
+    if pks_sq.len() != 1 { return }
+    let pk_col_nm = pks_sq[0].clone()
+    let .Some(td_sq) = eng.tables.get_cloned(upd_tkey_rw) else { return }
+    let .Some(pk_ci) = td_sq.schema.find_column(pk_col_nm) else { return }
+    if !(td_sq.schema.columns[pk_ci].ty is .Int64) { return }
+    let rows_sq = chunks_to_rows(td_sq.schema, td_sq.chunks.view_of())
+    if rows_sq.len() <= 1 { return }
+    rows_sq.sort_by { a, b =>
+        match (a[pk_ci], b[pk_ci]) {
+            (.Int64(x), .Int64(y)) => if x < y { .Less } else if x > y { .Greater } else { .Equal }
+            (.Null, .Null) => .Equal
+            (.Null, _) => .Greater
+            (_, .Null) => .Less
+            _ => .Equal
+        }
+    }
+    let cols_sq: Vec<columnar.ColumnVector> = Vec.with_capacity(td_sq.schema.len())
+    for ci_sq in 0..td_sq.schema.len() {
+        let cv = columnar.ColumnVector.with_capacity(td_sq.schema.columns[ci_sq].ty, rows_sq.len())
+        for rw in rows_sq { cv.push_value(rw[ci_sq].clone()) }
+        cols_sq.push(move cv)
+    }
+    eng.tables.insert(
+        upd_tkey_rw.clone(),
+        TableData { name: td_sq.name, schema: td_sq.schema, chunks: chunkify(columnar.DataChunk.from_columns(move cols_sq)) },
+    )
+}
+
+priv fn stmt_upd_check_variant_assigns(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    table: str,
+    assignments: [(str, sqlparser.ExprId)],
+) fails { engine_core.Error } {
+    if !target_storage_ver_prior_to_2_1(eng, table) || !table_has_variant_col(eng, table) { return }
+    for a in assignments {
+        if expr_has_geography_in_variant(arena, a.1, true, 0u32) {
+            fail .Exec { message: "Invalid Input Error: GEOGRAPHY values cannot be stored in a VARIANT column in storage versions prior to v2.1.0" }
+        }
+        if expr_has_wide_decimal_in_variant(arena, a.1, true, 0u32) {
+            fail .Exec { message: "Invalid Input Error: DECIMAL values wider than 38 digits cannot be stored in a VARIANT column in storage versions prior to v2.1.0" }
+        }
+    }
+}
+
+priv struct UpdateStmtArgs {
+    raw_table: str
+    alias: str
+    assignments: Vec<(str, sqlparser.ExprId)>
+    where_expr: Option<sqlparser.ExprId>
+    from_ref: Option<sqlparser.TableRefId>
+    returning: Vec<sqlparser.SelectItem>
+    ctes: Vec<sqlparser.CteDef>
+}
+
+priv fn exec_stmt_update(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    u: UpdateStmtArgs,
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let table = w25_ducklake_qualify_dml_table(eng, u.raw_table)
+    let alias = u.alias
+    let assignments = u.assignments.view_of()
+    let where_expr = u.where_expr
+    let from_ref = u.from_ref
+    let returning = u.returning.view_of()
+    let ctes = u.ctes.view_of()
+    let (upd_dbk, upd_dbd) = table_target_db_key_and_disp(eng, table)
+    let upd_tkey_rw = resolve_table_key(eng, table)
+    let upd_is_temp = eng.settings.contains("__TEMP_TBL__$upd_tkey_rw")
+    w25_delta_check_write_allowed(eng, (upd_dbk.clone(), upd_dbd.clone()))?
+    check_db_not_invalidated(eng, upd_dbk)?
+    check_db_not_read_only(eng, upd_dbk, upd_is_temp)?
+    if from_ref.is_none() && returning.is_empty() && ctes.is_empty() {
+        if w25_resolve_ducklake_target(eng, table) is .Some((dl_ckey, dl_sc, dl_tbl)) {
+            return w26_exec_ducklake_update(
+                mut eng, arena,
+                W25DuckLakeTarget { cat_key: dl_ckey, sc_name: dl_sc, tbl_name: dl_tbl, orig_name: table.clone() },
+                alias, assignments, where_expr,
+            )?
+        }
+    }
+    check_variant_index_enc_ver(eng, table)?
+    check_tx_single_db_write(mut eng, upd_dbk, upd_is_temp)?
+    stmt_check_wal_fsync_failure(mut eng, upd_dbk, upd_dbd)?
+    stmt_upd_check_variant_assigns(eng, arena, table, assignments)?
+    if returning.is_empty() && ctes.is_empty() && from_ref is .Some(fr_rid) && where_expr is .Some(wid_rid) {
+        if try_exec_rowid_from_update(mut eng, arena, table, assignments, fr_rid, wid_rid)? is .Some(rid_upd_r) {
+            return rid_upd_r
+        }
+    }
+    let saved_m: Vec<(str, Option<str>)> = []
+    let non_m = split_dml_macro_ctes(mut eng, ctes, mut saved_m)
+    let upd_arena = arena.clone()
+    let eff_assigns = rewrite_update_try_subqueries(mut eng, mut upd_arena, assignments, Map.new())?
+    let w22_upd_snap = w22_rowid_pre_update(eng, table, eff_assigns.view_of())
+    if eng.sqlite_catalogs.contains(upd_dbk) { w29_sqlite_check_dml_allowed(eng, upd_tkey_rw, table)? }
+    let upd_has_rowid_col = match eng.tables.get_view(upd_tkey_rw) { .Some(t) => t.schema.find_column("rowid").is_some(), .None => false }
+    let upd_pre_fp = if w22_upd_snap.active { w22_upd_snap.pre_fp.clone() } else { w22_table_fingerprint_by_key(eng, upd_tkey_rw) }
+    let upd_cur_ranges = w22_get_effective_del_ranges(eng, upd_tkey_rw, upd_pre_fp)
+    if !upd_has_rowid_col && !upd_cur_ranges.is_empty() {
+        if where_expr is .Some(wid_u) { w22_rewrite_dml_rowid_expr(mut upd_arena, wid_u, upd_cur_ranges.view_of(), 0u32) }
+        for a in eff_assigns { w22_rewrite_dml_rowid_expr(mut upd_arena, a.1, upd_cur_ranges.view_of(), 0u32) }
+    }
+    let upd_fts_pre_tbl: Option<TableData> = if eng.settings.contains("__FTS_INC_TBL__$upd_tkey_rw") { eng.tables.get_cloned(upd_tkey_rw) } else { .None }
+    let had_trig = eng.settings.contains("__IN_DML_TRIGGER__")
+    eng.settings.insert("__IN_DML_TRIGGER__", "1")
+    let upd_rid_saved = w22_tx_mount_query_rowids(mut eng)
+    let res = try exec_update_ext(mut eng, upd_arena, table, alias, eff_assigns.view_of(), where_expr, from_ref, returning, non_m.view_of())
+    w22_tx_restore_query_rowids(mut eng, move upd_rid_saved)
+    if !had_trig { let _ = eng.settings.remove("__IN_DML_TRIGGER__") }
+    restore_scoped_macros(mut eng, saved_m)
+    let upd_ok = res?
+    if upd_fts_pre_tbl is .Some(pre_ft) {
+        if (try w28_fts_validate_inc_ids(eng, upd_tkey_rw)) is .Err(fe) {
+            eng.tables.insert(upd_tkey_rw.clone(), move pre_ft)
+            fail fe
+        }
+    }
+    w22_rowid_post_update(mut eng, arena, table, where_expr, move w22_upd_snap, upd_ok)
+    eng.settings.insert("__W22_DIRTY_CKPT__$upd_tkey_rw", "1")
+    if table_has_variant_col(eng, table) {
+        persist_storage_setting(mut eng, "__VARIANT_SHRED_DIRTY__$upd_tkey_rw", "1")
+    }
+    record_wal_activity(mut eng, upd_dbk, 128u64, 2u64, false)
+    if eng.sqlite_catalogs.contains(upd_dbk) { stmt_upd_sqlite_resort_and_flush(mut eng, upd_dbk, upd_tkey_rw) }
+    if eng.settings.contains("__FTS_INC_TBL__$upd_tkey_rw") { w28_fts_refresh_incremental(mut eng, upd_tkey_rw) }
+    upd_ok
+}
+
+priv fn stmt_alt_validate_sqlite(
+    eng: Engine,
+    alt_dbk: str,
+    spec: AlterTableSpec,
+) fails { engine_core.Error } {
+    let action = spec.action
+    let col_name = spec.col_name
+    let new_name = spec.new_name
+    if !eng.sqlite_catalogs.contains(alt_dbk) { return }
+    let act_up = sqlparser.to_upper_ascii(action)
+    if act_up == "DROP_NOT_NULL" || act_up == "SET_NOT_NULL"
+        || act_up == "ALTER_TYPE" || act_up == "SET_DATA_TYPE"
+        || act_up == "SET_DEFAULT" || act_up == "DROP_DEFAULT"
+    {
+        fail .Bind { message: "Not implemented Error: Unsupported ALTER TABLE type" }
+    }
+    if act_up == "ADD" || act_up == "ADD_COLUMN" {
+        let cn_sq = engine_expr.strip_ident_quotes(col_name.trim())
+        let cn_up = sqlparser.to_upper_ascii(cn_sq)
+        if cn_up == "ROWID" || cn_up == "_ROWID_" || cn_up == "OID" {
+            fail .Bind { message: "Binder Error: cannot add rowid alias: $cn_sq" }
+        }
+    }
+    if act_up == "RENAME_COLUMN" || act_up == "RENAME_COL" || (act_up == "RENAME" && !col_name.trim().is_empty()) {
+        let nn_sq = engine_expr.strip_ident_quotes(new_name.trim())
+        let nn_up = sqlparser.to_upper_ascii(nn_sq)
+        if nn_up == "ROWID" || nn_up == "_ROWID_" || nn_up == "OID" {
+            fail .Bind { message: "Binder Error: cannot rename column to rowid alias: $nn_sq" }
+        }
+    }
+}
+
+priv fn stmt_alt_validate_sqlite_and_sv(
+    eng: Engine,
+    alt_dbk: str,
+    alt_is_temp: bool,
+    spec: AlterTableSpec,
+) fails { engine_core.Error } {
+    let table = spec.table
+    let action = spec.action
+    let col_name = spec.col_name
+    let col_type = spec.col_type
+    stmt_alt_validate_sqlite(eng, alt_dbk, spec)?
+    if target_storage_ver_prior_to_1_5(eng, table) && sqlparser.to_upper_ascii(col_type.trim()).contains("VARIANT") {
+        fail .Exec { message: "Invalid Input Error: VARIANT columns are not supported in storage versions prior to v1.5.0" }
+    }
+    if target_storage_ver_prior_to_2_1(eng, table) && sqlparser.to_upper_ascii(col_type.trim()).contains("GEOGRAPHY") {
+        fail .Exec { message: "Invalid Input Error: GEOGRAPHY columns are not supported in storage versions prior to v2.1.0" }
+    }
+    if !alt_is_temp && target_storage_ver_prior_to_2_1(eng, table) && type_contains_wide_decimal(col_type) {
+        fail .Bind { message: "Binder Error: DECIMAL columns wider than 38 digits are not supported in storage versions prior to v2.1.0" }
+    }
+    if (action == "ADD_PRIMARY_KEY" || action == "ADD_UNIQUE") && target_storage_ver_prior_to_2_1(eng, table) {
+        let alt_tkey = resolve_table_key(eng, table)
+        for ppart in col_name.split(",") {
+            let pc_up = sqlparser.to_upper_ascii(engine_expr.strip_ident_quotes(ppart.trim()))
+            let pc_ct = eng.settings.lookup("__COLTYPE__${alt_tkey}__$pc_up") ?? ""
+            if sqlparser.to_upper_ascii(pc_ct).contains("VARIANT") {
+                fail .Exec { message: "Invalid Input Error: VARIANT index keys are not supported in storage versions prior to v2.1.0" }
+            }
+        }
+    }
+}
+
+priv fn stmt_alt_backfill_added_default(
+    mut eng: Engine,
+    table: str,
+    col_name: str,
+    new_name: str,
+) needs { std.sys.Clock } {
+    let alt_tkey = resolve_table_key(eng, table)
+    let clean_cn = engine_expr.strip_ident_quotes(col_name)
+    let alt_col_up = sqlparser.to_upper_ascii(clean_cn)
+    let already_enc = match eng.table_defaults.get_view(alt_tkey) {
+        .Some(dm0) => match dm0.get_view(alt_col_up) { .Some(ev) => ev.starts_with("ENC:"), .None => false }
+        .None => false
+    }
+    if already_enc { return }
+    let alt_owner_m = push_owner_schema_macros(mut eng, key_parent_prefix(alt_tkey))
+    defer pop_owner_schema_macros(mut eng, alt_owner_m)
+    let .Some((da, de)) = (try sqlparser.parse_expr_sql(new_name)).ok() else { return }
+    let .Some(tbl) = eng.tables.remove(alt_tkey) else { return }
+    if tbl.schema.find_column(clean_cn) is .Some(ci) {
+        stmt_alt_eval_backfill_col(mut eng, da, de, mut tbl, ci)
+    }
+    eng.tables.insert(alt_tkey.clone(), move tbl)
+    let dm = eng.table_defaults.remove(alt_tkey) ?? Map.new()
+    dm.insert(alt_col_up, new_name.trim())
+    eng.table_defaults.insert(alt_tkey, move dm)
+}
+
+priv fn stmt_alt_eval_backfill_col(
+    mut eng: Engine,
+    da: sqlparser.AstArena,
+    de: sqlparser.ExprId,
+    mut tbl: TableData,
+    ci: u64,
+) needs { std.sys.Clock } {
+    let cty = tbl.schema.columns[ci].ty
+    let d_sc = engine_expr.EvalScope.from_schema(columnar.Schema.new([]), "")
+    if expr_has_seq_call(da, de) {
+        for ch in mut tbl.chunks {
+            let n = ch.row_count
+            if n == 0 { continue }
+            let d_sq = init_sq_cache(mut eng)
+            let d_ch = columnar.DataChunk { columns: [], row_count: n }
+            if (try eval_expr_chunk_seq(mut eng, da, de, d_sc, d_ch, d_sq)).ok() is .Some(dc) {
+                let nv = columnar.ColumnVector.with_capacity(cty, n)
+                for r in 0..n { nv.push_value(dc.get_value(r)) }
+                ch.columns[ci] = move nv
+            }
+        }
+        return
+    }
+    let d_sq = init_sq_cache(mut eng)
+    let d_ch = columnar.DataChunk { columns: [], row_count: 1 }
+    let .Some(dc) = (try engine_expr.eval_expr_chunk_full(da, de, d_sc, d_ch, eng.fts_indexes, d_sq)).ok() else { return }
+    let def_val = dc.get_value(0)
+    for ch in mut tbl.chunks {
+        let n = ch.row_count
+        let nv = columnar.ColumnVector.with_capacity(cty, n)
+        for _r in 0..n { nv.push_value(def_val) }
+        ch.columns[ci] = move nv
+    }
+}
+
+priv fn exec_stmt_alter_table(
+    mut eng: Engine,
+    spec: AlterTableSpec,
+) -> QueryResult needs { s3fifo.ObjectStore, std.sys.Clock, HostExt } fails { engine_core.Error } {
+    let table = spec.table
+    let action = spec.action
+    let col_name = spec.col_name
+    let new_name = spec.new_name
+    let col_type = spec.col_type
+    if w25_resolve_ducklake_target(eng, table) is .Some((dl_ckey, dl_sc, dl_tbl)) {
+        return w25_exec_ducklake_alter_table(
+            mut eng,
+            W25DuckLakeAlterArgs {
+                target: W25DuckLakeTarget { cat_key: dl_ckey, sc_name: dl_sc, tbl_name: dl_tbl, orig_name: table.clone() }
+                action: action.clone()
+                col_name: col_name.clone()
+                new_name: new_name.clone()
+                col_type: col_type.clone()
+            },
+        )?
+    }
+    let (alt_dbk, _) = table_target_db_key_and_disp(eng, table)
+    let alt_is_temp = is_temp_table_ref(eng, table)
+    check_db_not_read_only(eng, alt_dbk, alt_is_temp)?
+    stmt_alt_validate_sqlite_and_sv(eng, alt_dbk, alt_is_temp, spec)?
+    let pre_alt_tkey = resolve_table_key(eng, table)
+    let pre_clean_cn = engine_expr.strip_ident_quotes(col_name)
+    let col_existed_before = if action == "ADD" || action == "ADD_COLUMN" {
+        match eng.tables.get_view(pre_alt_tkey) { .Some(t) => t.schema.find_column(pre_clean_cn).is_some(), .None => false }
+    } else {
+        false
+    }
+    let alt_res = exec_alter_table_ext(mut eng, spec)?
+    eng.settings.insert("__W22_DIRTY_CKPT__$pre_alt_tkey", "1")
+    if action == "ADD" || action == "ADD_COLUMN" {
+        let add_cu = sqlparser.to_upper_ascii(pre_clean_cn)
+        if eng.settings.contains("__COL_COMP__${pre_alt_tkey}__$add_cu") {
+            persist_storage_setting(mut eng, "__W22_EXPLICIT_COMP__${pre_alt_tkey}__$add_cu", "1")
+        }
+    }
+    if alt_is_temp && action == "RENAME_TABLE" && !new_name.trim().is_empty() {
+        let _ = eng.settings.remove("__TEMP_TBL__$pre_alt_tkey")
+        let new_tk = resolve_table_key(eng, new_name)
+        eng.settings.insert("__TEMP_TBL__$new_tk", "1")
+    }
+    if (action == "ADD" || action == "ADD_COLUMN") && !col_existed_before && !new_name.trim().is_empty() {
+        stmt_alt_backfill_added_default(mut eng, table, col_name, new_name)
+    }
+    alt_res
+}

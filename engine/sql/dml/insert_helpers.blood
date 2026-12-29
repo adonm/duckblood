@@ -1,0 +1,322 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave 33 — DML CTE support for `CREATE TABLE ... AS WITH ...` statements.
+// The SQL parser does not retain DML CTE bodies inside AST CTE definitions, so
+// top-level `CREATE TABLE AS WITH <dml> ...` is intercepted before parsing and
+// the CTE entries are evaluated/materalized as temporary relations for the CTAS
+// query.
+// ============================================================================
+
+pub fn w33_try_exec_ctas_with_dml_cte(
+    mut eng: Engine,
+    sql_text: str,
+) -> Option<QueryResult> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let up = sqlparser.to_upper_ascii(sql_text.trim())
+    if !up.starts_with("CREATE ") || up.contains(" VIEW ") { return .None }
+    let .Some(as_p) = sql_find_top_level_kw(sql_text, 0, "AS") else { return .None }
+    let after_as = sql_text[(as_p + 2)..sql_text.len()].trim().clone()
+    let after_up = sqlparser.to_upper_ascii(after_as.trim())
+    if !after_up.starts_with("WITH") { return .None }
+    let .Some((is_rec, entries, tail_sql)) = sql_parse_raw_with_header(after_as) else { return .None }
+    let any_dml = for e in entries { if e.is_dml { break true } } else { false }
+    if !any_dml { return .None }
+    if is_rec {
+        fail .Bind { message: "Parser Error: Recursive CTEs with DML statements are not supported" }
+    }
+    let prefix_sql = sql_text[0..(as_p + 2)].trim().clone()
+    let snap_tables = eng.tables.clone()
+    let run_res: Result<Option<QueryResult>, engine_core.Error> = try {
+        let saved_tables: Vec<(str, Option<TableData>)> = []
+        let seen_names: Set<str> = Set.new()
+        for ent in entries {
+            let cte_key = Engine.table_key(ent.name)
+            if !seen_names.insert(cte_key.clone()) {
+                fail .Bind { message: "Duplicate CTE name '${ent.name}'" }
+            }
+            let td: TableData = if ent.is_dml {
+                let (dres, has_ret) = exec_dml_cte_body_stmt(mut eng, ent.body_sql, Map.new())?
+                if has_ret {
+                    let cs = dres.schema.clone()
+                    for ci in 0..std.num.min(ent.cols.len(), cs.columns.len()) {
+                        cs.columns[ci].name = ent.cols[ci].clone()
+                    }
+                    TableData { name: ent.name.clone(), schema: cs, chunks: dres.chunks }
+                } else {
+                    let cnt_n: u64 = if dres.row_count() > 0 && dres.schema.len() > 0 {
+                        (try std.num.parse_u64(dres.get_cell(0, 0).to_display_str().trim())).ok() ?? 0u64
+                    } else {
+                        0u64
+                    }
+                    let empty_chunks: Vec<columnar.DataChunk> = if cnt_n > 0 {
+                        [columnar.DataChunk { columns: [], row_count: cnt_n }]
+                    } else {
+                        []
+                    }
+                    TableData { name: ent.name.clone(), schema: columnar.Schema.new([]), chunks: move empty_chunks }
+                }
+            } else {
+                let p_cte = try { sqlparser.parse_sql(ent.body_sql)? } catch { e => fail .Sql(e) }
+                let .Query(cqid) = p_cte.stmt else {
+                    fail .Bind { message: "CTE '${ent.name}' body must be a query or DML statement" }
+                }
+                let qres = eval_query(mut eng, p_cte.arena, cqid, Map.new())?
+                let cs = qres.schema.clone()
+                for ci in 0..std.num.min(ent.cols.len(), cs.columns.len()) {
+                    cs.columns[ci].name = ent.cols[ci].clone()
+                }
+                TableData { name: ent.name.clone(), schema: cs, chunks: qres.chunks }
+            }
+            let prev = eng.tables.remove(cte_key.clone())
+            saved_tables.push((cte_key.clone(), move prev))
+            eng.tables.insert(cte_key, td)
+        }
+        let create_sql = "$prefix_sql\n$tail_sql"
+        let create_res = try eng.execute_sql_host(create_sql)
+        let j = saved_tables.len()
+        while j > 0 {
+            j -= 1
+            let sk = saved_tables[j].0.clone()
+            match saved_tables[j].1 {
+                .Some(prev_td) => eng.tables.insert(sk, prev_td.clone()),
+                .None => { let _ = eng.tables.remove(sk) }
+            }
+        }
+        .Some(create_res?)
+    }
+    match run_res {
+        .Ok(qr) => qr,
+        .Err(e) => {
+            eng.tables = move snap_tables
+            fail e
+        }
+    }
+}
+
+priv fn expr_has_default_or_subquery(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> (bool, bool) {
+    match arena.exprs[eid.raw.to_u64()] {
+        .DefaultVal => (true, false)
+        .Subquery(_) | .Exists { .. } | .InSubquery { .. } => (false, true)
+        .QuantifiedCmp { left, right_expr, right_query, .. } => {
+            let l = expr_has_default_or_subquery(arena, left)
+            let hd = l.0
+            let hs = l.1 || right_query.is_some()
+            if right_expr is .Some(re) {
+                let r = expr_has_default_or_subquery(arena, re)
+                if r.0 { hd = true }
+                if r.1 { hs = true }
+            }
+            (hd, hs)
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. } | .Collate { expr, .. } =>
+            expr_has_default_or_subquery(arena, expr)
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+            let l = expr_has_default_or_subquery(arena, left)
+            let r = expr_has_default_or_subquery(arena, right)
+            (l.0 || r.0, l.1 || r.1)
+        }
+        .Between { expr, lo, hi, .. } => {
+            let a = expr_has_default_or_subquery(arena, expr)
+            let b = expr_has_default_or_subquery(arena, lo)
+            let c = expr_has_default_or_subquery(arena, hi)
+            (a.0 || b.0 || c.0, a.1 || b.1 || c.1)
+        }
+        .InList { expr, items, .. } => {
+            let r = expr_has_default_or_subquery(arena, expr)
+            let hd = r.0
+            let hs = r.1
+            for it in items {
+                let t = expr_has_default_or_subquery(arena, it)
+                if t.0 { hd = true }
+                if t.1 { hs = true }
+            }
+            (hd, hs)
+        }
+        .FuncCall { args, named_args, .. } => {
+            let hd = false
+            let hs = false
+            for a in args {
+                let t = expr_has_default_or_subquery(arena, a)
+                if t.0 { hd = true }
+                if t.1 { hs = true }
+            }
+            for na in named_args {
+                let t = expr_has_default_or_subquery(arena, na.1)
+                if t.0 { hd = true }
+                if t.1 { hs = true }
+            }
+            (hd, hs)
+        }
+        .Case { operand, whens, else_expr } => {
+            let hd = false
+            let hs = false
+            if operand is .Some(o) {
+                let t = expr_has_default_or_subquery(arena, o)
+                if t.0 { hd = true }
+                if t.1 { hs = true }
+            }
+            for w in whens {
+                let t1 = expr_has_default_or_subquery(arena, w.0)
+                let t2 = expr_has_default_or_subquery(arena, w.1)
+                if t1.0 || t2.0 { hd = true }
+                if t1.1 || t2.1 { hs = true }
+            }
+            if else_expr is .Some(el) {
+                let t = expr_has_default_or_subquery(arena, el)
+                if t.0 { hd = true }
+                if t.1 { hs = true }
+            }
+            (hd, hs)
+        }
+        _ => (false, false)
+    }
+}
+
+priv fn expr_refs_table_qual(arena: sqlparser.AstArena, eid: sqlparser.ExprId, qual_up: str) -> bool {
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { table, .. } => !table.is_empty() && sqlparser.to_upper_ascii(table) == qual_up
+        .Star { table, .. } => !table.is_empty() && sqlparser.to_upper_ascii(table) == qual_up
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. } | .Collate { expr, .. } =>
+            expr_refs_table_qual(arena, expr, qual_up)
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } =>
+            expr_refs_table_qual(arena, left, qual_up) || expr_refs_table_qual(arena, right, qual_up)
+        .Between { expr, lo, hi, .. } =>
+            expr_refs_table_qual(arena, expr, qual_up)
+                || expr_refs_table_qual(arena, lo, qual_up)
+                || expr_refs_table_qual(arena, hi, qual_up)
+        .InList { expr, items, .. } => {
+            if expr_refs_table_qual(arena, expr, qual_up) { return true }
+            for it in items {
+                if expr_refs_table_qual(arena, it, qual_up) { return true }
+            }
+            false
+        }
+        .FuncCall { args, named_args, .. } => {
+            for a in args {
+                if expr_refs_table_qual(arena, a, qual_up) { return true }
+            }
+            for na in named_args {
+                if expr_refs_table_qual(arena, na.1, qual_up) { return true }
+            }
+            false
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(o) && expr_refs_table_qual(arena, o, qual_up) { return true }
+            for w in whens {
+                if expr_refs_table_qual(arena, w.0, qual_up) || expr_refs_table_qual(arena, w.1, qual_up) {
+                    return true
+                }
+            }
+            if else_expr is .Some(el) && expr_refs_table_qual(arena, el, qual_up) { return true }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn select_item_refs_table_qual(arena: sqlparser.AstArena, item: sqlparser.SelectItem, qual_up: str) -> bool {
+    expr_refs_table_qual(arena, item.expr, qual_up)
+}
+
+priv fn record_insert_wal_or_autocheckpoint(mut eng: Engine, key: str, inserted_rows: u64, ncols: u64) {
+    if eng.tx_active || inserted_rows == 0 { return }
+    let tdb = target_db_for_key(eng, key)
+    let db_up = if tdb.is_empty() {
+        sqlparser.to_upper_ascii(default_main_db_name(eng))
+    } else {
+        tdb
+    }
+    let furi = db_key_file_uri(eng, db_up)
+    if furi.is_empty() { return }
+    let delta: u64 = inserted_rows * (ncols * 24 + 16) + 64
+    let prev_wb = (try std.num.parse_u64(eng.settings.lookup("__DB_WAL_BYTES__$db_up") ?? "0")).ok() ?? 0u64
+    let new_wb = prev_wb + delta
+    let thr_s = eng.settings.lookup("WAL_AUTOCHECKPOINT") ?? (eng.settings.lookup("CHECKPOINT_THRESHOLD") ?? "")
+    if !thr_s.is_empty() {
+        if parse_byte_limit_opt(thr_s) is .Some(lim) && lim > 0 && new_wb >= lim {
+            let _ = eng.settings.remove("__DB_WAL_DIRTY__$db_up")
+            let _ = eng.settings.remove("__DB_WAL_DIRTY__MAIN")
+            let _ = eng.settings.remove("__DB_WAL_BYTES__$db_up")
+            return
+        }
+    }
+    eng.settings.insert("__DB_WAL_BYTES__$db_up", "$new_wb")
+}
+
+priv fn extract_insert_target_alias(cur_sql: str) -> str {
+    let words = sql_tokenize_words_upper(cur_sql)
+    let into_opt: Option<u64> = for i in 0..words.len() {
+        if words[i] == "INTO" {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(into_i) = into_opt else { return "" }
+    let pos = into_i + 1
+    // Skip qualified table name parts (e.g. db.schema.tbl)
+    if pos >= words.len() { return "" }
+    pos += 1
+    while pos + 1 < words.len() && words[pos] == "." {
+        pos += 2
+    }
+    if pos + 1 < words.len() && words[pos] == "AS" {
+        return engine_expr.strip_ident_quotes(words[pos + 1])
+    }
+    ""
+}
+
+priv fn table_has_expr_index(eng: Engine, key: str, schema: columnar.Schema) -> bool {
+    if eng.indexes.is_empty() { return false }
+    let ikeys = eng.indexes.keys_view()
+    for i in 0..ikeys.len() {
+        if eng.indexes.get_view(ikeys[i]) is .Some(idef) && resolve_table_key(eng, idef.table) == key {
+            for c in idef.cols {
+                if schema.find_column(c).is_none() { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn validate_table_expr_indexes_rows(
+    eng: Engine,
+    key: str,
+    schema: columnar.Schema,
+    tbl_name: str,
+    rows: [Vec<columnar.Value>],
+) fails { engine_core.Error } {
+    if eng.indexes.is_empty() || rows.is_empty() { return }
+    let expr_cols: Vec<str> = []
+    let ikeys = eng.indexes.keys_view()
+    for i in 0..ikeys.len() {
+        if eng.indexes.get_view(ikeys[i]) is .Some(idef) && resolve_table_key(eng, idef.table) == key {
+            for c in idef.cols {
+                if schema.find_column(c).is_none() {
+                    expr_cols.push(c.clone())
+                }
+            }
+        }
+    }
+    if expr_cols.is_empty() { return }
+    let idx_chunks = rows_to_chunks(schema, rows)
+    let idx_scope = engine_expr.EvalScope.from_schema(schema, tbl_name)
+    let idx_sq = engine_expr.SubqueryCache.empty()
+    for expr_s in expr_cols {
+        if (try sqlparser.parse_expr_sql(expr_s)).ok() is .Some((ea, ee)) {
+            for ch in idx_chunks {
+                if ch.row_count > 0 {
+                    let ev = try engine_expr.eval_expr_chunk_full(ea, ee, idx_scope, ch, eng.fts_indexes, idx_sq)
+                    if ev is .Err(e) {
+                        fail .Exec { message: "TransactionContext Error: Failed to commit: ${e.message()}" }
+                    }
+                }
+            }
+        }
+    }
+}

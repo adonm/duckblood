@@ -1,0 +1,420 @@
+namespace duckblood.engine
+
+priv fn w28_is_geom_col_in_table(eng: Engine, tkey: str, schema: columnar.Schema, cname: str) -> bool {
+    let cu = sqlparser.to_upper_ascii(cname)
+    if eng.settings.lookup("__COLTYPE__${tkey}__$cu") is .Some(ct) {
+        let ctu = sqlparser.to_upper_ascii(ct.trim())
+        if ctu == "GEOMETRY" || ctu.starts_with("GEOMETRY(") || ctu == "GEOGRAPHY" || ctu.starts_with("GEOGRAPHY(") {
+            return true
+        }
+    }
+    if schema.find_column(cname) is .Some(ci) && schema.columns[ci].ty is .Blob {
+        if cu == "GEOM" || cu == "GEOMETRY" || cu == "WKB_GEOMETRY" || cu == "GEOGRAPHY" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn w28_rewrite_geom_wkt_eq(
+    eng: Engine,
+    tkey: str,
+    schema: columnar.Schema,
+    mut arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    depth: u32,
+) -> sqlparser.ExprId {
+    if depth >= 32u32 { return eid }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()].clone() {
+        .Binary { op, left, right } => {
+            if op is .And || op is .Or {
+                let nl = w28_rewrite_geom_wkt_eq(eng, tkey, schema, mut arena, left, nd)
+                let nr = w28_rewrite_geom_wkt_eq(eng, tkey, schema, mut arena, right, nd)
+                if nl == left && nr == right { return eid }
+                return arena.add_expr(.Binary { op, left: nl, right: nr })
+            }
+            if op is .Eq || op is .Ne || op is .IsDistinctFrom || op is .IsNotDistinctFrom {
+                let l_geom = match arena.exprs[left.raw.to_u64()] {
+                    .ColumnRef { name: cn, .. } => w28_is_geom_col_in_table(eng, tkey, schema, cn)
+                    _ => false
+                }
+                let r_geom = match arena.exprs[right.raw.to_u64()] {
+                    .ColumnRef { name: cn, .. } => w28_is_geom_col_in_table(eng, tkey, schema, cn)
+                    _ => false
+                }
+                if l_geom && arena.exprs[right.raw.to_u64()] is .LiteralStr(wkt) {
+                    if (try geo.parse_wkt(wkt)).is_ok() {
+                        let nr = arena.add_expr(.Cast { expr: right, target_type: "GEOMETRY", try_cast: false })
+                        return arena.add_expr(.Binary { op, left, right: nr })
+                    }
+                }
+                if r_geom && arena.exprs[left.raw.to_u64()] is .LiteralStr(wkt) {
+                    if (try geo.parse_wkt(wkt)).is_ok() {
+                        let nl = arena.add_expr(.Cast { expr: left, target_type: "GEOMETRY", try_cast: false })
+                        return arena.add_expr(.Binary { op, left: nl, right })
+                    }
+                }
+            }
+            eid
+        }
+        .Unary { op, expr } => {
+            let ne = w28_rewrite_geom_wkt_eq(eng, tkey, schema, mut arena, expr, nd)
+            if ne == expr { return eid }
+            arena.add_expr(.Unary { op, expr: ne })
+        }
+        _ => eid
+    }
+}
+
+priv fn exec_delete_ext(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    table: str,
+    alias: str,
+    where_expr: Option<sqlparser.ExprId>,
+    using_ref: Option<sqlparser.TableRefId>,
+    returning: [sqlparser.SelectItem],
+    ctes: [sqlparser.CteDef],
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    // Keep DuckLake DELETE delegation untouched when no USING/RETURNING/CTEs
+    if using_ref.is_none() && returning.is_empty() && ctes.is_empty() {
+        if split_two_part(table) is .Some((cat, _)) && eng.ducklakes.contains(Engine.table_key(cat)) {
+            return exec_delete(mut eng, arena, table, where_expr)?
+        }
+    }
+    let saved_macros: Vec<(str, Option<str>)> = []
+    defer restore_scoped_macros(mut eng, saved_macros)
+    let dml_ctes = materialize_ctes(mut eng, arena, ctes, mut saved_macros)?
+    let key = resolve_table_key(eng, table)
+    check_db_writable(eng, key, "DELETE")?
+    let .Some(tbl_snap) = eng.tables.get_view(key) else {
+        fail .Bind { message: "table '$table' does not exist" }
+    }
+    let schema = tbl_snap.schema.clone()
+    let tbl_name = tbl_snap.name.clone()
+    let target_qual = if alias.is_empty() { tbl_name.clone() } else { alias.clone() }
+    let ncols = schema.len()
+
+    let has_trigs = table_has_any_trigger(eng, key)
+    let pre_stmt_tables: Option<Map<str, TableData>> = if has_trigs {
+        .Some(eng.tables.clone())
+    } else {
+        .None
+    }
+    let del_res: Result<QueryResult, engine_core.Error> = try {
+        if has_trigs {
+            fire_table_triggers(mut eng, key, "BEFORE", "DELETE")?
+        }
+
+        let .Some(tbl_cur) = eng.tables.get_view(key) else {
+            fail .Bind { message: "table '$table' does not exist" }
+        }
+        let rows = chunks_to_rows(schema, tbl_cur.chunks.view_of())
+
+        let del_sq = init_sq_cache(mut eng)
+        let outer_quals: Set<str> = Set.new()
+        let _ = outer_quals.insert(sqlparser.to_upper_ascii(target_qual))
+        let _ = outer_quals.insert(sqlparser.to_upper_ascii(tbl_name))
+        let outer_cols: Set<str> = Set.new()
+        for ci in 0..ncols {
+            let _ = outer_cols.insert(sqlparser.to_upper_ascii(schema.columns[ci].name))
+        }
+        let corr_queries: Set<sqlparser.QueryId> = Set.new()
+        if where_expr is .Some(wid) {
+            if using_ref.is_none() { w32_validate_dml_expr_cols(arena, wid, schema, tbl_name, target_qual)? }
+            materialize_expr_subqueries_ext(mut eng, arena, wid, dml_ctes, outer_quals, outer_cols, mut del_sq, mut corr_queries)?
+        }
+
+        let kept_rows: Vec<Vec<columnar.Value>> = []
+        let deleted_rows: Vec<Vec<columnar.Value>> = []
+
+        if using_ref is .Some(ur_id) {
+            let uscan = eval_table_ref(mut eng, arena, ur_id, dml_ctes, true, Set.new(), .None)?
+            let uchunk = flatten_chunks(uscan.scope.schema, uscan.chunks.view_of())
+            let un_cols = uscan.scope.schema.len()
+
+            let comb_defs: Vec<columnar.ColumnDef> = Vec.with_capacity(ncols + un_cols)
+            let comb_quals: Vec<str> = Vec.with_capacity(ncols + un_cols)
+            for ci in 0..ncols {
+                comb_defs.push(schema.columns[ci].clone())
+                comb_quals.push(target_qual.clone())
+            }
+            for ui in 0..un_cols {
+                comb_defs.push(uscan.scope.schema.columns[ui].clone())
+                comb_quals.push(uscan.scope.qualifiers[ui].clone())
+            }
+            let comb_scope = engine_expr.EvalScope {
+                schema: columnar.Schema.new(move comb_defs)
+                qualifiers: move comb_quals
+            }
+            let w_refs = match where_expr {
+                .Some(wid) => collect_expr_subquery_refs(arena, wid)
+                .None => ExprSubqueryRefs {}
+            }
+            let w_corr = has_any_corr(w_refs, corr_queries)
+
+            if where_expr.is_none() {
+                if uchunk.row_count > 0 {
+                    for r in 0..rows.len() { deleted_rows.push(rows[r].clone()) }
+                } else {
+                    for r in 0..rows.len() { kept_rows.push(rows[r].clone()) }
+                }
+            } else if !w_corr && where_expr is .Some(wid) {
+                let (equi_pairs, target_only, other_only, cross_res) =
+                    dml_classify_where(arena, wid, schema, target_qual, uscan.scope)
+                for oe in other_only {
+                    if uchunk.row_count == 0 { break }
+                    let usel = engine_expr.eval_filter_to_sel_full(arena, oe, uscan.scope, uchunk, eng.fts_indexes, del_sq)?
+                    uchunk = uchunk.apply_selection(usel)
+                }
+                let t_allowed: Vec<bool> = []
+                let has_t_mask = !target_only.is_empty()
+                if has_t_mask && rows.len() > 0 {
+                    let tscope = engine_expr.EvalScope.from_schema(schema, target_qual)
+                    let tflat = rows_to_single_chunk(schema, rows.view_of())
+                    for _r in 0..rows.len() { t_allowed.push(true) }
+                    for te in target_only {
+                        let tsel = engine_expr.eval_filter_to_sel_full(arena, te, tscope, tflat, eng.fts_indexes, del_sq)?
+                        let nm: Vec<bool> = Vec.with_capacity(rows.len())
+                        for _r in 0..rows.len() { nm.push(false) }
+                        for idx in tsel.indices { nm[idx.to_u64()] = true }
+                        for r in 0..rows.len() { t_allowed[r] = t_allowed[r] && nm[r] }
+                    }
+                }
+                if !equi_pairs.is_empty() && cross_res.is_empty() {
+                    if equi_pairs.len() == 1
+                        && schema.columns[equi_pairs[0].0].ty is .Int64
+                        && uchunk.columns[equi_pairs[0].1].ty is .Int64
+                    {
+                        let t_ci = equi_pairs[0].0
+                        let u_ci = equi_pairs[0].1
+                        let ucol = uchunk.columns[u_ci]
+                        let uset_i64: Set<i64> = Set.new()
+                        for ur in 0..uchunk.row_count {
+                            if ucol.validity.is_valid(ur) {
+                                let _ = uset_i64.insert(ucol.ints[ur])
+                            }
+                        }
+                        for r in 0..rows.len() {
+                            let ok = (!has_t_mask || t_allowed[r]) && match rows[r][t_ci] {
+                                .Int64(kv) => uset_i64.contains(kv)
+                                _ => false
+                            }
+                            if ok { deleted_rows.push(rows[r].clone()) } else { kept_rows.push(rows[r].clone()) }
+                        }
+                    } else {
+                        let t_idxs: Vec<u64> = Vec.with_capacity(equi_pairs.len())
+                        let u_idxs: Vec<u64> = Vec.with_capacity(equi_pairs.len())
+                        for ep in equi_pairs { t_idxs.push(ep.0); u_idxs.push(ep.1) }
+                        let uset_s: Set<str> = Set.new()
+                        for ur in 0..uchunk.row_count {
+                            if dml_make_composite_key_chunk(uchunk, ur, u_idxs.view_of()) is .Some(ks) {
+                                let _ = uset_s.insert(move ks)
+                            }
+                        }
+                        for r in 0..rows.len() {
+                            let ok = (!has_t_mask || t_allowed[r])
+                                && match dml_make_composite_key_row(rows[r].view_of(), t_idxs.view_of()) {
+                                    .Some(ks) => uset_s.contains(ks)
+                                    .None => false
+                                }
+                            if ok { deleted_rows.push(rows[r].clone()) } else { kept_rows.push(rows[r].clone()) }
+                        }
+                    }
+                } else if !equi_pairs.is_empty() {
+                    let t_idxs: Vec<u64> = Vec.with_capacity(equi_pairs.len())
+                    let u_idxs: Vec<u64> = Vec.with_capacity(equi_pairs.len())
+                    for ep in equi_pairs { t_idxs.push(ep.0); u_idxs.push(ep.1) }
+                    let umap: Map<str, Vec<u64>> = Map.new()
+                    for ur in 0..uchunk.row_count {
+                        if dml_make_composite_key_chunk(uchunk, ur, u_idxs.view_of()) is .Some(ks) {
+                            if umap.remove(ks) is .Some(v) {
+                                v.push(ur)
+                                umap.insert(move ks, move v)
+                            } else {
+                                umap.insert(move ks, [ur])
+                            }
+                        }
+                    }
+                    for r in 0..rows.len() {
+                        if has_t_mask && !t_allowed[r] {
+                            kept_rows.push(rows[r].clone())
+                            continue
+                        }
+                        let cands: Vec<u64> = match dml_make_composite_key_row(rows[r].view_of(), t_idxs.view_of()) {
+                            .Some(ks) => umap.lookup(ks) ?? []
+                            .None => []
+                        }
+                        let should_del = for ur in cands {
+                            let pcols: Vec<columnar.ColumnVector> = Vec.with_capacity(ncols + un_cols)
+                            for ci in 0..ncols {
+                                let cv = columnar.ColumnVector.with_capacity(schema.columns[ci].ty, 1)
+                                cv.push_value(rows[r][ci])
+                                pcols.push(move cv)
+                            }
+                            for ui in 0..un_cols {
+                                let cv = columnar.ColumnVector.with_capacity(uchunk.columns[ui].ty, 1)
+                                cv.push_value(uchunk.columns[ui].get_value(ur))
+                                pcols.push(move cv)
+                            }
+                            let pchunk = columnar.DataChunk { columns: move pcols, row_count: 1 }
+                            let mv = eval_expr_chunk_seq(mut eng, arena, wid, comb_scope, pchunk, del_sq)?
+                            if mv.get_value(0) is .Bool(true) { break true }
+                        } else {
+                            false
+                        }
+                        if should_del { deleted_rows.push(rows[r].clone()) } else { kept_rows.push(rows[r].clone()) }
+                    }
+                } else {
+                    for r in 0..rows.len() {
+                        if has_t_mask && !t_allowed[r] {
+                            kept_rows.push(rows[r].clone())
+                            continue
+                        }
+                        let should_del = for ur in 0..uchunk.row_count {
+                            let pcols: Vec<columnar.ColumnVector> = Vec.with_capacity(ncols + un_cols)
+                            for ci in 0..ncols {
+                                let cv = columnar.ColumnVector.with_capacity(schema.columns[ci].ty, 1)
+                                cv.push_value(rows[r][ci])
+                                pcols.push(move cv)
+                            }
+                            for ui in 0..un_cols {
+                                let cv = columnar.ColumnVector.with_capacity(uchunk.columns[ui].ty, 1)
+                                cv.push_value(uchunk.columns[ui].get_value(ur))
+                                pcols.push(move cv)
+                            }
+                            let pchunk = columnar.DataChunk { columns: move pcols, row_count: 1 }
+                            let mv = eval_expr_chunk_seq(mut eng, arena, wid, comb_scope, pchunk, del_sq)?
+                            if mv.get_value(0) is .Bool(true) { break true }
+                        } else {
+                            false
+                        }
+                        if should_del { deleted_rows.push(rows[r].clone()) } else { kept_rows.push(rows[r].clone()) }
+                    }
+                }
+            } else {
+                for r in 0..rows.len() {
+                    let should_del = for ur in 0..uchunk.row_count {
+                        let pcols: Vec<columnar.ColumnVector> = Vec.with_capacity(ncols + un_cols)
+                        for ci in 0..ncols {
+                            let cv = columnar.ColumnVector.with_capacity(schema.columns[ci].ty, 1)
+                            cv.push_value(rows[r][ci])
+                            pcols.push(move cv)
+                        }
+                        for ui in 0..un_cols {
+                            let cv = columnar.ColumnVector.with_capacity(uchunk.columns[ui].ty, 1)
+                            cv.push_value(uchunk.columns[ui].get_value(ur))
+                            pcols.push(move cv)
+                        }
+                        let pchunk = columnar.DataChunk { columns: move pcols, row_count: 1 }
+                        let ok = if where_expr is .Some(wid) {
+                            let row_outer = build_row_outer_vals(comb_scope, pchunk, 0, Map.new())
+                            let w_sq = eval_row_corr_sq(mut eng, arena, w_refs, corr_queries, dml_ctes, row_outer, del_sq)?
+                            let mv = eval_expr_chunk_seq(mut eng, arena, wid, comb_scope, pchunk, w_sq)?
+                            mv.get_value(0) is .Bool(true)
+                        } else {
+                            true
+                        }
+                        if ok { break true }
+                    } else {
+                        false
+                    }
+                    if should_del {
+                        deleted_rows.push(rows[r].clone())
+                    } else {
+                        kept_rows.push(rows[r].clone())
+                    }
+                }
+            }
+        } else if where_expr is .Some(wid_raw) {
+            let scope = engine_expr.EvalScope.from_schema(schema, target_qual)
+            let flat = rows_to_single_chunk(schema, rows.view_of())
+            let del_arena = arena.clone()
+            let wid = w28_rewrite_geom_wkt_eq(eng, key, schema, mut del_arena, wid_raw, 0u32)
+            let matched: Set<u64> = Set.new()
+            if rows.len() > 0 {
+                let w_refs = collect_expr_subquery_refs(del_arena, wid)
+                if has_any_corr(w_refs, corr_queries) {
+                    for r in 0..rows.len() {
+                        let rch = flat.slice_rows(r, 1)
+                        let row_outer = build_row_outer_vals(scope, rch, 0, Map.new())
+                        let row_sq = eval_row_corr_sq(mut eng, del_arena, w_refs, corr_queries, dml_ctes, row_outer, del_sq)?
+                        let mv = eval_expr_chunk_seq(mut eng, del_arena, wid, scope, rch, row_sq)?
+                        if mv.get_value(0) is .Bool(true) { let _ = matched.insert(r) }
+                    }
+                } else {
+                    let sel = engine_expr.eval_filter_to_sel_full(del_arena, wid, scope, flat, eng.fts_indexes, del_sq)?
+                    for idx in sel.indices { let _ = matched.insert(idx.to_u64()) }
+                }
+            }
+            let large_del_rids: Vec<(u64, u64)> = []
+            let track_large_del = rows.len() > 10000 && !matched.is_empty()
+            let cur_del_large: Vec<(u64, u64)> = if track_large_del {
+                let fp_l = w22_table_fingerprint_by_key(eng, key)
+                w22_get_effective_del_ranges(eng, key, fp_l)
+            } else {
+                []
+            }
+            for r in 0..rows.len() {
+                if matched.contains(r) {
+                    deleted_rows.push(rows[r].clone())
+                    if track_large_del {
+                        let rid = map_live_row_to_rowid(r, cur_del_large.view_of())
+                        let n_lr = large_del_rids.len()
+                        if n_lr > 0 && large_del_rids[n_lr - 1].0 + large_del_rids[n_lr - 1].1 == rid {
+                            large_del_rids[n_lr - 1] = (large_del_rids[n_lr - 1].0, large_del_rids[n_lr - 1].1 + 1u64)
+                        } else {
+                            large_del_rids.push((rid, 1u64))
+                        }
+                    }
+                } else {
+                    kept_rows.push(rows[r].clone())
+                }
+            }
+            if !large_del_rids.is_empty() {
+                eng.settings.insert("__W22_LARGE_DEL_RANGES__$key", encode_u64_pair_list(large_del_rids.view_of()))
+            }
+        } else {
+            for r in 0..rows.len() {
+                deleted_rows.push(rows[r].clone())
+            }
+        }
+
+        // Validate FOREIGN KEY parent references (prevent deleting rows still referenced by child tables)
+        if !deleted_rows.is_empty() {
+            check_parent_rows_fk(eng, key, schema, kept_rows.view_of(), .None)?
+        }
+
+        let .Some(mut_tbl) = eng.tables.remove(key) else {
+            fail .Exec { message: "table '$table' vanished during DELETE" }
+        }
+        mut_tbl.chunks = rows_to_chunks(schema, kept_rows.view_of())
+        eng.tables.insert(key.clone(), move mut_tbl)
+        if !deleted_rows.is_empty() && !eng.tx_active {
+            eng.settings.insert("__W22_DELETED__$key", "1")
+            eng.settings.insert("__DEL_LOADED__$key", "1")
+        }
+        if has_trigs {
+            fire_table_triggers_rows(mut eng, key, "AFTER", "DELETE", [], deleted_rows.view_of(), [])?
+        }
+
+        if !returning.is_empty() {
+            eval_returning(mut eng, arena, schema, target_qual, deleted_rows.view_of(), returning)?
+        } else {
+            make_status_result("Count", "${deleted_rows.len()}")
+        }
+    }
+    match del_res {
+        .Ok(qr) => qr
+        .Err(e) => {
+            if move pre_stmt_tables is .Some(prev) { eng.tables = move prev }
+            fail e
+        }
+    }
+}

@@ -1,0 +1,1007 @@
+namespace duckblood.engine
+
+priv struct ExplainStmtOpts {
+    analyze: bool
+    explain_format: str
+    explain_type: str
+    full_sql: str
+    raw_sql: str
+}
+
+priv fn explain_node_find_window(node: ExplainNode) -> bool {
+    if node.op == "WINDOW" || node.op == "STREAMING_WINDOW" { return true }
+    for ch in node.children { if explain_node_find_window(ch) { return true } }
+    false
+}
+
+priv fn explain_query_window_part_cols(eng: Engine, arena: sqlparser.AstArena, tr_id: sqlparser.TableRefId) -> Option<Set<str>> {
+    let (v_arena, v_qid) = match arena.table_refs[tr_id.raw.to_u64()] {
+        .Table { name, .. } => match eng.views.get_view(Engine.table_key(name)) {
+            .Some(vw) => (vw.arena.clone(), vw.query)
+            .None => return .None
+        }
+        .Subquery { query, .. } => (arena.clone(), query)
+        _ => return .None
+    }
+    let .Select(st) = v_arena.queries[v_qid.raw.to_u64()] else { return .None }
+    let has_win = false
+    let shared_parts: Option<Set<str>> = .None
+    for it in st.items {
+        if v_arena.exprs[it.expr.raw.to_u64()] is .Window { spec, .. } {
+            has_win = true
+            let pset: Set<str> = Set.new()
+            for pe in spec.partition_by {
+                if v_arena.exprs[pe.raw.to_u64()] is .ColumnRef { name: cn, .. } {
+                    let _ = pset.insert(sqlparser.to_upper_ascii(cn))
+                }
+            }
+            match shared_parts {
+                .None => { shared_parts = .Some(move pset) }
+                .Some(prev) => {
+                    let inter: Set<str> = Set.new()
+                    for k in prev.items_view() {
+                        if pset.contains(k) { let _ = inter.insert(k.clone()) }
+                    }
+                    shared_parts = .Some(move inter)
+                }
+            }
+        }
+    }
+    if has_win { shared_parts } else { .None }
+}
+
+priv fn explain_tr_col_is_unique(eng: Engine, arena: sqlparser.AstArena, tr_id: sqlparser.TableRefId, col_name: str) -> bool {
+    let cu = sqlparser.to_upper_ascii(col_name)
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Table { name, .. } => {
+            let tkey = resolve_table_key(eng, name)
+            if eng.table_pks.get_view(tkey) is .Some(pks) && pks.len() == 1 && sqlparser.to_upper_ascii(pks[0]) == cu {
+                return true
+            }
+            if eng.table_uniques.get_view(tkey) is .Some(uqs) {
+                for gi in 0..uqs.len() {
+                    if uqs[gi].len() == 1 && sqlparser.to_upper_ascii(uqs[gi][0]) == cu { return true }
+                }
+            }
+            false
+        }
+        .Subquery { query, .. } => match arena.queries[query.raw.to_u64()] {
+            .Select(st) => {
+                if st.distinct && st.items.len() == 1 { return true }
+                if st.group_by.len() == 1 {
+                    if arena.exprs[st.group_by[0].raw.to_u64()] is .ColumnRef { name: gn, .. }
+                        && sqlparser.to_upper_ascii(gn) == cu
+                    {
+                        return true
+                    }
+                }
+                false
+            }
+            _ => false
+        }
+        _ => false
+    }
+}
+
+priv fn explain_strip_window_top(node: ExplainNode) -> (ExplainNode, ExplainNode) {
+    if node.op == "WINDOW" || node.op == "STREAMING_WINDOW" {
+        let ch0 = if !node.children.is_empty() { node.children[0].clone() } else { ExplainNode { op: "SCAN", display: "Scan" } }
+        let win_shell = ExplainNode {
+            op: node.op.clone()
+            display: node.display.clone()
+            extra: node.extra.clone()
+            est_rows: node.est_rows
+            actual_rows: node.actual_rows
+            time_s: node.time_s
+            children: []
+        }
+        return (move win_shell, move ch0)
+    }
+    if node.children.len() == 1 && explain_node_find_window(node.children[0]) {
+        return explain_strip_window_top(node.children[0])
+    }
+    (ExplainNode { op: "WINDOW", display: "Window" }, node.clone())
+}
+
+priv fn explain_try_window_join_pushdown(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    left: sqlparser.TableRefId,
+    right: sqlparser.TableRefId,
+    oe: sqlparser.ExprId,
+    ln: ExplainNode,
+    rn: ExplainNode,
+    jtype: str,
+    actual_rows: u64,
+    time_s: f64,
+) -> Option<ExplainNode> {
+    let .Binary { op: .Eq, left: el, right: er } = arena.exprs[oe.raw.to_u64()] else { return .None }
+    let .ColumnRef { name: lcol, .. } = arena.exprs[el.raw.to_u64()] else { return .None }
+    let .ColumnRef { name: rcol, .. } = arena.exprs[er.raw.to_u64()] else { return .None }
+    let lcu = sqlparser.to_upper_ascii(lcol)
+    let rcu = sqlparser.to_upper_ascii(rcol)
+    let cond_s = engine_expr.reconstruct_expr_sql_with(arena, oe, engine_expr.ReconstructSqlOptions {}, 0u32)
+    // Case 1: Window on left, right is unique (or SEMI/ANTI join)
+    if explain_node_find_window(ln) && !explain_node_find_window(rn) {
+        if explain_query_window_part_cols(eng, arena, left) is .Some(pcols) {
+            let key_in_part = pcols.contains(lcu) || pcols.contains(rcu)
+            let r_uniq = jtype == "SEMI" || jtype == "ANTI"
+                || explain_tr_col_is_unique(eng, arena, right, rcol)
+                || explain_tr_col_is_unique(eng, arena, right, lcol)
+            if key_in_part && r_uniq {
+                let (win_shell, inner_l) = explain_strip_window_top(ln)
+                let cj = ExplainNode {
+                    op: "COMPARISON_JOIN"
+                    display: "Comparison Join"
+                    extra: [("Join Type", jtype.clone()), ("Conditions", cond_s)]
+                    est_rows: actual_rows
+                    actual_rows
+                    time_s
+                    children: [move inner_l, rn.clone()]
+                }
+                win_shell.children = [move cj]
+                return .Some(move win_shell)
+            }
+        }
+    }
+    // Case 2: Window on right, left is unique (INNER join)
+    if explain_node_find_window(rn) && !explain_node_find_window(ln) && jtype == "INNER" {
+        if explain_query_window_part_cols(eng, arena, right) is .Some(pcols) {
+            let key_in_part = pcols.contains(lcu) || pcols.contains(rcu)
+            let l_uniq = explain_tr_col_is_unique(eng, arena, left, lcol)
+                || explain_tr_col_is_unique(eng, arena, left, rcol)
+            if key_in_part && l_uniq {
+                let (win_shell, inner_r) = explain_strip_window_top(rn)
+                let cj = ExplainNode {
+                    op: "COMPARISON_JOIN"
+                    display: "Comparison Join"
+                    extra: [("Join Type", jtype.clone()), ("Conditions", cond_s)]
+                    est_rows: actual_rows
+                    actual_rows
+                    time_s
+                    children: [ln.clone(), move inner_r]
+                }
+                win_shell.children = [move cj]
+                return .Some(move win_shell)
+            }
+        }
+    }
+    .None
+}
+
+priv fn compute_col_int_bounds(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: engine_expr.EvalScope,
+    chunks: [columnar.DataChunk],
+) -> (Option<i64>, Option<i64>, bool, bool, bool, bool) {
+    // Returns (min_opt, max_opt, has_null, has_no_null, is_unsigned, is_float)
+    if zm_try_const(arena, eid) is .Some(cv) {
+        return match cv {
+            .Int64(v) => (.Some(v), .Some(v), false, true, false, false)
+            .Float64(f) => (.Some(f.to_i64()), .Some(f.to_i64()), false, true, false, true)
+            .Null => (.None, .None, true, false, false, false)
+            _ => (.None, .None, false, true, false, false)
+        }
+    }
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { table, name } => {
+            if scope.resolve_column(table, name) is .Some(ci) {
+                let lo: Option<i64> = .None
+                let hi: Option<i64> = .None
+                let hn = false
+                let hnn = false
+                let is_fl = scope.schema.columns[ci].ty is .Float64
+                for ch in chunks {
+                    for r in 0..ch.row_count {
+                        match ch.columns[ci].get_value(r) {
+                            .Null => { hn = true }
+                            .Int64(v) => {
+                                hnn = true
+                                lo = match lo { .Some(p) => .Some(std.num.min(p, v)), .None => .Some(v) }
+                                hi = match hi { .Some(p) => .Some(std.num.max(p, v)), .None => .Some(v) }
+                            }
+                            .Float64(f) => {
+                                hnn = true
+                                let iv = f.to_i64()
+                                lo = match lo { .Some(p) => .Some(std.num.min(p, iv)), .None => .Some(iv) }
+                                hi = match hi { .Some(p) => .Some(std.num.max(p, iv)), .None => .Some(iv) }
+                            }
+                            _ => { hnn = true }
+                        }
+                    }
+                }
+                return (lo, hi, hn, hnn, false, is_fl)
+            }
+            (.None, .None, true, true, false, false)
+        }
+        .Cast { expr, target_type, .. } => {
+            let tu = sqlparser.to_upper_ascii(target_type.trim())
+            let is_u = tu == "UBIGINT" || tu == "UINTEGER" || tu == "USMALLINT" || tu == "UTINYINT" || tu == "UHUGEINT"
+            let is_f = tu == "DOUBLE" || tu == "FLOAT" || tu == "REAL" || tu == "FLOAT4" || tu == "FLOAT8"
+            let inner = compute_col_int_bounds(arena, expr, scope, chunks)
+            (inner.0, inner.1, inner.2, inner.3, is_u, is_f)
+        }
+        .FuncCall { name, .. } => {
+            let is_u = name == "HASH"
+            (.None, .None, true, true, is_u, false)
+        }
+        _ => (.None, .None, true, true, false, false)
+    }
+}
+
+priv fn compute_mod_interval_bounds(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    lhs: sqlparser.ExprId,
+    rhs: sqlparser.ExprId,
+    scope: engine_expr.EvalScope,
+    chunks: [columnar.DataChunk],
+) -> Option<(Option<i64>, Option<i64>, bool, bool)> {
+    let (a_lo, a_hi, a_hn, a_hnn, a_uns, a_flt) = compute_col_int_bounds(arena, lhs, scope, chunks)
+    let (b_lo_opt, b_hi_opt, b_hn, b_hnn, _, _) = compute_col_int_bounds(arena, rhs, scope, chunks)
+    let (.Some(b_lo), .Some(b_hi)) = (b_lo_opt, b_hi_opt) else { return .None }
+    let has_zero = b_lo <= 0 && b_hi >= 0
+    let err_div0 = sqlparser.to_upper_ascii(eng.settings.lookup("ERROR_ON_DIVISION_BY_ZERO") ?? "true") != "FALSE"
+    if has_zero && err_div0 {
+        return .Some((.None, .None, true, true))
+    }
+    let out_hn = a_hn || b_hn || has_zero
+    let out_hnn = a_hnn && b_hnn
+    if a_flt && a_lo.is_none() {
+        return .Some((.None, .None, out_hn, out_hnn))
+    }
+    if b_lo == std.i64.MIN || b_hi == std.i64.MIN {
+        return .Some((.Some(std.i64.MIN), .Some(std.i64.MAX), out_hn, out_hnn))
+    }
+    let lhs_ct = if arena.exprs[lhs.raw.to_u64()] is .ColumnRef { table: lt, name: ln } {
+        if scope.resolve_column(lt, ln) is .Some(ci) && !scope.qualifiers[ci].is_empty() {
+            let tk = resolve_table_key(eng, scope.qualifiers[ci])
+            sqlparser.to_upper_ascii(eng.settings.lookup("__COLTYPE__${tk}__${sqlparser.to_upper_ascii(ln)}") ?? "")
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+    let eff_uns = a_uns || lhs_ct == "UTINYINT" || lhs_ct == "USMALLINT" || lhs_ct == "UINTEGER"
+        || lhs_ct == "UINT" || lhs_ct == "UBIGINT" || lhs_ct == "UHUGEINT"
+    if lhs_ct == "TINYINT" && b_lo <= -128 {
+        return .Some((.Some(-128), .Some(127), out_hn, out_hnn))
+    }
+    let abs_lo = if b_lo < 0 { -b_lo } else { b_lo }
+    let abs_hi = if b_hi < 0 { -b_hi } else { b_hi }
+    let max_abs_b = std.num.max(abs_lo, abs_hi)
+    let min_abs_b = if has_zero { 0 } else { std.num.min(abs_lo, abs_hi) }
+    if max_abs_b == 0 {
+        return .Some((.None, .None, true, false))
+    }
+    let bound = max_abs_b - 1
+    match (a_lo, a_hi) {
+        (.Some(al), .Some(ah)) => {
+            if eff_uns || al >= 0 {
+                if !has_zero && al >= 0 && ah < min_abs_b {
+                    return .Some((.Some(al), .Some(ah), out_hn, out_hnn))
+                }
+                let hi_c = if al >= 0 { std.num.min(ah, bound) } else { bound }
+                return .Some((.Some(0), .Some(hi_c), out_hn, out_hnn))
+            }
+            if ah <= 0 {
+                if !has_zero && (-al) < min_abs_b {
+                    return .Some((.Some(al), .Some(ah), out_hn, out_hnn))
+                }
+                return .Some((.Some(std.num.max(al, -bound)), .Some(0), out_hn, out_hnn))
+            }
+            .Some((.Some(std.num.max(al, -bound)), .Some(std.num.min(ah, bound)), out_hn, out_hnn))
+        }
+        _ => {
+            if eff_uns {
+                .Some((.Some(0), .Some(bound), out_hn, out_hnn))
+            } else {
+                .Some((.Some(-bound), .Some(bound), out_hn, out_hnn))
+            }
+        }
+    }
+}
+
+priv fn secure_view_hides_rows(eng: Engine, vw: ViewDef, depth: u32) -> bool {
+    if depth >= 16u32 { return true }
+    match vw.arena.queries[vw.query.raw.to_u64()] {
+        .Select(st) => {
+            if st.where_expr.is_some() || st.limit.is_some() || st.limit_expr.is_some()
+                || st.offset.is_some() || st.offset_expr.is_some()
+                || st.distinct || !st.distinct_on.is_empty()
+                || st.sample.is_some()
+                || !st.group_by.is_empty() || st.group_by_all || !st.grouping_sets.is_empty()
+                || st.having.is_some() || st.qualify.is_some()
+            {
+                return true
+            }
+            if st.from is .Some(ftr) {
+                match vw.arena.table_refs[ftr.raw.to_u64()] {
+                    .Sample { .. } | .Join { .. } => return true
+                    .Table { name: inner_nm, .. } => {
+                        let ik = Engine.table_key(inner_nm)
+                        let is_local_cte = for c in st.ctes {
+                            if Engine.table_key(c.name) == ik { break true }
+                        } else {
+                            false
+                        }
+                        if !is_local_cte {
+                            if eng.views.get_view(ik) is .Some(ivw) {
+                                if secure_view_hides_rows(eng, ivw, depth + 1u32) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        _ => true
+    }
+}
+
+@derive(std.Json)
+priv struct VariantShredField {
+    name: str
+    node: VariantShredNode
+}
+
+@derive(std.Json)
+priv struct VariantShredNode {
+    state: str
+    kind: str
+    prim_type: str
+    has_min_max: bool
+    min_json: str
+    max_json: str
+    has_max_str_len: bool
+    max_str_len: u64
+    child: Vec<VariantShredNode>
+    fields: Vec<VariantShredField>
+}
+
+priv fn variant_shred_inconsistent_node(kind: str, prim_type: str) -> VariantShredNode {
+    VariantShredNode {
+        state: "INCONSISTENT"
+        kind: kind.clone()
+        prim_type: prim_type.clone()
+        has_min_max: false
+        min_json: ""
+        max_json: ""
+        has_max_str_len: false
+        max_str_len: 0
+        child: []
+        fields: []
+    }
+}
+
+priv fn variant_shred_norm_prim_type(raw: str) -> str {
+    let u = sqlparser.to_upper_ascii(raw.trim())
+    if u == "TEXT" || u == "STRING" || u == "CHAR" || u == "BPCHAR" || u.starts_with("VARCHAR") {
+        return "VARCHAR"
+    }
+    if u == "BOOL" || u == "BOOLEAN" { return "BOOLEAN" }
+    if u == "INT" || u == "INT4" || u == "INTEGER" || u == "INT32" || u == "INT2" || u == "SMALLINT" || u == "TINYINT" || u == "INT1" {
+        return "INTEGER"
+    }
+    if u == "BIGINT" || u == "INT8" || u == "INT64" || u == "HUGEINT" || u == "UBIGINT" || u == "UINTEGER" || u == "USMALLINT" || u == "UTINYINT" {
+        return "BIGINT"
+    }
+    if u == "DOUBLE" || u == "FLOAT8" || u == "FLOAT" || u == "FLOAT4" || u == "REAL" {
+        return "DOUBLE"
+    }
+    u
+}
+
+priv fn variant_shred_split_top_commas(s: str) -> Vec<str> {
+    let b: [u8] = s
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let depth: i32 = 0
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if in_sq {
+            if c == '\'' { in_sq = false }
+        } else if in_dq {
+            if c == '"' { in_dq = false }
+        } else if c == '\'' {
+            in_sq = true
+        } else if c == '"' {
+            in_dq = true
+        } else if c == '(' || c == '[' || c == '{' {
+            depth += 1
+        } else if c == ')' || c == ']' || c == '}' {
+            if depth > 0 { depth -= 1 }
+        } else if c == ',' && depth == 0 {
+            let v: view str = s[start..i]
+            out.push(v.to_owned().trim())
+            start = i + 1
+        }
+        i += 1
+    }
+    let last_v: view str = s[start..b.len()]
+    let last = last_v.to_owned().trim()
+    if !last.is_empty() { out.push(move last) }
+    out
+}
+
+priv fn variant_shred_split_struct_field(spec: str) -> Option<(str, str)> {
+    let t = spec.trim()
+    if t.is_empty() { return .None }
+    let b: [u8] = t
+    if b[0] == '"' || b[0] == '\'' {
+        let q = b[0]
+        let i: u64 = 1
+        while i < b.len() && b[i] != q { i += 1 }
+        if i >= b.len() { return .None }
+        let nm_v: view str = t[1..i]
+        let ty_v: view str = t[(i + 1)..b.len()]
+        return .Some((nm_v.to_owned(), ty_v.to_owned().trim()))
+    }
+    let i: u64 = 0
+    while i < b.len() && b[i] != ' ' && b[i] != '\t' && b[i] != '\n' && b[i] != '\r' { i += 1 }
+    if i >= b.len() { return .None }
+    let nm_v: view str = t[0..i]
+    let ty_v: view str = t[i..b.len()]
+    .Some((nm_v.to_owned(), ty_v.to_owned().trim()))
+}
+
+priv fn variant_shred_parse_strict_i64(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let b: [u8] = t
+    let start: u64 = if b[0] == '-' || b[0] == '+' { 1 } else { 0 }
+    if start >= b.len() { return .None }
+    for i in start..b.len() {
+        if b[i] < '0' || b[i] > '9' { return .None }
+    }
+    (try std.num.parse_i64(t)).ok()
+}
+
+priv fn variant_shred_parse_strict_f64(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.is_empty() || (!t.contains(".") && !t.contains("e") && !t.contains("E")) { return .None }
+    (try std.num.parse_f64(t)).ok()
+}
+
+priv fn variant_shred_is_array_val(v: columnar.Value) -> Option<Vec<columnar.Value>> {
+    let .Varchar(s) = v else { return .None }
+    let t = s.trim()
+    if !t.starts_with("[") || !t.ends_with("]") { return .None }
+    engine_expr.parse_json_list(t)
+}
+
+priv fn variant_shred_is_object_val(v: columnar.Value) -> Option<Vec<(str, columnar.Value)>> {
+    let .Varchar(s) = v else { return .None }
+    let t = s.trim()
+    if !t.starts_with("{") || !t.ends_with("}") { return .None }
+    engine_expr.parse_json_object(t)
+}
+
+priv fn variant_shred_infer_auto_schema(vals: [columnar.Value]) -> str {
+    let kind = ""
+    for v in vals {
+        if v is .Null { continue }
+        let cur = match v {
+            .Bool(_) => "BOOLEAN"
+            .Int64(_) => "BIGINT"
+            .Float64(_) => "DOUBLE"
+            .Date(_) => "DATE"
+            .Timestamp(_) => "TIMESTAMP"
+            .Varchar(s) => {
+                let t = s.trim()
+                if t == "null" { continue }
+                if t == "true" || t == "false" {
+                    "BOOLEAN"
+                } else if variant_shred_is_array_val(v).is_some() {
+                    "VARCHAR[]"
+                } else if variant_shred_is_object_val(v).is_some() {
+                    "OBJECT"
+                } else if variant_shred_parse_strict_i64(t).is_some() {
+                    "BIGINT"
+                } else if variant_shred_parse_strict_f64(t).is_some() {
+                    "DOUBLE"
+                } else {
+                    "VARCHAR"
+                }
+            }
+            _ => "VARCHAR"
+        }
+        if kind.is_empty() {
+            kind = move cur
+        } else if kind != cur {
+            return ""
+        }
+    }
+    if kind == "OBJECT" { return "" }
+    kind
+}
+
+priv fn variant_shred_eval_node(
+    schema_raw: str,
+    vals: [columnar.Value],
+    top_level: bool,
+    depth: u32,
+) -> VariantShredNode {
+    if depth >= 16u32 || (top_level && vals.is_empty()) {
+        return variant_shred_inconsistent_node("PRIMITIVE", "")
+    }
+    let sr = schema_raw.trim()
+    let su = sqlparser.to_upper_ascii(sr)
+    // LIST(elem) or elem[]
+    let list_elem_opt: Option<str> = if sr.ends_with("[]") {
+        let ev: view str = sr[0..(sr.len() - 2)]
+        .Some(ev.to_owned().trim())
+    } else if su.starts_with("LIST(") && sr.ends_with(")") {
+        let ev: view str = sr[5..(sr.len() - 1)]
+        .Some(ev.to_owned().trim())
+    } else {
+        .None
+    }
+    if list_elem_opt is .Some(elem_schema) {
+        let all_elems: Vec<columnar.Value> = []
+        for v in vals {
+            if v is .Null { continue }
+            if top_level && v is .Varchar(rs) && rs.trim() == "null" { continue }
+            let .Some(elems) = variant_shred_is_array_val(v) else {
+                return variant_shred_inconsistent_node("LIST", "")
+            }
+            for e in elems { all_elems.push(e.clone()) }
+        }
+        let child_node = variant_shred_eval_node(elem_schema, all_elems.view_of(), false, depth + 1u32)
+        return VariantShredNode {
+            state: "SHREDDED"
+            kind: "LIST"
+            prim_type: ""
+            has_min_max: false
+            min_json: ""
+            max_json: ""
+            has_max_str_len: false
+            max_str_len: 0
+            child: [move child_node]
+            fields: []
+        }
+    }
+    // STRUCT(f1 T1, f2 T2, ...)
+    if su.starts_with("STRUCT(") && sr.ends_with(")") {
+        let inner_v: view str = sr[7..(sr.len() - 1)]
+        let specs = variant_shred_split_top_commas(inner_v.to_owned())
+        let parsed_objs: Vec<Vec<(str, columnar.Value)>> = Vec.with_capacity(vals.len())
+        for v in vals {
+            if v is .Null { continue }
+            if top_level && v is .Varchar(rs) && rs.trim() == "null" { continue }
+            let .Some(obj) = variant_shred_is_object_val(v) else {
+                return variant_shred_inconsistent_node("STRUCT", "")
+            }
+            parsed_objs.push(move obj)
+        }
+        let out_fields: Vec<VariantShredField> = Vec.with_capacity(specs.len())
+        for sp in specs {
+            if variant_shred_split_struct_field(sp) is .Some((fname, fty)) {
+                let fvals: Vec<columnar.Value> = Vec.with_capacity(parsed_objs.len())
+                let missing_any = false
+                let fup = sqlparser.to_upper_ascii(fname)
+                for obj in parsed_objs {
+                    let found_v: Option<columnar.Value> = .None
+                    for kv in obj {
+                        if sqlparser.to_upper_ascii(kv.0) == fup {
+                            found_v = .Some(kv.1.clone())
+                            break
+                        }
+                    }
+                    if found_v is .Some(fv) {
+                        fvals.push(move fv)
+                    } else {
+                        missing_any = true
+                        break
+                    }
+                }
+                let fnode = if missing_any {
+                    variant_shred_inconsistent_node("PRIMITIVE", variant_shred_norm_prim_type(fty))
+                } else {
+                    variant_shred_eval_node(fty, fvals.view_of(), false, depth + 1u32)
+                }
+                out_fields.push(VariantShredField { name: move fname, node: move fnode })
+            }
+        }
+        return VariantShredNode {
+            state: "SHREDDED"
+            kind: "STRUCT"
+            prim_type: ""
+            has_min_max: false
+            min_json: ""
+            max_json: ""
+            has_max_str_len: false
+            max_str_len: 0
+            child: []
+            fields: move out_fields
+        }
+    }
+    // PRIMITIVE
+    let pty = variant_shred_norm_prim_type(sr)
+    if pty == "VARCHAR" {
+        let min_s: Option<str> = .None
+        let max_s: Option<str> = .None
+        let max_len: u64 = 0
+        for v in vals {
+            if v is .Null { continue }
+            let .Varchar(raw_s) = v else {
+                return variant_shred_inconsistent_node("PRIMITIVE", pty)
+            }
+            if top_level {
+                let t = raw_s.trim()
+                if t == "null" { continue }
+                if t == "true" || t == "false"
+                    || variant_shred_is_array_val(v).is_some()
+                    || variant_shred_is_object_val(v).is_some()
+                    || variant_shred_parse_strict_i64(t).is_some()
+                    || variant_shred_parse_strict_f64(t).is_some()
+                {
+                    return variant_shred_inconsistent_node("PRIMITIVE", pty)
+                }
+            } else {
+                if variant_shred_is_array_val(v).is_some() || variant_shred_is_object_val(v).is_some() {
+                    return variant_shred_inconsistent_node("PRIMITIVE", pty)
+                }
+            }
+            if raw_s.len() > max_len { max_len = raw_s.len() }
+            min_s = match min_s {
+                .Some(p) => if raw_s < p { .Some(raw_s.clone()) } else { .Some(p) }
+                .None => .Some(raw_s.clone())
+            }
+            max_s = match max_s {
+                .Some(p) => if raw_s > p { .Some(raw_s.clone()) } else { .Some(p) }
+                .None => .Some(raw_s.clone())
+            }
+        }
+        return VariantShredNode {
+            state: "SHREDDED"
+            kind: "PRIMITIVE"
+            prim_type: pty
+            has_min_max: min_s.is_some()
+            min_json: match min_s { .Some(ms) => std.json.encode(ms), .None => "null" }
+            max_json: match max_s { .Some(ms) => std.json.encode(ms), .None => "null" }
+            has_max_str_len: min_s.is_some()
+            max_str_len: max_len
+            child: []
+            fields: []
+        }
+    }
+    if pty == "INTEGER" || pty == "BIGINT" {
+        let min_i: Option<i64> = .None
+        let max_i: Option<i64> = .None
+        for v in vals {
+            if v is .Null { continue }
+            let iv_opt: Option<i64> = match v {
+                .Int64(x) => .Some(x)
+                .Varchar(s) => {
+                    if !top_level { .None }
+                    else if s.trim() == "null" { continue }
+                    else { variant_shred_parse_strict_i64(s) }
+                }
+                _ => .None
+            }
+            let .Some(iv) = iv_opt else {
+                return variant_shred_inconsistent_node("PRIMITIVE", pty)
+            }
+            min_i = match min_i { .Some(p) => .Some(std.num.min(p, iv)), .None => .Some(iv) }
+            max_i = match max_i { .Some(p) => .Some(std.num.max(p, iv)), .None => .Some(iv) }
+        }
+        return VariantShredNode {
+            state: "SHREDDED"
+            kind: "PRIMITIVE"
+            prim_type: pty
+            has_min_max: min_i.is_some()
+            min_json: match min_i { .Some(x) => "$x", .None => "null" }
+            max_json: match max_i { .Some(x) => "$x", .None => "null" }
+            has_max_str_len: false
+            max_str_len: 0
+            child: []
+            fields: []
+        }
+    }
+    if pty == "BOOLEAN" {
+        let min_b: Option<bool> = .None
+        let max_b: Option<bool> = .None
+        for v in vals {
+            if v is .Null { continue }
+            let bv_opt: Option<bool> = match v {
+                .Bool(b) => .Some(b)
+                .Varchar(s) => {
+                    if !top_level { .None }
+                    else {
+                        let t = s.trim()
+                        if t == "null" { continue }
+                        if t == "true" { .Some(true) } else if t == "false" { .Some(false) } else { .None }
+                    }
+                }
+                _ => .None
+            }
+            let .Some(bv) = bv_opt else {
+                return variant_shred_inconsistent_node("PRIMITIVE", pty)
+            }
+            min_b = match min_b { .Some(p) => .Some(p && bv), .None => .Some(bv) }
+            max_b = match max_b { .Some(p) => .Some(p || bv), .None => .Some(bv) }
+        }
+        return VariantShredNode {
+            state: "SHREDDED"
+            kind: "PRIMITIVE"
+            prim_type: pty
+            has_min_max: min_b.is_some()
+            min_json: match min_b { .Some(b) => if b { "true" } else { "false" }, .None => "null" }
+            max_json: match max_b { .Some(b) => if b { "true" } else { "false" }, .None => "null" }
+            has_max_str_len: false
+            max_str_len: 0
+            child: []
+            fields: []
+        }
+    }
+    if pty == "DOUBLE" {
+        let min_f: Option<f64> = .None
+        let max_f: Option<f64> = .None
+        for v in vals {
+            if v is .Null { continue }
+            let fv_opt: Option<f64> = match v {
+                .Float64(x) => .Some(x)
+                .Int64(x) => .Some(x.to_f64())
+                .Varchar(s) => {
+                    if !top_level { .None }
+                    else if s.trim() == "null" { continue }
+                    else if variant_shred_parse_strict_f64(s) is .Some(f) { .Some(f) }
+                    else if variant_shred_parse_strict_i64(s) is .Some(i) { .Some(i.to_f64()) }
+                    else { .None }
+                }
+                _ => .None
+            }
+            let .Some(fv) = fv_opt else {
+                return variant_shred_inconsistent_node("PRIMITIVE", pty)
+            }
+            min_f = match min_f { .Some(p) => if fv < p { .Some(fv) } else { .Some(p) }, .None => .Some(fv) }
+            max_f = match max_f { .Some(p) => if fv > p { .Some(fv) } else { .Some(p) }, .None => .Some(fv) }
+        }
+        return VariantShredNode {
+            state: "SHREDDED"
+            kind: "PRIMITIVE"
+            prim_type: pty
+            has_min_max: min_f.is_some()
+            min_json: match min_f { .Some(x) => "$x", .None => "null" }
+            max_json: match max_f { .Some(x) => "$x", .None => "null" }
+            has_max_str_len: false
+            max_str_len: 0
+            child: []
+            fields: []
+        }
+    }
+    variant_shred_inconsistent_node("PRIMITIVE", pty)
+}
+
+priv fn variant_shred_merge_nodes(prev: VariantShredNode, cur: VariantShredNode) -> VariantShredNode {
+    if prev.state != "SHREDDED" || cur.state != "SHREDDED" {
+        return variant_shred_inconsistent_node("", "")
+    }
+    if prev.kind != cur.kind {
+        return variant_shred_inconsistent_node("", "")
+    }
+    if prev.kind == "PRIMITIVE" {
+        if prev.prim_type == cur.prim_type {
+            return cur.clone()
+        }
+        return variant_shred_inconsistent_node("", "")
+    }
+    if prev.kind == "LIST" {
+        if prev.child.is_empty() || cur.child.is_empty() {
+            return variant_shred_inconsistent_node("", "")
+        }
+        let mch = variant_shred_merge_nodes(prev.child[0], cur.child[0])
+        if mch.state != "SHREDDED" {
+            return variant_shred_inconsistent_node("", "")
+        }
+        return VariantShredNode {
+            state: "SHREDDED"
+            kind: "LIST"
+            prim_type: ""
+            has_min_max: false
+            min_json: ""
+            max_json: ""
+            has_max_str_len: false
+            max_str_len: 0
+            child: [move mch]
+            fields: []
+        }
+    }
+    if prev.kind == "STRUCT" {
+        let out_fs: Vec<VariantShredField> = []
+        let matched_cur: Set<str> = Set.new()
+        for pf in prev.fields {
+            let p_up = sqlparser.to_upper_ascii(pf.name)
+            let found_cur: Option<VariantShredNode> = .None
+            for cf in cur.fields {
+                if sqlparser.to_upper_ascii(cf.name) == p_up {
+                    found_cur = .Some(cf.node.clone())
+                    let _ = matched_cur.insert(p_up.clone())
+                    break
+                }
+            }
+            match move found_cur {
+                .Some(cn) => {
+                    let mf = variant_shred_merge_nodes(pf.node, cn)
+                    if mf.state == "SHREDDED" {
+                        out_fs.push(VariantShredField { name: pf.name.clone(), node: move mf })
+                    }
+                }
+                .None => {
+                    out_fs.push(VariantShredField { name: pf.name.clone(), node: pf.node.clone() })
+                }
+            }
+        }
+        for cf in cur.fields {
+            let c_up = sqlparser.to_upper_ascii(cf.name)
+            if !matched_cur.contains(c_up) {
+                out_fs.push(VariantShredField { name: cf.name.clone(), node: cf.node.clone() })
+            }
+        }
+        if out_fs.is_empty() {
+            return variant_shred_inconsistent_node("", "")
+        }
+        return VariantShredNode {
+            state: "SHREDDED"
+            kind: "STRUCT"
+            prim_type: ""
+            has_min_max: false
+            min_json: ""
+            max_json: ""
+            has_max_str_len: false
+            max_str_len: 0
+            child: []
+            fields: move out_fs
+        }
+    }
+    variant_shred_inconsistent_node("", "")
+}
+
+priv fn variant_shred_fully_json(node: VariantShredNode) -> str {
+    if node.state != "SHREDDED" { return "null" }
+    if node.kind == "PRIMITIVE" {
+        let ty_part = if !node.prim_type.is_empty() {
+            "\"type\":${std.json.encode(node.prim_type)},"
+        } else {
+            ""
+        }
+        if node.has_max_str_len {
+            return "{${ty_part}\"stats\":{\"min\":${node.min_json},\"max\":${node.max_json},\"max_string_length\":${node.max_str_len}}}"
+        }
+        if node.has_min_max {
+            return "{${ty_part}\"stats\":{\"min\":${node.min_json},\"max\":${node.max_json}}}"
+        }
+        return "{${ty_part}\"stats\":{}}"
+    }
+    if node.kind == "LIST" {
+        let cj = if !node.child.is_empty() { variant_shred_fully_json(node.child[0]) } else { "null" }
+        return "{\"child\":$cj}"
+    }
+    if node.kind == "STRUCT" {
+        let parts: Vec<str> = Vec.with_capacity(node.fields.len())
+        for f in node.fields {
+            let fk = std.json.encode(f.name)
+            let fv = variant_shred_fully_json(f.node)
+            parts.push("$fk:$fv")
+        }
+        return "{${std.text.join(parts, ",")}}"
+    }
+    "null"
+}
+
+priv fn variant_shred_stats_json_for_path(root: VariantShredNode, steps: [str]) -> str {
+    let cur = root.clone()
+    for st in steps {
+        if cur.state != "SHREDDED" {
+            return "{\"shredding_state\":\"INCONSISTENT\",\"fully_shredded\":null}"
+        }
+        if st == "__ELEM__" {
+            if cur.kind == "LIST" && !cur.child.is_empty() {
+                cur = cur.child[0].clone()
+            } else {
+                return "{\"shredding_state\":\"INCONSISTENT\",\"fully_shredded\":null}"
+            }
+        } else if st.starts_with("F:") {
+            let want_v: view str = st[2..st.len()]
+            let want_up = sqlparser.to_upper_ascii(want_v.to_owned())
+            if cur.kind == "STRUCT" {
+                let matched: Option<VariantShredNode> = .None
+                for f in cur.fields {
+                    if sqlparser.to_upper_ascii(f.name) == want_up {
+                        matched = .Some(f.node.clone())
+                        break
+                    }
+                }
+                if matched is .Some(mn) {
+                    cur = move mn
+                } else {
+                    return "{\"shredding_state\":\"INCONSISTENT\",\"fully_shredded\":null}"
+                }
+            } else {
+                return "{\"shredding_state\":\"INCONSISTENT\",\"fully_shredded\":null}"
+            }
+        }
+    }
+    if cur.state == "SHREDDED" {
+        return "{\"shredding_state\":\"SHREDDED\",\"fully_shredded\":${variant_shred_fully_json(cur)}}"
+    }
+    "{\"shredding_state\":\"INCONSISTENT\",\"fully_shredded\":null}"
+}
+
+priv fn extract_variant_stats_path(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: engine_expr.EvalScope,
+    depth: u32,
+) -> Option<(str, Vec<str>)> {
+    if depth >= 16u32 { return .None }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { table, name } => {
+            if table.is_empty() {
+                return .Some((name.clone(), []))
+            }
+            if scope.resolve_column("", table).is_some() && scope.resolve_column(table, name).is_none() {
+                return .Some((table.clone(), ["F:$name"]))
+            }
+            if scope.resolve_column(table, name).is_some() {
+                return .Some((name.clone(), []))
+            }
+            .None
+        }
+        .FieldAccess { expr, field } => {
+            if extract_variant_stats_path(arena, expr, scope, nd) is .Some((col_nm, steps)) {
+                steps.push("F:$field")
+                return .Some((col_nm, steps))
+            }
+            .None
+        }
+        .Subscript { expr, .. } => {
+            if extract_variant_stats_path(arena, expr, scope, nd) is .Some((col_nm, steps)) {
+                steps.push("__ELEM__")
+                return .Some((col_nm, steps))
+            }
+            .None
+        }
+        .FuncCall { name, args, .. } => {
+            let fu = sqlparser.to_upper_ascii(name)
+            if (fu == "LIST_EXTRACT" || fu == "ARRAY_EXTRACT") && args.len() == 2 {
+                if extract_variant_stats_path(arena, args[0], scope, nd) is .Some((col_nm, steps)) {
+                    steps.push("__ELEM__")
+                    return .Some((col_nm, steps))
+                }
+            }
+            if fu == "VARIANT_EXTRACT" && args.len() == 2 {
+                if arena.exprs[args[1].raw.to_u64()] is .LiteralStr(fld) {
+                    if extract_variant_stats_path(arena, args[0], scope, nd) is .Some((col_nm, steps)) {
+                        steps.push("F:$fld")
+                        return .Some((col_nm, steps))
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn resolve_variant_table_for_stats(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    from_opt: Option<sqlparser.TableRefId>,
+) -> Option<str> {
+    let .Some(ftr) = from_opt else { return .None }
+    match arena.table_refs[ftr.raw.to_u64()] {
+        .Table { name, .. } => .Some(resolve_table_key(eng, name))
+        _ => .None
+    }
+}

@@ -1,0 +1,1060 @@
+namespace duckblood.engine
+
+priv fn stmt_is_temp_mutating(eng: Engine, stmt: sqlparser.Stmt) -> bool {
+    match stmt {
+        .CreateTable { name, temp, .. } => temp || table_target_db_key_and_disp(eng, name).0 == "TEMP"
+        .Insert { table, .. } | .Update { table, .. } | .Delete { table, .. }
+        | .AlterTable { table, .. } | .TruncateTable { table, .. } | .CopyFrom { table, .. } =>
+            is_temp_table_ref(eng, table)
+        .MergeInto { target, .. } => is_temp_table_ref(eng, target)
+        .DropTable { name, .. } => is_temp_table_ref(eng, name)
+        .CreateView { name, .. } => raw_sql_declares_temp_obj(eng) || table_target_db_key_and_disp(eng, name).0 == "TEMP"
+        .DropView { name, .. } => is_temp_view_ref(eng, name)
+        .CreateSequence { name, .. } => raw_sql_declares_temp_obj(eng) || table_target_db_key_and_disp(eng, name).0 == "TEMP"
+        .DropSequence { name, .. } | .AlterSequence { name, .. } => is_temp_seq_ref(eng, name)
+        .CreateIndex { table, .. } => is_temp_table_ref(eng, table)
+        .DropIndex { name, .. } => is_temp_index_ref(eng, name)
+        _ => false
+    }
+}
+
+priv fn attach_check_ducklake_warning(
+    mut eng: Engine,
+    uri: str,
+    akey: str,
+    eff_alias: str,
+    has_explicit_type_duckdb: bool,
+) fails { engine_core.Error } {
+    if has_explicit_type_duckdb { return }
+    if !eng.tables.contains("$akey.DUCKLAKE_METADATA") && !eng.tables.contains("$akey.MAIN.DUCKLAKE_METADATA") {
+        return
+    }
+    let warn_msg = "Database \"$uri\" is a DuckLake metadata catalog, did you mean to attach it as 'ducklake:$uri'?"
+    if sqlparser.to_upper_ascii(eng.settings.lookup("WARNINGS_AS_ERRORS") ?? "false") == "TRUE" {
+        if (try exec_detach(mut eng, eff_alias, true)).is_err() {}
+        fail .Exec { message: "Warning: $warn_msg" }
+    }
+    if eng.logging_enabled {
+        eng.logs.push(LogEntry {
+            log_type: "Catalog"
+            log_level: "WARNING"
+            message: warn_msg
+        })
+    }
+}
+
+priv fn detach_clear_tx_reattached(mut eng: Engine, akey: str) {
+    if eng.settings.lookup("__TX_REATTACHED_DBS__") is .Some(prev_ra) && !prev_ra.is_empty() {
+        let kept_ra: Vec<str> = []
+        for rp in prev_ra.split(",") {
+            if !rp.is_empty() && rp != akey { kept_ra.push(rp.clone()) }
+        }
+        eng.settings.insert("__TX_REATTACHED_DBS__", std.text.join(kept_ra, ","))
+    }
+}
+
+priv fn rollback_collect_reattached_dbs(
+    eng: Engine,
+    rb_detached_s: str,
+    rb_reattached_s: str,
+) -> (Vec<str>, Vec<(str, TableData)>, Vec<(str, str)>) {
+    let reattached_by_self: Set<str> = Set.new()
+    if !rb_reattached_s.is_empty() {
+        for rp in rb_reattached_s.split(",") {
+            if !rp.is_empty() { let _ = reattached_by_self.insert(rp.clone()) }
+        }
+    }
+    let kept_dbs: Vec<str> = []
+    let kept_tbls: Vec<(str, TableData)> = []
+    let kept_settings: Vec<(str, str)> = []
+    if !rb_detached_s.is_empty() {
+        for dpart in rb_detached_s.split(",") {
+            let (dak, dgen) = if (try dpart.find(":")).ok() is .Some(cp) {
+                (dpart[0..cp].clone(), dpart[(cp + 1)..dpart.len()].clone())
+            } else {
+                (dpart.clone(), "")
+            }
+            if !dak.is_empty() && !dgen.is_empty() && !reattached_by_self.contains(dak) && eng.attached_dbs.contains(dak) {
+                let cur_gen = eng.settings.lookup("__ATTACH_GEN__$dak") ?? ""
+                if !cur_gen.is_empty() && cur_gen != dgen {
+                    kept_dbs.push(dak.clone())
+                    let kpfx = "$dak."
+                    for tk in eng.tables.keys_view() {
+                        if tk.starts_with(kpfx) {
+                            if eng.tables.get_cloned(tk) is .Some(td) {
+                                kept_tbls.push((tk.clone(), move td))
+                            }
+                        }
+                    }
+                    for sk in eng.settings.keys_view() {
+                        if sk == "__ATTACH_GEN__$dak" || sk == "__ATTACH_URI__$dak" || sk == "__ATTACH_RO__$dak"
+                            || sk == "__ATTACH_IS_MEM__$dak" || sk == "__STORAGE_VERSION__$dak"
+                        {
+                            if eng.settings.get_view(sk) is .Some(sv) {
+                                kept_settings.push((sk.clone(), sv.to_owned()))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (move kept_dbs, move kept_tbls, move kept_settings)
+}
+
+priv fn checkpoint_write_file_and_snap(
+    mut eng: Engine,
+    cp_dbk: str,
+    cp_main_up: str,
+    cp_furi: str,
+) needs { s3fifo.ObjectStore } {
+    if (try s3fifo.ObjectStore.delete("${cp_furi}.wal")).is_err() {}
+    persist_storage_setting(mut eng, "__DB_CHECKPOINTED__$cp_dbk", "1")
+    if eng.settings.get_view("__ATTACH_NO_WAL__$cp_dbk") == .Some("1") {
+        eng.settings.insert("__NO_WAL_CP_SNAP__$cp_furi", save_detached_db_snap(eng, cp_dbk))
+    }
+    let cp_bytes: u64 = 0
+    let is_cp_main = cp_dbk == cp_main_up || cp_dbk == "MEMORY" || cp_dbk == "MAIN"
+    if !is_cp_main && eng.settings.get_view("__ATTACH_NO_WAL__$cp_dbk") != .Some("1") {
+        eng.settings.insert("__DETACHED_DB__$cp_furi", save_detached_db_snap(eng, cp_dbk))
+        sync_attached_file_db_macros(mut eng, cp_dbk)
+    } else if is_cp_main && !cp_furi.is_empty() && cp_furi != ":memory:" {
+        eng.settings.insert("__DETACHED_DB__$cp_furi", w23_save_main_db_detached_snap(eng))
+    }
+    let cp_pref = "$cp_dbk."
+    for tk in eng.tables.keys_view() {
+        let matches_db = if is_cp_main {
+            !tk.contains(".") || tk.starts_with("MAIN.") || tk.starts_with("MEMORY.") || tk.starts_with(cp_pref)
+        } else {
+            tk.starts_with(cp_pref)
+        }
+        if matches_db {
+            if eng.tables.get_view(tk) is .Some(t) {
+                cp_bytes += engine_core.estimate_chunks_bytes(t.chunks.view_of())
+            }
+        }
+    }
+    let blk_sz_cp: u64 = 262144
+    let cp_blks = if cp_bytes == 0 {
+        1u64
+    } else {
+        let bc = (cp_bytes + blk_sz_cp - 1) / blk_sz_cp
+        if bc < 2 { 2u64 } else { bc }
+    }
+    let target_sz = cp_blks * blk_sz_cp + 12288
+    if target_sz <= 16 * 1024 * 1024 {
+        let file_buf = std.bytes.Bytes.with_capacity(target_sz)
+        for _z in 0..target_sz { file_buf.push_byte(0u8) }
+        if (try s3fifo.ObjectStore.put(cp_furi, file_buf.view_of())).is_err() {}
+    }
+}
+
+// ============================================================================
+// Wave 25 Track 3: DuckLake ATTACH Options & DDL/USE, Delta ATTACH,
+// SQLite USE/Catalog Guards, and Core-SQL ATTACH Helpers
+// ============================================================================
+
+priv fn w25_find_trailing_attach_opts_span(sql_s: str) -> Option<(u64, u64)> {
+    let b: [u8] = sql_s
+    let n = b.len()
+    let last_lp: Option<u64> = .None
+    let last_rp: Option<u64> = .None
+    let k: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    while k < n {
+        if in_sq {
+            if b[k] == '\'' {
+                if k + 1 < n && b[k + 1] == '\'' { k += 2; continue }
+                in_sq = false
+            }
+            k += 1
+            continue
+        }
+        if in_dq {
+            if b[k] == '"' {
+                if k + 1 < n && b[k + 1] == '"' { k += 2; continue }
+                in_dq = false
+            }
+            k += 1
+            continue
+        }
+        if b[k] == '\'' { in_sq = true; k += 1; continue }
+        if b[k] == '"' { in_dq = true; k += 1; continue }
+        if b[k] == '(' {
+            let depth: u64 = 1
+            let j = k + 1
+            let s_sq = false
+            let s_dq = false
+            let rp_opt: Option<u64> = .None
+            while j < n {
+                if s_sq {
+                    if b[j] == '\'' {
+                        if j + 1 < n && b[j + 1] == '\'' { j += 2; continue }
+                        s_sq = false
+                    }
+                    j += 1
+                    continue
+                }
+                if s_dq {
+                    if b[j] == '"' {
+                        if j + 1 < n && b[j + 1] == '"' { j += 2; continue }
+                        s_dq = false
+                    }
+                    j += 1
+                    continue
+                }
+                if b[j] == '\'' { s_sq = true }
+                else if b[j] == '"' { s_dq = true }
+                else if b[j] == '(' { depth += 1 }
+                else if b[j] == ')' {
+                    depth -= 1
+                    if depth == 0 {
+                        rp_opt = .Some(j)
+                        break
+                    }
+                }
+                j += 1
+            }
+            if rp_opt is .Some(rp) {
+                let after = rp + 1
+                while after < n && (b[after] == ' ' || b[after] == '\t' || b[after] == '\n' || b[after] == '\r') {
+                    after += 1
+                }
+                if after >= n || b[after] == ';' {
+                    last_lp = .Some(k)
+                    last_rp = .Some(rp)
+                }
+                k = rp + 1
+                continue
+            }
+        }
+        k += 1
+    }
+    if last_lp is .Some(lp) && last_rp is .Some(rp) {
+        return .Some((lp, rp))
+    }
+    .None
+}
+
+priv fn w25_unquote_opt_value(raw_v: str) -> str {
+    let t = raw_v.trim()
+    if t.starts_with("'") && t.ends_with("'") && t.len() >= 2 {
+        let iv: view str = t[1..(t.len() - 1)]
+        return iv.to_owned().replace("''", "'")
+    }
+    if t.starts_with("\"") && t.ends_with("\"") && t.len() >= 2 {
+        let iv: view str = t[1..(t.len() - 1)]
+        return iv.to_owned().replace("\"\"", "\"")
+    }
+    t
+}
+
+priv fn w25_parse_attach_options_list(raw_sql: str) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    let .Some((lp, rp)) = w25_find_trailing_attach_opts_span(raw_sql) else { return out }
+    if rp <= lp + 1 { return out }
+    let inner_v: view str = raw_sql[(lp + 1)..rp]
+    let parts = split_top_level_args_str(inner_v.to_owned())
+    for part in parts {
+        let t = part.trim()
+        if t.is_empty() { continue }
+        let b: [u8] = t
+        let j: u64 = 0
+        while j < b.len() && (
+            (b[j] >= 'a' && b[j] <= 'z')
+                || (b[j] >= 'A' && b[j] <= 'Z')
+                || (b[j] >= '0' && b[j] <= '9')
+                || b[j] == '_'
+        ) {
+            j += 1
+        }
+        if j == 0 { continue }
+        let k_up = sqlparser.to_upper_ascii(t[0..j].trim())
+        let vp = j
+        while vp < b.len() && (b[vp] == ' ' || b[vp] == '\t' || b[vp] == '\n' || b[vp] == '\r') { vp += 1 }
+        if vp < b.len() && b[vp] == '=' {
+            vp += 1
+            if vp < b.len() && b[vp] == '>' { vp += 1 }
+            while vp < b.len() && (b[vp] == ' ' || b[vp] == '\t' || b[vp] == '\n' || b[vp] == '\r') { vp += 1 }
+        }
+        let val_s = if vp < t.len() {
+            w25_unquote_opt_value(t[vp..t.len()].trim())
+        } else {
+            "true"
+        }
+        out.push((move k_up, move val_s, t))
+    }
+    out
+}
+
+priv fn w25_parse_attach_options_map(raw_sql: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for it in w25_parse_attach_options_list(raw_sql) {
+        m.insert(it.0.clone(), it.1.clone())
+    }
+    m
+}
+
+priv fn w25_is_sqlparser_known_attach_opt(k: str) -> bool {
+    let norm_k = if k == "READONLY" { "READ_ONLY" } else { k }
+    norm_k == "TYPE" || norm_k == "READ_ONLY" || norm_k == "READ_WRITE"
+        || norm_k == "STORAGE_VERSION" || norm_k == "BLOCK_SIZE" || norm_k == "ROW_GROUP_SIZE"
+        || norm_k == "DATA_PATH" || norm_k == "ENCRYPTION_KEY" || norm_k == "ENCRYPTION_CIPHER"
+        || norm_k == "DEBUG_ENCRYPTION_VERSION"
+        || norm_k == "COMPRESS" || norm_k == "COMPRESSED_MATERIALIZATION"
+        || norm_k == "META_DATA_PATH" || norm_k == "METADATA_PATH" || norm_k == "METADATA_SCHEMA"
+        || norm_k == "SNAPSHOT_VERSION" || norm_k == "SNAPSHOT_TIME"
+        || norm_k == "OVERRIDE_DATA_PATH" || norm_k == "AUTOMATIC_MIGRATION"
+        || norm_k == "CREATE_IF_NOT_EXISTS" || norm_k == "ENCRYPTED" || norm_k == "KEY"
+        || norm_k == "SECRET" || norm_k == "ENDPOINT" || norm_k == "AUTHORIZATION_TYPE"
+        || norm_k == "IO_MODE" || norm_k == "MMAP_RESERVE_SIZE" || norm_k == "RECOVERY_MODE"
+        || norm_k == "VACUUM_REBUILD_INDEXES" || norm_k == "ACCESS_MODE"
+        || norm_k == "CHECKPOINT_THRESHOLD" || norm_k == "WAL_AUTOCHECKPOINT"
+        || norm_k == "TEMP_DIRECTORY" || norm_k == "DEFAULT_BLOCK_SIZE"
+        || norm_k == "ENABLE_CHECKPOINT_ON_SHUTDOWN" || norm_k == "CHECKPOINT_ON_SHUTDOWN"
+        || norm_k == "MEMORY_LIMIT" || norm_k == "DEBUG_ALLOW_INCOMPATIBLE_STORAGE"
+        || norm_k == "HIDDEN" || norm_k == "DEFAULT_TABLE"
+}
+
+priv fn w25_is_ext_only_attach_opt(k: str, is_ducklake: bool, is_delta: bool, is_sqlite: bool, is_iceberg: bool) -> bool {
+    if is_ducklake {
+        if k == "METADATA_CATALOG" || k == "METADATA_PARAMETERS"
+            || k == "DATA_INLINING_ROW_LIMIT" || k == "DATA_INLINING_MODE"
+            || k == "DUCKLAKE_VERSION" || k == "BRANCH" || k == "VERSION"
+            || k == "ISOLATION_LEVEL" || k == "WRITE_DELETION_VECTORS"
+            || k == "META_TYPE" || k == "META_JOURNAL_MODE" || k == "META_BUSY_TIMEOUT"
+            || k == "META_ISOLATION_LEVEL" || k == "META_CATALOG" || k == "META_TOKEN"
+            || k == "META_SCHEMA" || k == "BUSY_TIMEOUT" || k == "READ_WRITE"
+            || k.starts_with("META_")
+        {
+            return true
+        }
+    }
+    if is_sqlite {
+        if k == "BUSY_TIMEOUT" || k == "JOURNAL_MODE" || k == "SYNCHRONOUS" {
+            return true
+        }
+    }
+    if is_delta || is_iceberg {
+        return true
+    }
+    false
+}
+
+/// Strip extension-specific `ATTACH` options (DuckLake/SQLite/Delta/Iceberg) not in `sqlparser`'s
+/// built-in whitelist before `sqlparser.parse_sql`, stashing all parsed options on `eng.settings`
+/// under `__ATTACH_EXT_OPTS__` so `exec_parsed_stmt` validates and applies them cleanly.
+pub fn rewrite_attach_ext_options_sql(mut eng: Engine, sql_in: str) -> str {
+    let trimmed = sql_in.trim()
+    let up = sqlparser.to_upper_ascii(trimmed)
+    if !up.starts_with("ATTACH ") && !up.starts_with("ATTACH\t") && !up.starts_with("ATTACH\n") {
+        return sql_in.clone()
+    }
+    let .Some((lp, rp)) = w25_find_trailing_attach_opts_span(trimmed) else { return sql_in.clone() }
+    let opts = w25_parse_attach_options_list(trimmed)
+    if opts.is_empty() { return sql_in.clone() }
+    let is_ducklake = up.contains("DUCKLAKE:") || up.contains("TYPE DUCKLAKE") || up.contains("TYPE 'DUCKLAKE'")
+    let is_delta = up.contains("TYPE DELTA") || up.contains("TYPE 'DELTA'")
+    let is_iceberg = up.contains("TYPE ICEBERG") || up.contains("TYPE 'ICEBERG'")
+    let is_sqlite = up.contains("TYPE SQLITE") || up.contains("TYPE 'SQLITE'")
+        || up.contains(".SQLITE") || up.contains(".SQLITE3")
+    let is_pg_opt = up.contains("'POSTGRES://") || up.contains("'POSTGRESQL://")
+    for it in opts {
+        if it.0 == "TYPE" {
+            let vu = sqlparser.to_upper_ascii(it.1.trim())
+            if vu == "DUCKLAKE" { is_ducklake = true }
+            else if vu == "DELTA" { is_delta = true }
+            else if vu == "ICEBERG" { is_iceberg = true }
+            else if vu == "SQLITE" || vu == "SQLITE3" { is_sqlite = true }
+            is_pg_opt = vu == "POSTGRES" || vu == "POSTGRESQL"
+        }
+    }
+    if !is_ducklake && !is_delta && !is_sqlite && !is_iceberg && !is_pg_opt {
+        return sql_in.clone()
+    }
+    if is_pg_opt { eng.settings.insert("__PG_ATTACH_RAW__", trimmed.clone()); return "${trimmed[0..lp].trim()} (TYPE POSTGRES)${if rp + 1 < trimmed.len() { trimmed[(rp + 1)..trimmed.len()].clone() } else { "" }}" }
+    let kept: Vec<str> = []
+    let stash: Map<str, str> = Map.new()
+    let stripped_any = false
+    for it in opts {
+        stash.insert(it.0.clone(), it.1.clone())
+        if !w25_is_sqlparser_known_attach_opt(it.0)
+            && w25_is_ext_only_attach_opt(it.0, is_ducklake, is_delta, is_sqlite, is_iceberg)
+        {
+            stripped_any = true
+        } else {
+            kept.push(it.2.clone())
+        }
+    }
+    if !stripped_any { return sql_in.clone() }
+    eng.settings.insert("__ATTACH_EXT_OPTS__", std.json.encode(stash))
+    let prefix = trimmed[0..lp].trim()
+    let suffix = if rp + 1 < trimmed.len() { trimmed[(rp + 1)..trimmed.len()].clone() } else { "" }
+    if kept.is_empty() {
+        "$prefix$suffix"
+    } else {
+        "$prefix (${std.text.join(kept, ", ")})$suffix"
+    }
+}
+
+priv fn w25_collect_attach_options(mut eng: Engine) -> Map<str, str> {
+    let out = w25_parse_attach_options_map(eng.settings.lookup("__CURRENT_QUERY__") ?? "")
+    if eng.settings.remove("__ATTACH_EXT_OPTS__") is .Some(j) {
+        if (try std.json.decode<Map<str, str>>(j)).ok() is .Some(stashed) {
+            for k in stashed.keys_view() {
+                if stashed.get_view(k) is .Some(v) && !out.contains(k) { out.insert(k.clone(), v.to_owned()) }
+            }
+        }
+    }
+    eng.settings.insert("__ATTACH_LAST_OPTS__", std.json.encode(out))
+    out
+}
+
+priv fn w25_is_ducklake_attach(uri: str, db_type: str, opts: Map<str, str>) -> bool {
+    sqlparser.to_upper_ascii(uri).starts_with("DUCKLAKE:")
+        || sqlparser.to_upper_ascii(db_type.trim()) == "DUCKLAKE"
+        || opts.contains("DUCKLAKE_VERSION")
+        || opts.contains("METADATA_CATALOG")
+        || opts.contains("DATA_INLINING_ROW_LIMIT")
+}
+
+priv fn w25_ducklake_inner_uri(uri: str) -> str {
+    if sqlparser.to_upper_ascii(uri).starts_with("DUCKLAKE:") && uri.len() >= 9 {
+        let v: view str = uri[9..uri.len()]
+        return v.to_owned()
+    }
+    uri.clone()
+}
+
+priv fn w27_canon_meta_path(eng: Engine, raw_path: str) -> str {
+    let p = raw_path.trim()
+    if p.is_empty() || p == ":memory:" { return "" }
+    if p.starts_with("~/") {
+        let home = (eng.settings.lookup("HOME_DIRECTORY") ?? "").trim()
+        if !home.is_empty() {
+            let h = home.clone()
+            while h.ends_with("/") && h.len() > 1 {
+                let hv: view str = h[0..(h.len() - 1)]
+                h = hv.to_owned()
+            }
+            let rest_v: view str = p[1..p.len()]
+            p = "$h${rest_v.to_owned()}"
+        }
+    }
+    let scheme = ""
+    let body = p.clone()
+    if (try p.find("://")).ok() is .Some(sp) {
+        let sv: view str = p[0..(sp + 3)]
+        let bv: view str = p[(sp + 3)..p.len()]
+        scheme = sv.to_owned()
+        body = bv.to_owned()
+    }
+    let is_abs = scheme.is_empty() && body.starts_with("/")
+    let segs: Vec<str> = []
+    for seg in body.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if !segs.is_empty() && segs[segs.len() - 1] != ".." {
+                if (try segs.pop()).is_err() {}
+                continue
+            }
+        }
+        segs.push(seg.clone())
+    }
+    let joined = std.text.join(segs, "/")
+    if !scheme.is_empty() {
+        return "$scheme$joined"
+    }
+    if is_abs {
+        return "/$joined"
+    }
+    joined
+}
+
+priv fn w27_ducklake_meta_spec(eng: Engine, inner_uri: str, opts: Map<str, str>) -> (str, str) {
+    let u = inner_uri.trim()
+    let up = sqlparser.to_upper_ascii(u)
+    let backend = ""
+    let raw_p = u.clone()
+    if up.starts_with("SQLITE3:") && u.len() >= 8 {
+        backend = "SQLITE"
+        let rv: view str = u[8..u.len()]
+        raw_p = rv.to_owned()
+    } else if up.starts_with("SQLITE:") && u.len() >= 7 {
+        backend = "SQLITE"
+        let rv: view str = u[7..u.len()]
+        raw_p = rv.to_owned()
+    } else if up.starts_with("POSTGRESQL:") && u.len() >= 11 {
+        backend = "POSTGRES"
+        let rv: view str = u[11..u.len()]
+        raw_p = rv.to_owned()
+    } else if up.starts_with("POSTGRES:") && u.len() >= 9 {
+        backend = "POSTGRES"
+        let rv: view str = u[9..u.len()]
+        raw_p = rv.to_owned()
+    } else if up.starts_with("MYSQL:") && u.len() >= 6 {
+        backend = "MYSQL"
+        let rv: view str = u[6..u.len()]
+        raw_p = rv.to_owned()
+    } else if up.starts_with("DUCKDB:") && u.len() >= 7 {
+        backend = "DUCKDB"
+        let rv: view str = u[7..u.len()]
+        raw_p = rv.to_owned()
+    }
+    if backend.is_empty() {
+        if opts.lookup("META_TYPE") is .Some(mt) && !mt.trim().is_empty() {
+            let mtu = sqlparser.to_upper_ascii(mt.trim())
+            backend = if mtu == "SQLITE3" {
+                "SQLITE"
+            } else if mtu == "POSTGRESQL" {
+                "POSTGRES"
+            } else {
+                mtu
+            }
+        } else {
+            let rp_up = sqlparser.to_upper_ascii(raw_p.trim())
+            if rp_up.ends_with(".SQLITE") || rp_up.ends_with(".SQLITE3") {
+                backend = "SQLITE"
+            } else {
+                backend = "DUCKDB"
+            }
+        }
+    }
+    let canon = w27_canon_meta_path(eng, raw_p)
+    (backend, canon)
+}
+
+priv fn w27_existing_db_meta_spec(eng: Engine, db_key: str) -> Option<(str, str)> {
+    if eng.settings.lookup("__DUCKLAKE_META_SPEC__$db_key") is .Some(sp) {
+        if (try sp.find("|")).ok() is .Some(bar) {
+            let bv: view str = sp[0..bar]
+            let pv: view str = sp[(bar + 1)..sp.len()]
+            return .Some((bv.to_owned(), pv.to_owned()))
+        }
+    }
+    if eng.sqlite_catalogs.lookup(db_key) is .Some(su) {
+        let cp = w27_canon_meta_path(eng, su)
+        if !cp.is_empty() { return .Some(("SQLITE", cp)) }
+        return .None
+    }
+    if eng.pg_catalogs.lookup(db_key) is .Some(pu) {
+        let cp = w27_canon_meta_path(eng, pu)
+        if !cp.is_empty() { return .Some(("POSTGRES", cp)) }
+        return .None
+    }
+    if eng.settings.lookup("__ATTACH_URI__$db_key") is .Some(du) {
+        let ty = sqlparser.to_upper_ascii(eng.settings.lookup("__ATTACH_TYPE__$db_key") ?? "")
+        if ty == "DELTA" { return .None }
+        let bk = if ty == "SQLITE" || ty == "SQLITE3" {
+            "SQLITE"
+        } else if ty == "POSTGRES" || ty == "POSTGRESQL" {
+            "POSTGRES"
+        } else {
+            "DUCKDB"
+        }
+        let cp = w27_canon_meta_path(eng, du)
+        if !cp.is_empty() { return .Some((bk, cp)) }
+    }
+    .None
+}
+
+priv struct W27BranchLookup {
+    inner_uri: str
+    canon_spec: str
+    mc_key: str
+    br_name: str
+}
+
+priv fn w27_find_ducklake_branch(
+    eng: Engine,
+    lk: W27BranchLookup,
+) -> Option<W26DuckLakeBranchRow> {
+    let inner_uri = lk.inner_uri
+    let canon_spec = lk.canon_spec
+    let mc_key = lk.mc_key
+    let want_lo = engine_expr.to_lower_ascii(lk.br_name.trim())
+    // 1. Check live `eng.ducklake_branches` on any attached DuckLake sharing this catalog
+    for dk in eng.ducklakes.keys_view() {
+        let same = eng.settings.get_view("__DUCKLAKE_INNER_URI__$dk") == .Some(inner_uri)
+            || (!canon_spec.is_empty() && eng.settings.get_view("__DUCKLAKE_CANON_URI__$dk") == .Some(canon_spec))
+        if !same { continue }
+        if eng.ducklake_branches.get_view(dk) is .Some(blist) {
+            for b in blist.view_of() {
+                if engine_expr.to_lower_ascii(b.branch_name) == want_lo {
+                    return .Some(W26DuckLakeBranchRow {
+                        branch_id: b.branch_id
+                        branch_name: b.branch_name.clone()
+                        parent_id: b.parent_id
+                        parent_branch_snapshot: b.parent_branch_snapshot
+                    })
+                }
+            }
+        }
+    }
+    // 2. Check live `<meta_key>.DUCKLAKE_BRANCH` table
+    if !mc_key.is_empty() {
+        if eng.tables.get_view("$mc_key.DUCKLAKE_BRANCH") is .Some(btbl) {
+            for ch in btbl.chunks {
+                if ch.columns.len() < 4 { continue }
+                for r in 0..ch.row_count {
+                    let bnm = ch.columns[1].get_value(r).to_display_str()
+                    if engine_expr.to_lower_ascii(bnm.trim()) == want_lo {
+                        let bid = match ch.columns[0].get_value(r) { .Int64(v) => v, _ => 0i64 }
+                        let pid: Option<i64> = match ch.columns[2].get_value(r) { .Int64(v) => .Some(v), _ => .None }
+                        let psnap: Option<i64> = match ch.columns[3].get_value(r) { .Int64(v) => .Some(v), _ => .None }
+                        return .Some(W26DuckLakeBranchRow {
+                            branch_id: bid
+                            branch_name: move bnm
+                            parent_id: pid
+                            parent_branch_snapshot: psnap
+                        })
+                    }
+                }
+            }
+        }
+    }
+    // 3. Check persisted `__DUCKLAKE_BRANCHES__` settings (keyed by inner_uri or canon_spec)
+    for bkey in ["__DUCKLAKE_BRANCHES__$inner_uri", "__DUCKLAKE_BRANCHES__$canon_spec"] {
+        if eng.settings.get_view(bkey) is .Some(bj) {
+            if (try std.json.decode<Vec<W26DuckLakeBranchRow>>(bj.to_owned())).ok() is .Some(brows) {
+                for br in brows {
+                    if engine_expr.to_lower_ascii(br.branch_name.trim()) == want_lo {
+                        return .Some(br.clone())
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn w25_validate_and_prepare_ducklake_attach(
+    eng: Engine,
+    uri: str,
+    akey: str,
+    eff_dp_in: str,
+    read_only: bool,
+    is_or_replace: bool,
+    opts: Map<str, str>,
+) -> (str, str, bool) needs { s3fifo.ObjectStore } fails { engine_core.Error } {
+    // 1. Validate DUCKLAKE_VERSION if specified
+    let auto_mig_opt = match opts.lookup("AUTOMATIC_MIGRATION") {
+        .Some(amv) => {
+            let amu = sqlparser.to_upper_ascii(amv.trim())
+            amu == "TRUE" || amu == "1"
+        }
+        .None => false
+    }
+    if opts.lookup("DUCKLAKE_VERSION") is .Some(dv_raw) {
+        let dv = dv_raw.trim()
+        if dv != "1.0" && dv != "1.1" && dv != "2.0-dev1" {
+            fail .Bind {
+                message: "Invalid Input Error: Unsupported ducklake_version '$dv': ducklake_version must be '1.0', '1.1' or '2.0-dev1', got '$dv'"
+            }
+        }
+    }
+    // 1b. Validate BUSY_TIMEOUT / META_BUSY_TIMEOUT is an integer
+    for btk in ["BUSY_TIMEOUT", "META_BUSY_TIMEOUT"] {
+        if opts.lookup(btk) is .Some(bt_raw) {
+            let btt = bt_raw.trim()
+            let parsed_bt: Option<i64> = try std.num.parse_i64(btt)
+            if parsed_bt.is_none() {
+                fail .Bind {
+                    message: "Conversion Error: Could not convert string '$btt' to INT64"
+                }
+            }
+        }
+    }
+    // 1c. Validate META_TYPE if specified (empty META_TYPE falls back to auto-detection)
+    if opts.lookup("META_TYPE") is .Some(mt_raw) {
+        let mtt = mt_raw.trim()
+        let mtu = sqlparser.to_upper_ascii(mtt)
+        if !mtu.is_empty() && mtu != "DUCKDB" && mtu != "SQLITE" && mtu != "SQLITE3"
+            && mtu != "POSTGRES" && mtu != "POSTGRESQL" && mtu != "MYSQL"
+        {
+            fail .Bind {
+                message: "Binder Error: Unrecognized metadata type \"${engine_expr.to_lower_ascii(mtt)}\""
+            }
+        }
+    }
+    // 2. Derive inner URI & canonical metadata spec, then validate METADATA_CATALOG sharing vs collision
+    let raw_inner_uri = w25_ducklake_inner_uri(uri)
+    let (inner_uri, rest_dp_opt) = dl_rest_w32_resolve_attach(eng, raw_inner_uri)?
+    let (want_backend, want_canon) = w27_ducklake_meta_spec(eng, inner_uri, opts)
+    let canon_spec = if !want_canon.is_empty() { "$want_backend|$want_canon" } else { "" }
+    let mc_opt: Option<str> = match opts.lookup("METADATA_CATALOG") {
+        .Some(v) => .Some(v)
+        .None => opts.lookup("META_CATALOG")
+    }
+    let mc_disp = match mc_opt {
+        .Some(mc_raw) if !mc_raw.trim().is_empty() => engine_expr.strip_ident_quotes(mc_raw.trim())
+        _ => "__ducklake_metadata_${engine_expr.to_lower_ascii(akey)}"
+    }
+    let mc_key = Engine.table_key(mc_disp)
+    if mc_key == akey {
+        fail .Bind {
+            message: "Binder Error: Metadata catalog \"$mc_disp\" has the name of the DuckLake itself"
+        }
+    }
+    if mc_key == "MEMORY" || mc_key == "TEMP" || mc_key == "SYSTEM" || eng.ducklakes.contains(mc_key) {
+        fail .Bind {
+            message: "Binder Error: Metadata catalog \"$mc_disp\" is the name of another attached database"
+        }
+    }
+    if eng.attached_dbs.contains(mc_key)
+        || eng.sqlite_catalogs.contains(mc_key)
+        || eng.pg_catalogs.contains(mc_key)
+    {
+        let replacing_own_meta = is_or_replace
+            && eng.ducklakes.contains(akey)
+            && eng.settings.get_view("__DUCKLAKE_META_CAT__$akey") == .Some(mc_key)
+        let same_backing = !want_canon.is_empty() && match w27_existing_db_meta_spec(eng, mc_key) {
+            .Some((eb, ep)) => eb == want_backend && ep == want_canon
+            .None => false
+        }
+        if !replacing_own_meta && !same_backing {
+            fail .Bind {
+                message: "Binder Error: Metadata catalog \"$mc_disp\" is the name of another attached database"
+            }
+        }
+    }
+    // 3. Derive effective DATA_PATH (avoid writing `/_ducklake_catalog.json` when DATA_PATH omitted)
+    let has_explicit_dp = !eff_dp_in.trim().is_empty()
+        || (opts.lookup("DATA_PATH") is .Some(dpv0) && !dpv0.trim().is_empty())
+        || (opts.lookup("META_DATA_PATH") is .Some(dpv1) && !dpv1.trim().is_empty())
+        || (opts.lookup("METADATA_PATH") is .Some(dpv2) && !dpv2.trim().is_empty())
+    let eff_dp = eff_dp_in.trim()
+    if eff_dp.is_empty() {
+        if rest_dp_opt is .Some(rdp) {
+            eff_dp = rdp
+        } else if opts.lookup("DATA_PATH") is .Some(dpv) && !dpv.trim().is_empty() {
+            eff_dp = dpv.trim()
+        } else if opts.lookup("META_DATA_PATH") is .Some(dpv) && !dpv.trim().is_empty() {
+            eff_dp = dpv.trim()
+        } else if opts.lookup("METADATA_PATH") is .Some(dpv) && !dpv.trim().is_empty() {
+            eff_dp = dpv.trim()
+        } else if !inner_uri.is_empty() && eng.settings.lookup("__DUCKLAKE_DATA_PATH__$inner_uri") is .Some(saved_dp) && !saved_dp.is_empty() {
+            eff_dp = saved_dp
+        } else if !canon_spec.is_empty() && eng.settings.lookup("__DUCKLAKE_DATA_PATH__$canon_spec") is .Some(saved_dp2) && !saved_dp2.is_empty() {
+            eff_dp = saved_dp2
+        } else if !inner_uri.is_empty() && inner_uri != ":memory:" && (inner_uri.contains("/") || inner_uri.contains("://")) {
+            eff_dp = "${inner_uri}.files"
+        } else {
+            eff_dp = "/tmp/opencode/ducklake_${engine_expr.to_lower_ascii(akey)}_files"
+        }
+    }
+    let has_snap_ver = opts.contains("SNAPSHOT_VERSION")
+    let has_snap_time = opts.contains("SNAPSHOT_TIME")
+    if has_snap_ver && has_snap_time {
+        fail .Bind { message: "Invalid Input Error: Cannot specify both VERSION and TIMESTAMP" }
+    }
+    let explicit_rw = opts.contains("READ_WRITE")
+        || match opts.lookup("READ_ONLY") {
+            .Some(rv) => {
+                let rvu = sqlparser.to_upper_ascii(rv.trim())
+                rvu == "FALSE" || rvu == "0"
+            }
+            .None => false
+        }
+        || match opts.lookup("READONLY") {
+            .Some(rv) => {
+                let rvu = sqlparser.to_upper_ascii(rv.trim())
+                rvu == "FALSE" || rvu == "0"
+            }
+            .None => false
+        }
+    if (has_snap_ver || has_snap_time) && explicit_rw {
+        fail .Bind { message: "Invalid Input Error: SNAPSHOT_VERSION/SNAPSHOT_TIME can only be used in read-only mode" }
+    }
+    let eff_ro = read_only
+    if opts.lookup("READ_ONLY") is .Some(rv) {
+        let rvu = sqlparser.to_upper_ascii(rv.trim())
+        eff_ro = rvu != "FALSE" && rvu != "0"
+    } else if opts.lookup("READONLY") is .Some(rv) {
+        let rvu = sqlparser.to_upper_ascii(rv.trim())
+        eff_ro = rvu != "FALSE" && rvu != "0"
+    }
+    if has_snap_ver || has_snap_time {
+        eff_ro = true
+    }
+    let norm_dp = eff_dp.trim()
+    while norm_dp.ends_with("/") && norm_dp.len() > 1 {
+        let nv: view str = norm_dp[0..(norm_dp.len() - 1)]
+        norm_dp = nv.to_owned()
+    }
+    let manifest_exists = !eng.settings.lookup("__DUCKLAKE_DATA_PATH__$inner_uri").is_none()
+        || (!canon_spec.is_empty() && !eng.settings.lookup("__DUCKLAKE_DATA_PATH__$canon_spec").is_none())
+        || (try s3fifo.ObjectStore.read_all("$norm_dp/_ducklake_catalog.json")).is_ok()
+    // 4. Reject READ_ONLY / CREATE_IF_NOT_EXISTS FALSE / missing DATA_PATH on non-existent DuckLake catalog
+    if !manifest_exists {
+        if opts.lookup("CREATE_IF_NOT_EXISTS") is .Some(cv) {
+            let cvu = sqlparser.to_upper_ascii(cv.trim())
+            if cvu == "FALSE" || cvu == "0" {
+                fail .Exec {
+                    message: "Invalid Input Error: Cannot open DuckLake database \"$inner_uri\" - creating a new DuckLake is explicitly disabled"
+                }
+            }
+        }
+        if !eff_ro && !has_explicit_dp && (want_backend == "SQLITE" || want_backend == "POSTGRES" || want_backend == "MYSQL") {
+            fail .Exec {
+                message: "Invalid Input Error: Cannot create new DuckLake database without DATA_PATH - data_path is not set"
+            }
+        }
+    }
+    if eff_ro {
+        if !manifest_exists {
+            let cine_true = match opts.lookup("CREATE_IF_NOT_EXISTS") {
+                .Some(cv) => {
+                    let cvu = sqlparser.to_upper_ascii(cv.trim())
+                    cvu == "TRUE" || cvu == "1"
+                }
+                .None => false
+            }
+            if cine_true {
+                fail .Exec {
+                    message: "Invalid Input Error: Cannot write to \"${engine_expr.to_lower_ascii(akey)}\", which is attached in read-only mode"
+                }
+            }
+            fail .Exec {
+                message: "Invalid Input Error: Cannot open DuckLake database \"$inner_uri\" in read-only mode - creating a new DuckLake is explicitly disabled"
+            }
+        }
+    }
+    // 4b. Validate DUCKLAKE_VERSION upgrade requires AUTOMATIC_MIGRATION TRUE on existing catalog
+    if opts.lookup("DUCKLAKE_VERSION") is .Some(req_dv_raw) && !auto_mig_opt {
+        let req_dv = req_dv_raw.trim()
+        let prev_dv_opt: Option<str> = match eng.settings.lookup("__DUCKLAKE_VER__$inner_uri") {
+            .Some(v) => .Some(v)
+            .None => if !canon_spec.is_empty() { eng.settings.lookup("__DUCKLAKE_VER__$canon_spec") } else { .None }
+        }
+        if prev_dv_opt is .Some(prev_dv) && !prev_dv.is_empty() && prev_dv != req_dv {
+            fail .Exec {
+                message: "Invalid Input Error: DuckLake catalog version mismatch: catalog version is $prev_dv, but the extension requires version $req_dv. Set AUTOMATIC_MIGRATION TRUE to migrate."
+            }
+        }
+    }
+    // 5. Validate BRANCH option if specified
+    if opts.lookup("BRANCH") is .Some(br_raw) {
+        let auto_mig = auto_mig_opt
+        let existing_ver: Option<str> = match eng.settings.lookup("__DUCKLAKE_VER__$inner_uri") {
+            .Some(v) => .Some(v)
+            .None => if !canon_spec.is_empty() { eng.settings.lookup("__DUCKLAKE_VER__$canon_spec") } else { .None }
+        }
+        if existing_ver is .Some(ev) && !auto_mig && (ev == "1.0" || ev == "1.1" || ev == "0.3") {
+            fail .Bind {
+                message: "Binder Error: DuckLake $ev does not support branches - attach with AUTOMATIC_MIGRATION set to TRUE"
+            }
+        }
+        let br_name = br_raw.trim()
+        if engine_expr.to_lower_ascii(br_name) != "main" {
+            let found_br_opt = w27_find_ducklake_branch(
+                eng,
+                W27BranchLookup {
+                    inner_uri: inner_uri.clone()
+                    canon_spec: canon_spec.clone()
+                    mc_key: mc_key.clone()
+                    br_name: br_name.clone()
+                },
+            )
+            let .Some(found_br) = found_br_opt else {
+                fail .Bind {
+                    message: "Catalog Error: No branch with the name \"$br_name\" exists"
+                }
+            }
+            // Validate branch parent chain integrity (missing parent, NULL parent_branch_snapshot, or cycle)
+            let all_brs: Map<i64, W26DuckLakeBranchRow> = Map.new()
+            for bk in ["__DUCKLAKE_BRANCHES__$inner_uri", "__DUCKLAKE_BRANCHES__$canon_spec"] {
+                if !bk.ends_with("__") && eng.settings.get_view(bk) is .Some(bj) {
+                    if (try std.json.decode<Vec<W26DuckLakeBranchRow>>(bj.to_owned())).ok() is .Some(brows) {
+                        for b in brows { all_brs.insert(b.branch_id, b.clone()) }
+                    }
+                }
+            }
+            if eng.tables.get_view("$mc_key.DUCKLAKE_BRANCH") is .Some(btbl) {
+                for r in chunks_to_rows(btbl.schema, btbl.chunks.view_of()) {
+                    if r.len() >= 4 {
+                        if r[0] is .Int64(bid) {
+                            let pid: Option<i64> = if r[2] is .Int64(v) { .Some(v) } else { .None }
+                            let psnap: Option<i64> = if r[3] is .Int64(v) { .Some(v) } else { .None }
+                            all_brs.insert(bid, W26DuckLakeBranchRow {
+                                branch_id: bid
+                                branch_name: r[1].to_display_str()
+                                parent_id: pid
+                                parent_branch_snapshot: psnap
+                            })
+                        }
+                    }
+                }
+            }
+            if !all_brs.is_empty() {
+                let visited: Set<i64> = Set.new()
+                let cur_id = found_br.branch_id
+                let _ = visited.insert(cur_id)
+                let cur_row = found_br.clone()
+                loop {
+                    let .Some(pid) = cur_row.parent_id else { break }
+                    if cur_row.parent_branch_snapshot.is_none() {
+                        fail .Exec {
+                            message: "Invalid Input Error: Branch \"${cur_row.branch_name}\" has parent $pid without parent_branch_snapshot"
+                        }
+                    }
+                    if !visited.insert(pid) {
+                        fail .Exec {
+                            message: "Invalid Input Error: Cyclic branch parent chain detected for branch \"$br_name\""
+                        }
+                    }
+                    let .Some(next_row) = all_brs.get_cloned(pid) else {
+                        fail .Exec {
+                            message: "Invalid Input Error: Branch \"${cur_row.branch_name}\" references missing parent branch $pid"
+                        }
+                    }
+                    cur_row = move next_row
+                }
+            }
+        }
+    }
+    (inner_uri, eff_dp, eff_ro)
+}
+
+@derive(std.Json)
+priv struct W26DuckLakeBranchRow {
+    branch_id: i64
+    branch_name: str
+    parent_id: Option<i64>
+    parent_branch_snapshot: Option<i64>
+}
+
+priv fn w26_ducklake_col_type_meta_str(lt: columnar.LogicalType, raw_decl: str) -> str {
+    let rd = sqlparser.to_upper_ascii(raw_decl.trim())
+    if rd == "INTEGER" || rd == "INT" || rd == "INT4" { return "int32" }
+    if rd == "BIGINT" || rd == "INT8" { return "int64" }
+    if rd == "SMALLINT" || rd == "INT2" { return "int16" }
+    if rd == "TINYINT" || rd == "INT1" { return "int8" }
+    if rd == "UINTEGER" || rd == "UINT4" { return "uint32" }
+    if rd == "UBIGINT" || rd == "UINT8" { return "uint64" }
+    if rd == "FLOAT" || rd == "FLOAT4" || rd == "REAL" { return "float32" }
+    if rd == "DOUBLE" || rd == "FLOAT8" { return "float64" }
+    if rd == "BOOLEAN" || rd == "BOOL" { return "boolean" }
+    if rd == "VARCHAR" || rd == "TEXT" || rd == "STRING" { return "varchar" }
+    if rd == "BLOB" || rd == "BYTEA" { return "blob" }
+    if rd == "DATE" { return "date" }
+    if rd.starts_with("TIMESTAMP") { return "timestamp" }
+    if !rd.is_empty() { return engine_expr.to_lower_ascii(rd) }
+    match lt {
+        .Bool => "boolean"
+        .Int64 => "int64"
+        .Float64 => "float64"
+        .Date => "date"
+        .Timestamp => "timestamp"
+        .Blob => "blob"
+        .Varchar | .Null => "varchar"
+    }
+}
+
+priv fn w26_dl_make_table(
+    tname: str,
+    cols: [(str, columnar.LogicalType)],
+    rows: [Vec<columnar.Value>],
+) -> TableData {
+    let defs: Vec<columnar.ColumnDef> = Vec.with_capacity(cols.len())
+    for c in cols {
+        defs.push(columnar.ColumnDef { name: c.0.clone(), ty: c.1 })
+    }
+    let schema = columnar.Schema.new(move defs)
+    let chunks = if rows.is_empty() { [] } else { rows_to_chunks(schema, rows) }
+    TableData { name: tname.clone(), schema, chunks }
+}
+
+priv struct W26MetaTblRef {
+    meta_key: str
+    tname: str
+}
+
+priv fn w26_dl_ensure_empty_meta_table(
+    mut eng: Engine,
+    tref: W26MetaTblRef,
+    cols: [(str, columnar.LogicalType)],
+) {
+    let tk = "${tref.meta_key}.${sqlparser.to_upper_ascii(tref.tname)}"
+    if !eng.tables.contains(tk) {
+        eng.tables.insert(tk, w26_dl_make_table(tref.tname, cols, []))
+    }
+}
+
+priv fn w27_sync_ducklake_siblings_in_mem(mut eng: Engine, dl_key: str) {
+    let .Some(cur_st) = eng.ducklakes.get_cloned(dl_key) else { return }
+    let inner_uri = eng.settings.lookup("__DUCKLAKE_INNER_URI__$dl_key") ?? ""
+    let canon_uri = eng.settings.lookup("__DUCKLAKE_CANON_URI__$dl_key") ?? ""
+    let active_br = eng.settings.lookup("__DUCKLAKE_ACTIVE_BRANCH__$dl_key") ?? "main"
+    let active_br_lo = engine_expr.to_lower_ascii(active_br)
+
+    // Collect sibling attached DuckLake keys sharing the same catalog
+    let sibs: Vec<str> = []
+    for dk in eng.ducklakes.keys_view() {
+        let same = dk == dl_key
+            || (!inner_uri.is_empty() && eng.settings.get_view("__DUCKLAKE_INNER_URI__$dk") == .Some(inner_uri))
+            || (!canon_uri.is_empty() && eng.settings.get_view("__DUCKLAKE_CANON_URI__$dk") == .Some(canon_uri))
+        if same { sibs.push(dk.clone()) }
+    }
+
+    // Update branch state in `eng.ducklake_branches` across all siblings
+    for sk in sibs {
+        if eng.ducklake_branches.remove(sk) is .Some(blist) {
+            let updated: Vec<DuckLakeBranchMeta> = Vec.with_capacity(blist.len())
+            for br in move blist {
+                if engine_expr.to_lower_ascii(br.branch_name) == active_br_lo {
+                    let next_br = br
+                    next_br.head_snapshot = cur_st.current_snapshot
+                    if active_br_lo != "main" {
+                        next_br.state = .Some(cur_st.clone())
+                    }
+                    updated.push(move next_br)
+                } else {
+                    updated.push(move br)
+                }
+            }
+            eng.ducklake_branches.insert(sk.clone(), move updated)
+        }
+    }
+
+    // Sync live CatalogState for other siblings attached to the SAME branch (unless pinned by SNAPSHOT_VERSION)
+    for sk in sibs {
+        if sk == dl_key { continue }
+        if eng.settings.contains("__DUCKLAKE_OPT__${sk}__SNAPSHOT_VERSION") { continue }
+        let sib_br = eng.settings.lookup("__DUCKLAKE_ACTIVE_BRANCH__$sk") ?? "main"
+        if engine_expr.to_lower_ascii(sib_br) != active_br_lo { continue }
+        if eng.ducklakes.remove(sk) is .Some(old_sib) {
+            let synced = cur_st.clone()
+            synced.catalog_name = old_sib.catalog_name
+            eng.ducklakes.insert(sk.clone(), move synced)
+        }
+    }
+}
+
+priv fn w27_restore_main_manifest_if_branch(
+    eng: Engine,
+    dl_key: str,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+} {
+    let active_br = eng.settings.lookup("__DUCKLAKE_ACTIVE_BRANCH__$dl_key") ?? "main"
+    if engine_expr.to_lower_ascii(active_br) == "main" { return }
+    let inner_uri = eng.settings.lookup("__DUCKLAKE_INNER_URI__$dl_key") ?? ""
+    let canon_uri = eng.settings.lookup("__DUCKLAKE_CANON_URI__$dl_key") ?? ""
+    for dk in eng.ducklakes.keys_view() {
+        if dk == dl_key { continue }
+        let same = (!inner_uri.is_empty() && eng.settings.get_view("__DUCKLAKE_INNER_URI__$dk") == .Some(inner_uri))
+            || (!canon_uri.is_empty() && eng.settings.get_view("__DUCKLAKE_CANON_URI__$dk") == .Some(canon_uri))
+        if !same { continue }
+        let sbr = eng.settings.lookup("__DUCKLAKE_ACTIVE_BRANCH__$dk") ?? "main"
+        if engine_expr.to_lower_ascii(sbr) == "main" {
+            if eng.ducklakes.get_view(dk) is .Some(main_st) {
+                let raw_bytes = ducklake.encode_catalog_json(main_st)
+                if (try eng.cache.put(main_st.manifest_uri(), raw_bytes.view_of())).is_err() {}
+                return
+            }
+        }
+    }
+}

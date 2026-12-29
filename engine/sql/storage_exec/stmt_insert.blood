@@ -1,0 +1,560 @@
+namespace duckblood.engine
+
+priv struct InsertStmtArgs {
+    table: str
+    columns: Vec<str>
+    values: Vec<Vec<sqlparser.ExprId>>
+    query: Option<sqlparser.QueryId>
+    by_name: bool
+    or_replace: bool
+    or_ignore: bool
+    on_conflict_cols: Vec<str>
+    on_conflict_do_nothing: bool
+    on_conflict_updates: Vec<(str, sqlparser.ExprId)>
+    on_conflict_where: Option<sqlparser.ExprId>
+    returning: Vec<sqlparser.SelectItem>
+    ctes: Vec<sqlparser.CteDef>
+}
+
+priv fn stmt_ins_rollback_rows_to(mut eng: Engine, ins_tkey: str, pre_rc_ins: u64) {
+    let .Some(mut_tbl) = eng.tables.remove(ins_tkey) else { return }
+    let kept_chunks: Vec<columnar.DataChunk> = []
+    let kept_n: u64 = 0u64
+    for ch in mut_tbl.chunks {
+        if kept_n >= pre_rc_ins { break }
+        let rem = pre_rc_ins - kept_n
+        if ch.row_count <= rem {
+            kept_n += ch.row_count
+            kept_chunks.push(ch.clone())
+        } else {
+            let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(ch.columns.len())
+            for ci in 0..ch.columns.len() {
+                let cv = columnar.ColumnVector.with_capacity(ch.columns[ci].ty, rem)
+                for r in 0..rem { cv.push_value(ch.columns[ci].get_value(r)) }
+                cols.push(move cv)
+            }
+            kept_chunks.push(columnar.DataChunk.from_columns(move cols))
+            kept_n = pre_rc_ins
+            break
+        }
+    }
+    eng.tables.insert(
+        ins_tkey.clone(),
+        TableData { name: mut_tbl.name, schema: mut_tbl.schema, chunks: move kept_chunks },
+    )
+}
+
+priv fn stmt_ins_check_preconditions(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    table: str,
+    ins_dbk: str,
+    ins_dbd: str,
+    ins_is_temp: bool,
+    or_replace: bool,
+    values: [Vec<sqlparser.ExprId>],
+    query: Option<sqlparser.QueryId>,
+) fails { engine_core.Error } {
+    if or_replace && eng.sqlite_catalogs.contains(ins_dbk) {
+        let chk_tk = resolve_table_key(eng, table)
+        let has_pk = eng.table_pks.get_view(chk_tk) is .Some(pks) && !pks.is_empty()
+        let has_uq = eng.table_uniques.get_view(chk_tk) is .Some(uqs) && !uqs.is_empty()
+        if !has_pk && !has_uq {
+            fail .Bind {
+                message: "Binder Error: There are no UNIQUE/PRIMARY KEY constraints on table \"$table\" that can be used for INSERT OR REPLACE"
+            }
+        }
+    }
+    w25_delta_check_write_allowed(eng, (ins_dbk.clone(), ins_dbd.clone()))?
+    check_db_not_invalidated(eng, ins_dbk)?
+    check_db_not_read_only(eng, ins_dbk, ins_is_temp)?
+    check_variant_index_enc_ver(eng, table)?
+    check_tx_single_db_write(mut eng, ins_dbk, ins_is_temp)?
+    stmt_ins_check_wal_and_variant(mut eng, arena, table, ins_dbk, ins_dbd, values, query)?
+}
+
+priv fn stmt_ins_check_wal_and_variant(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    table: str,
+    ins_dbk: str,
+    ins_dbd: str,
+    values: [Vec<sqlparser.ExprId>],
+    query: Option<sqlparser.QueryId>,
+) fails { engine_core.Error } {
+    if !eng.tx_active && eng.settings.get_view("__WAL_FSYNC_FAILED__$ins_dbk") == .Some("1") {
+        fail .Exec { message: "IO Error: a previous sync of this WAL has failed" }
+    }
+    if !eng.tx_active && eng.settings.get_view("DEBUG_FORCE_WAL_FSYNC_FAILURE") == .Some("true") {
+        if eng.attached_dbs.contains(ins_dbk) {
+            mark_db_invalidated(
+                mut eng,
+                ins_dbk,
+                "IO Error: Database \"$ins_dbd\" has been invalidated because syncing its WAL failed. Detach and reattach it.",
+            )
+        } else {
+            eng.settings.insert("__WAL_FSYNC_FAILED__$ins_dbk", "1")
+        }
+        fail .Exec { message: "IO Error: injected WAL fsync failure" }
+    }
+    if !target_storage_ver_prior_to_2_1(eng, table) || !table_has_variant_col(eng, table) { return }
+    for row_vs in values {
+        for ve in row_vs {
+            if expr_has_geography_in_variant(arena, ve, true, 0u32) {
+                fail .Exec { message: "Invalid Input Error: GEOGRAPHY values cannot be stored in a VARIANT column in storage versions prior to v2.1.0" }
+            }
+            if expr_has_wide_decimal_in_variant(arena, ve, true, 0u32) {
+                fail .Exec { message: "Invalid Input Error: DECIMAL values wider than 38 digits cannot be stored in a VARIANT column in storage versions prior to v2.1.0" }
+            }
+        }
+    }
+    if query is .Some(iqid) && query_has_geography_in_variant(arena, iqid, true, 0u32) {
+        fail .Exec { message: "Invalid Input Error: GEOGRAPHY values cannot be stored in a VARIANT column in storage versions prior to v2.1.0" }
+    }
+    if query is .Some(iqid) && query_has_wide_decimal_in_variant(arena, iqid, true, 0u32) {
+        fail .Exec { message: "Invalid Input Error: DECIMAL values wider than 38 digits cannot be stored in a VARIANT column in storage versions prior to v2.1.0" }
+    }
+}
+
+priv fn stmt_ins_dl_eval_default_lit(
+    mut eng: Engine,
+    mut ins_arena: sqlparser.AstArena,
+    def_sql: str,
+    col_ty: columnar.LogicalType,
+) -> sqlparser.ExprId needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} {
+    let def_val: columnar.Value = match (try sqlparser.parse_sql("SELECT $def_sql")).ok() {
+        .Some(dp) => if dp.stmt is .Query(dqid) {
+            match (try eval_query(mut eng, dp.arena, dqid, Map.new())).ok() {
+                .Some(dqr) if dqr.row_count() > 0 && dqr.schema.len() > 0 => dqr.chunks[0].columns[0].get_value(0)
+                _ => dl_parse_default_literal(def_sql, col_ty)
+            }
+        } else {
+            dl_parse_default_literal(def_sql, col_ty)
+        }
+        .None => dl_parse_default_literal(def_sql, col_ty)
+    }
+    match def_val {
+        .Null => ins_arena.add_expr(.LiteralNull)
+        .Bool(b) => ins_arena.add_expr(.LiteralBool(b))
+        .Int64(iv) => ins_arena.add_expr(.LiteralInt(iv))
+        .Float64(fv) => ins_arena.add_expr(.LiteralFloat(columnar.format_f64_clean(fv)))
+        .Varchar(sv) => ins_arena.add_expr(.LiteralStr(sv.clone()))
+        .Blob(bs) => {
+            let bs_s = (try std.text.from_utf8_slice(bs.view_of())).ok() ?? ""
+            ins_arena.add_expr(.LiteralStr(move bs_s))
+        }
+        _ => ins_arena.add_expr(.LiteralStr(def_val.to_display_str()))
+    }
+}
+
+priv fn stmt_ins_dl_lookup_schema(eng: Engine, dl_ck: str, dl_sc: str, dl_tb: str) -> Option<columnar.Schema> {
+    let sc_u = sqlparser.to_upper_ascii(dl_sc)
+    let eff_dl_t = if sc_u == "MAIN" { dl_tb.clone() } else { "$dl_sc.$dl_tb" }
+    let .Some(st_v) = eng.ducklakes.get_view(dl_ck) else { return .None }
+    match st_v.find_table(eff_dl_t, st_v.current_snapshot) {
+        .Some(tv) => .Some(tv.schema())
+        .None => .None
+    }
+}
+
+priv fn stmt_ins_dl_expand_defaults(
+    mut eng: Engine,
+    mut ins_arena: sqlparser.AstArena,
+    dl_ck: str,
+    dl_sc: str,
+    dl_tb: str,
+    mut eff_ins_cols: Vec<str>,
+    mut eff_ins_vals: Vec<Vec<sqlparser.ExprId>>,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} {
+    if eff_ins_vals.is_empty() || eff_ins_cols.is_empty() { return }
+    let .Some(dl_sch_d) = stmt_ins_dl_lookup_schema(eng, dl_ck, dl_sc, dl_tb) else { return }
+    let sc_u_d = sqlparser.to_upper_ascii(dl_sc)
+    let tb_u_d = sqlparser.to_upper_ascii(dl_tb)
+    let prov_set: Set<str> = Set.new()
+    for cn in eff_ins_cols {
+        let _ = prov_set.insert(sqlparser.to_upper_ascii(engine_expr.strip_ident_quotes(cn)))
+    }
+    let extra_cols: Vec<str> = []
+    let extra_exprs: Vec<sqlparser.ExprId> = []
+    for col_d in dl_sch_d.columns {
+        let cu = sqlparser.to_upper_ascii(col_d.name)
+        if prov_set.contains(cu) { continue }
+        let .Some(def_sql) = eng.settings.lookup("__DL_DEF__${dl_ck}__${sc_u_d}__${tb_u_d}__$cu") else { continue }
+        let lit_eid = stmt_ins_dl_eval_default_lit(mut eng, mut ins_arena, def_sql, col_d.ty)
+        extra_cols.push(col_d.name.clone())
+        extra_exprs.push(lit_eid)
+    }
+    if extra_cols.is_empty() { return }
+    for ec in extra_cols { eff_ins_cols.push(ec.clone()) }
+    for ri in 0..eff_ins_vals.len() {
+        for ee in extra_exprs { eff_ins_vals[ri].push(ee) }
+    }
+}
+
+priv fn stmt_ins_dl_check_not_nulls(
+    eng: Engine,
+    ins_arena: sqlparser.AstArena,
+    dl_ck: str,
+    dl_sc: str,
+    dl_tb: str,
+    eff_ins_cols: [str],
+    eff_ins_vals: [Vec<sqlparser.ExprId>],
+) fails { engine_core.Error } {
+    if eff_ins_vals.is_empty() { return }
+    let sc_u = sqlparser.to_upper_ascii(dl_sc)
+    let tb_u = sqlparser.to_upper_ascii(dl_tb)
+    let nn_raw = eng.settings.lookup("__DL_NN__${dl_ck}__${sc_u}__$tb_u") ?? ""
+    if nn_raw.is_empty() { return }
+    let nn_set: Set<str> = Set.new()
+    for np in nn_raw.split(",") { if !np.is_empty() { let _ = nn_set.insert(np.clone()) } }
+    let .Some(dl_sch) = stmt_ins_dl_lookup_schema(eng, dl_ck, dl_sc, dl_tb) else { return }
+    let dummy_sc = engine_expr.EvalScope.from_schema(columnar.Schema.new([]), "")
+    let dummy_ch = columnar.DataChunk { columns: [], row_count: 1 }
+    let col_map: Vec<u64> = []
+    if eff_ins_cols.is_empty() {
+        for ci in 0..dl_sch.len() { col_map.push(ci) }
+    } else {
+        for cn in eff_ins_cols { if dl_sch.find_column(cn) is .Some(ci) { col_map.push(ci) } }
+    }
+    for row in eff_ins_vals {
+        stmt_ins_dl_check_row_nn(eng, ins_arena, dl_tb, dl_sch, nn_set, col_map.view_of(), row.view_of(), dummy_sc, dummy_ch)?
+    }
+}
+
+priv fn stmt_ins_dl_check_row_nn(
+    eng: Engine,
+    ins_arena: sqlparser.AstArena,
+    dl_tb: str,
+    dl_sch: columnar.Schema,
+    nn_set: Set<str>,
+    col_map: [u64],
+    row: [sqlparser.ExprId],
+    dummy_sc: engine_expr.EvalScope,
+    dummy_ch: columnar.DataChunk,
+) fails { engine_core.Error } {
+    let provided: Set<u64> = Set.new()
+    for i in 0..std.num.min(row.len(), col_map.len()) {
+        let ci = col_map[i]
+        let _ = provided.insert(ci)
+        let cu = sqlparser.to_upper_ascii(dl_sch.columns[ci].name)
+        if !nn_set.contains(cu) { continue }
+        let vc = engine_expr.eval_expr_chunk_ext(ins_arena, row[i], dummy_sc, dummy_ch, eng.fts_indexes)?
+        if vc.get_value(0) is .Null {
+            fail .Bind { message: "Constraint Error: NOT NULL constraint failed: $dl_tb.${dl_sch.columns[ci].name}" }
+        }
+    }
+    for ci in 0..dl_sch.len() {
+        let cu = sqlparser.to_upper_ascii(dl_sch.columns[ci].name)
+        if nn_set.contains(cu) && !provided.contains(ci) {
+            fail .Bind { message: "Constraint Error: NOT NULL constraint failed: $dl_tb.${dl_sch.columns[ci].name}" }
+        }
+    }
+}
+
+priv fn stmt_ins_dl_collect_inlined_files(
+    eng: Engine,
+    dl_ck: str,
+    dl_sc: str,
+    dl_tb: str,
+    dl_pre_df_len: u64,
+    inl_lim_i: i64,
+) -> (i64, Vec<(i64, i64, i64, str)>) {
+    let newly_inlined: Vec<(i64, i64, i64, str)> = []
+    let .Some(st_post) = eng.ducklakes.get_view(dl_ck) else { return (1i64, move newly_inlined) }
+    let sv_i = if st_post.schema_version > 0 { st_post.schema_version } else { 1i64 }
+    let eff_t_i = if sqlparser.to_upper_ascii(dl_sc) == "MAIN" { dl_tb.clone() } else { "$dl_sc.$dl_tb" }
+    if st_post.find_table(eff_t_i, st_post.current_snapshot) is .Some(ti_p) {
+        for c_p in ti_p.columns { if c_p.name.is_empty() { return (sv_i, move newly_inlined) } }
+    }
+    for dfi in dl_pre_df_len..st_post.data_files.len() {
+        let df = st_post.data_files[dfi]
+        if df.record_count.to_i64() <= inl_lim_i {
+            let uri_df = st_post.resolve_data_uri(df.path, df.path_is_relative)
+            newly_inlined.push((df.file_id, df.table_id, df.begin_snapshot, move uri_df))
+        }
+    }
+    (sv_i, move newly_inlined)
+}
+
+priv fn stmt_ins_dl_sync_inlined(
+    mut eng: Engine,
+    dl_ck: str,
+    dl_sc: str,
+    dl_tb: str,
+    dl_pre_df_len: u64,
+) needs { s3fifo.ObjectStore, std.sys.Clock, std.tasks.Tasks } {
+    let inl_lim_i = w29_dl_inlining_row_limit(eng, dl_ck, dl_sc, dl_tb)
+    if inl_lim_i <= 0 {
+        w26_sync_ducklake_metadata_tables(mut eng, dl_ck)
+        w27_restore_main_manifest_if_branch(eng, dl_ck)
+        return
+    }
+    let (sv_i, newly_inlined) = stmt_ins_dl_collect_inlined_files(eng, dl_ck, dl_sc, dl_tb, dl_pre_df_len, inl_lim_i)
+    if newly_inlined.is_empty() {
+        w26_sync_ducklake_metadata_tables(mut eng, dl_ck)
+        w27_restore_main_manifest_if_branch(eng, dl_ck)
+        return
+    }
+    let fids_i = w29_dl_get_inlined_fids(eng, dl_ck)
+    for ni in newly_inlined {
+        let _ = fids_i.insert(ni.0)
+        let _ = eng.settings.remove("__DL_FLUSHED_TID__${dl_ck}__${ni.1}")
+    }
+    w29_dl_save_inlined_fids(mut eng, dl_ck, fids_i)
+    w26_sync_ducklake_metadata_tables(mut eng, dl_ck)
+    let meta_k_i = eng.settings.lookup("__DUCKLAKE_META_CAT__$dl_ck") ?? "__DUCKLAKE_METADATA_$dl_ck"
+    for ni in newly_inlined {
+        stmt_ins_dl_append_inlined_parquet(mut eng, "$meta_k_i.DUCKLAKE_INLINED_DATA_${ni.1}_$sv_i", ni.2, ni.3)
+    }
+    w27_restore_main_manifest_if_branch(eng, dl_ck)
+}
+
+priv fn stmt_ins_dl_append_inlined_parquet(
+    mut eng: Engine,
+    inl_tk: str,
+    begin_snap: i64,
+    pq_uri: str,
+) needs { s3fifo.ObjectStore, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(pq_i) = (try formats.read_parquet_ranged(eng.cache, pq_uri, [], [])).ok() else { return }
+    let .Some(prev_it) = eng.tables.remove(inl_tk) else { return }
+    let existing_rows = chunks_to_rows(prev_it.schema, prev_it.chunks.view_of())
+    let rid_next = existing_rows.len().to_i64()
+    for ch_i in pq_i.chunks {
+        for r_i in 0..ch_i.row_count {
+            let row_v: Vec<columnar.Value> = [.Int64(rid_next), .Int64(begin_snap), .Null]
+            for ci_i in 0..ch_i.columns.len() { row_v.push(ch_i.columns[ci_i].get_value(r_i)) }
+            while row_v.len() < prev_it.schema.len() { row_v.push(.Null) }
+            existing_rows.push(move row_v)
+            rid_next += 1
+        }
+    }
+    let col_defs_i: Vec<(str, columnar.LogicalType)> = []
+    for c_i in prev_it.schema.columns { col_defs_i.push((c_i.name.clone(), c_i.ty)) }
+    eng.tables.insert(inl_tk.clone(), w26_dl_make_table(prev_it.name, col_defs_i.view_of(), existing_rows.view_of()))
+}
+
+priv fn stmt_ins_check_autocheckpoint_abort(
+    mut eng: Engine,
+    ins_tkey: str,
+    ins_dbk: str,
+    ins_dbd: str,
+    pre_rc_ins: u64,
+    pre_snap: Option<TableData>,
+) fails { engine_core.Error } {
+    let post_rc_ins: u64 = match eng.tables.get_view(ins_tkey) { .Some(t) => t.row_count(), .None => 0 }
+    let added_rows = if post_rc_ins >= pre_rc_ins { post_rc_ins - pre_rc_ins } else { 1 }
+    if !should_trigger_autocheckpoint(eng, added_rows) { return }
+    let mode_up = debug_checkpoint_abort_mode(eng)
+    let reason = abort_mode_reason(mode_up)
+    let is_mem = db_is_in_memory(eng, ins_dbk)
+    let is_no_wal = eng.settings.get_view("__ATTACH_NO_WAL__$ins_dbk") == .Some("1")
+    if is_mem {
+        if pre_snap is .Some(snap_r) { eng.tables.insert(ins_tkey.clone(), snap_r.clone()) }
+        mark_db_invalidated(
+            mut eng, ins_dbk,
+            "IO Error: Database \"$ins_dbd\" has been invalidated because checkpointing failed. It is an in-memory database, so its data cannot be recovered.",
+        )
+        fail .Exec { message: "IO Error: Failed to commit: Checkpoint failed for database \"$ins_dbd\" (has been invalidated): $reason" }
+    }
+    if is_no_wal {
+        if pre_snap is .Some(snap_r) { eng.tables.insert(ins_tkey.clone(), snap_r.clone()) }
+        mark_db_invalidated(
+            mut eng, ins_dbk,
+            "IO Error: Database \"$ins_dbd\" has been invalidated because checkpointing failed. Detach and reattach it.",
+        )
+        fail .Exec { message: "IO Error: Failed to commit: Checkpoint failed for database \"$ins_dbd\": $reason" }
+    }
+    mark_db_invalidated(
+        mut eng, ins_dbk,
+        "IO Error: Database \"$ins_dbd\" has been invalidated because checkpointing failed. Detach and reattach it.",
+    )
+    fail .Exec { message: "IO Error: Transaction COMMIT succeeded, but autocheckpoint failed for database \"$ins_dbd\". Original error: $reason" }
+}
+
+priv fn stmt_ins_sqlite_fill_auto_pk(
+    mut eng: Engine,
+    ins_tkey: str,
+    columns: [str],
+    pre_rc_ins: u64,
+) {
+    if columns.is_empty() { return }
+    let .Some(pks_i) = eng.table_pks.get_view(ins_tkey) else { return }
+    if pks_i.len() != 1 { return }
+    let pk_c = pks_i[0].clone()
+    let pk_up = sqlparser.to_upper_ascii(pk_c)
+    for c_in in columns {
+        if sqlparser.to_upper_ascii(engine_expr.strip_ident_quotes(c_in)) == pk_up { return }
+    }
+    let .Some(td_i) = eng.tables.get_view(ins_tkey) else { return }
+    let .Some(pk_ci) = td_i.schema.find_column(pk_c) else { return }
+    if !(td_i.schema.columns[pk_ci].ty is .Int64) { return }
+    let all_r = chunks_to_rows(td_i.schema, td_i.chunks.view_of())
+    let has_null_pk = for ri in pre_rc_ins..all_r.len() { if all_r[ri][pk_ci] is .Null { break true } } else { false }
+    if !has_null_pk { return }
+    let max_id: i64 = 0
+    for ri in 0..all_r.len() {
+        if all_r[ri][pk_ci] is .Int64(iv) && iv > max_id { max_id = iv }
+    }
+    let next_id = max_id + 1
+    for ri in pre_rc_ins..all_r.len() {
+        if all_r[ri][pk_ci] is .Null {
+            all_r[ri][pk_ci] = .Int64(next_id)
+            next_id += 1
+        }
+    }
+    let .Some(td_rm) = eng.tables.remove(ins_tkey) else { return }
+    let ncols_i = td_rm.schema.len()
+    let cols_i: Vec<columnar.ColumnVector> = Vec.with_capacity(ncols_i)
+    for ci in 0..ncols_i {
+        let cv = columnar.ColumnVector.with_capacity(td_rm.schema.columns[ci].ty, all_r.len())
+        for ri in 0..all_r.len() { cv.push_value(all_r[ri][ci]) }
+        cols_i.push(move cv)
+    }
+    eng.tables.insert(
+        ins_tkey.clone(),
+        TableData { name: td_rm.name, schema: td_rm.schema, chunks: chunkify(columnar.DataChunk.from_columns(move cols_i)) },
+    )
+}
+
+priv fn stmt_ins_post_commit_hooks(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    table: str,
+    columns: [str],
+    query: Option<sqlparser.QueryId>,
+    ins_tkey: str,
+    ins_dbk: str,
+    ins_dbd: str,
+    pre_rc_ins: u64,
+    need_auto_snap: bool,
+    pre_snap: Option<TableData>,
+) needs { s3fifo.ObjectStore, std.sys.Clock, std.tasks.Tasks } fails { engine_core.Error } {
+    if eng.settings.contains("__EXPR_UNIQ__$ins_tkey") {
+        if pre_snap is .Some(snap_u) {
+            let vres = try validate_unique_expr_indexes_for_table(mut eng, ins_tkey)
+            if vres is .Err(ve) {
+                eng.tables.insert(ins_tkey.clone(), snap_u.clone())
+                fail ve
+            }
+        }
+    }
+    if need_auto_snap {
+        stmt_ins_check_autocheckpoint_abort(mut eng, ins_tkey, ins_dbk, ins_dbd, pre_rc_ins, pre_snap)?
+    }
+    let post_rc_ins_wal: u64 = match eng.tables.get_view(ins_tkey) { .Some(t) => t.row_count(), .None => 0 }
+    let ins_added_rows = if post_rc_ins_wal >= pre_rc_ins { post_rc_ins_wal - pre_rc_ins } else { 1u64 }
+    if !eng.tx_active && insert_is_wal_skipping_checkpoint(eng, arena, query) {
+        remove_storage_setting(mut eng, "__DB_WAL_BYTES__$ins_dbk")
+        remove_storage_setting(mut eng, "__DB_WAL_ENTRIES__$ins_dbk")
+        remove_storage_setting(mut eng, "__DB_WAL_DIRTY__$ins_dbk")
+    } else {
+        let opt_w = sqlparser.to_upper_ascii((eng.settings.lookup("ENABLE_OPTIMISTIC_WRITE") ?? "true").trim()) != "FALSE"
+        let wal_b = if opt_w && ins_added_rows >= 122880u64 { 256u64 } else { 64u64 + ins_added_rows * 16u64 }
+        record_wal_activity(mut eng, ins_dbk, wal_b, 2u64, false)
+    }
+    if eng.settings.contains("__ATTACH_DELTA__$ins_dbk") {
+        let nn_tdisp = engine_expr.strip_ident_quotes(last_ident_part_raw(table))
+        if (try w27_delta_check_nested_not_nulls(eng, ins_tkey, nn_tdisp, pre_rc_ins)) is .Err(nne) {
+            stmt_ins_rollback_rows_to(mut eng, ins_tkey, pre_rc_ins)
+            fail nne
+        }
+        w25_delta_post_insert(mut eng, ins_dbk, ins_tkey, pre_rc_ins)
+    }
+    if eng.sqlite_catalogs.contains(ins_dbk) {
+        stmt_ins_sqlite_fill_auto_pk(mut eng, ins_tkey, columns, pre_rc_ins)
+        w28_flush_sqlite_catalog_to_disk(eng, ins_dbk, false)
+    }
+    if eng.settings.contains("__FTS_INC_TBL__$ins_tkey") {
+        if (try w28_fts_validate_inc_ids(eng, ins_tkey)) is .Err(fe) {
+            stmt_ins_rollback_rows_to(mut eng, ins_tkey, pre_rc_ins)
+            fail fe
+        }
+        w28_fts_refresh_incremental(mut eng, ins_tkey)
+    }
+}
+
+priv fn exec_stmt_insert(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    args: InsertStmtArgs,
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let table = w25_ducklake_qualify_dml_table(eng, args.table)
+    let (ins_dbk, ins_dbd) = table_target_db_key_and_disp(eng, table)
+    let ins_tkey = resolve_table_key(eng, table)
+    let ins_is_temp = eng.settings.contains("__TEMP_TBL__$ins_tkey")
+    stmt_ins_check_preconditions(
+        mut eng, arena, table, ins_dbk, ins_dbd, ins_is_temp, args.or_replace, args.values.view_of(), args.query,
+    )?
+    if !ins_is_temp && eng.pg_catalogs.contains(ins_dbk) {
+        return pg_exec_insert(mut eng, arena, table, args.columns.view_of(), args.values.view_of(), args.query)?
+    }
+    let saved_m: Vec<(str, Option<str>)> = []
+    let non_m = split_dml_macro_ctes(mut eng, args.ctes.view_of(), mut saved_m)
+    let pre_rc_ins: u64 = match eng.tables.get_view(ins_tkey) { .Some(t) => t.row_count(), .None => 0 }
+    let need_auto_snap = !eng.tx_active && !debug_checkpoint_abort_mode(eng).is_empty()
+    let pre_snap: Option<TableData> = if eng.settings.contains("__EXPR_UNIQ__$ins_tkey") || need_auto_snap {
+        eng.tables.get_cloned(ins_tkey)
+    } else {
+        .None
+    }
+    let w22_is_di_upsert = args.or_replace
+        || (!args.on_conflict_updates.is_empty()
+            && w22_update_needs_delete_insert(eng, ins_tkey, args.on_conflict_updates.view_of()))
+    let w22_ins_snap = w22_rowid_pre_insert(eng, ins_tkey, w22_is_di_upsert, pre_rc_ins)
+    let ins_arena = arena.clone()
+    for rit in args.returning { rewrite_dml_op_funcs_expr(mut ins_arena, rit.expr, 0u32) }
+    let dl_ins_target = w25_resolve_ducklake_target(eng, table)
+    let dl_pre_df_len: u64 = 0
+    let eff_ins_cols: Vec<str> = args.columns.clone()
+    let eff_ins_vals: Vec<Vec<sqlparser.ExprId>> = args.values.clone()
+    if dl_ins_target is .Some((dl_ck, dl_sc, dl_tb)) {
+        if eng.settings.lookup("__DUCKLAKE_META_DETACHED__$dl_ck") is .Some(det_mc) {
+            fail .Exec { message: "Catalog Error: Metadata catalog \"$det_mc\" has been detached" }
+        }
+        if eng.ducklakes.get_view(dl_ck) is .Some(st_pre) { dl_pre_df_len = st_pre.data_files.len() }
+        if args.query.is_none() {
+            stmt_ins_dl_expand_defaults(mut eng, mut ins_arena, dl_ck, dl_sc, dl_tb, mut eff_ins_cols, mut eff_ins_vals)
+            stmt_ins_dl_check_not_nulls(eng, ins_arena, dl_ck, dl_sc, dl_tb, eff_ins_cols.view_of(), eff_ins_vals.view_of())?
+        }
+    }
+    let had_trig = eng.settings.contains("__IN_DML_TRIGGER__")
+    eng.settings.insert("__IN_DML_TRIGGER__", "1")
+    let res = try exec_insert_ext(
+        mut eng, ins_arena, table, eff_ins_cols.view_of(), eff_ins_vals.view_of(), args.query,
+        args.by_name, args.or_replace, args.or_ignore, args.on_conflict_cols.view_of(),
+        args.on_conflict_do_nothing, args.on_conflict_updates.view_of(), args.on_conflict_where,
+        args.returning.view_of(), non_m.view_of(),
+    )
+    if !had_trig { let _ = eng.settings.remove("__IN_DML_TRIGGER__") }
+    restore_scoped_macros(mut eng, saved_m)
+    let ok_res = res?
+    if dl_ins_target is .Some((dl_ck, dl_sc, dl_tb)) {
+        stmt_ins_dl_sync_inlined(mut eng, dl_ck, dl_sc, dl_tb, dl_pre_df_len)
+    }
+    w22_rowid_post_insert(mut eng, ins_tkey, pre_rc_ins, move w22_ins_snap, ok_res)
+    w22_record_pending_force_compression(mut eng, ins_tkey)
+    eng.settings.insert("__W22_DIRTY_CKPT__$ins_tkey", "1")
+    if table_has_variant_col(eng, table) {
+        persist_storage_setting(mut eng, "__VARIANT_SHRED_DIRTY__$ins_tkey", "1")
+    }
+    stmt_ins_post_commit_hooks(
+        mut eng, arena, table, args.columns.view_of(), args.query,
+        ins_tkey, ins_dbk, ins_dbd, pre_rc_ins, need_auto_snap, pre_snap,
+    )?
+    ok_res
+}
