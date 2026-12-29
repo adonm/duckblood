@@ -1,0 +1,931 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Parquet Page-Level Fallbacks (Lenient GZIP CRC + Variant String Fixup)
+// ============================================================================
+
+priv fn pq_fb_inflate_gzip_lenient_crc(pslice: [u8], uncomp_size: u64) -> Option<Vec<u8>> {
+    let n = pslice.len()
+    if n < 18 { return .None }
+    if pslice[0] != 0x1Fu8 || pslice[1] != 0x8Bu8 || pslice[2] != 0x08u8 {
+        return .None
+    }
+    let flg = pslice[3]
+    let p: u64 = 10
+    if (flg & 0x04u8) != 0u8 {
+        if p + 2 > n { return .None }
+        let xlen = pslice[p].to_u64() | (pslice[p + 1].to_u64() << 8)
+        p += 2 + xlen
+        if p > n { return .None }
+    }
+    if (flg & 0x08u8) != 0u8 {
+        while p < n && pslice[p] != 0u8 { p += 1 }
+        if p >= n { return .None }
+        p += 1
+    }
+    if (flg & 0x10u8) != 0u8 {
+        while p < n && pslice[p] != 0u8 { p += 1 }
+        if p >= n { return .None }
+        p += 1
+    }
+    if (flg & 0x02u8) != 0u8 {
+        if p + 2 > n { return .None }
+        p += 2
+    }
+    if p + 8 > n { return .None }
+    let trailer = n - 8
+    let isize = pslice[trailer + 4].to_u32()
+        | (pslice[trailer + 5].to_u32() << 8u32)
+        | (pslice[trailer + 6].to_u32() << 16u32)
+        | (pslice[trailer + 7].to_u32() << 24u32)
+    if isize != (uncomp_size & 0xFFFF_FFFFu64).to_u32() {
+        return .None
+    }
+    let max_out = std.num.max(uncomp_size + 64, 65536)
+    let .Ok(dec) = try std.compress.deflate.inflate_raw(pslice[p..trailer], max_out) else {
+        return .None
+    }
+    if dec.len() != uncomp_size { return .None }
+    .Some(move dec)
+}
+
+priv fn pq_fb_decompress_page(pslice: [u8], codec: formats.ParquetCodec, uncomp_size: u64) -> Option<Vec<u8>> {
+    let max_out = std.num.max(uncomp_size + 64, 65536)
+    match codec {
+        .Uncompressed => .Some(io_w23_slice_to_vec(pslice))
+        .Snappy => int96_snappy_decompress(pslice)
+        .Gzip => {
+            if (try std.compress.gzip.decompress(pslice, max_out)).ok() is .Some(d) {
+                if d.len() == uncomp_size { return .Some(move d) }
+                return .None
+            }
+            pq_fb_inflate_gzip_lenient_crc(pslice, uncomp_size)
+        }
+        .Zstd => (try std.compress.zstd.decompress(pslice, max_out)).ok()
+        _ => .None
+    }
+}
+
+priv fn pq_fb_read_plain_vals(
+    buf: [u8],
+    pos_in: u64,
+    count: u64,
+    pt: formats.PhysicalType,
+    lt: columnar.LogicalType,
+    mut out: Vec<columnar.Value>,
+) -> bool {
+    let pos = pos_in
+    for _i in 0..count {
+        match pt {
+            .Int32 => {
+                if pos + 4 > buf.len() { return false }
+                let u = io_w23_read_u32_le(buf, pos)
+                pos += 4
+                let iv = u.to_u32().to_i32().to_i64()
+                if lt is .Date { out.push(.Date(iv)) } else { out.push(.Int64(iv)) }
+            }
+            .Int64 => {
+                if pos + 8 > buf.len() { return false }
+                let iv = io_w23_read_i64_le(buf, pos)
+                pos += 8
+                if lt is .Timestamp { out.push(.Timestamp(iv)) } else { out.push(.Int64(iv)) }
+            }
+            .Float => {
+                if pos + 4 > buf.len() { return false }
+                let bits = io_w23_read_u32_le(buf, pos).to_u32()
+                pos += 4
+                out.push(.Float64(std.f32.from_bits(bits).to_f64()))
+            }
+            .Double => {
+                if pos + 8 > buf.len() { return false }
+                let bits = io_w23_read_i64_le(buf, pos).to_u64()
+                pos += 8
+                out.push(.Float64(std.f64.from_bits(bits)))
+            }
+            .ByteArray => {
+                if pos + 4 > buf.len() { return false }
+                let slen = io_w23_read_u32_le(buf, pos)
+                pos += 4
+                if pos + slen > buf.len() { return false }
+                let sb = io_w23_slice_to_vec(buf[pos..(pos + slen)])
+                pos += slen
+                if lt is .Blob {
+                    out.push(.Blob(move sb))
+                } else {
+                    out.push(.Varchar((try std.text.from_utf8(sb)).ok() ?? ""))
+                }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn pq_fb_decode_leaf_col(
+    raw: [u8],
+    footer: formats.ParquetFooter,
+    leaf_idx: u64,
+    allowed_rg: [bool],
+) -> Option<columnar.ColumnVector> {
+    if leaf_idx >= footer.leaves.len() { return .None }
+    let leaf = footer.leaves[leaf_idx]
+    if leaf.max_rep_level > 0u16 { return .None }
+    let col = columnar.ColumnVector.with_capacity(leaf.logical_type, 64)
+    for ri in 0..footer.row_groups.len() {
+        if ri < allowed_rg.len() && !allowed_rg[ri] { continue }
+        let rg = footer.row_groups[ri]
+        if leaf_idx >= rg.columns.len() { return .None }
+        let cm = rg.columns[leaf_idx]
+        let start = if cm.has_dict_page && cm.dict_page_offset > 0 && cm.dict_page_offset < cm.data_page_offset {
+            cm.dict_page_offset
+        } else {
+            cm.data_page_offset
+        }
+        let end = start + cm.total_compressed_size
+        if end > raw.len() { return .None }
+        let pos = start
+        let dict_vals: Vec<columnar.Value> = []
+        let rows_read: u64 = 0
+        let target_rows = rg.num_rows
+        while pos < end && rows_read < target_rows {
+            let hdr = int96_parse_page_header(raw, mut pos)
+            if hdr.page_type < 0i32 || pos + hdr.comp_size > raw.len() { return .None }
+            let comp = raw[pos..(pos + hdr.comp_size)]
+            pos += hdr.comp_size
+            if hdr.page_type == 2i32 {
+                let .Some(dec) = pq_fb_decompress_page(comp, cm.codec, hdr.uncomp_size) else { return .None }
+                dict_vals.clear()
+                if !pq_fb_read_plain_vals(dec.view_of(), 0, hdr.num_values, leaf.physical_type, leaf.logical_type, mut dict_vals) {
+                    return .None
+                }
+            } else if hdr.page_type == 0i32 || hdr.page_type == 3i32 {
+                let nv = std.num.min(hdr.num_values, target_rows - rows_read)
+                let is_v2 = hdr.page_type == 3i32
+                let def_levels: Vec<u64> = []
+                let val_buf: Vec<u8> = []
+                let vpos: u64 = 0
+                if is_v2 {
+                    let lvl_len = hdr.rep_len_v2 + hdr.def_len_v2
+                    if lvl_len > comp.len() { return .None }
+                    if leaf.max_def_level > 0u16 && hdr.def_len_v2 > 0 {
+                        let bw = int96_bit_width(leaf.max_def_level.to_u64())
+                        def_levels = int96_decode_rle(comp, hdr.rep_len_v2, lvl_len, bw, nv)
+                    }
+                    let pay_slice = comp[lvl_len..comp.len()]
+                    let uncomp_pay = if hdr.uncomp_size >= lvl_len { hdr.uncomp_size - lvl_len } else { 0 }
+                    if hdr.is_comp_v2 {
+                        let .Some(dec) = pq_fb_decompress_page(pay_slice, cm.codec, uncomp_pay) else { return .None }
+                        val_buf = move dec
+                    } else {
+                        val_buf = io_w23_slice_to_vec(pay_slice)
+                    }
+                } else {
+                    let .Some(dec) = pq_fb_decompress_page(comp, cm.codec, hdr.uncomp_size) else { return .None }
+                    val_buf = move dec
+                    if leaf.max_def_level > 0u16 {
+                        if vpos + 4 > val_buf.len() { return .None }
+                        let dlen = io_w23_read_u32_le(val_buf.view_of(), vpos)
+                        vpos += 4
+                        if vpos + dlen > val_buf.len() { return .None }
+                        let bw = int96_bit_width(leaf.max_def_level.to_u64())
+                        def_levels = int96_decode_rle(val_buf.view_of(), vpos, vpos + dlen, bw, nv)
+                        vpos += dlen
+                    }
+                }
+                let non_null: u64 = 0
+                if leaf.max_def_level > 0u16 {
+                    for i in 0..nv {
+                        let dl = if i < def_levels.len() { def_levels[i] } else { 0 }
+                        if dl == leaf.max_def_level.to_u64() { non_null += 1 }
+                    }
+                } else {
+                    non_null = nv
+                }
+                let decoded_vals: Vec<columnar.Value> = Vec.with_capacity(non_null)
+                if hdr.encoding == 0i32 {
+                    if !pq_fb_read_plain_vals(val_buf.view_of(), vpos, non_null, leaf.physical_type, leaf.logical_type, mut decoded_vals) {
+                        return .None
+                    }
+                } else if hdr.encoding == 2i32 || hdr.encoding == 8i32 {
+                    if vpos >= val_buf.len() { return .None }
+                    let bw = val_buf[vpos].to_u64()
+                    vpos += 1
+                    let idxs = int96_decode_rle(val_buf.view_of(), vpos, val_buf.len(), bw, non_null)
+                    for idx in idxs {
+                        if idx < dict_vals.len() {
+                            decoded_vals.push(dict_vals[idx].clone())
+                        } else {
+                            return .None
+                        }
+                    }
+                } else {
+                    return .None
+                }
+                let vi: u64 = 0
+                for i in 0..nv {
+                    let is_pres = leaf.max_def_level == 0u16
+                        || (i < def_levels.len() && def_levels[i] == leaf.max_def_level.to_u64())
+                    if is_pres && vi < decoded_vals.len() {
+                        col.push_value(decoded_vals[vi])
+                        vi += 1
+                    } else {
+                        col.push_null()
+                    }
+                }
+                rows_read += nv
+            }
+        }
+        if rows_read != target_rows { return .None }
+    }
+    .Some(move col)
+}
+
+priv fn pq_fb_read_u_le(bs: [u8], off: u64, nbytes: u64) -> u64 {
+    let acc: u64 = 0
+    for i in 0..nbytes {
+        acc |= bs[off + i].to_u64() << (i * 8)
+    }
+    acc
+}
+
+/// Validate a Parquet VARIANT binary `value` buffer against the Variant Binary Encoding spec
+/// (catches truncated headers, oversized array/object element counts, and out-of-bounds offsets).
+priv fn pq_fb_validate_variant_value_bytes(bs: [u8], off: u64, depth: u32) fails { engine_core.Error } {
+    if depth >= 64u32 { return }
+    let n = bs.len()
+    if off >= n {
+        fail .Exec { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 1 bytes exceeds buffer size $n" }
+    }
+    let hdr = bs[off]
+    let basic = hdr & 3u8
+    let vhdr = hdr >> 2u8
+    let pos = off + 1
+    if basic == 1u8 {
+        // Short string
+        let slen = vhdr.to_u64()
+        if pos + slen > n {
+            fail .Exec { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $slen bytes exceeds remaining buffer" }
+        }
+        return
+    }
+    if basic == 0u8 {
+        // Primitive
+        let need: u64 = match vhdr {
+            0u8 | 1u8 | 2u8 => 0u64
+            3u8 => 1u64
+            4u8 => 2u64
+            5u8 | 8u8 | 11u8 | 14u8 => 4u64
+            6u8 | 7u8 | 9u8 | 12u8 | 13u8 | 17u8 | 18u8 | 19u8 => 8u64
+            10u8 | 20u8 => 16u64
+            15u8 | 16u8 => {
+                if pos + 4 > n {
+                    fail .Exec { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of 4 bytes exceeds remaining buffer" }
+                }
+                let blen = pq_fb_read_u_le(bs, pos, 4)
+                pos += 4
+                blen
+            }
+            _ => 0u64
+        }
+        if need > n || pos + need > n {
+            fail .Exec { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $need bytes exceeds remaining buffer" }
+        }
+        return
+    }
+    if basic == 3u8 {
+        // Array: field_offset_size = (vhdr & 3) + 1, is_large = (vhdr >> 2) & 1
+        let off_sz = ((vhdr & 3u8) + 1u8).to_u64()
+        let is_large = ((vhdr >> 2u8) & 1u8) != 0u8
+        let cnt_sz: u64 = if is_large { 4u64 } else { 1u64 }
+        if pos + cnt_sz > n {
+            fail .Exec { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $cnt_sz bytes exceeds remaining buffer" }
+        }
+        let num_elems = pq_fb_read_u_le(bs, pos, cnt_sz)
+        pos += cnt_sz
+        let rem = n - pos
+        // Guard multiplication overflow and buffer overrun for (num_elems + 1) * off_sz
+        if num_elems > rem || (num_elems + 1) * off_sz > rem {
+            let need = if num_elems > 1_000_000_000u64 { num_elems } else { (num_elems + 1) * off_sz }
+            fail .Exec { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $need bytes exceeds remaining buffer size $rem" }
+        }
+        let data_start = pos + (num_elems + 1) * off_sz
+        let data_rem = n - data_start
+        let prev_o: u64 = 0
+        for ei in 0..(num_elems + 1) {
+            let o = pq_fb_read_u_le(bs, pos + ei * off_sz, off_sz)
+            if o > data_rem || (ei > 0 && o < prev_o) {
+                fail .Exec { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $o bytes exceeds data section size $data_rem" }
+            }
+            if ei > 0 && o > prev_o {
+                pq_fb_validate_variant_value_bytes(bs, data_start + prev_o, depth + 1u32)?
+            }
+            prev_o = o
+        }
+        return
+    }
+    // Object (basic == 2)
+    let off_sz = ((vhdr & 3u8) + 1u8).to_u64()
+    let id_sz = (((vhdr >> 2u8) & 3u8) + 1u8).to_u64()
+    let is_large = ((vhdr >> 4u8) & 1u8) != 0u8
+    let cnt_sz: u64 = if is_large { 4u64 } else { 1u64 }
+    if pos + cnt_sz > n {
+        fail .Exec { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $cnt_sz bytes exceeds remaining buffer" }
+    }
+    let num_fields = pq_fb_read_u_le(bs, pos, cnt_sz)
+    pos += cnt_sz
+    let rem = n - pos
+    if num_fields > rem || num_fields * id_sz > rem || (num_fields + 1) * off_sz > rem - num_fields * id_sz {
+        fail .Exec { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $num_fields fields exceeds remaining buffer size $rem" }
+    }
+    let off_base = pos + num_fields * id_sz
+    let data_start = off_base + (num_fields + 1) * off_sz
+    let data_rem = n - data_start
+    for fi in 0..num_fields {
+        let o0 = pq_fb_read_u_le(bs, off_base + fi * off_sz, off_sz)
+        let o1 = pq_fb_read_u_le(bs, off_base + (fi + 1) * off_sz, off_sz)
+        if o0 > data_rem || o1 > data_rem || o1 < o0 {
+            fail .Exec { message: "Data Corruption Error: Corrupted VARIANT 'value' buffer, read of $o1 bytes exceeds data section size $data_rem" }
+        }
+        if o1 > o0 {
+            pq_fb_validate_variant_value_bytes(bs, data_start + o0, depth + 1u32)?
+        }
+    }
+}
+
+pub fn decode_parquet_gzip_crc_fallback(
+    raw_file: [u8],
+    footer: formats.ParquetFooter,
+    active_proj: [u64],
+    allowed_rg: [bool],
+    needs_all_cols: bool,
+    eff_needed: Set<str>,
+) -> Option<(columnar.Schema, Vec<columnar.DataChunk>)> fails { engine_core.Error } {
+    // Validate projected VARIANT columns even when GZIP CRC fallback is triggered
+    // (e.g. corrupt/variant_array_element_count.parquet).
+    if footer.has_nested_cols {
+        let nodes = footer.schema_nodes.view_of()
+        for rci in footer.root_children {
+            if rci >= nodes.len() || nodes[rci].logical_kind != 4u8 { continue }
+            let vname_up = sqlparser.to_upper_ascii(nodes[rci].name)
+            let is_proj = needs_all_cols || eff_needed.contains(vname_up)
+            if !is_proj { continue }
+            for kid in nodes[rci].child_indices {
+                if kid < nodes.len() && nodes[kid].name == "value" && nodes[kid].leaf_idx >= 0 {
+                    if pq_fb_decode_leaf_col(raw_file, footer, nodes[kid].leaf_idx.to_u64(), allowed_rg) is .Some(vcol) {
+                        for r in 0..vcol.len {
+                            if vcol.validity.is_valid(r) {
+                                if vcol.get_value(r) is .Blob(bs) {
+                                    pq_fb_validate_variant_value_bytes(bs.view_of(), 0u64, 0u32)?
+                                }
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if active_proj.is_empty() { return .None }
+    let defs: Vec<columnar.ColumnDef> = Vec.with_capacity(active_proj.len())
+    let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(active_proj.len())
+    let total_rows: u64 = 0
+    for pi in active_proj {
+        if pi >= footer.leaves.len() { return .None }
+        let leaf = footer.leaves[pi]
+        let .Some(cv) = pq_fb_decode_leaf_col(raw_file, footer, pi, allowed_rg) else {
+            return .None
+        }
+        if cols.is_empty() { total_rows = cv.len }
+        defs.push(columnar.ColumnDef { name: leaf.name.clone(), ty: leaf.logical_type })
+        cols.push(move cv)
+    }
+    let sc = columnar.Schema.new(move defs)
+    let ch = columnar.DataChunk { columns: move cols, row_count: total_rows }
+    let chunks: Vec<columnar.DataChunk> = if total_rows > 0 { chunkify(ch) } else { [] }
+    .Some((move sc, move chunks))
+}
+
+priv fn is_ambiguous_variant_string_token(s: str) -> bool {
+    let t = s.trim()
+    if t.is_empty() { return false }
+    if t == "true" || t == "false" || t == "null" || t == "NULL" { return true }
+    if (t.starts_with("{") && t.ends_with("}")) || (t.starts_with("[") && t.ends_with("]")) { return true }
+    if t.starts_with("\"") && t.ends_with("\"") && t.len() >= 2 { return true }
+    let pi: Option<i64> = try std.num.parse_i64(t)
+    if pi.is_some() { return true }
+    if t.contains(".") || t.contains("e") || t.contains("E") {
+        let pf: Option<f64> = try std.num.parse_f64(t)
+        if pf.is_some() { return true }
+    }
+    false
+}
+
+/// Preserve `VARCHAR` identity for top-level Parquet Variant string values whose text
+/// looks like a JSON number/boolean/null/container (e.g., `'0'::VARCHAR::VARIANT`),
+/// which `formats.variant_val_to_duck_str` emits unquoted.
+pub fn fixup_parquet_variant_string_tokens(
+    eng: Engine,
+    eff_uri: str,
+    footer: formats.ParquetFooter,
+    eff_rg: [bool],
+    out_schema: columnar.Schema,
+    mut out_chunks: Vec<columnar.DataChunk>,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    if !footer.has_nested_cols || out_chunks.is_empty() { return }
+    let nodes = footer.schema_nodes.view_of()
+    let raw_opt: Option<Vec<u8>> = .None
+    for ci in 0..out_schema.len() {
+        if !(out_schema.columns[ci].ty is .Varchar) { continue }
+        let cname_up = sqlparser.to_upper_ascii(out_schema.columns[ci].name)
+        let val_leaf_opt: Option<u64> = .None
+        for rci in footer.root_children {
+            if rci < nodes.len() && nodes[rci].logical_kind == 4u8
+                && sqlparser.to_upper_ascii(nodes[rci].name) == cname_up
+            {
+                for kid in nodes[rci].child_indices {
+                    if kid < nodes.len() && nodes[kid].name == "value" && nodes[kid].leaf_idx >= 0 {
+                        val_leaf_opt = .Some(nodes[kid].leaf_idx.to_u64())
+                        break
+                    }
+                }
+                break
+            }
+        }
+        let .Some(val_leaf_idx) = val_leaf_opt else { continue }
+        let has_ambig = false
+        for ch in out_chunks {
+            if ci >= ch.columns.len() { continue }
+            let cv = ch.columns[ci]
+            for r in 0..ch.row_count {
+                if cv.validity.is_valid(r) {
+                    if cv.get_value(r) is .Varchar(sv) && is_ambiguous_variant_string_token(sv) {
+                        has_ambig = true
+                        break
+                    }
+                }
+            }
+            if has_ambig { break }
+        }
+        if !has_ambig { continue }
+        if raw_opt.is_none() {
+            let r_res: Option<Vec<u8>> = try eng.cache.read_all(eff_uri)
+            raw_opt = move r_res
+        }
+        let .Some(raw_bytes) = raw_opt else { continue }
+        let .Some(vcol) = pq_fb_decode_leaf_col(raw_bytes.view_of(), footer, val_leaf_idx, eff_rg) else {
+            continue
+        }
+        let total_rows: u64 = 0
+        for ch in out_chunks { total_rows += ch.row_count }
+        if vcol.len != total_rows { continue }
+        let is_str_flags: Vec<bool> = Vec.with_capacity(total_rows)
+        for r in 0..total_rows {
+            if !vcol.validity.is_valid(r) {
+                is_str_flags.push(false)
+            } else if vcol.get_value(r) is .Blob(bs) && !bs.is_empty() {
+                let hdr = bs[0]
+                is_str_flags.push((hdr & 3u8) == 1u8 || hdr == 64u8)
+            } else {
+                is_str_flags.push(false)
+            }
+        }
+        let row_off: u64 = 0
+        for ch in mut out_chunks {
+            let rc = ch.row_count
+            let old = ch.columns[ci].clone()
+            let nc = columnar.ColumnVector.with_capacity(.Varchar, rc)
+            for r in 0..rc {
+                if !old.validity.is_valid(r) {
+                    nc.push_null()
+                } else if old.get_value(r) is .Varchar(sv) {
+                    if is_str_flags[row_off + r] && is_ambiguous_variant_string_token(sv) {
+                        nc.push_str(std.json.encode(sv))
+                    } else {
+                        nc.push_str(sv)
+                    }
+                } else {
+                    nc.push_value(old.get_value(r))
+                }
+            }
+            ch.columns[ci] = move nc
+            row_off += rc
+        }
+    }
+}
+
+priv fn pq_fb_decode_rle_bool_col(
+    raw: [u8],
+    footer: formats.ParquetFooter,
+    leaf_idx: u64,
+    allowed_rg: [bool],
+) -> Option<columnar.ColumnVector> {
+    if leaf_idx >= footer.leaves.len() { return .None }
+    let leaf = footer.leaves[leaf_idx]
+    if !(leaf.physical_type is .Boolean) || leaf.max_rep_level > 0u16 { return .None }
+    let saw_rle = false
+    let col = columnar.ColumnVector.with_capacity(.Bool, 64)
+    for ri in 0..footer.row_groups.len() {
+        if ri < allowed_rg.len() && !allowed_rg[ri] { continue }
+        let rg = footer.row_groups[ri]
+        if leaf_idx >= rg.columns.len() { return .None }
+        let cm = rg.columns[leaf_idx]
+        let start = if cm.has_dict_page && cm.dict_page_offset > 0 && cm.dict_page_offset < cm.data_page_offset {
+            cm.dict_page_offset
+        } else {
+            cm.data_page_offset
+        }
+        let end = start + cm.total_compressed_size
+        if end > raw.len() { return .None }
+        let pos = start
+        let rows_read: u64 = 0
+        let target_rows = rg.num_rows
+        while pos < end && rows_read < target_rows {
+            let hdr = int96_parse_page_header(raw, mut pos)
+            if hdr.page_type < 0i32 || pos + hdr.comp_size > raw.len() { return .None }
+            let comp = raw[pos..(pos + hdr.comp_size)]
+            pos += hdr.comp_size
+            if hdr.page_type == 2i32 { continue }
+            if hdr.page_type != 0i32 && hdr.page_type != 3i32 { continue }
+            let nv = std.num.min(hdr.num_values, target_rows - rows_read)
+            let is_v2 = hdr.page_type == 3i32
+            let def_levels: Vec<u64> = []
+            let val_buf: Vec<u8> = []
+            let vpos: u64 = 0
+            if is_v2 {
+                let lvl_len = hdr.rep_len_v2 + hdr.def_len_v2
+                if lvl_len > comp.len() { return .None }
+                if leaf.max_def_level > 0u16 && hdr.def_len_v2 > 0 {
+                    let bw = int96_bit_width(leaf.max_def_level.to_u64())
+                    def_levels = int96_decode_rle(comp, hdr.rep_len_v2, lvl_len, bw, nv)
+                }
+                let pay_slice = comp[lvl_len..comp.len()]
+                let uncomp_pay = if hdr.uncomp_size >= lvl_len { hdr.uncomp_size - lvl_len } else { 0 }
+                if hdr.is_comp_v2 {
+                    let .Some(dec) = pq_fb_decompress_page(pay_slice, cm.codec, uncomp_pay) else { return .None }
+                    val_buf = move dec
+                } else {
+                    val_buf = io_w23_slice_to_vec(pay_slice)
+                }
+            } else {
+                let .Some(dec) = pq_fb_decompress_page(comp, cm.codec, hdr.uncomp_size) else { return .None }
+                val_buf = move dec
+                if leaf.max_def_level > 0u16 {
+                    if vpos + 4 > val_buf.len() { return .None }
+                    let dlen = io_w23_read_u32_le(val_buf.view_of(), vpos)
+                    vpos += 4
+                    if vpos + dlen > val_buf.len() { return .None }
+                    let bw = int96_bit_width(leaf.max_def_level.to_u64())
+                    def_levels = int96_decode_rle(val_buf.view_of(), vpos, vpos + dlen, bw, nv)
+                    vpos += dlen
+                }
+            }
+            let non_null: u64 = 0
+            if leaf.max_def_level > 0u16 {
+                for i in 0..nv {
+                    let dl = if i < def_levels.len() { def_levels[i] } else { 0 }
+                    if dl == leaf.max_def_level.to_u64() { non_null += 1 }
+                }
+            } else {
+                non_null = nv
+            }
+            let bvals: Vec<bool> = Vec.with_capacity(non_null)
+            if hdr.encoding == 3i32 {
+                saw_rle = true
+                let rle_start = vpos
+                let rle_end = val_buf.len()
+                if rle_start + 4u64 <= val_buf.len() {
+                    let plen = io_w23_read_u32_le(val_buf.view_of(), rle_start)
+                    if rle_start + 4u64 + plen <= val_buf.len() {
+                        rle_start += 4u64
+                        rle_end = rle_start + plen
+                    }
+                }
+                let bits = int96_decode_rle(val_buf.view_of(), rle_start, rle_end, 1u64, non_null)
+                for bi in 0..non_null {
+                    bvals.push(if bi < bits.len() { bits[bi] != 0u64 } else { false })
+                }
+            } else if hdr.encoding == 0i32 {
+                for bi in 0..non_null {
+                    let byte_i = vpos + (bi >> 3u64)
+                    let bit_i = bi & 7u64
+                    if byte_i >= val_buf.len() { return .None }
+                    bvals.push(((val_buf[byte_i].to_u64() >> bit_i) & 1u64) != 0u64)
+                }
+            } else {
+                return .None
+            }
+            let vi: u64 = 0
+            for i in 0..nv {
+                let is_pres = leaf.max_def_level == 0u16
+                    || (i < def_levels.len() && def_levels[i] == leaf.max_def_level.to_u64())
+                if is_pres && vi < bvals.len() {
+                    col.push_bool(bvals[vi])
+                    vi += 1
+                } else {
+                    col.push_null()
+                }
+            }
+            rows_read += nv
+        }
+        if rows_read != target_rows { return .None }
+    }
+    if !saw_rle { return .None }
+    .Some(move col)
+}
+
+priv fn pq_fb_decode_sat_interval12_col(
+    raw: [u8],
+    footer: formats.ParquetFooter,
+    leaf_idx: u64,
+    allowed_rg: [bool],
+) -> Option<columnar.ColumnVector> {
+    if leaf_idx >= footer.leaves.len() { return .None }
+    let leaf = footer.leaves[leaf_idx]
+    if leaf.converted_type != 21 || !(leaf.physical_type is .FixedLenByteArray) || leaf.type_length != 12i32 || leaf.max_rep_level > 0u16 {
+        return .None
+    }
+    let saw_hi_u32 = false
+    let col = columnar.ColumnVector.with_capacity(.Varchar, 64)
+    for ri in 0..footer.row_groups.len() {
+        if ri < allowed_rg.len() && !allowed_rg[ri] { continue }
+        let rg = footer.row_groups[ri]
+        if leaf_idx >= rg.columns.len() { return .None }
+        let cm = rg.columns[leaf_idx]
+        let start = if cm.has_dict_page && cm.dict_page_offset > 0 && cm.dict_page_offset < cm.data_page_offset {
+            cm.dict_page_offset
+        } else {
+            cm.data_page_offset
+        }
+        let end = start + cm.total_compressed_size
+        if end > raw.len() { return .None }
+        let pos = start
+        let dict_vals: Vec<str> = []
+        let rows_read: u64 = 0
+        let target_rows = rg.num_rows
+        while pos < end && rows_read < target_rows {
+            let hdr = int96_parse_page_header(raw, mut pos)
+            if hdr.page_type < 0i32 || pos + hdr.comp_size > raw.len() { return .None }
+            let comp = raw[pos..(pos + hdr.comp_size)]
+            pos += hdr.comp_size
+            if hdr.page_type == 2i32 {
+                let .Some(dec) = pq_fb_decompress_page(comp, cm.codec, hdr.uncomp_size) else { return .None }
+                dict_vals.clear()
+                let dp: u64 = 0
+                for _di in 0..hdr.num_values {
+                    if dp + 12u64 > dec.len() { return .None }
+                    let mo = io_w23_read_u32_le(dec.view_of(), dp)
+                    let dy = io_w23_read_u32_le(dec.view_of(), dp + 4u64)
+                    let ms = io_w23_read_u32_le(dec.view_of(), dp + 8u64)
+                    dp += 12u64
+                    if ms > 0x7FFF_FFFFu64 || dy > 0x7FFF_FFFFu64 { saw_hi_u32 = true }
+                    dict_vals.push(engine_expr.format_interval(mo.to_i64(), dy.to_i64(), ms.to_i64() * 1000i64))
+                }
+            } else if hdr.page_type == 0i32 || hdr.page_type == 3i32 {
+                let nv = std.num.min(hdr.num_values, target_rows - rows_read)
+                let is_v2 = hdr.page_type == 3i32
+                let def_levels: Vec<u64> = []
+                let val_buf: Vec<u8> = []
+                let vpos: u64 = 0
+                if is_v2 {
+                    let lvl_len = hdr.rep_len_v2 + hdr.def_len_v2
+                    if lvl_len > comp.len() { return .None }
+                    if leaf.max_def_level > 0u16 && hdr.def_len_v2 > 0 {
+                        let bw = int96_bit_width(leaf.max_def_level.to_u64())
+                        def_levels = int96_decode_rle(comp, hdr.rep_len_v2, lvl_len, bw, nv)
+                    }
+                    let pay_slice = comp[lvl_len..comp.len()]
+                    let uncomp_pay = if hdr.uncomp_size >= lvl_len { hdr.uncomp_size - lvl_len } else { 0 }
+                    if hdr.is_comp_v2 {
+                        let .Some(dec) = pq_fb_decompress_page(pay_slice, cm.codec, uncomp_pay) else { return .None }
+                        val_buf = move dec
+                    } else {
+                        val_buf = io_w23_slice_to_vec(pay_slice)
+                    }
+                } else {
+                    let .Some(dec) = pq_fb_decompress_page(comp, cm.codec, hdr.uncomp_size) else { return .None }
+                    val_buf = move dec
+                    if leaf.max_def_level > 0u16 {
+                        if vpos + 4 > val_buf.len() { return .None }
+                        let dlen = io_w23_read_u32_le(val_buf.view_of(), vpos)
+                        vpos += 4
+                        if vpos + dlen > val_buf.len() { return .None }
+                        let bw = int96_bit_width(leaf.max_def_level.to_u64())
+                        def_levels = int96_decode_rle(val_buf.view_of(), vpos, vpos + dlen, bw, nv)
+                        vpos += dlen
+                    }
+                }
+                let non_null: u64 = 0
+                if leaf.max_def_level > 0u16 {
+                    for i in 0..nv {
+                        let dl = if i < def_levels.len() { def_levels[i] } else { 0 }
+                        if dl == leaf.max_def_level.to_u64() { non_null += 1 }
+                    }
+                } else {
+                    non_null = nv
+                }
+                let iv_strs: Vec<str> = Vec.with_capacity(non_null)
+                if hdr.encoding == 0i32 {
+                    let vp = vpos
+                    for _i in 0..non_null {
+                        if vp + 12u64 > val_buf.len() { return .None }
+                        let mo = io_w23_read_u32_le(val_buf.view_of(), vp)
+                        let dy = io_w23_read_u32_le(val_buf.view_of(), vp + 4u64)
+                        let ms = io_w23_read_u32_le(val_buf.view_of(), vp + 8u64)
+                        vp += 12u64
+                        if ms > 0x7FFF_FFFFu64 || dy > 0x7FFF_FFFFu64 { saw_hi_u32 = true }
+                        iv_strs.push(engine_expr.format_interval(mo.to_i64(), dy.to_i64(), ms.to_i64() * 1000i64))
+                    }
+                } else if hdr.encoding == 2i32 || hdr.encoding == 8i32 {
+                    if vpos >= val_buf.len() { return .None }
+                    let bw = val_buf[vpos].to_u64()
+                    vpos += 1
+                    let idxs = int96_decode_rle(val_buf.view_of(), vpos, val_buf.len(), bw, non_null)
+                    for idx in idxs {
+                        if idx < dict_vals.len() { iv_strs.push(dict_vals[idx].clone()) } else { return .None }
+                    }
+                } else {
+                    return .None
+                }
+                let vi: u64 = 0
+                for i in 0..nv {
+                    let is_pres = leaf.max_def_level == 0u16
+                        || (i < def_levels.len() && def_levels[i] == leaf.max_def_level.to_u64())
+                    if is_pres && vi < iv_strs.len() {
+                        col.push_str(iv_strs[vi].clone())
+                        vi += 1
+                    } else {
+                        col.push_null()
+                    }
+                }
+                rows_read += nv
+            }
+        }
+        if rows_read != target_rows { return .None }
+    }
+    if !saw_hi_u32 { return .None }
+    .Some(move col)
+}
+
+/// Fallback decoder for flat-nested Parquet files where `copy_field_ids.blood` wrote nested Thrift
+/// `SchemaElement` trees over 1 physical column chunk per top-level root column (`rg.columns.len() < footer.leaves.len()`).
+pub fn decode_parquet_flat_nested_fallback(
+    raw_file: [u8],
+    footer: formats.ParquetFooter,
+    allowed_rg: [bool],
+) -> Option<(columnar.Schema, Vec<columnar.DataChunk>)> {
+    let nodes = footer.schema_nodes.view_of()
+    let rcs = footer.root_children.view_of()
+    if rcs.is_empty() { return .None }
+    let ncols = rcs.len()
+    let defs: Vec<columnar.ColumnDef> = Vec.with_capacity(ncols)
+    let phys_tys: Vec<formats.PhysicalType> = Vec.with_capacity(ncols)
+    let log_tys: Vec<columnar.LogicalType> = Vec.with_capacity(ncols)
+    for ci in 0..ncols {
+        let ni = rcs[ci]
+        if ni >= nodes.len() { return .None }
+        let nd = nodes[ni]
+        let pt: formats.PhysicalType = if !footer.row_groups.is_empty() && ci < footer.row_groups[0].columns.len() {
+            footer.row_groups[0].columns[ci].physical_type
+        } else {
+            .ByteArray
+        }
+        let lt: columnar.LogicalType = if nd.child_indices.is_empty() {
+            let found_lt: Option<columnar.LogicalType> = .None
+            for lf in footer.leaves {
+                if lf.name == nd.name { found_lt = .Some(lf.logical_type); break }
+            }
+            match found_lt {
+                .Some(t) => t
+                .None => match pt {
+                    .Boolean => .Bool
+                    .Int32 | .Int64 => .Int64
+                    .Float | .Double => .Float64
+                    _ => .Varchar
+                }
+            }
+        } else {
+            .Varchar
+        }
+        defs.push(columnar.ColumnDef { name: nd.name.clone(), ty: lt })
+        phys_tys.push(pt)
+        log_tys.push(lt)
+    }
+    let out_schema = columnar.Schema.new(move defs)
+    let out_chunks: Vec<columnar.DataChunk> = []
+    for ri in 0..footer.row_groups.len() {
+        if ri < allowed_rg.len() && !allowed_rg[ri] { continue }
+        let rg = footer.row_groups[ri]
+        if rg.num_rows == 0u64 { continue }
+        if rg.columns.len() < ncols { return .None }
+        let rg_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(ncols)
+        for ci in 0..ncols {
+            let cm = rg.columns[ci]
+            let pt = phys_tys[ci]
+            let lt = log_tys[ci]
+            let start = if cm.has_dict_page && cm.dict_page_offset > 0u64 && cm.dict_page_offset < cm.data_page_offset {
+                cm.dict_page_offset
+            } else {
+                cm.data_page_offset
+            }
+            let end = start + cm.total_compressed_size
+            if end > raw_file.len() { return .None }
+            let col = columnar.ColumnVector.with_capacity(lt, rg.num_rows)
+            let pos = start
+            let dict_vals: Vec<columnar.Value> = []
+            let rows_read: u64 = 0u64
+            let target_rows = rg.num_rows
+            while pos < end && rows_read < target_rows {
+                let hdr = int96_parse_page_header(raw_file, mut pos)
+                if hdr.page_type < 0i32 || pos + hdr.comp_size > raw_file.len() { return .None }
+                let comp = raw_file[pos..(pos + hdr.comp_size)]
+                pos += hdr.comp_size
+                if hdr.page_type == 2i32 {
+                    let .Some(dec) = pq_fb_decompress_page(comp, cm.codec, hdr.uncomp_size) else { return .None }
+                    dict_vals.clear()
+                    if !pq_fb_read_plain_vals(dec.view_of(), 0u64, hdr.num_values, pt, lt, mut dict_vals) {
+                        return .None
+                    }
+                } else if hdr.page_type == 0i32 || hdr.page_type == 3i32 {
+                    let nv = std.num.min(hdr.num_values, target_rows - rows_read)
+                    let is_v2 = hdr.page_type == 3i32
+                    let def_levels: Vec<u64> = []
+                    let val_buf: Vec<u8> = []
+                    let vpos: u64 = 0u64
+                    if is_v2 {
+                        let lvl_len = hdr.rep_len_v2 + hdr.def_len_v2
+                        if lvl_len > comp.len() { return .None }
+                        if hdr.def_len_v2 > 0u64 {
+                            def_levels = int96_decode_rle(comp, hdr.rep_len_v2, lvl_len, 1u64, nv)
+                        }
+                        let pay = comp[lvl_len..comp.len()]
+                        let uncomp_pay = if hdr.uncomp_size >= lvl_len { hdr.uncomp_size - lvl_len } else { 0u64 }
+                        val_buf = if hdr.is_comp_v2 {
+                            let .Some(dec) = pq_fb_decompress_page(pay, cm.codec, uncomp_pay) else { return .None }
+                            dec
+                        } else {
+                            io_w23_slice_to_vec(pay)
+                        }
+                    } else {
+                        let .Some(dec) = pq_fb_decompress_page(comp, cm.codec, hdr.uncomp_size) else { return .None }
+                        val_buf = dec
+                        if vpos + 4u64 > val_buf.len() { return .None }
+                        let dl_len = io_w23_read_u32_le(val_buf.view_of(), vpos)
+                        vpos += 4u64
+                        if vpos + dl_len > val_buf.len() { return .None }
+                        def_levels = int96_decode_rle(val_buf.view_of(), vpos, vpos + dl_len, 1u64, nv)
+                        vpos += dl_len
+                    }
+                    let has_dl = !def_levels.is_empty()
+                    let non_null: u64 = if has_dl {
+                        let nn: u64 = 0u64
+                        for di in 0..nv {
+                            if di < def_levels.len() && def_levels[di] >= 1u64 { nn += 1u64 }
+                        }
+                        nn
+                    } else {
+                        nv
+                    }
+                    let vals: Vec<columnar.Value> = []
+                    if hdr.encoding == 2i32 || hdr.encoding == 8i32 {
+                        if vpos >= val_buf.len() { return .None }
+                        let bw = val_buf[vpos].to_u64()
+                        vpos += 1u64
+                        let idxs = int96_decode_rle(val_buf.view_of(), vpos, val_buf.len(), bw, non_null)
+                        for ii in 0..non_null {
+                            if ii < idxs.len() && idxs[ii] < dict_vals.len() {
+                                vals.push(dict_vals[idxs[ii]].clone())
+                            } else {
+                                vals.push(.Null)
+                            }
+                        }
+                    } else if hdr.encoding == 0i32 {
+                        if !pq_fb_read_plain_vals(val_buf.view_of(), vpos, non_null, pt, lt, mut vals) {
+                            return .None
+                        }
+                    } else {
+                        return .None
+                    }
+                    let vi: u64 = 0u64
+                    for di in 0..nv {
+                        let is_pres = !has_dl || (di < def_levels.len() && def_levels[di] >= 1u64)
+                        if is_pres && vi < vals.len() {
+                            col.push_value(vals[vi])
+                            vi += 1u64
+                        } else {
+                            col.push_null()
+                        }
+                    }
+                    rows_read += nv
+                }
+            }
+            if rows_read != target_rows { return .None }
+            rg_cols.push(move col)
+        }
+        out_chunks.push(columnar.DataChunk.from_columns(move rg_cols))
+    }
+    .Some((out_schema, out_chunks))
+}

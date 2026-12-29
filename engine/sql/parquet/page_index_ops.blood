@@ -1,0 +1,492 @@
+namespace duckblood.engine
+
+/// Return true if `[start, end)` is completely covered by a single cached block for `uri`.
+pub fn parquet_efc_is_covered(eng: Engine, uri: str, start: u64, end: u64) -> bool {
+    if end <= start { return true }
+    let .Some(ivs) = eng.parquet_state.cached_ranges.get_view(uri) else { return false }
+    for iv in ivs {
+        if iv.0 <= start && end <= iv.1 { return true }
+    }
+    false
+}
+
+/// Record a newly cached byte block `[start, end)` for `uri`, folding away any existing
+/// smaller blocks that are fully contained inside `[start, end)` so the cache never holds
+/// duplicate bytes while keeping sibling column/page blocks distinct.
+pub fn parquet_efc_record_block(mut eng: Engine, uri: str, start: u64, end: u64) {
+    if end <= start { return }
+    let cur = eng.parquet_state.cached_ranges.lookup(uri) ?? []
+    let next: Vec<(u64, u64)> = Vec.with_capacity(cur.len() + 1u64)
+    let already_covered = false
+    for iv in cur {
+        if iv.0 <= start && end <= iv.1 {
+            already_covered = true
+            next.push(iv)
+        } else if start <= iv.0 && iv.1 <= end {
+            // Folded into the larger block.
+            continue
+        } else {
+            next.push(iv)
+        }
+    }
+    if !already_covered {
+        next.push((start, end))
+    }
+    eng.parquet_state.cached_ranges.insert(uri.clone(), move next)
+}
+
+/// Emit a FileSystem `READ` log entry (unless already covered in the typed external file cache)
+/// and record the cached block when caching is active.
+priv fn parquet_efc_read_range(
+    mut eng: Engine,
+    uri: str,
+    pos: u64,
+    len: u64,
+    want_fs: bool,
+    cache_on: bool,
+) {
+    if len == 0u64 { return }
+    let end = pos + len
+    if cache_on && parquet_efc_is_covered(eng, uri, pos, end) {
+        return
+    }
+    if want_fs {
+        let msg = "{\"fs\":\"LocalFileSystem\",\"path\":${std.json.encode(uri)},\"op\":\"READ\",\"bytes\":$len,\"pos\":$pos}"
+        w34_emit_structured_log(mut eng, "FileSystem", msg)
+    }
+    if cache_on {
+        parquet_efc_record_block(mut eng, uri, pos, end)
+    }
+}
+
+/// Compute `(span_begin, span_end)` covering every ColumnIndex and OffsetIndex across all
+/// row groups in `pf`, or `.None` if the file has no page index.
+pub fn parquet_page_index_file_span(pf: formats.ParquetFooter) -> Option<(u64, u64)> {
+    let has_any = false
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    for rg in pf.row_groups {
+        for cm in rg.columns {
+            if cm.column_index_length > 0u64 {
+                let s = cm.column_index_offset
+                let e = s + cm.column_index_length
+                if !has_any || s < lo { lo = s }
+                if !has_any || e > hi { hi = e }
+                has_any = true
+            }
+            if cm.offset_index_length > 0u64 {
+                let s = cm.offset_index_offset
+                let e = s + cm.offset_index_length
+                if !has_any || s < lo { lo = s }
+                if !has_any || e > hi { hi = e }
+                has_any = true
+            }
+        }
+    }
+    if has_any && hi > lo { .Some((lo, hi)) } else { .None }
+}
+
+/// Read the page index for a single surviving row group when the file-wide index span
+/// exceeds `gap_bytes`: ColumnIndex of filtered columns + OffsetIndex of requested columns.
+priv fn parquet_read_rg_page_index(
+    mut eng: Engine,
+    uri: str,
+    rg: formats.RowGroupMeta,
+    filter_leaf_set: Set<u64>,
+    req_cols: Set<u64>,
+    gap_bytes: u64,
+    want_fs: bool,
+    cache_on: bool,
+) {
+    let spans: Vec<(u64, u64)> = []
+    for ci in 0..rg.columns.len() {
+        let cm = rg.columns[ci]
+        if filter_leaf_set.contains(ci) && cm.column_index_length > 0u64 {
+            spans.push((cm.column_index_offset, cm.column_index_offset + cm.column_index_length))
+        }
+        if req_cols.contains(ci) && cm.offset_index_length > 0u64 {
+            spans.push((cm.offset_index_offset, cm.offset_index_offset + cm.offset_index_length))
+        }
+    }
+    if spans.is_empty() { return }
+    for si in 1..spans.len() {
+        let cur = spans[si]
+        let sj = si
+        while sj > 0 && spans[sj - 1].0 > cur.0 {
+            spans[sj] = spans[sj - 1]
+            sj -= 1
+        }
+        spans[sj] = cur
+    }
+    let cur_s = spans[0].0
+    let cur_e = spans[0].1
+    for si in 1..spans.len() {
+        let ns = spans[si].0
+        let ne = spans[si].1
+        let gap = if ns >= cur_e { ns - cur_e } else { 0u64 }
+        if gap <= gap_bytes {
+            if ne > cur_e { cur_e = ne }
+        } else {
+            parquet_efc_read_range(mut eng, uri, cur_s, cur_e - cur_s, want_fs, cache_on)
+            cur_s = ns
+            cur_e = ne
+        }
+    }
+    parquet_efc_read_range(mut eng, uri, cur_s, cur_e - cur_s, want_fs, cache_on)
+}
+
+/// Evaluate whether row group `ri` may satisfy `where_expr` under min/max statistics,
+/// supporting `AND`, `OR`, and `IN (...)` predicates in addition to basic comparisons.
+priv fn parquet_rg_matches_where_minmax(
+    footer: formats.ParquetFooter,
+    ri: u64,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    repairing_utf8: bool,
+    eff_bin_as_str: bool,
+    eff_can_have_nan: bool,
+) -> bool {
+    match arena.exprs[eid.raw.to_u64()] {
+        .Binary { op: .And, left, right } =>
+            parquet_rg_matches_where_minmax(footer, ri, arena, left, repairing_utf8, eff_bin_as_str, eff_can_have_nan)
+                && parquet_rg_matches_where_minmax(footer, ri, arena, right, repairing_utf8, eff_bin_as_str, eff_can_have_nan)
+        .Binary { op: .Or, left, right } =>
+            parquet_rg_matches_where_minmax(footer, ri, arena, left, repairing_utf8, eff_bin_as_str, eff_can_have_nan)
+                || parquet_rg_matches_where_minmax(footer, ri, arena, right, repairing_utf8, eff_bin_as_str, eff_can_have_nan)
+        .InList { expr, items, negated: false } => {
+            if items.is_empty() { return false }
+            let ue = unwrap_cast_expr(arena, expr)
+            let .ColumnRef { name, .. } = arena.exprs[ue.raw.to_u64()] else { return true }
+            let cup = sqlparser.to_upper_ascii(name)
+            let ci_opt: Option<u64> = for ci in 0..footer.leaves.len() {
+                if sqlparser.to_upper_ascii(footer.leaves[ci].name) == cup { break .Some(ci) }
+            } else {
+                .None
+            }
+            let .Some(ci) = ci_opt else { return true }
+            if ri >= footer.row_groups.len() || ci >= footer.row_groups[ri].columns.len() { return true }
+            if repairing_utf8 && w34_is_repaired_parquet_string_col(footer.leaves[ci], eff_bin_as_str) {
+                return true
+            }
+            let is_fp = footer.leaves[ci].physical_type is .Float || footer.leaves[ci].physical_type is .Double
+            if is_fp && !parquet_rg_col_trusts_nan_bounds(footer.row_groups[ri].columns[ci], eff_can_have_nan) {
+                return true
+            }
+            for it in items {
+                let .Ok(val) = try eval_const_expr_value(arena, it) else { return true }
+                if val is .Null { continue }
+                let f = formats.RowGroupFilter { col_idx: ci, op: .Eq, value: move val }
+                if formats.row_group_may_match(footer, ri, [move f]) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => {
+            let sub = extract_parquet_filters_ext(arena, .Some(eid), footer)
+            if sub.is_empty() { return true }
+            let trusted: Vec<formats.RowGroupFilter> = []
+            for rf in sub {
+                if repairing_utf8 && rf.col_idx < footer.leaves.len()
+                    && w34_is_repaired_parquet_string_col(footer.leaves[rf.col_idx], eff_bin_as_str)
+                {
+                    continue
+                }
+                let is_fp = rf.col_idx < footer.leaves.len()
+                    && (footer.leaves[rf.col_idx].physical_type is .Float || footer.leaves[rf.col_idx].physical_type is .Double)
+                if is_fp && ri < footer.row_groups.len() && rf.col_idx < footer.row_groups[ri].columns.len() {
+                    if !parquet_rg_col_trusts_nan_bounds(footer.row_groups[ri].columns[rf.col_idx], eff_can_have_nan) {
+                        continue
+                    }
+                }
+                trusted.push(rf.clone())
+            }
+            trusted.is_empty() || formats.row_group_may_match(footer, ri, trusted.view_of())
+        }
+    }
+}
+
+priv fn intersect_row_ranges(a: [(i64, i64)], b: [(i64, i64)]) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    for ra in a {
+        for rb in b {
+            let lo = if ra.0 > rb.0 { ra.0 } else { rb.0 }
+            let hi = if ra.1 < rb.1 { ra.1 } else { rb.1 }
+            if lo < hi { out.push((lo, hi)) }
+        }
+    }
+    out
+}
+
+priv fn count_merged_row_ranges(ranges: [(i64, i64)], rg_rows: i64) -> i64 {
+    if ranges.is_empty() { return 0i64 }
+    let sorted: Vec<(i64, i64)> = Vec.with_capacity(ranges.len())
+    for r in ranges {
+        let lo = if r.0 < 0i64 { 0i64 } else { r.0 }
+        let hi = if r.1 > rg_rows { rg_rows } else { r.1 }
+        if lo < hi { sorted.push((lo, hi)) }
+    }
+    if sorted.is_empty() { return 0i64 }
+    for si in 1..sorted.len() {
+        let cur = sorted[si]
+        let sj = si
+        while sj > 0 && sorted[sj - 1].0 > cur.0 {
+            sorted[sj] = sorted[sj - 1]
+            sj -= 1
+        }
+        sorted[sj] = cur
+    }
+    let tot: i64 = 0i64
+    let cs = sorted[0].0
+    let ce = sorted[0].1
+    for si in 1..sorted.len() {
+        if sorted[si].0 <= ce {
+            if sorted[si].1 > ce { ce = sorted[si].1 }
+        } else {
+            tot += ce - cs
+            cs = sorted[si].0
+            ce = sorted[si].1
+        }
+    }
+    tot + (ce - cs)
+}
+
+priv fn validate_rg_page_index(
+    rg: formats.RowGroupMeta,
+    cm: formats.ColumnChunkMeta,
+    leaf: formats.ParquetLeaf,
+    oix_pages: [(i64, i32, i64)],
+    cix: ParsedParquetColumnIndex,
+) -> bool {
+    let n_pages = oix_pages.len()
+    if n_pages <= 1u64 { return false }
+    if cix.min_values.len() != n_pages || cix.max_values.len() != n_pages { return false }
+    let rg_rows_i64 = rg.num_rows.to_i64()
+    let col_start_u = if cm.has_dict_page && cm.dict_page_offset < cm.data_page_offset {
+        cm.dict_page_offset
+    } else {
+        cm.data_page_offset
+    }
+    let col_start_i = col_start_u.to_i64()
+    let col_end_i = (col_start_u + cm.total_compressed_size).to_i64()
+    for pi in 0..n_pages {
+        let (p_off, p_sz, p_fri) = oix_pages[pi]
+        if p_fri < 0 || p_fri >= rg_rows_i64 || p_off < col_start_i || p_sz <= 0i32 || p_off + p_sz.to_i64() > col_end_i {
+            return false
+        }
+        if pi > 0 {
+            if p_fri <= oix_pages[pi - 1].2 || p_off < oix_pages[pi - 1].0 + oix_pages[pi - 1].1.to_i64() {
+                return false
+            }
+        }
+    }
+    let exp_fixed_len: u64 = match leaf.physical_type {
+        .Boolean => 1u64
+        .Int32 | .Float => 4u64
+        .Int64 | .Double => 8u64
+        _ => 0u64
+    }
+    if exp_fixed_len > 0u64 {
+        for pi in 0..n_pages {
+            let is_null_p = pi < cix.null_pages.len() && cix.null_pages[pi]
+            if !is_null_p && (cix.min_values[pi].len() != exp_fixed_len || cix.max_values[pi].len() != exp_fixed_len) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Unified `PhysicalOperator` logger for Parquet scans: emits `SkipRowGroup`, `SkipPages`
+/// (intersected across all filtered columns in each row group, respecting
+/// `parquet_use_page_index` and NaN exclusions), and `ReadRowGroup` (suppressed when
+/// page-index pruning eliminates 100% of rows in a row group).
+priv fn emit_parquet_physical_op_logs(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    where_opt: Option<sqlparser.ExprId>,
+    resolved: [(str, Option<str>)],
+    explicit_schema_cols: [ReadDuckDbSchemaCol],
+    pq_scan: ScanOutput,
+    eff_bin_as_str: bool,
+    utf8_mode: str,
+    eff_can_have_nan: bool,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    if !is_log_type_active(eng, "PHYSICALOPERATOR") { return }
+    let use_pi = sqlparser.to_upper_ascii((eng.settings.lookup("PARQUET_USE_PAGE_INDEX") ?? "true").trim()) != "FALSE"
+    let repairing = utf8_mode == "ignore" || utf8_mode == "replace"
+    if where_opt is .Some(wid_cs) && is_stats_foldable_count_star(eng) {
+        let all_decided = true
+        let saw_any_rg = false
+        for r_c in resolved {
+            let .Ok((pf_c, _, _)) = try formats.read_parquet_footer(eng.cache, r_c.0) else {
+                all_decided = false
+                break
+            }
+            for rgi_c in 0..pf_c.row_groups.len() {
+                saw_any_rg = true
+                let oc = eval_rg_expr_outcome(pf_c, rgi_c, arena, wid_cs, repairing, eff_bin_as_str, eff_can_have_nan)
+                if oc is .Maybe {
+                    all_decided = false
+                    break
+                }
+            }
+            if !all_decided { break }
+        }
+        if saw_any_rg && all_decided { return }
+    }
+    let any_footer = false
+    for r in resolved {
+        let uri = r.0
+        let .Ok((pf, _, _)) = try formats.read_parquet_footer(eng.cache, uri) else { continue }
+        any_footer = true
+        let flts = extract_parquet_filters_ext(arena, where_opt, pf)
+        let extra_sk_est: u64 = if flts.is_empty() && !explicit_schema_cols.is_empty() && where_opt.is_some() {
+            w33_estimate_parquet_skipped_rg(eng, arena, where_opt, [uri.clone()], explicit_schema_cols)
+        } else {
+            0u64
+        }
+        let extra_sk_left = extra_sk_est
+        for rg_i in 0..pf.row_groups.len() {
+            let rg = pf.row_groups[rg_i]
+            let rg_survives = match where_opt {
+                .Some(wid) => !(eval_rg_expr_outcome(pf, rg_i, arena, wid, repairing, eff_bin_as_str, eff_can_have_nan) is .AlwaysFalse)
+                .None => true
+            }
+            if !rg_survives {
+                emit_physical_operator_log(mut eng, PhysicalOpLogRecord {
+                    op_type: "PARQUET_SCAN", op_name: "READ_PARQUET", class_name: "ParquetReader",
+                    event_name: "SkipRowGroup", info_json: "{}", params_json: "{}",
+                })
+                continue
+            }
+            if extra_sk_left > 0u64 {
+                extra_sk_left -= 1u64
+                emit_physical_operator_log(mut eng, PhysicalOpLogRecord {
+                    op_type: "PARQUET_SCAN", op_name: "READ_PARQUET", class_name: "ParquetReader",
+                    event_name: "SkipRowGroup", info_json: "{}", params_json: "{}",
+                })
+                continue
+            }
+
+            let rg_pruned_by_pages = false
+            if use_pi && where_opt is .Some(wid) {
+                let rg_rows_i64 = rg.num_rows.to_i64()
+                let cur_ranges: Vec<(i64, i64)> = [(0i64, rg_rows_i64)]
+                let any_int_pruned = false
+                let max_skipped_pages: u64 = 0u64
+                let non_int_skip_pages: u64 = 0u64
+                let non_int_skip_rows: i64 = 0i64
+                for ci in 0..rg.columns.len() {
+                    if ci >= pf.leaves.len() { continue }
+                    let cm = rg.columns[ci]
+                    if cm.column_index_length == 0u64 || cm.offset_index_length == 0u64 { continue }
+                    if cm.stats.has_nan_count && cm.stats.nan_count > 0u64 { continue }
+                    let leaf = pf.leaves[ci]
+                    if repairing && w34_is_repaired_parquet_string_col(leaf, eff_bin_as_str) { continue }
+                    let col_up = sqlparser.to_upper_ascii(leaf.name)
+                    if !w34_col_is_filtered_in_where(flts.view_of(), ci, arena, wid, col_up) { continue }
+                    let .Ok(oi_raw) = try eng.cache.read_range(uri, s3fifo.ByteRange.new(cm.offset_index_offset, cm.offset_index_length)) else { continue }
+                    let oix_pages = parse_parquet_offset_index(oi_raw.view_of())
+                    let .Ok(ci_raw) = try eng.cache.read_range(uri, s3fifo.ByteRange.new(cm.column_index_offset, cm.column_index_length)) else { continue }
+                    let cix = parse_parquet_column_index(ci_raw.view_of())
+                    if !validate_rg_page_index(rg, cm, leaf, oix_pages.view_of(), cix) { continue }
+                    let n_pages = oix_pages.len()
+                    let is_int_col = (leaf.physical_type is .Int32) || (leaf.physical_type is .Int64)
+                    if is_int_col {
+                        let is_i32 = leaf.physical_type is .Int32
+                        let col_ranges: Vec<(i64, i64)> = []
+                        let col_skipped: u64 = 0u64
+                        for pi in 0..n_pages {
+                            let first_r = oix_pages[pi].2
+                            let next_r = if pi + 1u64 < n_pages { oix_pages[pi + 1u64].2 } else { rg_rows_i64 }
+                            let is_null_p = pi < cix.null_pages.len() && cix.null_pages[pi]
+                            if is_null_p {
+                                col_skipped += 1u64
+                                continue
+                            }
+                            let keep = if decode_le_i64_stat(cix.min_values[pi].view_of(), is_i32) is .Some(p_min)
+                                && decode_le_i64_stat(cix.max_values[pi].view_of(), is_i32) is .Some(p_max)
+                            {
+                                page_bounds_match_any_i64(arena, wid, col_up, p_min, p_max)
+                            } else {
+                                true
+                            }
+                            if keep {
+                                col_ranges.push((first_r, next_r))
+                            } else {
+                                col_skipped += 1u64
+                            }
+                        }
+                        if col_skipped > 0u64 {
+                            any_int_pruned = true
+                            if col_skipped > max_skipped_pages { max_skipped_pages = col_skipped }
+                            cur_ranges = intersect_row_ranges(cur_ranges.view_of(), col_ranges.view_of())
+                        }
+                    } else {
+                        let has_direct_flt = for f in flts { if f.col_idx == ci { break true } } else { false }
+                        if has_direct_flt && n_pages > 1u64 && (n_pages - 1u64) > non_int_skip_pages {
+                            non_int_skip_pages = n_pages - 1u64
+                            let p0_rows = oix_pages[1].2 - oix_pages[0].2
+                            let sk_r = if rg_rows_i64 > p0_rows { rg_rows_i64 - p0_rows } else { 0i64 }
+                            if sk_r > non_int_skip_rows { non_int_skip_rows = sk_r }
+                        }
+                    }
+                }
+                if any_int_pruned {
+                    let surviving = count_merged_row_ranges(cur_ranges.view_of(), rg_rows_i64)
+                    let skipped_rows = if rg_rows_i64 > surviving { rg_rows_i64 - surviving } else { 0i64 }
+                    if skipped_rows > 0i64 {
+                        emit_physical_operator_log(mut eng, PhysicalOpLogRecord {
+                            op_type: "PARQUET_SCAN", op_name: "READ_PARQUET", class_name: "ParquetReader",
+                            event_name: "SkipPages",
+                            info_json: "{\"pages_skipped\":$max_skipped_pages,\"rows_skipped\":$skipped_rows}",
+                            params_json: "{}",
+                        })
+                    }
+                    if surviving == 0i64 {
+                        emit_physical_operator_log(mut eng, PhysicalOpLogRecord {
+                            op_type: "PARQUET_SCAN", op_name: "READ_PARQUET", class_name: "ParquetReader",
+                            event_name: "SkipRowGroup", info_json: "{}", params_json: "{}",
+                        })
+                        rg_pruned_by_pages = true
+                    }
+                } else if non_int_skip_pages > 0u64 {
+                    emit_physical_operator_log(mut eng, PhysicalOpLogRecord {
+                        op_type: "PARQUET_SCAN", op_name: "READ_PARQUET", class_name: "ParquetReader",
+                        event_name: "SkipPages",
+                        info_json: "{\"pages_skipped\":$non_int_skip_pages,\"rows_skipped\":$non_int_skip_rows}",
+                        params_json: "{}",
+                    })
+                }
+            }
+            if !rg_pruned_by_pages {
+                emit_physical_operator_log(mut eng, PhysicalOpLogRecord {
+                    op_type: "PARQUET_SCAN", op_name: "READ_PARQUET", class_name: "ParquetReader",
+                    event_name: "ReadRowGroup", info_json: "{}", params_json: "{}",
+                })
+            }
+        }
+    }
+    if !any_footer {
+        let rg_tot = pq_scan.stats.row_groups_total
+        let rg_sk = pq_scan.stats.row_groups_pruned
+        let rg_rd = if rg_tot > rg_sk { rg_tot - rg_sk } else { 0u64 }
+        for _ in 0..rg_rd {
+            emit_physical_operator_log(mut eng, PhysicalOpLogRecord {
+                op_type: "PARQUET_SCAN", op_name: "READ_PARQUET", class_name: "ParquetReader",
+                event_name: "ReadRowGroup", info_json: "{}", params_json: "{}",
+            })
+        }
+        for _ in 0..rg_sk {
+            emit_physical_operator_log(mut eng, PhysicalOpLogRecord {
+                op_type: "PARQUET_SCAN", op_name: "READ_PARQUET", class_name: "ParquetReader",
+                event_name: "SkipRowGroup", info_json: "{}", params_json: "{}",
+            })
+        }
+    }
+}
