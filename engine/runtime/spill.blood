@@ -29,6 +29,8 @@ pub enum SpillCodec {
     Raw
     /// Zstandard compressed block (`std.compress.zstd` with reusable scratch).
     Zstd
+    /// Fast pure-Blood LZ4 block compression (low-CPU high-throughput spill).
+    Lz4
 }
 
 /// Atomic quota tracker for `max_temp_directory_size` (`0` = unlimited).
@@ -97,39 +99,36 @@ pub struct SpillFileStats {
     pub disk_bytes: u64
 }
 
+priv fn estimate_col_bytes(col: columnar.ColumnVector) -> u64 {
+    let n = col.len
+    if col.is_compact_const() { return 32u64 }
+    let base: u64 = match col.ty {
+        .Bool | .Null => n
+        .Int64 | .Float64 | .Date | .Timestamp => n * 8u64
+        .Varchar => {
+            if col.strs.is_empty() && col.str_views is .Some(sv) {
+                n * 16u64 + sv.arena.total_bytes
+            } else {
+                let sbytes: u64 = n * 24u64
+                for r in 0..col.strs.len() { sbytes += col.strs[r].len() }
+                sbytes
+            }
+        }
+        .Blob => {
+            let bbytes: u64 = n * 24u64
+            for r in 0..col.blobs.len() { bbytes += col.blobs[r].len() }
+            bbytes
+        }
+    }
+    if col.validity.all_valid { base } else { base + (n + 7u64) / 8u64 }
+}
+
 /// Estimate resident heap byte footprint of a slice of columnar `DataChunk`s.
 pub fn estimate_chunks_bytes(chunks: [columnar.DataChunk]) -> u64 {
-    let total: u64 = 0
+    let total: u64 = 0u64
     for ch in chunks {
         for col in ch.columns {
-            let n = col.len
-            if col.is_compact_const() {
-                total += 32u64
-                continue
-            }
-            match col.ty {
-                .Bool | .Null => total += n
-                .Int64 | .Float64 | .Date | .Timestamp => total += n * 8
-                .Varchar => {
-                    if col.strs.is_empty() && col.str_views is .Some(sv) {
-                        total += n * 16 + sv.arena.total_bytes
-                    } else {
-                        total += n * 24
-                        for r in 0..col.strs.len() {
-                            total += col.strs[r].len()
-                        }
-                    }
-                }
-                .Blob => {
-                    total += n * 24
-                    for r in 0..col.blobs.len() {
-                        total += col.blobs[r].len()
-                    }
-                }
-            }
-            if !col.validity.all_valid {
-                total += (n + 7) / 8
-            }
+            total += estimate_col_bytes(col)
         }
     }
     total
@@ -148,7 +147,40 @@ pub fn parse_max_temp_dir_size_setting(settings: Map<str, str>) -> u64 {
     0u64
 }
 
+/// Returns `true` if disk spilling is permitted by `TEMP_DIRECTORY` and `MAX_TEMP_DIRECTORY_SIZE`.
+/// Explicitly setting `temp_directory = ''` or `max_temp_directory_size = '0B'` disables spilling.
+pub fn spill_disk_enabled(settings: Map<str, str>) -> bool {
+    if settings.get_view("TEMP_DIRECTORY") is .Some(td) && td.trim().is_empty() {
+        return false
+    }
+    if settings.get_view("MAX_TEMP_DIRECTORY_SIZE") is .Some(raw) {
+        let trimmed = raw.trim()
+        let up = sqlparser.to_upper_ascii(trimmed)
+        if !trimmed.is_empty()
+            && up != "UNLIMITED"
+            && up != "NONE"
+            && up != "NULL"
+            && !up.ends_with("% OF AVAILABLE DISK SPACE")
+        {
+            if engine_core.parse_byte_size(trimmed) is .Some(0u64) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Resolve the configured spill directory path (defaults to `/tmp/duckblood_spill`).
+pub fn resolve_spill_temp_dir(settings: Map<str, str>) -> str {
+    if settings.get_view("TEMP_DIRECTORY") is .Some(td) && !td.trim().is_empty() {
+        td.trim()
+    } else {
+        "/tmp/duckblood_spill"
+    }
+}
+
 /// Build a `MemoryPool` initialized from `settings["MEMORY_LIMIT"]`.
+// bandage-ignore-next-line unused-export -- Wave B engine/sql spill wiring
 pub fn memory_pool_from_settings(settings: Map<str, str>) -> engine_core.MemoryPool {
     engine_core.MemoryPool.new(engine_core.parse_memory_limit_setting(settings))
 }
@@ -178,243 +210,23 @@ priv fn temp_dir_used_bytes(dir: str) -> u64 needs { std.sys.Fs } {
     total
 }
 
+priv fn is_spill_tag_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
 priv fn sanitize_spill_tag(tag: str) -> str {
     let b: [u8] = tag
+    if b.is_empty() { return "spill" }
     let out = std.bytes.Bytes.with_capacity(b.len())
     for i in 0..b.len() {
         let c = b[i]
-        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-            || (c >= '0' && c <= '9') || c == '_' || c == '-'
-        out.push_byte(if ok { c } else { '_' })
+        out.push_byte(if is_spill_tag_byte(c) { c } else { '_' })
     }
-    let s = out.to_str() ?? "spill"
-    if s.is_empty() { "spill" } else { s }
+    out.to_str() ?? "spill"
 }
 
 // ----------------------------------------------------------------------------
-// Compact Binary Encoding Helpers for Streaming Block Spill
-// ----------------------------------------------------------------------------
-
-@inline(always)
-priv fn spill_ty_to_u8(ty: columnar.LogicalType) -> u8 {
-    match ty {
-        .Null => 0u8
-        .Bool => 1u8
-        .Int64 => 2u8
-        .Float64 => 3u8
-        .Varchar => 4u8
-        .Date => 5u8
-        .Timestamp => 6u8
-        .Blob => 7u8
-    }
-}
-
-@inline(always)
-priv fn spill_u8_to_ty(b: u8) -> columnar.LogicalType fails { Error } {
-    if b == 0u8 { .Null }
-    else if b == 1u8 { .Bool }
-    else if b == 2u8 { .Int64 }
-    else if b == 3u8 { .Float64 }
-    else if b == 4u8 { .Varchar }
-    else if b == 5u8 { .Date }
-    else if b == 6u8 { .Timestamp }
-    else if b == 7u8 { .Blob }
-    else { fail .Exec { message: "corrupt spill file: invalid logical type tag $b" } }
-}
-
-@inline(always)
-priv fn spill_read_u16_le(b: [u8], pos: u64) -> u16 {
-    b[pos].to_u16() | (b[pos + 1u64].to_u16() << 8u16)
-}
-
-@inline(always)
-priv fn spill_read_u32_le(b: [u8], pos: u64) -> u32 {
-    b[pos].to_u32()
-        | (b[pos + 1u64].to_u32() << 8u32)
-        | (b[pos + 2u64].to_u32() << 16u32)
-        | (b[pos + 3u64].to_u32() << 24u32)
-}
-
-@inline(always)
-priv fn spill_read_u64_le(b: [u8], pos: u64) -> u64 {
-    let lo = spill_read_u32_le(b, pos).to_u64()
-    let hi = spill_read_u32_le(b, pos + 4u64).to_u64()
-    lo | (hi << 32u64)
-}
-
-/// Encode a single `DataChunk` into reusable `buf` (`Bytes`).
-priv fn spill_encode_chunk_into(chunk: columnar.DataChunk, mut buf: std.bytes.Bytes) {
-    let n = chunk.row_count
-    buf.push_u32_le(n.to_u32())
-    buf.push_u32_le(chunk.columns.len().to_u32())
-    for col in chunk.columns {
-        buf.push_byte(spill_ty_to_u8(col.ty))
-        let flat = if col.is_compact_const() || (col.ty is .Varchar && col.strs.is_empty() && col.str_views.is_some()) {
-            col.materialize_flat()
-        } else {
-            col.clone()
-        }
-        if flat.validity.all_valid {
-            buf.push_byte(1u8)
-        } else {
-            buf.push_byte(0u8)
-            let nw = columnar.bitmap_word_count(n)
-            buf.push_u32_le(nw.to_u32())
-            for w in 0..nw {
-                let word = if w < flat.validity.bits.len() { flat.validity.bits[w] } else { std.u64.MAX }
-                buf.push_u64_le(word)
-            }
-        }
-        match flat.ty {
-            .Null => {}
-            .Bool => {
-                for r in 0..n {
-                    buf.push_byte(if r < flat.bools.len() { flat.bools[r] } else { 0u8 })
-                }
-            }
-            .Int64 | .Date | .Timestamp => {
-                for r in 0..n {
-                    let v = if r < flat.ints.len() { flat.ints[r] } else { 0i64 }
-                    buf.push_u64_le(v.to_u64())
-                }
-            }
-            .Float64 => {
-                for r in 0..n {
-                    let v = if r < flat.floats.len() { flat.floats[r] } else { 0.0 }
-                    buf.push_u64_le(std.f64.to_bits(v))
-                }
-            }
-            .Varchar => {
-                for r in 0..n {
-                    if flat.validity.is_valid(r) && r < flat.strs.len() {
-                        let sb: [u8] = flat.strs[r]
-                        buf.push_u32_le(sb.len().to_u32())
-                        buf.push_bytes(sb)
-                    } else {
-                        buf.push_u32_le(0u32)
-                    }
-                }
-            }
-            .Blob => {
-                for r in 0..n {
-                    if flat.validity.is_valid(r) && r < flat.blobs.len() {
-                        let bb = flat.blobs[r].view_of()
-                        buf.push_u32_le(bb.len().to_u32())
-                        buf.push_bytes(bb)
-                    } else {
-                        buf.push_u32_le(0u32)
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Decode one `DataChunk` from raw uncompressed block bytes.
-priv fn spill_decode_chunk(raw: [u8]) -> columnar.DataChunk fails { Error } {
-    let total = raw.len()
-    if total < 8u64 {
-        fail .Exec { message: "corrupt spill block: truncated header" }
-    }
-    let n = spill_read_u32_le(raw, 0u64).to_u64()
-    let ncols = spill_read_u32_le(raw, 4u64).to_u64()
-    let pos: u64 = 8u64
-    let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(ncols)
-    for _ci in 0..ncols {
-        if pos + 2u64 > total {
-            fail .Exec { message: "corrupt spill block: truncated column header" }
-        }
-        let ty = spill_u8_to_ty(raw[pos])?
-        let all_valid = raw[pos + 1u64] != 0u8
-        pos += 2u64
-        let validity = if all_valid {
-            columnar.ValidityMask.all_valid_mask()
-        } else {
-            if pos + 4u64 > total { fail .Exec { message: "corrupt spill block: truncated validity header" } }
-            let nw = spill_read_u32_le(raw, pos).to_u64()
-            pos += 4u64
-            if pos + nw * 8u64 > total { fail .Exec { message: "corrupt spill block: truncated validity words" } }
-            let bits: Vec<u64> = Vec.filled(nw, 0u64)
-            let bdst = bits.slice_mut(0u64, nw)
-            for w in 0..nw {
-                bdst[w] = spill_read_u64_le(raw, pos)
-                pos += 8u64
-            }
-            columnar.ValidityMask { all_valid: false, bits: move bits }
-        }
-        match ty {
-            .Null => {
-                cols.push(columnar.ColumnVector { ty: .Null, len: n, validity: move validity })
-            }
-            .Bool => {
-                if pos + n > total { fail .Exec { message: "corrupt spill block: truncated bools" } }
-                let bs: Vec<u8> = Vec.filled(n, 0u8)
-                let dst = bs.slice_mut(0u64, n)
-                for r in 0..n { dst[r] = raw[pos + r] }
-                pos += n
-                cols.push(columnar.ColumnVector { ty: .Bool, len: n, validity: move validity, bools: move bs })
-            }
-            .Int64 | .Date | .Timestamp => {
-                if pos + n * 8u64 > total { fail .Exec { message: "corrupt spill block: truncated ints" } }
-                let xs: Vec<i64> = Vec.filled(n, 0i64)
-                let dst = xs.slice_mut(0u64, n)
-                for r in 0..n {
-                    dst[r] = spill_read_u64_le(raw, pos).to_i64()
-                    pos += 8u64
-                }
-                cols.push(columnar.ColumnVector { ty, len: n, validity: move validity, ints: move xs })
-            }
-            .Float64 => {
-                if pos + n * 8u64 > total { fail .Exec { message: "corrupt spill block: truncated floats" } }
-                let fs: Vec<f64> = Vec.filled(n, 0.0)
-                let dst = fs.slice_mut(0u64, n)
-                for r in 0..n {
-                    dst[r] = std.f64.from_bits(spill_read_u64_le(raw, pos))
-                    pos += 8u64
-                }
-                cols.push(columnar.ColumnVector { ty: .Float64, len: n, validity: move validity, floats: move fs })
-            }
-            .Varchar => {
-                let ss: Vec<str> = Vec.with_capacity(n)
-                for _r in 0..n {
-                    if pos + 4u64 > total { fail .Exec { message: "corrupt spill block: truncated str len" } }
-                    let slen = spill_read_u32_le(raw, pos).to_u64()
-                    pos += 4u64
-                    if pos + slen > total { fail .Exec { message: "corrupt spill block: truncated str payload" } }
-                    if slen == 0u64 {
-                        ss.push("")
-                    } else {
-                        let s = try { std.text.from_utf8_slice(raw[pos..(pos + slen)])? } catch {
-                            std.Malformed { .. } => fail .Exec { message: "corrupt spill block: invalid UTF-8 string" }
-                        }
-                        ss.push(move s)
-                    }
-                    pos += slen
-                }
-                cols.push(columnar.ColumnVector { ty: .Varchar, len: n, validity: move validity, strs: move ss })
-            }
-            .Blob => {
-                let bbs: Vec<Vec<u8>> = Vec.with_capacity(n)
-                for _r in 0..n {
-                    if pos + 4u64 > total { fail .Exec { message: "corrupt spill block: truncated blob len" } }
-                    let blen = spill_read_u32_le(raw, pos).to_u64()
-                    pos += 4u64
-                    if pos + blen > total { fail .Exec { message: "corrupt spill block: truncated blob payload" } }
-                    let bv: Vec<u8> = Vec.filled(blen, 0u8)
-                    let dst = bv.slice_mut(0u64, blen)
-                    for k in 0..blen { dst[k] = raw[pos + k] }
-                    bbs.push(move bv)
-                    pos += blen
-                }
-                cols.push(columnar.ColumnVector { ty: .Blob, len: n, validity: move validity, blobs: move bbs })
-            }
-        }
-    }
-    columnar.DataChunk { columns: move cols, row_count: n }
-}
-
-// ----------------------------------------------------------------------------
-// Streaming Block `SpillWriter` & `SpillReader` (64–256 KiB Zstd Frames + CRC32C)
+// Streaming Block `SpillWriter` & `SpillReader` (64–256 KiB Zstd/LZ4 + CRC32C)
 // ----------------------------------------------------------------------------
 
 /// Streaming block spill writer with reusable compression scratch buffers and
@@ -428,6 +240,7 @@ pub linear struct SpillWriter {
     pub comp_buf: Vec<u8>
     pub frame_hdr: std.bytes.Bytes
     pub zstd_scratch: std.compress.zstd.CompressScratch
+    pub lz4_hash: Vec<u32>
     pub blocks_written: u64
     pub rows_written: u64
     pub raw_bytes: u64
@@ -484,6 +297,7 @@ pub fn SpillWriter.open(
         comp_buf: Vec.with_capacity(clamped_block)
         frame_hdr: std.bytes.Bytes.with_capacity(24u64)
         zstd_scratch: std.compress.zstd.CompressScratch.new()
+        lz4_hash: if codec is .Lz4 { Vec.filled(SPILL_LZ4_HASH_SIZE, 0u32) } else { [] }
         blocks_written: 0u64
         rows_written: 0u64
         raw_bytes: 0u64
@@ -514,6 +328,24 @@ pub fn SpillWriter.write_chunk(
     w.write_single_frame(chunk, quota)?
 }
 
+priv fn SpillWriter.compress_frame_payload(mut w: SpillWriter) -> (u8, u64) {
+    let raw_slice = w.raw_buf.view_of()
+    let raw_len = raw_slice.len()
+    if w.codec is .Zstd && raw_len >= 64u64 {
+        w.comp_buf.clear()
+        let comp_n = std.compress.zstd.compress_with_scratch_into(raw_slice, mut w.zstd_scratch, mut w.comp_buf)
+        if comp_n > 0u64 && comp_n < raw_len {
+            return (1u8, comp_n)
+        }
+    } else if w.codec is .Lz4 && raw_len >= 32u64 {
+        let comp_n = spill_lz4_compress_into(raw_slice, mut w.lz4_hash, mut w.comp_buf)
+        if comp_n > 0u64 && comp_n < raw_len {
+            return (2u8, comp_n)
+        }
+    }
+    (0u8, raw_len)
+}
+
 priv fn SpillWriter.write_single_frame(
     mut w: SpillWriter,
     chunk: columnar.DataChunk,
@@ -521,24 +353,13 @@ priv fn SpillWriter.write_single_frame(
 ) needs { std.sys.Fs } fails { Error } {
     w.raw_buf.clear()
     spill_encode_chunk_into(chunk, mut w.raw_buf)
-    let raw_slice = w.raw_buf.view_of()
-    let raw_len = raw_slice.len()
+    let raw_len = w.raw_buf.len()
+    let (used_codec, payload_len) = w.compress_frame_payload()
 
-    let used_codec: u8 = 0u8
-    let payload_len = raw_len
-    if w.codec is .Zstd && raw_len >= 64u64 {
-        w.comp_buf.clear()
-        let comp_n = std.compress.zstd.compress_with_scratch_into(raw_slice, mut w.zstd_scratch, mut w.comp_buf)
-        if comp_n > 0u64 && comp_n < raw_len {
-            used_codec = 1u8
-            payload_len = comp_n
-        }
-    }
-
-    let crc = if used_codec == 1u8 {
+    let crc = if used_codec != 0u8 {
         std.hash.crc32c(w.comp_buf.view_of()[0..payload_len])
     } else {
-        std.hash.crc32c(raw_slice)
+        std.hash.crc32c(w.raw_buf.view_of())
     }
 
     let frame_total = 24u64 + payload_len
@@ -560,10 +381,10 @@ priv fn SpillWriter.write_single_frame(
 
     try {
         std.sys.Fs.write_all(w.fd, w.frame_hdr.view_of())?
-        if used_codec == 1u8 {
+        if used_codec != 0u8 {
             std.sys.Fs.write_all(w.fd, w.comp_buf.view_of()[0..payload_len])?
         } else {
-            std.sys.Fs.write_all(w.fd, raw_slice)?
+            std.sys.Fs.write_all(w.fd, w.raw_buf.view_of())?
         }
     } catch {
         ioe => {
@@ -640,6 +461,7 @@ pub linear struct SpillReader {
     pub raw_buf: Vec<u8>
     pub zstd_scratch: std.compress.zstd.DecompressScratch
     pub blocks_read: u64
+    pub rows_read: u64
     pub eof: bool
 }
 
@@ -668,12 +490,13 @@ pub fn SpillReader.open(path: str) -> SpillReader needs { std.sys.Fs } fails { E
     if hb.len() < 12u64
         || spill_read_u32_le(hb, 0u64) != SPILL_FILE_MAGIC
         || spill_read_u16_le(hb, 4u64) != SPILL_FORMAT_VERSION
+        || spill_read_u16_le(hb, 6u64) != 0u16
     {
         std.sys.Fs.close_quiet(move fd)
-        fail .Exec { message: "corrupt spill file '$path': invalid DBSP header magic or version" }
+        fail .Exec { message: "corrupt spill file '$path': invalid DBSP header magic, version, or flags" }
     }
     let ncols = spill_read_u32_le(hb, 8u64).to_u64()
-    if 12u64 + ncols > fsize {
+    if ncols > fsize - 12u64 {
         std.sys.Fs.close_quiet(move fd)
         fail .Exec { message: "corrupt spill file '$path': truncated schema types" }
     }
@@ -687,8 +510,7 @@ pub fn SpillReader.open(path: str) -> SpillReader needs { std.sys.Fs } fails { E
         }
         let tb = tbuf.view_of()
         for i in 0..ncols {
-            let ty_r = try spill_u8_to_ty(tb[i])
-            match ty_r {
+            match try spill_u8_to_ty(tb[i]) {
                 .Ok(t) => col_types.push(t)
                 .Err(e) => {
                     std.sys.Fs.close_quiet(move fd)
@@ -707,76 +529,45 @@ pub fn SpillReader.open(path: str) -> SpillReader needs { std.sys.Fs } fails { E
         raw_buf: Vec.with_capacity(SPILL_BLOCK_DEFAULT_BYTES)
         zstd_scratch: std.compress.zstd.DecompressScratch.new()
         blocks_read: 0u64
+        rows_read: 0u64
         eof: false
     }
 }
 
-/// Read, verify CRC32C, decompress, and decode the next `DataChunk` from the spill stream.
-/// Returns `.None` upon reaching the verified `"EOF1"` footer.
-pub fn SpillReader.next_chunk(mut r: SpillReader) -> Option<columnar.DataChunk> needs { std.sys.Fs } fails { Error } {
-    if r.eof || r.offset >= r.file_size {
-        r.eof = true
-        return .None
-    }
-    if r.offset + 24u64 > r.file_size {
-        fail .Exec { message: "corrupt spill file '${r.path}': truncated block/footer header at ${r.offset}" }
-    }
-    r.io_buf.clear()
-    let got_hdr = try { std.sys.Fs.read_at(r.fd, r.offset, 24u64, mut r.io_buf)? } catch {
-        ioe => fail .Exec { message: "failed to read spill block header '${r.path}': ${std.text.show(ioe)}" }
-    }
-    if got_hdr < 24u64 {
-        fail .Exec { message: "corrupt spill file '${r.path}': short block header" }
-    }
-    let hb = r.io_buf.view_of()
-    let magic = spill_read_u32_le(hb, 0u64)
-    if magic == SPILL_EOF_MAGIC {
-        let expect_crc = spill_read_u32_le(hb, 20u64)
-        let actual_crc = std.hash.crc32c(hb[0..20])
-        if actual_crc != expect_crc {
-            fail .Exec { message: "corrupt spill file '${r.path}': EOF footer CRC32C mismatch" }
-        }
-        let total_blocks = spill_read_u64_le(hb, 4u64)
-        if total_blocks != r.blocks_read {
-            fail .Exec { message: "corrupt spill file '${r.path}': block count mismatch (${r.blocks_read} != $total_blocks)" }
-        }
-        r.offset += 24u64
-        r.eof = true
-        return .None
-    }
-    if magic != SPILL_BLOCK_MAGIC {
-        fail .Exec { message: "corrupt spill file '${r.path}': invalid block magic at ${r.offset}" }
-    }
-    let codec_b = hb[4]
-    let raw_len = spill_read_u32_le(hb, 12u64).to_u64()
-    let comp_len = spill_read_u32_le(hb, 16u64).to_u64()
+priv fn spill_verify_eof_footer(
+    path: str,
+    hb: [u8],
+    blocks_read: u64,
+    rows_read: u64,
+) fails { Error } {
     let expect_crc = spill_read_u32_le(hb, 20u64)
-    if raw_len > SPILL_MAX_RAW_BLOCK_BYTES {
-        fail .Exec { message: "corrupt spill file '${r.path}': block raw_len $raw_len exceeds cap" }
-    }
-    r.offset += 24u64
-    if r.offset + comp_len > r.file_size {
-        fail .Exec { message: "corrupt spill file '${r.path}': truncated block payload" }
-    }
-
-    r.io_buf.clear()
-    let got_pay = try { std.sys.Fs.read_at(r.fd, r.offset, comp_len, mut r.io_buf)? } catch {
-        ioe => fail .Exec { message: "failed to read spill block payload '${r.path}': ${std.text.show(ioe)}" }
-    }
-    if got_pay < comp_len {
-        fail .Exec { message: "corrupt spill file '${r.path}': short block payload" }
-    }
-    r.offset += comp_len
-
-    let pay = r.io_buf.view_of()
-    let actual_crc = std.hash.crc32c(pay)
+    let actual_crc = std.hash.crc32c(hb[0..20])
     if actual_crc != expect_crc {
-        fail .Exec { message: "corrupt spill file '${r.path}': block CRC32C mismatch" }
+        fail .Exec { message: "corrupt spill file '$path': EOF footer CRC32C mismatch" }
     }
+    let total_blocks = spill_read_u64_le(hb, 4u64)
+    if total_blocks != blocks_read {
+        fail .Exec { message: "corrupt spill file '$path': block count mismatch ($blocks_read != $total_blocks)" }
+    }
+    let total_rows = spill_read_u64_le(hb, 12u64)
+    if total_rows != rows_read {
+        fail .Exec { message: "corrupt spill file '$path': row count mismatch ($rows_read != $total_rows)" }
+    }
+}
 
-    let chunk = if codec_b == 0u8 {
-        spill_decode_chunk(pay)?
-    } else if codec_b == 1u8 {
+priv fn SpillReader.decompress_block_payload(
+    mut r: SpillReader,
+    codec_b: u8,
+    raw_len: u64,
+) -> columnar.DataChunk fails { Error } {
+    let pay = r.io_buf.view_of()
+    if codec_b == 0u8 {
+        if pay.len() != raw_len {
+            fail .Exec { message: "corrupt spill block: raw length mismatch (${pay.len()} != $raw_len)" }
+        }
+        return spill_decode_chunk(pay)?
+    }
+    if codec_b == 1u8 {
         r.raw_buf.clear()
         let dec_len = try {
             std.compress.zstd.decompress_with_scratch_into(
@@ -791,11 +582,87 @@ pub fn SpillReader.next_chunk(mut r: SpillReader) -> Option<columnar.DataChunk> 
         if dec_len != raw_len {
             fail .Exec { message: "corrupt spill block: decompressed length mismatch ($dec_len != $raw_len)" }
         }
-        spill_decode_chunk(r.raw_buf.view_of()[0..dec_len])?
-    } else {
-        fail .Exec { message: "corrupt spill file '${r.path}': unsupported codec tag $codec_b" }
+        return spill_decode_chunk(r.raw_buf.view_of()[0..dec_len])?
     }
+    if codec_b == 2u8 {
+        let dec_len = spill_lz4_decompress_into(pay, raw_len, mut r.raw_buf)?
+        return spill_decode_chunk(r.raw_buf.view_of()[0..dec_len])?
+    }
+    fail .Exec { message: "corrupt spill file '${r.path}': unsupported codec tag $codec_b" }
+}
+
+priv fn spill_verify_chunk_schema(
+    path: str,
+    expected_types: [columnar.LogicalType],
+    hdr_rows: u64,
+    chunk: columnar.DataChunk,
+) fails { Error } {
+    if chunk.row_count != hdr_rows {
+        fail .Exec { message: "corrupt spill file '$path': block row_count mismatch (${chunk.row_count} != $hdr_rows)" }
+    }
+    if chunk.columns.len() != expected_types.len() {
+        fail .Exec { message: "corrupt spill file '$path': block column count mismatch" }
+    }
+    for i in 0..expected_types.len() {
+        if chunk.columns[i].ty != expected_types[i] {
+            fail .Exec { message: "corrupt spill file '$path': block column $i type mismatch" }
+        }
+    }
+}
+
+/// Read the next CRC32C-verified `DataChunk` block from `r`, or `.None` at verified EOF.
+pub fn SpillReader.next_chunk(mut r: SpillReader) -> Option<columnar.DataChunk> needs { std.sys.Fs } fails { Error } {
+    if r.eof { return .None }
+    if r.offset >= r.file_size || r.file_size - r.offset < 24u64 {
+        fail .Exec { message: "corrupt spill file '${r.path}': truncated block or missing EOF footer at ${r.offset}" }
+    }
+    r.io_buf.clear()
+    let got_hdr = try { std.sys.Fs.read_at(r.fd, r.offset, 24u64, mut r.io_buf)? } catch {
+        ioe => fail .Exec { message: "failed to read spill block header '${r.path}': ${std.text.show(ioe)}" }
+    }
+    if got_hdr < 24u64 {
+        fail .Exec { message: "corrupt spill file '${r.path}': short block header" }
+    }
+    let hb = r.io_buf.view_of()
+    let magic = spill_read_u32_le(hb, 0u64)
+    if magic == SPILL_EOF_MAGIC {
+        spill_verify_eof_footer(r.path, hb, r.blocks_read, r.rows_read)?
+        r.offset += 24u64
+        r.eof = true
+        return .None
+    }
+    if magic != SPILL_BLOCK_MAGIC || hb[5] != 0u8 || spill_read_u16_le(hb, 6u64) != 0u16 {
+        fail .Exec { message: "corrupt spill file '${r.path}': invalid block magic or reserved header bytes at ${r.offset}" }
+    }
+    let codec_b = hb[4]
+    let hdr_rows = spill_read_u32_le(hb, 8u64).to_u64()
+    let raw_len = spill_read_u32_le(hb, 12u64).to_u64()
+    let comp_len = spill_read_u32_le(hb, 16u64).to_u64()
+    let expect_crc = spill_read_u32_le(hb, 20u64)
+    if raw_len > SPILL_MAX_RAW_BLOCK_BYTES {
+        fail .Exec { message: "corrupt spill file '${r.path}': block raw_len $raw_len exceeds cap" }
+    }
+    r.offset += 24u64
+    if comp_len > r.file_size - r.offset {
+        fail .Exec { message: "corrupt spill file '${r.path}': truncated block payload" }
+    }
+
+    r.io_buf.clear()
+    let got_pay = try { std.sys.Fs.read_at(r.fd, r.offset, comp_len, mut r.io_buf)? } catch {
+        ioe => fail .Exec { message: "failed to read spill block payload '${r.path}': ${std.text.show(ioe)}" }
+    }
+    if got_pay < comp_len {
+        fail .Exec { message: "corrupt spill file '${r.path}': short block payload" }
+    }
+    r.offset += comp_len
+
+    if std.hash.crc32c(r.io_buf.view_of()) != expect_crc {
+        fail .Exec { message: "corrupt spill file '${r.path}': block CRC32C mismatch" }
+    }
+    let chunk = r.decompress_block_payload(codec_b, raw_len)?
+    spill_verify_chunk_schema(r.path, r.col_types.view_of(), hdr_rows, chunk)?
     r.blocks_read += 1u64
+    r.rows_read += chunk.row_count
     .Some(move chunk)
 }
 
@@ -805,20 +672,19 @@ pub fn SpillReader.close(move r: SpillReader) needs { std.sys.Fs } {
     std.sys.Fs.close_quiet(move fd)
 }
 
-/// Delete a spill file and release its size from `quota`.
+/// Delete a spilled temp file and release its disk bytes from `quota`.
+// bandage-ignore-next-line unused-export -- Wave B engine/sql spill wiring
 pub fn remove_spill_file(path: str, quota: TempDirQuota) needs { std.sys.Fs } {
-    let sz = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    let sz = try { std.sys.Fs.stat(path)?.len } catch {
+        std.sys.IoError { .. } => 0u64
+    }
     let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
     quota.release(sz)
 }
 
-// ----------------------------------------------------------------------------
-// Backwards-Compatible High-Level Spill APIs (Backed by Streaming Block Spill)
-// ----------------------------------------------------------------------------
-
-/// Spill columnar `chunks` to disk inside `temp_directory` using streaming 128 KiB
-/// Zstd-compressed blocks with CRC32C verification, enforcing `max_temp_directory_size`.
-/// Returns the written spill file path.
+/// Spill columnar `chunks` to a streaming Zstd-compressed `"DBSP"` v1 temp file under
+/// `settings["TEMP_DIRECTORY"]` (default `/tmp/duckblood_spill`), enforcing
+/// `settings["MAX_TEMP_DIRECTORY_SIZE"]` atomically via `TempDirQuota`.
 pub fn spill_chunks_to_temp(
     settings: Map<str, str>,
     spill_counter: u64,
@@ -826,19 +692,17 @@ pub fn spill_chunks_to_temp(
     schema: columnar.Schema,
     chunks: [columnar.DataChunk],
 ) -> str needs { std.sys.Fs } fails { Error } {
-    let temp_dir = if settings.get_view("TEMP_DIRECTORY") is .Some(td) && !td.trim().is_empty() {
-        td.trim()
-    } else {
-        "/tmp/duckblood_spill"
+    if !spill_disk_enabled(settings) {
+        fail .Exec { message: "Out of Memory Error: cannot spill to disk (temp_directory disabled or max_temp_directory_size is 0)" }
     }
+    let temp_dir = resolve_spill_temp_dir(settings)
     try {
         std.sys.Fs.make_dir_all(temp_dir)?
     } catch {
         ioe => fail .Exec { message: "failed to create temp_directory '$temp_dir': ${std.text.show(ioe)}" }
     }
-    let max_temp = parse_max_temp_dir_size_setting(settings)
-    let quota = TempDirQuota.new(max_temp)
-    if max_temp > 0u64 {
+    let quota = TempDirQuota.from_settings(settings)
+    if quota.max_bytes > 0u64 {
         let existing = temp_dir_used_bytes(temp_dir)
         let _ = quota.used_bytes.store(existing, .Release)
     }
@@ -861,6 +725,7 @@ pub fn spill_chunks_to_temp(
 }
 
 /// Spill columnar `chunks` to temp disk and record the spilled byte footprint in `pool`.
+// bandage-ignore-next-line unused-export -- Wave B engine/sql spill wiring
 pub fn spill_chunks_with_pool(
     pool: engine_core.MemoryPool,
     settings: Map<str, str>,
@@ -879,7 +744,6 @@ pub fn spill_chunks_with_pool(
 /// Streams block-by-block for `"DBSP"` v1 spill files and falls back to Parquet
 /// for legacy `.parquet` spill files.
 pub fn load_spilled_chunks(path: str) -> Vec<columnar.DataChunk> needs { std.sys.Fs } fails { Error } {
-    // Peek magic bytes to dispatch `"DBSP"` streaming block reader vs legacy Parquet.
     let is_dbsp = try {
         let fd = std.sys.Fs.open(path, .Read)?
         defer std.sys.Fs.close_quiet(move fd)
@@ -893,8 +757,7 @@ pub fn load_spilled_chunks(path: str) -> Vec<columnar.DataChunk> needs { std.sys
         let reader = SpillReader.open(path)?
         let out: Vec<columnar.DataChunk> = []
         while true {
-            let nr = try reader.next_chunk()
-            match move nr {
+            match try reader.next_chunk() {
                 .Ok(.Some(ch)) => out.push(move ch)
                 .Ok(.None) => break
                 .Err(e) => {
@@ -907,7 +770,6 @@ pub fn load_spilled_chunks(path: str) -> Vec<columnar.DataChunk> needs { std.sys
         return out
     }
 
-    // Legacy Parquet spill fallback
     let raw = try {
         std.sys.Fs.read(path)?
     } catch {
