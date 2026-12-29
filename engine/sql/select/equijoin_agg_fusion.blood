@@ -1,0 +1,997 @@
+namespace duckblood.engine
+
+priv fn try_exec_equijoin_agg_fusion(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    stmt: sqlparser.SelectStmt,
+    ctes: Map<str, TableData>,
+    outer_vals: Map<str, columnar.Value>,
+) -> Option<QueryResult> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    if !stmt.group_by.is_empty() || stmt.group_by_all || !stmt.grouping_sets.is_empty()
+        || stmt.where_expr.is_some() || stmt.having.is_some() || stmt.qualify.is_some()
+        || stmt.distinct || !stmt.distinct_on.is_empty() || stmt.sample.is_some()
+        || stmt.limit.is_some() || stmt.limit_expr.is_some() || stmt.offset.is_some() || stmt.offset_expr.is_some()
+        || !outer_vals.is_empty() || stmt.items.is_empty()
+    {
+        return .None
+    }
+    let .Some(ftr) = stmt.from else { return .None }
+    let .Join { left: ltr, right: rtr, kind: .Inner, on, using_cols } = arena.table_refs[ftr.raw.to_u64()] else {
+        return .None
+    }
+    if table_ref_has_any_lateral(arena, ftr, 0u32) { return .None }
+    let use_using = using_cols.len() == 1 && !using_cols[0].starts_with("__") && on.is_none()
+    let on_eq_pair: Option<(sqlparser.ExprId, sqlparser.ExprId)> = if !use_using && using_cols.is_empty() {
+        if on is .Some(oid) && arena.exprs[oid.raw.to_u64()] is .Binary { op: .Eq, left: el, right: er } {
+            if arena.exprs[el.raw.to_u64()] is .ColumnRef { .. }
+                && arena.exprs[er.raw.to_u64()] is .ColumnRef { .. }
+            {
+                .Some((el, er))
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    if !use_using && on_eq_pair.is_none() { return .None }
+    // Check for single-item `SUM(l.col + r.col)` or simple COUNT(*)/MIN(col)/MAX(col)/COUNT(col) without DISTINCT/FILTER/ORDER BY
+    let sum_add_pair: Option<(sqlparser.ExprId, sqlparser.ExprId)> = if stmt.items.len() == 1 {
+        if arena.exprs[stmt.items[0].expr.raw.to_u64()] is .FuncCall {
+            name: "SUM", args, distinct: false, filter: .None, order_by, ..
+        } && order_by.is_empty() && args.len() == 1 {
+            if arena.exprs[args[0].raw.to_u64()] is .Binary { op: .Add, left: sl, right: sr }
+                && arena.exprs[sl.raw.to_u64()] is .ColumnRef { .. }
+                && arena.exprs[sr.raw.to_u64()] is .ColumnRef { .. }
+            {
+                .Some((sl, sr))
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    if sum_add_pair.is_some() && !engine_core.shortcut_enabled(eng.settings, "perfect_hash_join") {
+        return .None
+    }
+    if sum_add_pair.is_none() {
+        for it in stmt.items {
+            let .FuncCall { name, args, distinct, filter, order_by, .. } = arena.exprs[it.expr.raw.to_u64()] else {
+                return .None
+            }
+            if distinct || filter.is_some() || !order_by.is_empty() { return .None }
+            if name == "COUNT" {
+                if !(args.is_empty() || arena.exprs[args[0].raw.to_u64()] is .Star { .. } || arena.exprs[args[0].raw.to_u64()] is .ColumnRef { .. }) {
+                    return .None
+                }
+            } else if name == "MIN" || name == "MAX" {
+                if args.len() != 1 || !(arena.exprs[args[0].raw.to_u64()] is .ColumnRef { .. }) {
+                    return .None
+                }
+            } else {
+                return .None
+            }
+        }
+    }
+    // Check no table-level collation on join columns
+    let join_colls: Map<str, str> = Map.new()
+    collect_from_alias_colls(eng, arena, ltr, mut join_colls, 0u32)
+    collect_from_alias_colls(eng, arena, rtr, mut join_colls, 0u32)
+    if !join_colls.is_empty() { return .None }
+
+    let lscan = eval_table_ref_mark(mut eng, arena, ltr, ctes, outer_vals, true, Set.new(), .None, false, false)?
+    let rscan = eval_table_ref_mark(mut eng, arena, rtr, ctes, outer_vals, true, Set.new(), .None, false, false)?
+    let lki: u64 = 0
+    let rki: u64 = 0
+    if use_using {
+        lki = resolve_using_column(lscan.scope, using_cols[0], "left")?
+        rki = resolve_using_column(rscan.scope, using_cols[0], "right")?
+    } else if on_eq_pair is .Some((el, er)) {
+        let .ColumnRef { table: lt, name: ln } = arena.exprs[el.raw.to_u64()] else { return .None }
+        let .ColumnRef { table: rt, name: rn } = arena.exprs[er.raw.to_u64()] else { return .None }
+        if lscan.scope.resolve_column(lt, ln) is .Some(li) && rscan.scope.resolve_column(rt, rn) is .Some(ri) {
+            lki = li
+            rki = ri
+        } else if lscan.scope.resolve_column(rt, rn) is .Some(li) && rscan.scope.resolve_column(lt, ln) is .Some(ri) {
+            lki = li
+            rki = ri
+        } else {
+            return .None
+        }
+    }
+    let l_ty = lscan.scope.schema.columns[lki].ty
+    let r_ty = rscan.scope.schema.columns[rki].ty
+    if !types_hash_compat(l_ty, r_ty) || !(l_ty == r_ty) { return .None }
+    if !(l_ty is .Int64 || l_ty is .Varchar || l_ty is .Date || l_ty is .Timestamp) { return .None }
+
+    let weak_h = engine_core.weak_hash_tags_enabled(eng.settings)
+    let par_on = engine_core.shortcut_enabled(eng.settings, "parallel_scan")
+    let n_threads = std.tasks.Tasks.width()
+
+    // Fast unmaterialized `SUM(l.col + r.col)` equijoin fusion for Int64/Date/Timestamp keys and Int64 values!
+    if sum_add_pair is .Some((sl, sr)) {
+        if !(l_ty is .Int64 || l_ty is .Date || l_ty is .Timestamp) { return .None }
+        let .ColumnRef { table: st1, name: sn1 } = arena.exprs[sl.raw.to_u64()] else { return .None }
+        let .ColumnRef { table: st2, name: sn2 } = arena.exprs[sr.raw.to_u64()] else { return .None }
+        let l1 = lscan.scope.resolve_column(st1, sn1)
+        let r1 = rscan.scope.resolve_column(st1, sn1)
+        let l2 = lscan.scope.resolve_column(st2, sn2)
+        let r2 = rscan.scope.resolve_column(st2, sn2)
+        let lvi: u64 = 0
+        let rvi: u64 = 0
+        if l1 is .Some(lv) && r1.is_none() && r2 is .Some(rv) && l2.is_none() {
+            lvi = lv
+            rvi = rv
+        } else if r1 is .Some(rv) && l1.is_none() && l2 is .Some(lv) && r2.is_none() {
+            lvi = lv
+            rvi = rv
+        } else {
+            return .None
+        }
+        if !(lscan.scope.schema.columns[lvi].ty is .Int64 && rscan.scope.schema.columns[rvi].ty is .Int64) {
+            return .None
+        }
+        let l_rows: u64 = 0
+        for ch in lscan.chunks {
+            if ch.row_count > 0 {
+                if ch.columns[lki].ty != l_ty || !(ch.columns[lvi].ty is .Int64) { return .None }
+                l_rows += ch.row_count
+            }
+        }
+        let r_rows: u64 = 0
+        for ch in rscan.chunks {
+            if ch.row_count > 0 {
+                if ch.columns[rki].ty != r_ty || !(ch.columns[rvi].ty is .Int64) { return .None }
+                r_rows += ch.row_count
+            }
+        }
+        let out_name = if !stmt.items[0].alias.is_empty() {
+            stmt.items[0].alias.clone()
+        } else {
+            expr_default_name(arena, stmt.items[0].expr, 0)
+        }
+        if l_rows == 0 || r_rows == 0 {
+            let cv = columnar.ColumnVector.with_capacity(.Int64, 1)
+            cv.push_null()
+            return .Some(QueryResult {
+                schema: columnar.Schema.new([columnar.ColumnDef { name: move out_name, ty: .Int64 }])
+                chunks: [columnar.DataChunk.from_columns([move cv])]
+                stats: merge_stats(lscan.stats, rscan.stats)
+            })
+        }
+        let build_right = r_rows < l_rows
+        let b_chunks = if build_right { rscan.chunks.view_of() } else { lscan.chunks.view_of() }
+        let p_chunks = if build_right { lscan.chunks.view_of() } else { rscan.chunks.view_of() }
+        let bki = if build_right { rki } else { lki }
+        let bvi = if build_right { rvi } else { lvi }
+        let pki = if build_right { lki } else { rki }
+        let pvi = if build_right { lvi } else { rvi }
+        let bn = if build_right { r_rows } else { l_rows }
+        let ht_cap = next_pow2_min16(bn * 2)
+        let ht_mask = ht_cap - 1
+        let ht_keys: Vec<i64> = Vec.filled(ht_cap, 0i64)
+        let ht_cnts: Vec<u64> = Vec.filled(ht_cap, 0u64)
+        let ht_sums: Vec<i64> = Vec.filled(ht_cap, 0i64)
+        let hk_s = ht_keys.slice_mut(0u64, ht_cap)
+        let hc_s = ht_cnts.slice_mut(0u64, ht_cap)
+        let hs_s = ht_sums.slice_mut(0u64, ht_cap)
+        let min_k: i64 = std.i64.MAX
+        let max_k: i64 = std.i64.MIN
+        let b_min_v: i64 = std.i64.MAX
+        let b_max_v: i64 = std.i64.MIN
+        let any_b = false
+        for ch in b_chunks {
+            let nr = ch.row_count
+            if nr == 0 { continue }
+            let kcol = ch.columns[bki]
+            let vcol = ch.columns[bvi]
+            let k_av = kcol.validity.all_valid
+            let v_av = vcol.validity.all_valid
+            let k_ints = kcol.ints.view_of()
+            let v_ints = vcol.ints.view_of()
+            for r in 0..nr {
+                if (!k_av && !kcol.validity.is_valid(r)) || (!v_av && !vcol.validity.is_valid(r)) { continue }
+                let k = k_ints[r]
+                let v = v_ints[r]
+                if !any_b {
+                    min_k = k
+                    max_k = k
+                    b_min_v = v
+                    b_max_v = v
+                    any_b = true
+                } else {
+                    if k < min_k { min_k = k }
+                    if k > max_k { max_k = k }
+                    if v < b_min_v { b_min_v = v }
+                    if v > b_max_v { b_max_v = v }
+                }
+                let raw_h = k.to_u64().wrapping_mul(0x9E3779B97F4A7C15u64) >> 16
+                let slot = (if weak_h { raw_h & 0xFu64 } else { raw_h }) & ht_mask
+                while hc_s[slot] != 0u64 && hk_s[slot] != k {
+                    slot = (slot + 1) & ht_mask
+                }
+                if hc_s[slot] == 0u64 {
+                    hk_s[slot] = k
+                    hc_s[slot] = 1u64
+                    hs_s[slot] = v
+                } else {
+                    let prev_s = hs_s[slot]
+                    let next_s = prev_s.wrapping_add(v)
+                    if ((prev_s ^ next_s) & (v ^ next_s)) < 0 { return .None }
+                    hc_s[slot] += 1u64
+                    hs_s[slot] = next_s
+                }
+            }
+        }
+        if !any_b {
+            let cv = columnar.ColumnVector.with_capacity(.Int64, 1)
+            cv.push_null()
+            return .Some(QueryResult {
+                schema: columnar.Schema.new([columnar.ColumnDef { name: move out_name, ty: .Int64 }])
+                chunks: [columnar.DataChunk.from_columns([move cv])]
+                stats: merge_stats(lscan.stats, rscan.stats)
+            })
+        }
+        let hk_v = ht_keys.view_of()
+        let hc_v = ht_cnts.view_of()
+        let hs_v = ht_sums.view_of()
+        let use_par_p = par_on && p_chunks.len() >= 4 && n_threads > 1
+        let n_w = if use_par_p { std.num.min(std.num.min(n_threads, p_chunks.len()), 16) } else { 1 }
+        let p_ranges = make_worker_chunk_ranges(p_chunks.len(), n_w)
+        // Worker returns: (ok, any_match, sum_hi, sum_lo, p_min_v, p_max_v)
+        let w_out: Vec<(bool, bool, i64, u64, i64, i64)> = if n_w <= 1 {
+            let ok = true
+            let any_m = false
+            let s_hi: i64 = 0
+            let s_lo: u64 = 0
+            let pmin: i64 = std.i64.MAX
+            let pmax: i64 = std.i64.MIN
+            for ci in 0..p_chunks.len() {
+                let ch = p_chunks[ci]
+                let nr = ch.row_count
+                if nr == 0 { continue }
+                let kcol = ch.columns[pki]
+                let vcol = ch.columns[pvi]
+                let k_av = kcol.validity.all_valid
+                let v_av = vcol.validity.all_valid
+                let k_ints = kcol.ints.view_of()
+                let v_ints = vcol.ints.view_of()
+                for r in 0..nr {
+                    if (!k_av && !kcol.validity.is_valid(r)) || (!v_av && !vcol.validity.is_valid(r)) { continue }
+                    let k = k_ints[r]
+                    if k < min_k || k > max_k { continue }
+                    let raw_h = k.to_u64().wrapping_mul(0x9E3779B97F4A7C15u64) >> 16
+                    let slot = (if weak_h { raw_h & 0xFu64 } else { raw_h }) & ht_mask
+                    while hc_v[slot] != 0u64 {
+                        if hk_v[slot] == k {
+                            let bc = hc_v[slot]
+                            let bs = hs_v[slot]
+                            let pv = v_ints[r]
+                            if !any_m {
+                                pmin = pv
+                                pmax = pv
+                                any_m = true
+                            } else {
+                                if pv < pmin { pmin = pv }
+                                if pv > pmax { pmax = pv }
+                            }
+                            if bc == 1u64 {
+                                let (h1, l1) = engine_expr.agg_i128_add(s_hi, s_lo, pv)
+                                let (h2, l2) = engine_expr.agg_i128_add(h1, l1, bs)
+                                s_hi = h2
+                                s_lo = l2
+                            } else {
+                                // Check bc * pv fits i64 safely; otherwise bail to standard path
+                                if bc > 0x7FFFFFFFu64 || pv > 0x7FFFFFFFi64 || pv < -0x7FFFFFFFi64 {
+                                    ok = false
+                                    break
+                                }
+                                let prod = pv * bc.to_i64()
+                                let (h1, l1) = engine_expr.agg_i128_add(s_hi, s_lo, prod)
+                                let (h2, l2) = engine_expr.agg_i128_add(h1, l1, bs)
+                                s_hi = h2
+                                s_lo = l2
+                            }
+                            break
+                        }
+                        slot = (slot + 1) & ht_mask
+                    }
+                    if !ok { break }
+                }
+                if !ok { break }
+            }
+            [(ok, any_m, s_hi, s_lo, pmin, pmax)]
+        } else {
+            std.tasks.run_workers(
+                n_w,
+                { wid =>
+                    let (cs, ce) = p_ranges[wid]
+                    let ok = true
+                    let any_m = false
+                    let s_hi: i64 = 0
+                    let s_lo: u64 = 0
+                    let pmin: i64 = std.i64.MAX
+                    let pmax: i64 = std.i64.MIN
+                    for ci in cs..ce {
+                        let ch = p_chunks[ci]
+                        let nr = ch.row_count
+                        if nr == 0 { continue }
+                        let kcol = ch.columns[pki]
+                        let vcol = ch.columns[pvi]
+                        let k_av = kcol.validity.all_valid
+                        let v_av = vcol.validity.all_valid
+                        let k_ints = kcol.ints.view_of()
+                        let v_ints = vcol.ints.view_of()
+                        for r in 0..nr {
+                            if (!k_av && !kcol.validity.is_valid(r)) || (!v_av && !vcol.validity.is_valid(r)) { continue }
+                            let k = k_ints[r]
+                            if k < min_k || k > max_k { continue }
+                            let raw_h = k.to_u64().wrapping_mul(0x9E3779B97F4A7C15u64) >> 16
+                            let slot = (if weak_h { raw_h & 0xFu64 } else { raw_h }) & ht_mask
+                            while hc_v[slot] != 0u64 {
+                                if hk_v[slot] == k {
+                                    let bc = hc_v[slot]
+                                    let bs = hs_v[slot]
+                                    let pv = v_ints[r]
+                                    if !any_m {
+                                        pmin = pv
+                                        pmax = pv
+                                        any_m = true
+                                    } else {
+                                        if pv < pmin { pmin = pv }
+                                        if pv > pmax { pmax = pv }
+                                    }
+                                    if bc == 1u64 {
+                                        let (h1, l1) = engine_expr.agg_i128_add(s_hi, s_lo, pv)
+                                        let (h2, l2) = engine_expr.agg_i128_add(h1, l1, bs)
+                                        s_hi = h2
+                                        s_lo = l2
+                                    } else {
+                                        if bc > 0x7FFFFFFFu64 || pv > 0x7FFFFFFFi64 || pv < -0x7FFFFFFFi64 {
+                                            ok = false
+                                            break
+                                        }
+                                        let prod = pv * bc.to_i64()
+                                        let (h1, l1) = engine_expr.agg_i128_add(s_hi, s_lo, prod)
+                                        let (h2, l2) = engine_expr.agg_i128_add(h1, l1, bs)
+                                        s_hi = h2
+                                        s_lo = l2
+                                    }
+                                    break
+                                }
+                                slot = (slot + 1) & ht_mask
+                            }
+                            if !ok { break }
+                        }
+                        if !ok { break }
+                    }
+                    (ok, any_m, s_hi, s_lo, pmin, pmax)
+                },
+            )
+        }
+        let any_m = false
+        let tot_hi: i64 = 0
+        let tot_lo: u64 = 0
+        let p_min_v: i64 = std.i64.MAX
+        let p_max_v: i64 = std.i64.MIN
+        for wr in w_out {
+            let (ok, wm, whi, wlo, wmin, wmax) = wr
+            if !ok { return .None }
+            if wm {
+                if !any_m {
+                    p_min_v = wmin
+                    p_max_v = wmax
+                    any_m = true
+                } else {
+                    if wmin < p_min_v { p_min_v = wmin }
+                    if wmax > p_max_v { p_max_v = wmax }
+                }
+                let (nh, nl) = fast_agg_i128_add_128(tot_hi, tot_lo, whi, wlo)
+                tot_hi = nh
+                tot_lo = nl
+            }
+        }
+        if !any_m {
+            let cv = columnar.ColumnVector.with_capacity(.Int64, 1)
+            cv.push_null()
+            return .Some(QueryResult {
+                schema: columnar.Schema.new([columnar.ColumnDef { name: move out_name, ty: .Int64 }])
+                chunks: [columnar.DataChunk.from_columns([move cv])]
+                stats: merge_stats(lscan.stats, rscan.stats)
+            })
+        }
+        // Guard against per-row `l.col + r.col` i64 overflow; fall back to standard path if any pair could overflow
+        let sum_lo_chk = b_min_v.wrapping_add(p_min_v)
+        let sum_hi_chk = b_max_v.wrapping_add(p_max_v)
+        if ((b_min_v ^ sum_lo_chk) & (p_min_v ^ sum_lo_chk)) < 0
+            || ((b_max_v ^ sum_hi_chk) & (p_max_v ^ sum_hi_chk)) < 0
+        {
+            return .None
+        }
+        if !fast_agg_i128_fits_i64(tot_hi, tot_lo) { return .None }
+        let cv = columnar.ColumnVector.with_capacity(.Int64, 1)
+        cv.push_i64(tot_lo.to_i64())
+        return .Some(QueryResult {
+            schema: columnar.Schema.new([columnar.ColumnDef { name: move out_name, ty: .Int64 }])
+            chunks: [columnar.DataChunk.from_columns([move cv])]
+            stats: merge_stats(lscan.stats, rscan.stats)
+        })
+    }
+
+    let specs: Vec<EquiAggItemSpec> = Vec.with_capacity(stmt.items.len())
+    let any_left_val_agg = false
+    for ii in 0..stmt.items.len() {
+        let it = stmt.items[ii]
+        let out_name = if !it.alias.is_empty() { it.alias.clone() } else { expr_default_name(arena, it.expr, ii) }
+        let .FuncCall { name, args, .. } = arena.exprs[it.expr.raw.to_u64()] else { return .None }
+        if name == "COUNT" && (args.is_empty() || arena.exprs[args[0].raw.to_u64()] is .Star { .. }) {
+            specs.push(EquiAggItemSpec { fn_name: "COUNT", is_star: true, col_idx: 0, out_name })
+        } else if args.len() == 1 && arena.exprs[args[0].raw.to_u64()] is .ColumnRef { table: ct, name: cn } {
+            let li_opt = lscan.scope.resolve_column(ct, cn)
+            let ri_opt = rscan.scope.resolve_column(ct, cn)
+            if ri_opt is .Some(ri) && li_opt.is_none() {
+                specs.push(EquiAggItemSpec { fn_name: name.clone(), is_star: false, col_idx: ri, out_name })
+            } else if li_opt is .Some(li) && ri_opt.is_none() {
+                any_left_val_agg = true
+                specs.push(EquiAggItemSpec { fn_name: name.clone(), is_star: false, col_idx: li, out_name })
+            } else {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    if any_left_val_agg { return .None }
+
+    let total_cnt: u64 = 0
+    let item_cnts: Vec<u64> = Vec.with_capacity(specs.len())
+    let item_ext: Vec<Option<columnar.Value>> = Vec.with_capacity(specs.len())
+    for _si in 0..specs.len() {
+        item_cnts.push(0)
+        item_ext.push(.None)
+    }
+    let all_star_only = for si in 0..specs.len() {
+        if !specs[si].is_star { break false }
+    } else {
+        true
+    }
+    let handled_fast_i64 = false
+    if all_star_only && (l_ty is .Int64 || l_ty is .Date || l_ty is .Timestamp) {
+        let l_rows: u64 = 0
+        let l_ok = for ch in lscan.chunks {
+            if ch.row_count > 0 {
+                if ch.columns[lki].ty != l_ty { break false }
+                l_rows += ch.row_count
+            }
+        } else {
+            true
+        }
+        let r_rows: u64 = 0
+        let r_ok = for ch in rscan.chunks {
+            if ch.row_count > 0 {
+                if ch.columns[rki].ty != r_ty { break false }
+                r_rows += ch.row_count
+            }
+        } else {
+            true
+        }
+        if l_ok && r_ok {
+            if l_rows > 0 && r_rows > 0 {
+                // Build compact unboxed open-addressing count table on the smaller side (zero flatten!) + parallel probe
+                let build_right = r_rows < l_rows
+                let b_chunks = if build_right { rscan.chunks.view_of() } else { lscan.chunks.view_of() }
+                let p_chunks = if build_right { lscan.chunks.view_of() } else { rscan.chunks.view_of() }
+                let bki = if build_right { rki } else { lki }
+                let pki = if build_right { lki } else { rki }
+                let bn = if build_right { r_rows } else { l_rows }
+                let ht_cap = next_pow2_min16(bn * 2)
+                let ht_mask = ht_cap - 1
+                let ht_keys: Vec<i64> = Vec.filled(ht_cap, 0i64)
+                let ht_cnts: Vec<u64> = Vec.filled(ht_cap, 0u64)
+                let hk_s = ht_keys.slice_mut(0u64, ht_cap)
+                let hc_s = ht_cnts.slice_mut(0u64, ht_cap)
+                let min_k: i64 = std.i64.MAX
+                let max_k: i64 = std.i64.MIN
+                let any_b: bool = false
+                for ch in b_chunks {
+                    let nr = ch.row_count
+                    if nr == 0 { continue }
+                    let bcol = ch.columns[bki]
+                    let b_all_v = bcol.validity.all_valid
+                    let b_ints = bcol.ints.view_of()
+                    for bi in 0..nr {
+                        if !b_all_v && !bcol.validity.is_valid(bi) { continue }
+                        let k = b_ints[bi]
+                        if !any_b {
+                            min_k = k
+                            max_k = k
+                            any_b = true
+                        } else {
+                            if k < min_k { min_k = k }
+                            if k > max_k { max_k = k }
+                        }
+                        let raw_h = k.to_u64().wrapping_mul(0x9E3779B97F4A7C15u64) >> 16
+                        let slot = (if weak_h { raw_h & 0xFu64 } else { raw_h }) & ht_mask
+                        while hc_s[slot] != 0u64 && hk_s[slot] != k {
+                            slot = (slot + 1) & ht_mask
+                        }
+                        if hc_s[slot] == 0u64 {
+                            hk_s[slot] = k
+                            hc_s[slot] = 1u64
+                        } else {
+                            hc_s[slot] += 1u64
+                        }
+                    }
+                }
+                if any_b {
+                    let hk_v = ht_keys.view_of()
+                    let hc_v = ht_cnts.view_of()
+                    let use_par_p = par_on && p_chunks.len() >= 4 && n_threads > 1
+                    if use_par_p {
+                        let n_w = std.num.min(std.num.min(n_threads, p_chunks.len()), 16)
+                        let p_ranges = make_worker_chunk_ranges(p_chunks.len(), n_w)
+                        let w_cnts: Vec<u64> = std.tasks.run_workers(
+                            n_w,
+                            { wid =>
+                                let (cs, ce) = p_ranges[wid]
+                                let local_c: u64 = 0
+                                for ci in cs..ce {
+                                    let ch = p_chunks[ci]
+                                    let nr = ch.row_count
+                                    if nr == 0 { continue }
+                                    let pcol = ch.columns[pki]
+                                    let p_all_v = pcol.validity.all_valid
+                                    let p_ints = pcol.ints.view_of()
+                                    for pi in 0..nr {
+                                        if !p_all_v && !pcol.validity.is_valid(pi) { continue }
+                                        let k = p_ints[pi]
+                                        if k < min_k || k > max_k { continue }
+                                        let raw_h = k.to_u64().wrapping_mul(0x9E3779B97F4A7C15u64) >> 16
+                                        let slot = (if weak_h { raw_h & 0xFu64 } else { raw_h }) & ht_mask
+                                        while hc_v[slot] != 0u64 {
+                                            if hk_v[slot] == k {
+                                                local_c += hc_v[slot]
+                                                break
+                                            }
+                                            slot = (slot + 1) & ht_mask
+                                        }
+                                    }
+                                }
+                                local_c
+                            },
+                        )
+                        for wc in w_cnts { total_cnt += wc }
+                    } else {
+                        for ch in p_chunks {
+                            let nr = ch.row_count
+                            if nr == 0 { continue }
+                            let pcol = ch.columns[pki]
+                            let p_all_v = pcol.validity.all_valid
+                            let p_ints = pcol.ints.view_of()
+                            for pi in 0..nr {
+                                if !p_all_v && !pcol.validity.is_valid(pi) { continue }
+                                let k = p_ints[pi]
+                                if k < min_k || k > max_k { continue }
+                                let raw_h = k.to_u64().wrapping_mul(0x9E3779B97F4A7C15u64) >> 16
+                                let slot = (if weak_h { raw_h & 0xFu64 } else { raw_h }) & ht_mask
+                                while hc_v[slot] != 0u64 {
+                                    if hk_v[slot] == k {
+                                        total_cnt += hc_v[slot]
+                                        break
+                                    }
+                                    slot = (slot + 1) & ht_mask
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            handled_fast_i64 = true
+        }
+    }
+    if !handled_fast_i64 {
+    let lchunk = flatten_chunks(lscan.scope.schema, lscan.chunks.view_of())
+    let ln = lchunk.row_count
+    let rchunk = flatten_chunks(rscan.scope.schema, rscan.chunks.view_of())
+    let rn = rchunk.row_count
+    if ln > 0 && rn > 0 {
+        let lhashes: Vec<u64> = []
+        hash_join_col_into(lchunk.columns[lki], false, mut lhashes, false)
+        let rhashes: Vec<u64> = []
+        hash_join_col_into(rchunk.columns[rki], false, mut rhashes, false)
+        // Group `lchunk` by exact key -> `(rep_row, count)` using flat chained HT
+        let ht_cap = next_pow2_min16(ln * 2)
+        let ht_mask = ht_cap - 1
+        let ht_head: Vec<u64> = Vec.with_capacity(ht_cap)
+        for _i in 0..ht_cap { ht_head.push(std.u64.MAX) }
+        let grp_rep: Vec<u64> = []
+        let grp_cnt: Vec<u64> = []
+        let grp_hash: Vec<u64> = []
+        let grp_next: Vec<u64> = []
+        let l_all_v = lchunk.columns[lki].validity.all_valid
+        for l in 0..ln {
+            if !l_all_v && !lchunk.columns[lki].validity.is_valid(l) { continue }
+            let lh = lhashes[l]
+            let slot = lh & ht_mask
+            let cur = ht_head[slot]
+            let found: u64 = std.u64.MAX
+            while cur != std.u64.MAX {
+                if grp_hash[cur] == lh && col_rows_key_eq(lchunk.columns[lki], grp_rep[cur], lchunk.columns[lki], l) {
+                    found = cur
+                    break
+                }
+                cur = grp_next[cur]
+            }
+            if found != std.u64.MAX {
+                grp_cnt[found] += 1
+            } else {
+                let ng = grp_rep.len()
+                grp_rep.push(l)
+                grp_cnt.push(1)
+                grp_hash.push(lh)
+                grp_next.push(ht_head[slot])
+                ht_head[slot] = ng
+            }
+        }
+        let r_all_v = rchunk.columns[rki].validity.all_valid
+        for r in 0..rn {
+            if !r_all_v && !rchunk.columns[rki].validity.is_valid(r) { continue }
+            let rh = rhashes[r]
+            let cur = ht_head[rh & ht_mask]
+            let match_cnt: u64 = 0
+            while cur != std.u64.MAX {
+                if grp_hash[cur] == rh && col_rows_key_eq(lchunk.columns[lki], grp_rep[cur], rchunk.columns[rki], r) {
+                    match_cnt = grp_cnt[cur]
+                    break
+                }
+                cur = grp_next[cur]
+            }
+            if match_cnt == 0 { continue }
+            total_cnt += match_cnt
+            for si in 0..specs.len() {
+                if specs[si].is_star { continue }
+                let ci = specs[si].col_idx
+                let valid_r = rchunk.columns[ci].validity.all_valid || rchunk.columns[ci].validity.is_valid(r)
+                if !valid_r { continue }
+                if specs[si].fn_name == "COUNT" {
+                    item_cnts[si] += match_cnt
+                } else if specs[si].fn_name == "MAX" {
+                    let rv = rchunk.columns[ci].get_value(r)
+                    if item_ext[si] is .Some(cur_m) {
+                        if rv.cmp_sql(cur_m) is .Greater { item_ext[si] = .Some(move rv) }
+                    } else {
+                        item_ext[si] = .Some(move rv)
+                    }
+                } else if specs[si].fn_name == "MIN" {
+                    let rv = rchunk.columns[ci].get_value(r)
+                    if item_ext[si] is .Some(cur_m) {
+                        if rv.cmp_sql(cur_m) is .Less { item_ext[si] = .Some(move rv) }
+                    } else {
+                        item_ext[si] = .Some(move rv)
+                    }
+                }
+            }
+        }
+    }
+    }
+    let out_defs: Vec<columnar.ColumnDef> = Vec.with_capacity(specs.len())
+    let out_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(specs.len())
+    for si in 0..specs.len() {
+        if specs[si].is_star {
+            let cv = columnar.ColumnVector.with_capacity(.Int64, 1)
+            cv.push_i64(total_cnt.to_i64())
+            out_defs.push(columnar.ColumnDef { name: specs[si].out_name.clone(), ty: .Int64 })
+            out_cols.push(move cv)
+        } else if specs[si].fn_name == "COUNT" {
+            let cv = columnar.ColumnVector.with_capacity(.Int64, 1)
+            cv.push_i64(item_cnts[si].to_i64())
+            out_defs.push(columnar.ColumnDef { name: specs[si].out_name.clone(), ty: .Int64 })
+            out_cols.push(move cv)
+        } else {
+            let cty = rscan.scope.schema.columns[specs[si].col_idx].ty
+            let cv = columnar.ColumnVector.with_capacity(cty, 1)
+            if item_ext[si] is .Some(mv) { cv.push_value(mv) } else { cv.push_null() }
+            out_defs.push(columnar.ColumnDef { name: specs[si].out_name.clone(), ty: cty })
+            out_cols.push(move cv)
+        }
+    }
+    .Some(QueryResult {
+        schema: columnar.Schema.new(move out_defs)
+        chunks: [columnar.DataChunk.from_columns(move out_cols)]
+        stats: merge_stats(lscan.stats, rscan.stats)
+    })
+}
+
+priv fn select_body_references_cte_name(
+    arena: sqlparser.AstArena,
+    stmt: sqlparser.SelectStmt,
+    cte_key: str,
+) -> bool {
+    if stmt.from is .Some(tr) && table_ref_references_cte_name(arena, tr, cte_key, 0u32) { return true }
+    for it in stmt.items { if expr_references_cte_name(arena, it.expr, cte_key, 0u32) { return true } }
+    if stmt.where_expr is .Some(w) && expr_references_cte_name(arena, w, cte_key, 0u32) { return true }
+    for g in stmt.group_by { if expr_references_cte_name(arena, g, cte_key, 0u32) { return true } }
+    for gs in stmt.grouping_sets {
+        for ge in gs { if expr_references_cte_name(arena, ge, cte_key, 0u32) { return true } }
+    }
+    if stmt.having is .Some(h) && expr_references_cte_name(arena, h, cte_key, 0u32) { return true }
+    if stmt.qualify is .Some(q) && expr_references_cte_name(arena, q, cte_key, 0u32) { return true }
+    for o in stmt.order_by { if expr_references_cte_name(arena, o.expr, cte_key, 0u32) { return true } }
+    for d in stmt.distinct_on { if expr_references_cte_name(arena, d, cte_key, 0u32) { return true } }
+    if stmt.limit_expr is .Some(le) && expr_references_cte_name(arena, le, cte_key, 0u32) { return true }
+    if stmt.offset_expr is .Some(oe) && expr_references_cte_name(arena, oe, cte_key, 0u32) { return true }
+    false
+}
+
+priv fn filter_referenced_ctes_for_select(
+    arena: sqlparser.AstArena,
+    stmt: sqlparser.SelectStmt,
+) -> Vec<sqlparser.CteDef> fails { engine_core.Error } {
+    let n = stmt.ctes.len()
+    if n == 0 { return [] }
+    let seen: Set<str> = Set.new()
+    let needed: Vec<bool> = Vec.with_capacity(n)
+    let keys: Vec<str> = Vec.with_capacity(n)
+    for i in 0..n {
+        let c = stmt.ctes[i]
+        if c.is_macro {
+            if c.name == "__CTE_SCOPE_SEP__" { seen.clear() }
+            keys.push("")
+            needed.push(true)
+            continue
+        }
+        let ck = Engine.table_key(c.name)
+        if !seen.insert(ck.clone()) {
+            fail .Bind { message: "Duplicate CTE name '${c.name}'" }
+        }
+        let keep = !c.copy_sql.is_empty()
+            || (c.materialized is .Some(true))
+            || select_body_references_cte_name(arena, stmt, ck)
+        keys.push(move ck)
+        needed.push(keep)
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for j in 0..n {
+            if !needed[j] { continue }
+            let cj = stmt.ctes[j]
+            if cj.is_macro || !cj.copy_sql.is_empty() { continue }
+            for i in 0..j {
+                if needed[i] || keys[i].is_empty() { continue }
+                if query_references_cte_name(arena, cj.query, keys[i], 0u32) {
+                    needed[i] = true
+                    changed = true
+                }
+            }
+        }
+    }
+    let out: Vec<sqlparser.CteDef> = Vec.with_capacity(n)
+    for i in 0..n {
+        if needed[i] { out.push(stmt.ctes[i].clone()) }
+    }
+    out
+}
+
+priv fn w29_expr_has_setseed_or_random(arena: sqlparser.AstArena, eid: sqlparser.ExprId, check_random: bool) -> bool {
+    let stack: Vec<sqlparser.ExprId> = [eid]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        match arena.exprs[cur.raw.to_u64()] {
+            .FuncCall { name, args, named_args, filter, .. } => {
+                if name == "SETSEED" && args.len() == 1 { return true }
+                if check_random && (name == "RANDOM" || name == "RAND") && args.is_empty() { return true }
+                for a in args { stack.push(a) }
+                for na in named_args { stack.push(na.1) }
+                if filter is .Some(f) { stack.push(f) }
+            }
+            .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. }
+                | .Collate { expr, .. } | .DynamicInterval { amount: expr, .. } => stack.push(expr)
+            .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+                stack.push(left)
+                stack.push(right)
+            }
+            .Between { expr, lo, hi, .. } => {
+                stack.push(expr)
+                stack.push(lo)
+                stack.push(hi)
+            }
+            .Case { operand, whens, else_expr } => {
+                if operand is .Some(o) { stack.push(o) }
+                for w in whens {
+                    stack.push(w.0)
+                    stack.push(w.1)
+                }
+                if else_expr is .Some(el) { stack.push(el) }
+            }
+            .ListLit(es) | .TupleLit(es) => {
+                for e in es { stack.push(e) }
+            }
+            .StructLit(fs) => {
+                for f in fs { stack.push(f.1) }
+            }
+            .MapLit(ps) => {
+                for p in ps {
+                    stack.push(p.0)
+                    stack.push(p.1)
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn w29_precompute_setseed_and_random(
+    mut eng: Engine,
+    mut arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    mut scope: engine_expr.EvalScope,
+    mut chunks: Vec<columnar.DataChunk>,
+    sq_cache: engine_expr.SubqueryCache,
+    mut next_slot: u64,
+    depth: u32,
+) -> sqlparser.ExprId fails { engine_core.Error } {
+    if depth >= 48u32 { return eid }
+    let has_seed = eng.settings.contains("__SETSEED_PCG__")
+    if depth == 0u32 && !w29_expr_has_setseed_or_random(arena, eid, has_seed) {
+        return eid
+    }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()].clone() {
+        .FuncCall { name, args, named_args, distinct, filter, ignore_nulls, order_by, export_state, star_arg } => {
+            if name == "SETSEED" && args.len() == 1 {
+                for chi in 0..chunks.len() {
+                    let col = engine_expr.eval_expr_chunk_full(arena, args[0], scope, chunks[chi], eng.fts_indexes, sq_cache)?
+                    for r in 0..chunks[chi].row_count {
+                        let v = col.get_value(r)
+                        if v is .Null { continue }
+                        let .Some(s) = engine_expr.value_to_f64(v) else {
+                            fail .Exec { message: "Invalid Input Error: SETSEED requires a numeric value between -1.0 and 1.0" }
+                        }
+                        if std.f64.is_nan(s) || s < -1.0 || s > 1.0 {
+                            fail .Exec { message: "Invalid Input Error: SETSEED value must be between -1.0 and 1.0" }
+                        }
+                        let norm_seed = ((s + 1.0) * 2147483647.0).to_u64()
+                        let st = pcg32_seed(norm_seed)
+                        eng.settings.insert("__SETSEED_PCG__", "$st")
+                    }
+                }
+                return arena.add_expr(.LiteralNull)
+            }
+            if (name == "RANDOM" || name == "RAND") && args.is_empty() && eng.settings.lookup("__SETSEED_PCG__") is .Some(st_str) {
+                if (try std.text.parse_u64(st_str)).ok() is .Some(ctx_st0) {
+                    let ctx_st = ctx_st0
+                    // DuckDB allocates a 64-bit seed per random() occurrence.
+                    let seed_hi = pcg32_next_u32(mut ctx_st).to_u64()
+                    let seed_lo = pcg32_next_u32(mut ctx_st).to_u64()
+                    let local_seed = (seed_hi << 32u64) | seed_lo
+                    eng.settings.insert("__SETSEED_PCG__", "$ctx_st")
+                    let local_st = pcg32_seed(local_seed)
+                    let col_name = "__virt_rand_pcg_$next_slot"
+                    next_slot += 1
+                    for chi in 0..chunks.len() {
+                        let rn = chunks[chi].row_count
+                        let cv = columnar.ColumnVector.with_capacity(.Float64, rn)
+                        for _ in 0..rn {
+                            let rv = pcg32_next_f64(mut local_st)
+                            cv.push_f64(rv)
+                        }
+                        chunks[chi].columns.push(move cv)
+                    }
+                    scope.schema.columns.push(columnar.ColumnDef { name: col_name.clone(), ty: .Float64 })
+                    scope.qualifiers.push("")
+                    return arena.add_expr(.ColumnRef { table: "", name: move col_name })
+                }
+            }
+            let changed = false
+            let nargs: Vec<sqlparser.ExprId> = Vec.with_capacity(args.len())
+            for a in args {
+                let na = w29_precompute_setseed_and_random(mut eng, mut arena, a, mut scope, mut chunks, sq_cache, mut next_slot, nd)?
+                if na != a { changed = true }
+                nargs.push(na)
+            }
+            let nnamed: Vec<(str, sqlparser.ExprId)> = Vec.with_capacity(named_args.len())
+            for na_p in named_args {
+                let nv = w29_precompute_setseed_and_random(mut eng, mut arena, na_p.1, mut scope, mut chunks, sq_cache, mut next_slot, nd)?
+                if nv != na_p.1 { changed = true }
+                nnamed.push((na_p.0.clone(), nv))
+            }
+            if !changed { return eid }
+            arena.add_expr(.FuncCall { name, args: move nargs, named_args: move nnamed, distinct, filter, ignore_nulls, order_by, export_state, star_arg })
+        }
+        .Unary { op, expr } => {
+            let ne = w29_precompute_setseed_and_random(mut eng, mut arena, expr, mut scope, mut chunks, sq_cache, mut next_slot, nd)?
+            if ne == expr { return eid }
+            arena.add_expr(.Unary { op, expr: ne })
+        }
+        .Binary { op, left, right } => {
+            let nl = w29_precompute_setseed_and_random(mut eng, mut arena, left, mut scope, mut chunks, sq_cache, mut next_slot, nd)?
+            let nr = w29_precompute_setseed_and_random(mut eng, mut arena, right, mut scope, mut chunks, sq_cache, mut next_slot, nd)?
+            if nl == left && nr == right { return eid }
+            arena.add_expr(.Binary { op, left: nl, right: nr })
+        }
+        .Cast { expr, target_type, try_cast } => {
+            let ne = w29_precompute_setseed_and_random(mut eng, mut arena, expr, mut scope, mut chunks, sq_cache, mut next_slot, nd)?
+            if ne == expr { return eid }
+            arena.add_expr(.Cast { expr: ne, target_type, try_cast })
+        }
+        .Try(expr) => {
+            let ne = w29_precompute_setseed_and_random(mut eng, mut arena, expr, mut scope, mut chunks, sq_cache, mut next_slot, nd)?
+            if ne == expr { return eid }
+            arena.add_expr(.Try(ne))
+        }
+        .ListLit(es) => {
+            let changed = false
+            let nes: Vec<sqlparser.ExprId> = Vec.with_capacity(es.len())
+            for e in es {
+                let ne = w29_precompute_setseed_and_random(mut eng, mut arena, e, mut scope, mut chunks, sq_cache, mut next_slot, nd)?
+                if ne != e { changed = true }
+                nes.push(ne)
+            }
+            if !changed { return eid }
+            arena.add_expr(.ListLit(move nes))
+        }
+        .TupleLit(es) => {
+            let changed = false
+            let nes: Vec<sqlparser.ExprId> = Vec.with_capacity(es.len())
+            for e in es {
+                let ne = w29_precompute_setseed_and_random(mut eng, mut arena, e, mut scope, mut chunks, sq_cache, mut next_slot, nd)?
+                if ne != e { changed = true }
+                nes.push(ne)
+            }
+            if !changed { return eid }
+            arena.add_expr(.TupleLit(move nes))
+        }
+        .StructLit(fs) => {
+            let changed = false
+            let nfs: Vec<(str, sqlparser.ExprId)> = Vec.with_capacity(fs.len())
+            for f in fs {
+                let ne = w29_precompute_setseed_and_random(mut eng, mut arena, f.1, mut scope, mut chunks, sq_cache, mut next_slot, nd)?
+                if ne != f.1 { changed = true }
+                nfs.push((f.0.clone(), ne))
+            }
+            if !changed { return eid }
+            arena.add_expr(.StructLit(move nfs))
+        }
+        .Case { operand, whens, else_expr } => {
+            let changed = false
+            let nop: Option<sqlparser.ExprId> = match operand {
+                .Some(o) => {
+                    let no = w29_precompute_setseed_and_random(mut eng, mut arena, o, mut scope, mut chunks, sq_cache, mut next_slot, nd)?
+                    if no != o { changed = true }
+                    .Some(no)
+                }
+                .None => .None
+            }
+            let nwhens: Vec<(sqlparser.ExprId, sqlparser.ExprId)> = Vec.with_capacity(whens.len())
+            for w in whens {
+                let nw0 = w29_precompute_setseed_and_random(mut eng, mut arena, w.0, mut scope, mut chunks, sq_cache, mut next_slot, nd)?
+                let nw1 = w29_precompute_setseed_and_random(mut eng, mut arena, w.1, mut scope, mut chunks, sq_cache, mut next_slot, nd)?
+                if nw0 != w.0 || nw1 != w.1 { changed = true }
+                nwhens.push((nw0, nw1))
+            }
+            let nelse: Option<sqlparser.ExprId> = match else_expr {
+                .Some(el) => {
+                    let nel = w29_precompute_setseed_and_random(mut eng, mut arena, el, mut scope, mut chunks, sq_cache, mut next_slot, nd)?
+                    if nel != el { changed = true }
+                    .Some(nel)
+                }
+                .None => .None
+            }
+            if !changed { return eid }
+            arena.add_expr(.Case { operand: nop, whens: move nwhens, else_expr: nelse })
+        }
+        _ => eid
+    }
+}

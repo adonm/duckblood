@@ -1,0 +1,1080 @@
+namespace duckblood.engine
+
+priv fn eval_arg_bool_outer(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    outer_vals: Map<str, columnar.Value>,
+) -> bool needs { std.sys.Clock } fails { engine_core.Error } {
+    if arena.exprs[eid.raw.to_u64()] is .LiteralBool(b) { return b }
+    let v = eval_arg_val_outer(mut eng, arena, eid, outer_vals)?
+    match v {
+        .Bool(b) => b
+        .Int64(x) => x != 0
+        .Float64(f) => f != 0.0
+        .Varchar(s) => {
+            let up = sqlparser.to_upper_ascii(s.trim())
+            if up == "TRUE" || up == "T" || up == "1" || up == "YES" || up == "ON" { true }
+            else if up == "FALSE" || up == "F" || up == "0" || up == "NO" || up == "OFF" { false }
+            else { fail .Bind { message: "expected boolean argument" } }
+        }
+        _ => fail .Bind { message: "expected boolean argument" }
+    }
+}
+
+priv fn eval_arg_i64_outer(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    outer_vals: Map<str, columnar.Value>,
+) -> i64 needs { std.sys.Clock } fails { engine_core.Error } {
+    if arena.exprs[eid.raw.to_u64()] is .LiteralInt(n) { return n }
+    let v = eval_arg_val_outer(mut eng, arena, eid, outer_vals)?
+    match v {
+        .Int64(x) => x
+        .Float64(f) => f.to_i64()
+        .Bool(b) => if b { 1i64 } else { 0i64 }
+        .Varchar(s) => match (try std.num.parse_i64(s.trim())).ok() {
+            .Some(x) => x
+            .None => fail .Bind { message: "expected integer argument" }
+        }
+        _ => fail .Bind { message: "expected integer argument" }
+    }
+}
+
+priv fn eval_arg_str_outer(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    outer_vals: Map<str, columnar.Value>,
+) -> str needs { std.sys.Clock } fails { engine_core.Error } {
+    if arena.exprs[eid.raw.to_u64()] is .LiteralStr(s) { return s.clone() }
+    let v = eval_arg_val_outer(mut eng, arena, eid, outer_vals)?
+    if v is .Null { return "" }
+    v.to_display_str()
+}
+
+priv fn eval_arg_interval_outer(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    outer_vals: Map<str, columnar.Value>,
+) -> Option<(i64, i64, i64)> needs { std.sys.Clock } fails { engine_core.Error } {
+    if engine_expr.extract_interval_expr(arena, eid) is .Some(iv) {
+        return .Some(iv)
+    }
+    let v = eval_arg_val_outer(mut eng, arena, eid, outer_vals)?
+    if v is .Null { return .None }
+    engine_expr.parse_interval_string(v.to_display_str())
+}
+
+priv fn build_i64_range_chunk(start: i64, step: i64, start_idx: u64, count: u64) -> columnar.DataChunk {
+    let vals = Vec.filled(count, 0i64)
+    let vm = vals.view_of_mut()
+    let cur = start.wrapping_add(step.wrapping_mul(start_idx.to_i64()))
+    for i in 0..count {
+        vm[i] = cur
+        cur = cur.wrapping_add(step)
+    }
+    columnar.DataChunk.from_columns([columnar.ColumnVector.from_i64(move vals)])
+}
+
+priv fn scan_range_tvf(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    args: [sqlparser.ExprId],
+    alias: str,
+    inclusive: bool,
+    col_name: str,
+    outer_vals: Map<str, columnar.Value>,
+) -> ScanOutput needs { std.sys.Clock, std.tasks.Tasks } fails { engine_core.Error } {
+    scan_range_tvf_capped(mut eng, arena, args, alias, inclusive, col_name, outer_vals, .None)?
+}
+
+priv fn scan_range_tvf_capped(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    args: [sqlparser.ExprId],
+    alias: str,
+    inclusive: bool,
+    col_name: str,
+    outer_vals: Map<str, columnar.Value>,
+    max_rows: Option<u64>,
+) -> ScanOutput needs { std.sys.Clock, std.tasks.Tasks } fails { engine_core.Error } {
+    if args.is_empty() || args.len() > 3 {
+        fail .Bind { message: "$col_name() expects 1 to 3 arguments" }
+    }
+    let v0 = eval_arg_val_outer(mut eng, arena, args[0], outer_vals)?
+    let v1_opt: Option<columnar.Value> = if args.len() >= 2 {
+        .Some(eval_arg_val_outer(mut eng, arena, args[1], outer_vals)?)
+    } else {
+        .None
+    }
+    // DuckDB returns 0 rows when any bound is NULL
+    let any_null = v0 is .Null || (v1_opt is .Some(.Null))
+    let is_tz_range = engine_expr.expr_is_timestamptz(arena, args[0])
+        || (args.len() >= 2 && engine_expr.expr_is_timestamptz(arena, args[1]))
+        || engine_expr.value_is_timestamptz(v0)
+        || (v1_opt is .Some(v1_t) && engine_expr.value_is_timestamptz(v1_t))
+    let is_temporal = is_tz_range
+        || v0 is .Date(_) || v0 is .Timestamp(_)
+        || (v1_opt is .Some(.Date(_))) || (v1_opt is .Some(.Timestamp(_)))
+    if is_temporal {
+        if args.len() < 2 {
+            fail .Bind { message: "$col_name() with temporal bounds requires start, stop, and step arguments" }
+        }
+        let range_sq = init_sq_cache(mut eng)
+        let qual = if alias.is_empty() { col_name.clone() } else { alias.clone() }
+        let out_col_ty: columnar.LogicalType = if is_tz_range { .Varchar } else { .Timestamp }
+        let out_schema = columnar.Schema.new([
+            columnar.ColumnDef { name: col_name.clone(), ty: out_col_ty },
+        ])
+        if any_null {
+            return ScanOutput { scope: engine_expr.EvalScope.from_schema(out_schema, qual), chunks: [], stats: QueryStats {} }
+        }
+        let start_us: i64 = match v0 {
+            .Timestamp(us) => {
+                if us >= engine_expr.TS_POS_INF || us <= engine_expr.TS_NEG_INF {
+                    fail .Exec { message: "Invalid Input Error: Infinite value is not allowed in $col_name()" }
+                }
+                us
+            }
+            .Date(d) => {
+                if d >= engine_expr.DATE_POS_INF || d <= engine_expr.DATE_NEG_INF {
+                    fail .Exec { message: "Invalid Input Error: Infinite value is not allowed in $col_name()" }
+                }
+                d.wrapping_mul(86_400_000_000)
+            }
+            .Varchar(_) => match engine_expr.parse_timestamptz_val_exact(v0, range_sq) {
+                .Some((us, _)) => {
+                    if us >= engine_expr.TS_POS_INF || us <= engine_expr.TS_NEG_INF {
+                        fail .Exec { message: "Invalid Input Error: Infinite value is not allowed in $col_name()" }
+                    }
+                    us
+                }
+                .None => fail .Bind { message: "$col_name() temporal start must be DATE or TIMESTAMP" }
+            }
+            _ => fail .Bind { message: "$col_name() temporal start must be DATE or TIMESTAMP" }
+        }
+        let v1_val = v1_opt ?? .Null
+        let stop_us: i64 = match v1_val {
+            .Timestamp(us) => {
+                if us >= engine_expr.TS_POS_INF || us <= engine_expr.TS_NEG_INF {
+                    fail .Exec { message: "Invalid Input Error: Infinite value is not allowed in $col_name()" }
+                }
+                us
+            }
+            .Date(d) => {
+                if d >= engine_expr.DATE_POS_INF || d <= engine_expr.DATE_NEG_INF {
+                    fail .Exec { message: "Invalid Input Error: Infinite value is not allowed in $col_name()" }
+                }
+                d.wrapping_mul(86_400_000_000)
+            }
+            .Varchar(_) => match engine_expr.parse_timestamptz_val_exact(v1_val, range_sq) {
+                .Some((us, _)) => {
+                    if us >= engine_expr.TS_POS_INF || us <= engine_expr.TS_NEG_INF {
+                        fail .Exec { message: "Invalid Input Error: Infinite value is not allowed in $col_name()" }
+                    }
+                    us
+                }
+                .None => fail .Bind { message: "$col_name() temporal stop must be DATE or TIMESTAMP" }
+            }
+            _ => fail .Bind { message: "$col_name() temporal stop must be DATE or TIMESTAMP" }
+        }
+        let (mo, dy, us) = if args.len() == 3 {
+            let iv_opt = eval_arg_interval_outer(mut eng, arena, args[2], outer_vals)?
+            match iv_opt {
+                .Some(iv) => iv
+                .None => {
+                    return ScanOutput { scope: engine_expr.EvalScope.from_schema(out_schema, qual), chunks: [], stats: QueryStats {} }
+                }
+            }
+        } else {
+            (0i64, 1i64, 0i64)
+        }
+        if mo == 0 && dy == 0 && us == 0 {
+            fail .Exec { message: "Invalid Input Error: interval cannot be 0" }
+        }
+        if (mo > 0 || dy > 0 || us > 0) && (mo < 0 || dy < 0 || us < 0) {
+            fail .Exec { message: "Invalid Input Error: Interval cannot have mixed signs in $col_name()" }
+        }
+        let neg = engine_expr.interval_is_negative(mo, dy, us)
+        let chunks: Vec<columnar.DataChunk> = []
+        let step_k: i64 = 0
+        let emitted: u64 = 0
+        let next_mem_check: u64 = 65536
+        let start_val = columnar.Value.Timestamp(start_us)
+        let prev_us: i64 = start_us
+        let t_done = false
+        loop {
+            if t_done { break }
+            if max_rows is .Some(mr) && emitted >= mr { break }
+            let col = columnar.ColumnVector.with_capacity(out_col_ty, columnar.STANDARD_VECTOR_SIZE)
+            while col.len < columnar.STANDARD_VECTOR_SIZE {
+                if max_rows is .Some(mr) && emitted >= mr { break }
+                let cur_us_opt: Option<i64> = if step_k == 0 {
+                    .Some(start_us)
+                } else if is_tz_range {
+                    let tz_v = engine_expr.eval_add_interval_tz_step(
+                        start_val,
+                        mo.wrapping_mul(step_k),
+                        dy.wrapping_mul(step_k),
+                        us.wrapping_mul(step_k),
+                        range_sq,
+                    )?
+                    match engine_expr.parse_timestamptz_val_exact(tz_v, range_sq) {
+                        .Some((u, _)) => .Some(u)
+                        .None => .None
+                    }
+                } else {
+                    match engine_expr.eval_add_interval(start_val, mo.wrapping_mul(step_k), dy.wrapping_mul(step_k), us.wrapping_mul(step_k), false) {
+                        .Timestamp(u) => .Some(u)
+                        _ => .None
+                    }
+                }
+                let .Some(cur_us) = cur_us_opt else {
+                    t_done = true
+                    break
+                }
+                if cur_us >= engine_expr.TS_POS_INF || cur_us <= engine_expr.TS_NEG_INF {
+                    t_done = true
+                    break
+                }
+                if step_k > 0 && ((!neg && cur_us <= prev_us) || (neg && cur_us >= prev_us)) {
+                    t_done = true
+                    break
+                }
+                let ok = if !neg {
+                    if inclusive { cur_us <= stop_us } else { cur_us < stop_us }
+                } else {
+                    if inclusive { cur_us >= stop_us } else { cur_us > stop_us }
+                }
+                if !ok {
+                    t_done = true
+                    break
+                }
+                if is_tz_range {
+                    col.push_value(engine_expr.format_timestamptz_session(cur_us, 0, range_sq)?)
+                } else {
+                    col.push_value(.Timestamp(cur_us))
+                }
+                prev_us = cur_us
+                emitted += 1
+                step_k += 1
+            }
+            if col.len == 0 { break }
+            chunks.push(columnar.DataChunk.from_columns([move col]))
+            if emitted >= next_mem_check {
+                engine_core.check_memory_limit(eng.settings, emitted * 8)?
+                next_mem_check += 65536
+            }
+        }
+        return ScanOutput {
+            scope: engine_expr.EvalScope.from_schema(out_schema, qual)
+            chunks
+            stats: QueryStats {}
+        }
+    }
+    let schema = columnar.Schema.new([
+        columnar.ColumnDef { name: col_name.clone(), ty: .Int64 },
+    ])
+    let qual = if alias.is_empty() { col_name.clone() } else { alias.clone() }
+    if any_null {
+        return ScanOutput { scope: engine_expr.EvalScope.from_schema(schema, qual), chunks: [], stats: QueryStats {} }
+    }
+    let v2_opt: Option<columnar.Value> = if args.len() == 3 {
+        let v2 = eval_arg_val_outer(mut eng, arena, args[2], outer_vals)?
+        if v2 is .Null {
+            return ScanOutput { scope: engine_expr.EvalScope.from_schema(schema, qual), chunks: [], stats: QueryStats {} }
+        }
+        .Some(move v2)
+    } else {
+        .None
+    }
+    let (start, stop, step) = if args.len() == 1 {
+        let stp = match v0 {
+            .Int64(x) => x
+            .Float64(f) => f.to_i64()
+            _ => fail .Bind { message: "expected integer argument" }
+        }
+        (0i64, stp, 1i64)
+    } else if args.len() == 2 {
+        let s0 = match v0 {
+            .Int64(x) => x
+            .Float64(f) => f.to_i64()
+            _ => fail .Bind { message: "expected integer argument" }
+        }
+        let s1 = match v1_opt ?? .Null {
+            .Int64(x) => x
+            .Float64(f) => f.to_i64()
+            _ => fail .Bind { message: "expected integer argument" }
+        }
+        (s0, s1, 1i64)
+    } else {
+        let s0 = match v0 {
+            .Int64(x) => x
+            .Float64(f) => f.to_i64()
+            _ => fail .Bind { message: "expected integer argument" }
+        }
+        let s1 = match v1_opt ?? .Null {
+            .Int64(x) => x
+            .Float64(f) => f.to_i64()
+            _ => fail .Bind { message: "expected integer argument" }
+        }
+        let s2 = match v2_opt ?? .Null {
+            .Int64(x) => x
+            .Float64(f) => f.to_i64()
+            _ => fail .Bind { message: "expected integer argument" }
+        }
+        (s0, s1, s2)
+    }
+    if step == 0 {
+        fail .Exec { message: "Invalid Input Error: interval cannot be 0" }
+    }
+    let raw_cnt: u64 = if step > 0 {
+        if inclusive {
+            if start > stop {
+                0u64
+            } else {
+                let dist = stop.wrapping_sub(start).to_u64()
+                (dist / step.to_u64()).saturating_add(1u64)
+            }
+        } else if start >= stop {
+            0u64
+        } else {
+            let dist_m1 = stop.wrapping_sub(start).to_u64() - 1u64
+            (dist_m1 / step.to_u64()) + 1u64
+        }
+    } else {
+        let step_u = 0u64.wrapping_sub(step.to_u64())
+        if inclusive {
+            if start < stop {
+                0u64
+            } else {
+                let dist = start.wrapping_sub(stop).to_u64()
+                (dist / step_u).saturating_add(1u64)
+            }
+        } else if start <= stop {
+            0u64
+        } else {
+            let dist_m1 = start.wrapping_sub(stop).to_u64() - 1u64
+            (dist_m1 / step_u) + 1u64
+        }
+    }
+    let total_rows = match max_rows {
+        .Some(mr) => std.num.min(raw_cnt, mr)
+        .None => raw_cnt
+    }
+    if total_rows == 0u64 {
+        return ScanOutput {
+            scope: engine_expr.EvalScope.from_schema(schema, qual)
+            chunks: []
+            stats: QueryStats {}
+        }
+    }
+    if total_rows >= 65536u64 {
+        engine_core.check_memory_limit(eng.settings, total_rows.saturating_mul(8u64))?
+    }
+    let v_sz = columnar.STANDARD_VECTOR_SIZE
+    let n_chunks = (total_rows + v_sz - 1u64) / v_sz
+    let n_threads = std.tasks.Tasks.width()
+    let use_par = total_rows >= 32768u64
+        && n_chunks >= 2u64
+        && n_threads > 1u64
+        && engine_core.shortcut_enabled(eng.settings, "parallel_scan")
+    let chunks: Vec<columnar.DataChunk> = if use_par {
+        let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16u64)
+        let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
+        let parts: Vec<Vec<columnar.DataChunk>> = std.tasks.run_workers(n_workers, { wid =>
+            let (cs, ce) = ranges[wid]
+            let local: Vec<columnar.DataChunk> = Vec.with_capacity(ce - cs)
+            for ci in cs..ce {
+                let base_idx = ci * v_sz
+                let cnt = std.num.min(v_sz, total_rows - base_idx)
+                local.push(build_i64_range_chunk(start, step, base_idx, cnt))
+            }
+            local
+        })
+        let out_c: Vec<columnar.DataChunk> = Vec.with_capacity(n_chunks)
+        for p in move parts {
+            for ch in move p { out_c.push(move ch) }
+        }
+        out_c
+    } else {
+        let out_c: Vec<columnar.DataChunk> = Vec.with_capacity(n_chunks)
+        for ci in 0..n_chunks {
+            let base_idx = ci * v_sz
+            let cnt = std.num.min(v_sz, total_rows - base_idx)
+            out_c.push(build_i64_range_chunk(start, step, base_idx, cnt))
+        }
+        out_c
+    }
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(schema, qual)
+        chunks
+        stats: QueryStats {}
+    }
+}
+
+priv fn scan_repeat_tvf(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    args: [sqlparser.ExprId],
+    alias: str,
+    outer_vals: Map<str, columnar.Value>,
+) -> ScanOutput needs { std.sys.Clock } fails { engine_core.Error } {
+    scan_repeat_tvf_capped(mut eng, arena, args, alias, outer_vals, .None)?
+}
+
+priv fn scan_repeat_tvf_capped(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    args: [sqlparser.ExprId],
+    alias: str,
+    outer_vals: Map<str, columnar.Value>,
+    max_rows: Option<u64>,
+) -> ScanOutput needs { std.sys.Clock } fails { engine_core.Error } {
+    if args.len() != 2 {
+        fail .Bind { message: "repeat() table function expects 2 arguments (value, count)" }
+    }
+    let dummy_scope = engine_expr.EvalScope.from_schema(columnar.Schema.new([]), "")
+    let dummy_chunk = columnar.DataChunk { columns: [], row_count: 1 }
+    let sq = init_sq_cache(mut eng)
+    sq.outer_vals = outer_vals.clone()
+    let val_c = engine_expr.eval_expr_chunk_full(arena, args[0], dummy_scope, dummy_chunk, eng.fts_indexes, sq)?
+    let val = val_c.get_value(0)
+    let cnt = eval_arg_i64_outer(mut eng, arena, args[1], outer_vals)?
+    let raw_rows: u64 = if cnt <= 0 { 0 } else { cnt.to_u64() }
+    let n_rows: u64 = match max_rows {
+        .Some(mr) => std.num.min(raw_rows, mr)
+        .None => raw_rows
+    }
+    let ty = if val is .Null { columnar.LogicalType.Varchar } else { val.ty() }
+    let schema = columnar.Schema.new([
+        columnar.ColumnDef { name: "column0", ty },
+    ])
+    let chunks: Vec<columnar.DataChunk> = []
+    let rem = n_rows
+    let emitted: u64 = 0
+    let next_mem_check: u64 = 65536
+    while rem > 0 {
+        let take = std.num.min(rem, columnar.STANDARD_VECTOR_SIZE)
+        let col = columnar.ColumnVector.constant(val, take)
+        chunks.push(columnar.DataChunk.from_columns([move col]))
+        rem -= take
+        emitted += take
+        if emitted >= next_mem_check {
+            engine_core.check_memory_limit(eng.settings, emitted * 8)?
+            next_mem_check += 65536
+        }
+    }
+    let qual = if alias.is_empty() { "repeat" } else { alias.clone() }
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(schema, qual)
+        chunks
+        stats: QueryStats {}
+    }
+}
+
+priv fn merge_stats(a: QueryStats, b: QueryStats) -> QueryStats {
+    QueryStats {
+        rows_returned: a.rows_returned + b.rows_returned
+        row_groups_total: a.row_groups_total + b.row_groups_total
+        row_groups_pruned: a.row_groups_pruned + b.row_groups_pruned
+        cols_total: a.cols_total + b.cols_total
+        cols_projected: a.cols_projected + b.cols_projected
+        footer_cache_hit: a.footer_cache_hit || b.footer_cache_hit
+        dict_cache_hits: a.dict_cache_hits + b.dict_cache_hits
+        elapsed_ns: a.elapsed_ns + b.elapsed_ns
+    }
+}
+
+@overflow(wrap)
+priv fn pcg32_next_u32(mut state: u64) -> u32 {
+    let old = state
+    state = old * 6364136223846793005u64 + 1442695040888963407u64
+    let xorshifted = ((((old >> 18u64) ^ old) >> 27u64) & 0xFFFFFFFFu64).to_u32()
+    let rot = ((old >> 59u64) & 31u64).to_u32()
+    let neg_rot = (0u32 - rot) & 31u32
+    (xorshifted >> rot) | (xorshifted << neg_rot)
+}
+
+@overflow(wrap)
+priv fn pcg32_seed(init_state: u64) -> u64 {
+    let state: u64 = 0u64
+    let _ = pcg32_next_u32(mut state)
+    state = state + init_state
+    let _ = pcg32_next_u32(mut state)
+    state
+}
+
+priv fn pcg32_next_f64(mut state: u64) -> f64 {
+    let hi = pcg32_next_u32(mut state).to_u64()
+    let lo = pcg32_next_u32(mut state).to_u64()
+    let bits = (hi << 32u64) | lo
+    bits.to_f64() / 18446744073709551616.0
+}
+
+priv fn validate_sample_params(amount: f64, is_percent: bool, method: str) fails { engine_core.Error } {
+    if amount < 0.0 || !std.f64.is_finite(amount) {
+        fail .Exec { message: "SAMPLE amount cannot be negative" }
+    }
+    let m_up = sqlparser.to_upper_ascii(method.trim())
+    if !is_percent && (m_up == "RESERVOIR" || m_up.is_empty()) && amount > 1000000000.0 {
+        fail .Exec { message: "Binder Error: Sample rows $amount out of range (max 1000000000)" }
+    }
+}
+
+priv fn apply_sample(
+    schema: columnar.Schema,
+    chunks: [columnar.DataChunk],
+    amount: f64,
+    is_percent: bool,
+    method: str,
+    seed_opt: Option<i64>,
+) -> Vec<columnar.DataChunk> fails { engine_core.Error } {
+    validate_sample_params(amount, is_percent, method)?
+    let flat = flatten_chunks(schema, chunks)
+    let n = flat.row_count
+    if n == 0 { return [] }
+    let init_seed: u64 = match seed_opt {
+        .Some(s) => s.to_u64()
+        .None => 0x517CC1B727220A95u64
+    }
+    let rng = pcg32_seed(init_seed)
+    let m_up = sqlparser.to_upper_ascii(method.trim())
+    if is_percent {
+        let pct = if amount > 100.0 { 100.0 } else { amount }
+        if pct <= 0.0 { return [] }
+        if pct >= 100.0 { return chunkify(flat) }
+        let prob = pct / 100.0
+        if m_up == "BERNOULLI" {
+            let sel = columnar.SelectionVector.with_capacity(n)
+            for r in 0..n {
+                if pcg32_next_f64(mut rng) < prob {
+                    sel.indices.push(r.to_u32())
+                }
+            }
+            if sel.is_empty() { return [] }
+            return chunkify(flat.apply_selection(sel))
+        }
+        if m_up == "SYSTEM" {
+            let sel = columnar.SelectionVector.with_capacity(n)
+            let chunk_sz: u64 = 2048
+            let base: u64 = 0
+            while base < n {
+                let end_r = std.num.min(base + chunk_sz, n)
+                if pcg32_next_f64(mut rng) < prob {
+                    for r in base..end_r {
+                        sel.indices.push(r.to_u32())
+                    }
+                }
+                base = end_r
+            }
+            if sel.is_empty() { return [] }
+            return chunkify(flat.apply_selection(sel))
+        }
+        let target_k = std.num.min(std.f64.round(n.to_f64() * prob).to_u64(), n)
+        if target_k == 0 { return [] }
+        let pool: Vec<u64> = Vec.with_capacity(n)
+        for r in 0..n { pool.push(r) }
+        for i in 0..target_k {
+            let rv = pcg32_next_u32(mut rng).to_u64()
+            let j = i + (rv % (n - i))
+            let tmp = pool[i]
+            pool[i] = pool[j]
+            pool[j] = tmp
+        }
+        let picked: Vec<u64> = Vec.with_capacity(target_k)
+        for i in 0..target_k { picked.push(pool[i]) }
+        picked.sort()
+        let sel = columnar.SelectionVector.with_capacity(target_k)
+        for r in picked { sel.indices.push(r.to_u32()) }
+        return chunkify(flat.apply_selection(sel))
+    }
+    let target_k = std.num.min(std.f64.floor(amount).to_u64(), n)
+    if target_k == 0 { return [] }
+    if target_k >= n { return chunkify(flat) }
+    let pool: Vec<u64> = Vec.with_capacity(n)
+    for r in 0..n { pool.push(r) }
+    for i in 0..target_k {
+        let rv = pcg32_next_u32(mut rng).to_u64()
+        let j = i + (rv % (n - i))
+        let tmp = pool[i]
+        pool[i] = pool[j]
+        pool[j] = tmp
+    }
+    let picked: Vec<u64> = Vec.with_capacity(target_k)
+    for i in 0..target_k { picked.push(pool[i]) }
+    picked.sort()
+    let sel = columnar.SelectionVector.with_capacity(target_k)
+    for r in picked { sel.indices.push(r.to_u32()) }
+    chunkify(flat.apply_selection(sel))
+}
+
+priv fn scope_resolve_strict(scope: engine_expr.EvalScope, table: str, name: str) -> Option<u64> {
+    if table.is_empty() { return scope.resolve_column("", name) }
+    let target_col = sqlparser.to_upper_ascii(name)
+    let target_tbl = sqlparser.to_upper_ascii(table)
+    for i in 0..scope.schema.len() {
+        if sqlparser.to_upper_ascii(scope.qualifiers[i]) == target_tbl
+            && sqlparser.to_upper_ascii(scope.schema.columns[i].name) == target_col
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn scope_has_qualifier(scope: engine_expr.EvalScope, table: str) -> bool {
+    let target_tbl = sqlparser.to_upper_ascii(table)
+    if target_tbl.is_empty() { return false }
+    for q in scope.qualifiers {
+        if sqlparser.to_upper_ascii(q) == target_tbl { return true }
+    }
+    false
+}
+
+priv fn expr_refs_scope(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: engine_expr.EvalScope,
+) -> bool {
+    let stack: Vec<sqlparser.ExprId> = [eid]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        match arena.exprs[cur.raw.to_u64()] {
+            .ColumnRef { table, name } => {
+                if scope_resolve_strict(scope, table, name).is_some() { return true }
+                if !table.is_empty() && !scope_has_qualifier(scope, table) && scope_resolve_strict(scope, "", table).is_some() {
+                    return true
+                }
+            }
+            .Subquery(qid) | .Exists { query: qid, .. } => {
+                let lquals: Set<str> = Set.new()
+                for q in scope.qualifiers { if !q.is_empty() { let _ = lquals.insert(sqlparser.to_upper_ascii(q)) } }
+                let lcols: Set<str> = Set.new()
+                for c in scope.schema.columns { let _ = lcols.insert(sqlparser.to_upper_ascii(c.name)) }
+                if query_refs_outer_qual(arena, qid, lquals) || query_refs_outer_col_name(arena, qid, lquals, lcols) {
+                    return true
+                }
+            }
+            _ => engine_expr.push_expr_children_full(arena, cur, mut stack)
+        }
+    }
+    false
+}
+
+priv fn collect_known_local_cols_for_tr(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    ctes: Map<str, TableData>,
+    extra_cte_cols: Map<str, Set<str>>,
+    mut out: Set<str>,
+    depth: u32,
+) -> bool {
+    if depth >= 32u32 { return false }
+    let nd = depth + 1u32
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Table { name, col_aliases, .. } => {
+            if !col_aliases.is_empty() {
+                for ca in col_aliases { let _ = out.insert(sqlparser.to_upper_ascii(ca)) }
+                return true
+            }
+            let key = Engine.table_key(name)
+            if extra_cte_cols.get_view(key) is .Some(cs) {
+                for c in cs.items_view() { let _ = out.insert(c.clone()) }
+                return true
+            }
+            if ctes.get_view(key) is .Some(td) {
+                for c in td.schema.columns { let _ = out.insert(sqlparser.to_upper_ascii(c.name)) }
+                return true
+            }
+            let rkey = resolve_table_key(eng, name)
+            if eng.tables.get_view(rkey) is .Some(td) {
+                for c in td.schema.columns { let _ = out.insert(sqlparser.to_upper_ascii(c.name)) }
+                return true
+            }
+            if eng.settings.get_view("__VIEW_COLS__$key") is .Some(vcj) {
+                if (try std.json.decode<Vec<str>>(vcj.to_owned())).ok() is .Some(vcs) && !vcs.is_empty() {
+                    for vc in vcs { let _ = out.insert(sqlparser.to_upper_ascii(vc)) }
+                    return true
+                }
+            }
+            false
+        }
+        .TableFunc { name, alias, col_aliases, with_ordinality, .. } => {
+            if !col_aliases.is_empty() {
+                for ca in col_aliases { let _ = out.insert(sqlparser.to_upper_ascii(ca)) }
+                if with_ordinality { let _ = out.insert("ORDINALITY") }
+                return true
+            }
+            if name == "RANGE" || name == "GENERATE_SERIES" || name == "UNNEST" {
+                let _ = out.insert(name.clone())
+                if !alias.is_empty() { let _ = out.insert(sqlparser.to_upper_ascii(alias)) }
+                if with_ordinality { let _ = out.insert("ORDINALITY") }
+                return true
+            }
+            false
+        }
+        .Subquery { query, col_aliases, .. } => {
+            if !col_aliases.is_empty() {
+                for ca in col_aliases { let _ = out.insert(sqlparser.to_upper_ascii(ca)) }
+                return true
+            }
+            if arena.queries[query.raw.to_u64()] is .Select(ist) {
+                let all_known = true
+                for ii in 0..ist.items.len() {
+                    let it = ist.items[ii]
+                    match arena.exprs[it.expr.raw.to_u64()] {
+                        .Star { .. } | .Columns { .. } => {
+                            if ist.from is .Some(ifr) {
+                                if !collect_known_local_cols_for_tr(eng, arena, ifr, ctes, extra_cte_cols, mut out, nd) {
+                                    all_known = false
+                                }
+                            } else {
+                                all_known = false
+                            }
+                        }
+                        _ => {
+                            let nm = if !it.alias.is_empty() {
+                                it.alias.clone()
+                            } else {
+                                expr_default_name(arena, it.expr, ii)
+                            }
+                            let _ = out.insert(sqlparser.to_upper_ascii(nm))
+                        }
+                    }
+                }
+                return all_known
+            }
+            false
+        }
+        .Join { left, right, .. } => {
+            let a = collect_known_local_cols_for_tr(eng, arena, left, ctes, extra_cte_cols, mut out, nd)
+            let b = collect_known_local_cols_for_tr(eng, arena, right, ctes, extra_cte_cols, mut out, nd)
+            a && b
+        }
+        .Sample { source, .. } =>
+            collect_known_local_cols_for_tr(eng, arena, source, ctes, extra_cte_cols, mut out, nd)
+        _ => false
+    }
+}
+
+priv fn expr_has_outer_ref_checked(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    lquals: Set<str>,
+    lcols: Set<str>,
+    local_quals: Set<str>,
+    local_cols: Set<str>,
+    local_cols_known: bool,
+    ctes: Map<str, TableData>,
+    depth: u32,
+) -> bool {
+    if depth >= 32u32 { return false }
+    let nd = depth + 1u32
+    let stack: Vec<sqlparser.ExprId> = [eid]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        match arena.exprs[cur.raw.to_u64()] {
+            .ColumnRef { table, name } => {
+                if !table.is_empty() {
+                    let up_t = sqlparser.to_upper_ascii(table)
+                    if lquals.contains(up_t) && !local_quals.contains(up_t) {
+                        return true
+                    }
+                } else if local_cols_known {
+                    let up_n = sqlparser.to_upper_ascii(name)
+                    if lcols.contains(up_n) && !local_cols.contains(up_n) {
+                        return true
+                    }
+                }
+            }
+            .Subquery(sq) | .Exists { query: sq, .. } => {
+                if query_has_implicit_lateral_ref(eng, arena, sq, lquals, lcols, ctes, nd) {
+                    return true
+                }
+            }
+            .InSubquery { expr, query, .. } => {
+                stack.push(expr)
+                if query_has_implicit_lateral_ref(eng, arena, query, lquals, lcols, ctes, nd) {
+                    return true
+                }
+            }
+            .QuantifiedCmp { left, right_query, right_expr, .. } => {
+                stack.push(left)
+                if right_expr is .Some(re) { stack.push(re) }
+                if right_query is .Some(sq) && query_has_implicit_lateral_ref(eng, arena, sq, lquals, lcols, ctes, nd) {
+                    return true
+                }
+            }
+            .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. }
+                | .Collate { expr, .. } | .DynamicInterval { amount: expr, .. } => stack.push(expr)
+            .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+                stack.push(right)
+                stack.push(left)
+            }
+            .Slice { expr, start, stop, step } => {
+                stack.push(expr)
+                if start is .Some(s) { stack.push(s) }
+                if stop is .Some(e) { stack.push(e) }
+                if step is .Some(st) { stack.push(st) }
+            }
+            .Between { expr, lo, hi, .. } => {
+                stack.push(hi)
+                stack.push(lo)
+                stack.push(expr)
+            }
+            .InList { expr, items, .. } => {
+                stack.push(expr)
+                for it in items { stack.push(it) }
+            }
+            .Case { operand, whens, else_expr } => {
+                if operand is .Some(o) { stack.push(o) }
+                for w in whens {
+                    stack.push(w.0)
+                    stack.push(w.1)
+                }
+                if else_expr is .Some(el) { stack.push(el) }
+            }
+            .FuncCall { args, named_args, filter, order_by, .. } => {
+                for a in args { stack.push(a) }
+                for na in named_args { stack.push(na.1) }
+                if filter is .Some(f) { stack.push(f) }
+                for o in order_by { stack.push(o.expr) }
+            }
+            .Window { func, spec } => {
+                stack.push(func)
+                for p in spec.partition_by { stack.push(p) }
+                for o in spec.order_by { stack.push(o.expr) }
+            }
+            .ListLit(es) | .TupleLit(es) => { for e in es { stack.push(e) } }
+            .StructLit(fs) => { for f in fs { stack.push(f.1) } }
+            .MapLit(ps) => { for p in ps { stack.push(p.0); stack.push(p.1) } }
+            .Star { table, replace, .. } => {
+                if !table.is_empty() {
+                    let up_t = sqlparser.to_upper_ascii(table)
+                    if lquals.contains(up_t) && !local_quals.contains(up_t) { return true }
+                }
+                for r in replace { stack.push(r.0) }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn table_ref_exprs_have_outer_ref(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    lquals: Set<str>,
+    lcols: Set<str>,
+    local_quals: Set<str>,
+    local_cols: Set<str>,
+    local_cols_known: bool,
+    ctes: Map<str, TableData>,
+    depth: u32,
+) -> bool {
+    if depth >= 32u32 { return false }
+    let nd = depth + 1u32
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Subquery { query, .. } =>
+            query_has_implicit_lateral_ref(eng, arena, query, lquals, lcols, ctes, nd)
+        .TableFunc { args, named_args, .. } => {
+            for a in args {
+                if expr_has_outer_ref_checked(eng, arena, a, lquals, lcols, local_quals, local_cols, true, ctes, nd) {
+                    return true
+                }
+            }
+            for na in named_args {
+                if expr_has_outer_ref_checked(eng, arena, na.1, lquals, lcols, local_quals, local_cols, true, ctes, nd) {
+                    return true
+                }
+            }
+            false
+        }
+        .Join { left, right, on, .. } => {
+            if on is .Some(oe)
+                && expr_has_outer_ref_checked(eng, arena, oe, lquals, lcols, local_quals, local_cols, local_cols_known, ctes, nd)
+            {
+                return true
+            }
+            table_ref_exprs_have_outer_ref(eng, arena, left, lquals, lcols, local_quals, local_cols, local_cols_known, ctes, nd)
+                || table_ref_exprs_have_outer_ref(eng, arena, right, lquals, lcols, local_quals, local_cols, local_cols_known, ctes, nd)
+        }
+        .Sample { source, .. } | .Pivot { source, .. } | .Unpivot { source, .. } =>
+            table_ref_exprs_have_outer_ref(eng, arena, source, lquals, lcols, local_quals, local_cols, local_cols_known, ctes, nd)
+        _ => false
+    }
+}
+
+priv fn query_has_implicit_lateral_ref(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+    lquals: Set<str>,
+    lcols: Set<str>,
+    ctes: Map<str, TableData>,
+    depth: u32,
+) -> bool {
+    if depth >= 32u32 || (lquals.is_empty() && lcols.is_empty()) { return false }
+    let nd = depth + 1u32
+    match arena.queries[qid.raw.to_u64()] {
+        .Select(st) => {
+            let extra_cte_cols: Map<str, Set<str>> = Map.new()
+            for cte in st.ctes {
+                if query_has_implicit_lateral_ref(eng, arena, cte.query, lquals, lcols, ctes, nd) { return true }
+                if !cte.columns.is_empty() {
+                    let s: Set<str> = Set.new()
+                    for c in cte.columns { let _ = s.insert(sqlparser.to_upper_ascii(c)) }
+                    extra_cte_cols.insert(Engine.table_key(cte.name), move s)
+                }
+            }
+            let local_quals: Set<str> = Set.new()
+            let local_cols: Set<str> = Set.new()
+            let local_cols_known = match st.from {
+                .None => true
+                .Some(tr_id) => {
+                    query_collect_local_quals(arena, tr_id, mut local_quals)
+                    collect_known_local_cols_for_tr(eng, arena, tr_id, ctes, extra_cte_cols, mut local_cols, 0u32)
+                }
+            }
+            // Select aliases also shadow outer columns inside WHERE/GROUP/HAVING/ORDER
+            for it in st.items {
+                if !it.alias.is_empty() { let _ = local_cols.insert(sqlparser.to_upper_ascii(it.alias)) }
+            }
+            if st.from is .Some(tr_id)
+                && table_ref_exprs_have_outer_ref(eng, arena, tr_id, lquals, lcols, local_quals, local_cols, local_cols_known, ctes, nd)
+            {
+                return true
+            }
+            for it in st.items {
+                if expr_has_outer_ref_checked(eng, arena, it.expr, lquals, lcols, local_quals, local_cols, local_cols_known, ctes, nd) {
+                    return true
+                }
+            }
+            if st.where_expr is .Some(w)
+                && expr_has_outer_ref_checked(eng, arena, w, lquals, lcols, local_quals, local_cols, local_cols_known, ctes, nd)
+            {
+                return true
+            }
+            for g in st.group_by {
+                if expr_has_outer_ref_checked(eng, arena, g, lquals, lcols, local_quals, local_cols, local_cols_known, ctes, nd) {
+                    return true
+                }
+            }
+            if st.having is .Some(h)
+                && expr_has_outer_ref_checked(eng, arena, h, lquals, lcols, local_quals, local_cols, local_cols_known, ctes, nd)
+            {
+                return true
+            }
+            if st.qualify is .Some(q)
+                && expr_has_outer_ref_checked(eng, arena, q, lquals, lcols, local_quals, local_cols, local_cols_known, ctes, nd)
+            {
+                return true
+            }
+            for o in st.order_by {
+                if expr_has_outer_ref_checked(eng, arena, o.expr, lquals, lcols, local_quals, local_cols, local_cols_known, ctes, nd) {
+                    return true
+                }
+            }
+            false
+        }
+        .SetOp { left, right, .. } =>
+            query_has_implicit_lateral_ref(eng, arena, left, lquals, lcols, ctes, nd)
+                || query_has_implicit_lateral_ref(eng, arena, right, lquals, lcols, ctes, nd)
+        _ => false
+    }
+}
+
+priv fn query_has_explicit_lateral_ref_to_scope(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+    lquals: Set<str>,
+    lcols: Set<str>,
+    ctes: Map<str, TableData>,
+) -> bool {
+    match arena.queries[qid.raw.to_u64()] {
+        .Select(st) => match st.from {
+            .Some(tr_id) => table_ref_has_explicit_lateral_ref_to_scope(eng, arena, tr_id, lquals, lcols, ctes)
+            .None => false
+        }
+        .SetOp { left, right, .. } =>
+            query_has_explicit_lateral_ref_to_scope(eng, arena, left, lquals, lcols, ctes)
+                || query_has_explicit_lateral_ref_to_scope(eng, arena, right, lquals, lcols, ctes)
+        _ => false
+    }
+}
+
+priv fn table_ref_has_explicit_lateral_ref_to_scope(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    lquals: Set<str>,
+    lcols: Set<str>,
+    ctes: Map<str, TableData>,
+) -> bool {
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Subquery { lateral, query, .. } => {
+            if lateral {
+                return query_has_implicit_lateral_ref(eng, arena, query, lquals, lcols, ctes, 0u32)
+            }
+            query_has_explicit_lateral_ref_to_scope(eng, arena, query, lquals, lcols, ctes)
+        }
+        .TableFunc { lateral, args, named_args, .. } => {
+            if !lateral { return false }
+            let empty_s: Set<str> = Set.new()
+            for a in args {
+                if expr_has_outer_ref_checked(eng, arena, a, lquals, lcols, empty_s, empty_s, true, ctes, 0u32) {
+                    return true
+                }
+            }
+            for na in named_args {
+                if expr_has_outer_ref_checked(eng, arena, na.1, lquals, lcols, empty_s, empty_s, true, ctes, 0u32) {
+                    return true
+                }
+            }
+            false
+        }
+        .Join { left, right, .. } =>
+            table_ref_has_explicit_lateral_ref_to_scope(eng, arena, left, lquals, lcols, ctes)
+                || table_ref_has_explicit_lateral_ref_to_scope(eng, arena, right, lquals, lcols, ctes)
+        .Pivot { source, .. } | .Unpivot { source, .. } | .Sample { source, .. } | .MatchRecognize { source, .. } =>
+            table_ref_has_explicit_lateral_ref_to_scope(eng, arena, source, lquals, lcols, ctes)
+        _ => false
+    }
+}
+
+priv fn table_ref_has_implicit_lateral_subquery(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    lquals: Set<str>,
+    lcols: Set<str>,
+    ctes: Map<str, TableData>,
+) -> bool {
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Subquery { lateral, query, .. } => {
+            if lateral { return false }
+            if query_has_explicit_lateral_ref_to_scope(eng, arena, query, lquals, lcols, ctes) {
+                // Parenthesized join group containing an explicit LATERAL referencing outer scope: check non-lateral siblings
+                if arena.queries[query.raw.to_u64()] is .Select(st) && st.from is .Some(inner_fr) {
+                    return table_ref_has_implicit_lateral_subquery(eng, arena, inner_fr, lquals, lcols, ctes)
+                }
+                return false
+            }
+            query_has_implicit_lateral_ref(eng, arena, query, lquals, lcols, ctes, 0u32)
+        }
+        .Join { left, right, .. } =>
+            table_ref_has_implicit_lateral_subquery(eng, arena, left, lquals, lcols, ctes)
+                || table_ref_has_implicit_lateral_subquery(eng, arena, right, lquals, lcols, ctes)
+        .Pivot { source, .. } | .Unpivot { source, .. } | .Sample { source, .. } | .MatchRecognize { source, .. } =>
+            table_ref_has_implicit_lateral_subquery(eng, arena, source, lquals, lcols, ctes)
+        _ => false
+    }
+}

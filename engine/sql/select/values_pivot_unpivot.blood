@@ -1,0 +1,782 @@
+namespace duckblood.engine
+
+priv fn eval_values_query(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    rows: [Vec<sqlparser.ExprId>],
+    order_by: [sqlparser.OrderItem],
+    limit: Option<u64>,
+    offset: Option<u64>,
+    ctes: Map<str, TableData>,
+    outer_vals: Map<str, columnar.Value>,
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    if rows.is_empty() {
+        return QueryResult {
+            schema: columnar.Schema.new([])
+            chunks: []
+            stats: QueryStats {}
+        }
+    }
+    let ncols = rows[0].len()
+    for r in 1..rows.len() {
+        if rows[r].len() != ncols {
+            fail .Bind { message: "VALUES lists must all be the same length" }
+        }
+    }
+    let dummy_scope = engine_expr.EvalScope.from_schema(columnar.Schema.new([]), "")
+    let dummy_chunk = columnar.DataChunk { columns: [], row_count: 1 }
+    let sq_cache = init_sq_cache(mut eng)
+    sq_cache.outer_vals = outer_vals.clone()
+    let empty_quals: Set<str> = Set.new()
+    let dummy_corr: Set<sqlparser.QueryId> = Set.new()
+    for r in 0..rows.len() {
+        for c in 0..rows[r].len() {
+            materialize_expr_subqueries(mut eng, arena, rows[r][c], ctes, empty_quals, mut sq_cache, mut dummy_corr)?
+        }
+    }
+
+    let grid: Vec<Vec<columnar.Value>> = Vec.with_capacity(rows.len())
+    let col_tys: Vec<columnar.LogicalType> = Vec.with_capacity(ncols)
+    for _c in 0..ncols { col_tys.push(.Null) }
+    for r in 0..rows.len() {
+        let rvals: Vec<columnar.Value> = Vec.with_capacity(ncols)
+        for c in 0..ncols {
+            let col = eval_expr_chunk_seq(mut eng, arena, rows[r][c], dummy_scope, dummy_chunk, sq_cache)?
+            let v = col.get_value(0)
+            if !(v is .Null) {
+                col_tys[c] = promote_logical_type(col_tys[c], v.ty())
+            } else if !(col.ty is .Null) {
+                col_tys[c] = promote_logical_type(col_tys[c], col.ty)
+            }
+            rvals.push(move v)
+        }
+        grid.push(move rvals)
+    }
+    let defs: Vec<columnar.ColumnDef> = Vec.with_capacity(ncols)
+    let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(ncols)
+    for c in 0..ncols {
+        let inferred_sql_ty = infer_values_col_sql_type(eng.settings, arena, rows, c)
+        let is_tz_col = inferred_sql_ty == "TIMESTAMPTZ" || inferred_sql_ty == "TIMESTAMP WITH TIME ZONE" || inferred_sql_ty == "TIMESTAMPTZ_NS"
+        let is_tz_ns = inferred_sql_ty == "TIMESTAMPTZ_NS"
+        let ty: columnar.LogicalType = if is_tz_col || col_tys[c] is .Null { .Varchar } else { col_tys[c] }
+        let use_f64 = if !is_tz_col && ty is .Varchar {
+            let st = sqlparser.to_upper_ascii(inferred_sql_ty.trim())
+            if st == "DOUBLE" || st == "FLOAT" || st == "FLOAT4" || st == "FLOAT8" || st == "REAL" {
+                for r in 0..grid.len() {
+                    if grid[r][c] is .Varchar(fs) && (try std.num.parse_f64(fs.trim())).is_err() { break false }
+                } else { true }
+            } else { false }
+        } else { false }
+        let eff_ty = if use_f64 { columnar.LogicalType.Float64 } else { ty }
+        defs.push(columnar.ColumnDef { name: "col$c", ty: eff_ty })
+        let cv = columnar.ColumnVector.with_capacity(eff_ty, rows.len())
+        for r in 0..grid.len() {
+            if is_tz_col {
+                let gv = grid[r][c]
+                if gv is .Varchar(sv) && !engine_expr.expr_is_timestamptz(arena, rows[r][c]) {
+                    cv.push_value(engine_expr.cast_varchar_to_timestamptz_tz(sv, is_tz_ns, sq_cache)?)
+                } else if gv is .Timestamp(us) {
+                    cv.push_value(engine_expr.format_timestamptz_session(us, 0, sq_cache)?)
+                } else { cv.push_value(gv) }
+            } else if use_f64 && grid[r][c] is .Varchar(fs) && (try std.num.parse_f64(fs.trim())).ok() is .Some(fv) {
+                cv.push_value(.Float64(fv))
+            } else { cv.push_value(grid[r][c]) }
+        }
+        cols.push(move cv)
+    }
+    let schema = columnar.Schema.new(move defs)
+    let chs = chunkify(columnar.DataChunk.from_columns(move cols))
+    let projected_types: Vec<str> = []
+    if !order_by.is_empty() {
+        for ci in 0..ncols {
+            projected_types.push(if schema.columns[ci].ty is .Varchar {
+                infer_values_col_sql_type(eng.settings, arena, rows, ci)
+            } else { "" })
+        }
+    }
+    let ord = apply_order_by_ext(arena, order_by, eng.settings, schema, projected_types.view_of(), chs.view_of(), .None, [])?
+    let lim = apply_limit_offset(ord.view_of(), limit, offset)
+    let rc: u64 = 0
+    for c in lim { rc += c.row_count }
+    QueryResult { schema, chunks: lim, stats: QueryStats { rows_returned: rc } }
+}
+
+priv fn expr_has_qualified_col(arena: sqlparser.AstArena, eid: sqlparser.ExprId, depth: u32) -> bool {
+    if depth >= 64u32 { return false }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { table, .. } => !table.is_empty()
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. }
+            | .Collate { expr, .. } | .DynamicInterval { amount: expr, .. } =>
+            expr_has_qualified_col(arena, expr, nd)
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } =>
+            expr_has_qualified_col(arena, left, nd) || expr_has_qualified_col(arena, right, nd)
+        .Between { expr, lo, hi, .. } =>
+            expr_has_qualified_col(arena, expr, nd)
+                || expr_has_qualified_col(arena, lo, nd)
+                || expr_has_qualified_col(arena, hi, nd)
+        .FuncCall { args, named_args, filter, .. } => {
+            for a in args { if expr_has_qualified_col(arena, a, nd) { return true } }
+            for na in named_args { if expr_has_qualified_col(arena, na.1, nd) { return true } }
+            if filter is .Some(f) && expr_has_qualified_col(arena, f, nd) { return true }
+            false
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(o) && expr_has_qualified_col(arena, o, nd) { return true }
+            for w in whens {
+                if expr_has_qualified_col(arena, w.0, nd) || expr_has_qualified_col(arena, w.1, nd) { return true }
+            }
+            if else_expr is .Some(el) && expr_has_qualified_col(arena, el, nd) { return true }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn expr_is_empty_row_lit(arena: sqlparser.AstArena, eid: sqlparser.ExprId, depth: u32) -> bool {
+    if depth >= 32u32 { return false }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .FuncCall { name, args, .. } => {
+            if name == "ROW" && args.is_empty() { return true }
+            for a in args { if expr_is_empty_row_lit(arena, a, nd) { return true } }
+            false
+        }
+        .TupleLit(es) => {
+            if es.is_empty() { return true }
+            for e in es { if expr_is_empty_row_lit(arena, e, nd) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn dedup_col_name_ci(base: str, mut used_names: Set<str>) -> str {
+    let base_up = sqlparser.to_upper_ascii(base)
+    if used_names.insert(base_up) {
+        return base.clone()
+    }
+    let k: u64 = 1
+    loop {
+        let cand = "${base}_$k"
+        let cand_up = sqlparser.to_upper_ascii(cand)
+        if used_names.insert(cand_up) {
+            return cand
+        }
+        k += 1
+    }
+}
+
+priv fn eval_pivot_query(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    source: sqlparser.TableRefId,
+    on_col: sqlparser.ExprId,
+    using_exprs: [sqlparser.SelectItem],
+    group_by: [sqlparser.ExprId],
+    order_by: [sqlparser.OrderItem],
+    limit: Option<u64>,
+    offset: Option<u64>,
+    ctes: Map<str, TableData>,
+    outer_vals: Map<str, columnar.Value>,
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    eval_pivot_query_ext(
+        mut eng,
+        arena,
+        source,
+        on_col,
+        using_exprs,
+        group_by,
+        order_by,
+        limit,
+        offset,
+        ctes,
+        outer_vals,
+        .None,
+    )?
+}
+
+priv fn pivot_default_val_label(v: columnar.Value) -> str {
+    match v {
+        .Null => "NULL"
+        .Varchar(s) => if s.is_empty() { "''" } else { s.clone() }
+        _ => v.to_display_str()
+    }
+}
+
+priv fn pivot_is_reserved_col_ident(name: str) -> bool {
+    let up = sqlparser.to_upper_ascii(name)
+    up == "RANGE" || up == "ORDER" || up == "GROUP" || up == "SELECT" || up == "FROM"
+        || up == "WHERE" || up == "LIMIT" || up == "OFFSET" || up == "TABLE" || up == "VALUES"
+        || up == "INDEX" || up == "KEY" || up == "CHECK" || up == "DEFAULT" || up == "ALL"
+}
+
+priv fn pivot_using_default_suffix(arena: sqlparser.AstArena, eid: sqlparser.ExprId, idx: u64) -> str {
+    match arena.exprs[eid.raw.to_u64()] {
+        .FuncCall { name, args, star_arg, distinct, .. } => {
+            let fn_low = engine_expr.to_lower_ascii(name)
+            if star_arg {
+                return "${fn_low}_star()"
+            }
+            let ap: Vec<str> = Vec.with_capacity(args.len())
+            for a in args {
+                let s = match arena.exprs[a.raw.to_u64()] {
+                    .ColumnRef { table, name: cn } => {
+                        let cdisp = if pivot_is_reserved_col_ident(cn) { "\"$cn\"" } else { cn.clone() }
+                        if table.is_empty() { cdisp } else { "$table.$cdisp" }
+                    }
+                    _ => expr_default_name(arena, a, 0)
+                }
+                ap.push(move s)
+            }
+            let dp = if distinct { "DISTINCT " } else { "" }
+            "$fn_low($dp${std.text.join(ap, ", ")})"
+        }
+        _ => expr_default_name(arena, eid, idx)
+    }
+}
+
+priv fn pivot_tuple_join_val(v: columnar.Value) -> columnar.Value {
+    if v is .Varchar(s) && engine_expr.parse_json_list(s.trim()) is .Some(elems) {
+        let parts: Vec<str> = Vec.with_capacity(elems.len())
+        for el in elems {
+            parts.push(match el {
+                .Null => "NULL"
+                _ => el.to_display_str()
+            })
+        }
+        return .Varchar(std.text.join(parts, "_"))
+    }
+    v.clone()
+}
+
+priv fn eval_pivot_query_ext(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    source: sqlparser.TableRefId,
+    on_col: sqlparser.ExprId,
+    using_exprs: [sqlparser.SelectItem],
+    group_by: [sqlparser.ExprId],
+    order_by: [sqlparser.OrderItem],
+    limit: Option<u64>,
+    offset: Option<u64>,
+    ctes: Map<str, TableData>,
+    outer_vals: Map<str, columnar.Value>,
+    explicit_in_vals: Option<Vec<(columnar.Value, str)>>,
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    pivot_validate_using_clause(arena, using_exprs)?
+
+    let eff_on_col = on_col
+    let eff_explicit_in = explicit_in_vals.clone()
+    if eff_explicit_in.is_none() {
+        if arena.exprs[on_col.raw.to_u64()] is .InList { expr: real_on, items: in_items, negated: false } {
+            eff_on_col = real_on
+            let dummy_s = engine_expr.EvalScope.from_schema(columnar.Schema.new([]), "")
+            let dummy_c = columnar.DataChunk { columns: [], row_count: 1 }
+            let in_sq = init_sq_cache(mut eng)
+            in_sq.outer_vals = outer_vals.clone()
+            let parsed_in: Vec<(columnar.Value, str)> = Vec.with_capacity(in_items.len())
+            for it_e in in_items {
+                if expr_is_empty_row_lit(arena, it_e, 0u32) {
+                    fail .Bind { message: "Binder Error: PIVOT IN list cannot contain empty ROW()" }
+                }
+                let vc = engine_expr.eval_expr_chunk_full(arena, it_e, dummy_s, dummy_c, eng.fts_indexes, in_sq)?
+                let val = vc.get_value(0)
+                let lbl = pivot_default_val_label(val)
+                parsed_in.push((move val, move lbl))
+            }
+            eff_explicit_in = .Some(move parsed_in)
+        }
+    }
+
+    // Validate PIVOT ON expression: no windows, no aggregates, must reference at least one column
+    if engine_expr.expr_has_window(arena, eff_on_col) {
+        fail .Bind { message: "Binder Error: PIVOT ON expression cannot contain window functions" }
+    }
+    if engine_expr.exec_expr_has_aggregate(arena, eff_on_col) {
+        fail .Bind { message: "Binder Error: PIVOT ON expression cannot contain aggregates" }
+    }
+    let on_na = false
+    let on_cols_ref: Set<str> = Set.new()
+    collect_expr_cols(arena, eff_on_col, mut on_na, mut on_cols_ref)
+    if !on_na && on_cols_ref.is_empty() {
+        fail .Bind { message: "Binder Error: PIVOT ON expression must reference at least one column" }
+    }
+
+    let saved_cq_piv: Option<str> = if eff_explicit_in.is_none() {
+        let cur_cq = eng.settings.lookup("__CURRENT_QUERY__") ?? ""
+        if pivot_desugar_current_query(cur_cq) is .Some(desug_q) {
+            eng.settings.insert("__CURRENT_QUERY__", move desug_q)
+            .Some(move cur_cq)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let scan_res = try eval_table_ref_with_outer(mut eng, arena, source, ctes, outer_vals, true, Set.new(), .None)
+    if saved_cq_piv is .Some(orig_cq) {
+        eng.settings.insert("__CURRENT_QUERY__", move orig_cq)
+    }
+    let scan = scan_res?
+    let flat = flatten_chunks(scan.scope.schema, scan.chunks.view_of())
+    let sq_cache = init_sq_cache(mut eng)
+    sq_cache.outer_vals = outer_vals.clone()
+    let n = flat.row_count
+
+    let on_vec = engine_expr.eval_expr_chunk_full(arena, eff_on_col, scan.scope, flat, eng.fts_indexes, sq_cache)?
+    let pivot_vals: Vec<columnar.Value> = []
+    let pivot_labels: Vec<str> = []
+    let expected_tuple_len: Option<u64> = match arena.exprs[eff_on_col.raw.to_u64()] {
+        .TupleLit(es) => .Some(es.len())
+        _ => .None
+    }
+    let is_explicit = eff_explicit_in.is_some()
+    let use_tuple_concat = false
+    match eff_explicit_in {
+        .Some(elist) => {
+            if expected_tuple_len is .Some(_) {
+                let any_list = for item in elist {
+                    if item.0 is .Varchar(vs) && engine_expr.parse_json_list(vs.trim()).is_some() { break true }
+                } else {
+                    false
+                }
+                if !any_list { use_tuple_concat = true }
+            }
+            for item in elist {
+                if expected_tuple_len is .Some(elen) && !use_tuple_concat {
+                    if item.0 is .Varchar(vs) && engine_expr.parse_json_list(vs.trim()) is .Some(tl) {
+                        if tl.len() != elen {
+                            fail .Bind { message: "Binder Error: inconsistent amount of rows in PIVOT IN clause" }
+                        }
+                    } else {
+                        fail .Bind { message: "Binder Error: inconsistent amount of rows in PIVOT IN clause" }
+                    }
+                }
+                let cmp_v = if !(item.0 is .Null) && !use_tuple_concat && item.0.ty() != on_vec.ty {
+                    (try engine_expr.eval_cast_value(item.0, on_vec.ty, false)).ok() ?? item.0.clone()
+                } else {
+                    item.0.clone()
+                }
+                for prev in pivot_vals {
+                    if prev.key_eq(cmp_v) {
+                        fail .Bind { message: "Binder Error: Value specified multiple times in the IN clause" }
+                    }
+                }
+                let lbl = pivot_resolve_in_label(item.0, item.1)
+                pivot_vals.push(move cmp_v)
+                pivot_labels.push(move lbl)
+            }
+        }
+        .None => {
+            for r in 0..n {
+                let v = on_vec.get_value(r)
+                if v is .Null { continue }
+                let seen = for pv in pivot_vals { if pv.key_eq(v) { break true } } else { false }
+                if !seen { pivot_vals.push(move v) }
+            }
+            pivot_vals.sort_by { a, b => a.cmp_sql(b) }
+            for pv in pivot_vals {
+                let lbl = if expected_tuple_len.is_some() {
+                    pivot_default_val_label(pivot_tuple_join_val(pv))
+                } else {
+                    pivot_default_val_label(pv)
+                }
+                pivot_labels.push(move lbl)
+            }
+        }
+    }
+
+    let piv_arena = arena.clone()
+    let eff_using_exprs: Vec<sqlparser.SelectItem> = Vec.with_capacity(using_exprs.len())
+    for u in using_exprs {
+        let rew_u = rewrite_count_qualified_star_expr(mut piv_arena, u.expr, scan.scope, .Some(source), false, false, Set.new(), false, 0u32)
+        eff_using_exprs.push(sqlparser.SelectItem { expr: rew_u, alias: u.alias.clone() })
+    }
+    let using_specs: Vec<engine_expr.AggSpec> = []
+    let using_is_wrapped: Vec<bool> = []
+    for u in eff_using_exprs {
+        let sp_list: Vec<engine_expr.AggSpec> = []
+        collect_agg_specs(piv_arena, u.expr, mut sp_list)
+        let sp = sp_list[0].clone()
+        using_is_wrapped.push(sp.expr_id.raw != u.expr.raw)
+        using_specs.push(move sp)
+    }
+
+    let grp_names: Vec<str> = []
+    let grp_cols: Vec<columnar.ColumnVector> = []
+    if !group_by.is_empty() {
+        for gi in 0..group_by.len() {
+            grp_names.push(expr_default_name(piv_arena, group_by[gi], gi))
+            grp_cols.push(engine_expr.eval_expr_chunk_full(piv_arena, group_by[gi], scan.scope, flat, eng.fts_indexes, sq_cache)?)
+        }
+    } else {
+        let used: Set<str> = Set.new()
+        let na_flag = false
+        collect_expr_cols(piv_arena, eff_on_col, mut na_flag, mut used)
+        for u in eff_using_exprs { collect_expr_cols(piv_arena, u.expr, mut na_flag, mut used) }
+        for ci in 0..scan.scope.schema.len() {
+            let cname = scan.scope.schema.columns[ci].name
+            if cname.starts_with("__in_sq_") || cname.starts_with("__virt_") { continue }
+            if !used.contains(sqlparser.to_upper_ascii(cname)) {
+                grp_names.push(cname.clone())
+                grp_cols.push(flat.columns[ci].clone())
+            }
+        }
+    }
+
+    let u_arg1: Vec<Option<columnar.ColumnVector>> = []
+    let u_arg2: Vec<Option<columnar.ColumnVector>> = []
+    let u_filt: Vec<Option<columnar.ColumnVector>> = []
+    for sp in using_specs {
+        if !sp.star_arg && sp.arg_expr is .Some(ae) {
+            u_arg1.push(.Some(eval_expr_chunk_seq_safe(mut eng, piv_arena, ae, scan.scope, flat, sq_cache)?))
+        } else {
+            u_arg1.push(.None)
+        }
+        if sp.arg2_expr is .Some(ae2) {
+            u_arg2.push(.Some(eval_expr_chunk_seq_safe(mut eng, piv_arena, ae2, scan.scope, flat, sq_cache)?))
+        } else {
+            u_arg2.push(.None)
+        }
+        if sp.filter_expr is .Some(fe) {
+            u_filt.push(.Some(eval_expr_chunk_seq_safe(mut eng, piv_arena, fe, scan.scope, flat, sq_cache)?))
+        } else {
+            u_filt.push(.None)
+        }
+    }
+
+    let npiv = pivot_vals.len()
+    let nu = using_specs.len()
+    let w33_piv_lim = (try std.num.parse_i64((eng.settings.lookup("PIVOT_LIMIT") ?? "-1").trim())).ok() ?? -1
+    if w33_piv_lim > 0 && (npiv * nu).to_i64() >= w33_piv_lim {
+        fail .Bind { message: "Binder Error: Pivot column limit of $w33_piv_lim exceeded. Use SET pivot_limit=X to increase the limit." }
+    }
+    let ngrp = grp_cols.len()
+    let groups: Vec<GroupEntry> = []
+    if ngrp == 0 {
+        let init_aggs: Vec<engine_expr.AggState> = Vec.with_capacity(npiv * nu)
+        for _pi in 0..npiv {
+            for ui in 0..nu {
+                let sp = using_specs[ui]
+                let st = engine_expr.agg_state_new(sp.name, sp.distinct, sp.sep, sp.mvt_extent, sp.quantile_q, [])
+                st.has_arg2 = sp.arg2_expr.is_some()
+                st.quantile_qs = sp.quantile_qs.clone()
+                init_aggs.push(move st)
+            }
+        }
+        groups.push(GroupEntry { keys: [], aggs: move init_aggs })
+        for r in 0..n {
+            let raw_ov = on_vec.get_value(r)
+            if raw_ov is .Null && !is_explicit { continue }
+            let ov = if use_tuple_concat && !(raw_ov is .Null) { pivot_tuple_join_val(raw_ov) } else { move raw_ov }
+            for pi in 0..npiv {
+                if pivot_value_matches(pivot_vals[pi], ov) {
+                    for ui in 0..nu {
+                        if u_filt[ui] is .Some(fc) && !(fc.get_value(r) is .Bool(true)) { continue }
+                        let slot = pi * nu + ui
+                        if using_specs[ui].star_arg {
+                            groups[0].aggs[slot].count += 1
+                        } else if u_arg1[ui] is .Some(ac1) {
+                            let v2: columnar.Value = if u_arg2[ui] is .Some(ac2) { ac2.get_value(r) } else { .Null }
+                            engine_expr.agg_state_update_pair(mut groups[0].aggs[slot], ac1.get_value(r), v2, false)
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    } else {
+        let hashes: Vec<u64> = []
+        for gi in 0..ngrp { columnar.hash_column_into(grp_cols[gi], mut hashes, gi > 0) }
+        let ht: Map<u64, Vec<u64>> = Map.new()
+        for r in 0..n {
+            let h = hashes[r]
+            let rkeys: Vec<columnar.Value> = Vec.with_capacity(ngrp)
+            for gi in 0..ngrp { rkeys.push(grp_cols[gi].get_value(r)) }
+            let gid: u64 = std.u64.MAX
+            if ht.get_view(h) is .Some(bkt) {
+                for bi in 0..bkt.len() {
+                    let cand = bkt[bi]
+                    let same = for gi in 0..ngrp {
+                        if !groups[cand].keys[gi].key_eq(rkeys[gi]) { break false }
+                    } else {
+                        true
+                    }
+                    if same {
+                        gid = cand
+                        break
+                    }
+                }
+            }
+            if gid == std.u64.MAX {
+                gid = groups.len()
+                let init_aggs: Vec<engine_expr.AggState> = Vec.with_capacity(npiv * nu)
+                for _pi in 0..npiv {
+                    for ui in 0..nu {
+                        let sp = using_specs[ui]
+                        let st = engine_expr.agg_state_new(sp.name, sp.distinct, sp.sep, sp.mvt_extent, sp.quantile_q, [])
+                        st.has_arg2 = sp.arg2_expr.is_some()
+                        st.quantile_qs = sp.quantile_qs.clone()
+                        init_aggs.push(move st)
+                    }
+                }
+                groups.push(GroupEntry { keys: move rkeys, aggs: move init_aggs })
+                if ht.get_view(h) is .Some(_) {
+                    let b = ht.remove(h) ?? []
+                    b.push(gid)
+                    ht.insert(h, move b)
+                } else {
+                    ht.insert(h, [gid])
+                }
+            }
+            let raw_ov = on_vec.get_value(r)
+            if raw_ov is .Null && !is_explicit { continue }
+            let ov = if use_tuple_concat && !(raw_ov is .Null) { pivot_tuple_join_val(raw_ov) } else { move raw_ov }
+            for pi in 0..npiv {
+                if pivot_value_matches(pivot_vals[pi], ov) {
+                    for ui in 0..nu {
+                        if u_filt[ui] is .Some(fc) && !(fc.get_value(r) is .Bool(true)) { continue }
+                        let slot = pi * nu + ui
+                        if using_specs[ui].star_arg {
+                            groups[gid].aggs[slot].count += 1
+                        } else if u_arg1[ui] is .Some(ac1) {
+                            let v2: columnar.Value = if u_arg2[ui] is .Some(ac2) { ac2.get_value(r) } else { .Null }
+                            engine_expr.agg_state_update_pair(mut groups[gid].aggs[slot], ac1.get_value(r), v2, false)
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    let out_defs: Vec<columnar.ColumnDef> = []
+    let out_cols: Vec<columnar.ColumnVector> = []
+    let used_out_names: Set<str> = Set.new()
+    for gi in 0..ngrp {
+        let ty = grp_cols[gi].ty
+        let gname = dedup_col_name_ci(grp_names[gi], mut used_out_names)
+        out_defs.push(columnar.ColumnDef { name: move gname, ty })
+        let cv = columnar.ColumnVector.with_capacity(ty, groups.len())
+        for g in groups { cv.push_value(g.keys[gi]) }
+        out_cols.push(move cv)
+    }
+    let dummy_scope_p = engine_expr.EvalScope.from_schema(columnar.Schema.new([]), "")
+    let dummy_chunk_p = columnar.DataChunk { columns: [], row_count: 1 }
+    let using_sfx: Vec<str> = Vec.with_capacity(nu)
+    for ui in 0..nu {
+        let sfx = if !using_exprs[ui].alias.is_empty() {
+            using_exprs[ui].alias.clone()
+        } else {
+            pivot_using_default_suffix(arena, using_exprs[ui].expr, ui)
+        }
+        using_sfx.push(move sfx)
+    }
+    for pi in 0..npiv {
+        let p_label = pivot_labels[pi]
+        for ui in 0..nu {
+            let slot = pi * nu + ui
+            let cname = pivot_format_output_col_name(p_label, nu, using_exprs[ui].alias, using_sfx[ui], mut used_out_names)
+            let fin_vals: Vec<columnar.Value> = Vec.with_capacity(groups.len())
+            let col_ty = engine_expr.infer_expr_type(arena, using_exprs[ui].expr, scan.scope)
+            let inferred_from_val = false
+            for g in groups {
+                let raw_fv = engine_expr.agg_state_finalize(g.aggs[slot])
+                let fv = if using_is_wrapped[ui] {
+                    let post_arena = arena.clone()
+                    post_arena.exprs[using_specs[ui].expr_id.raw.to_u64()] = value_to_ast_literal(raw_fv)
+                    let pvc = engine_expr.eval_expr_chunk_full(post_arena, using_exprs[ui].expr, dummy_scope_p, dummy_chunk_p, eng.fts_indexes, sq_cache)?
+                    pvc.get_value(0)
+                } else {
+                    move raw_fv
+                }
+                if !inferred_from_val && !(fv is .Null) {
+                    col_ty = fv.ty()
+                    inferred_from_val = true
+                }
+                fin_vals.push(move fv)
+            }
+            out_defs.push(columnar.ColumnDef { name: move cname, ty: col_ty })
+            let cv = columnar.ColumnVector.with_capacity(col_ty, groups.len())
+            for fv in fin_vals { cv.push_value(fv) }
+            out_cols.push(move cv)
+        }
+    }
+    let out_schema = columnar.Schema.new(move out_defs)
+    let chs = chunkify(columnar.DataChunk.from_columns(move out_cols))
+    let ord = apply_order_by(arena, order_by, eng.settings, out_schema, chs.view_of())?
+    let lim = apply_limit_offset(ord.view_of(), limit, offset)
+    let rc: u64 = 0
+    for c in lim { rc += c.row_count }
+    let st = scan.stats
+    st.rows_returned = rc
+    QueryResult { schema: out_schema, chunks: lim, stats: st }
+}
+
+priv fn eval_unpivot_query(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    source: sqlparser.TableRefId,
+    on_cols: [str],
+    name_col: str,
+    value_col: str,
+    include_nulls: bool,
+    order_by: [sqlparser.OrderItem],
+    limit: Option<u64>,
+    offset: Option<u64>,
+    ctes: Map<str, TableData>,
+    outer_vals: Map<str, columnar.Value>,
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    eval_unpivot_query_ext(
+        mut eng,
+        arena,
+        source,
+        on_cols,
+        name_col,
+        value_col,
+        include_nulls,
+        order_by,
+        limit,
+        offset,
+        ctes,
+        outer_vals,
+        Map.new(),
+    )?
+}
+
+priv fn eval_unpivot_query_ext(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    source: sqlparser.TableRefId,
+    on_cols: [str],
+    name_col: str,
+    value_col: str,
+    include_nulls: bool,
+    order_by: [sqlparser.OrderItem],
+    limit: Option<u64>,
+    offset: Option<u64>,
+    ctes: Map<str, TableData>,
+    outer_vals: Map<str, columnar.Value>,
+    col_display_aliases: Map<str, str>,
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let scan = eval_table_ref_with_outer(mut eng, arena, source, ctes, outer_vals, true, Set.new(), .None)?
+    let flat = flatten_chunks(scan.scope.schema, scan.chunks.view_of())
+    if on_cols.is_empty() {
+        fail .Bind { message: "Binder Error: UNPIVOT clause must unpivot on at least one column" }
+    }
+    let on_idx: Vec<u64> = []
+    let on_set: Set<u64> = Set.new()
+    let val_ty: columnar.LogicalType = .Null
+    let has_varchar_unp = false
+    let has_non_varchar_unp = false
+    for oc in on_cols {
+        let .Some(ci) = scan.scope.schema.find_column(oc) else {
+            fail .Bind { message: "Binder Error: Column \"$oc\" referenced in UNPIVOT but no matching entry was found in the table" }
+        }
+        on_idx.push(ci)
+        let _ = on_set.insert(ci)
+        let cty = scan.scope.schema.columns[ci].ty
+        if cty is .Varchar { has_varchar_unp = true }
+        else if !(cty is .Null) { has_non_varchar_unp = true }
+        val_ty = promote_logical_type(val_ty, cty)
+    }
+    if has_varchar_unp && has_non_varchar_unp {
+        fail .Bind { message: "Binder Error: Cannot unpivot columns of incompatible types - an explicit cast is required" }
+    }
+    if val_ty is .Null { val_ty = .Varchar }
+    let id_idx: Vec<u64> = []
+    for ci in 0..scan.scope.schema.len() {
+        if !on_set.contains(ci) { id_idx.push(ci) }
+    }
+    let out_defs: Vec<columnar.ColumnDef> = []
+    let out_cols: Vec<columnar.ColumnVector> = []
+    let used_unpiv_names: Set<str> = Set.new()
+    for ci in id_idx {
+        let cd = scan.scope.schema.columns[ci]
+        let nm = dedup_col_name_ci(cd.name, mut used_unpiv_names)
+        out_defs.push(columnar.ColumnDef { name: move nm, ty: cd.ty })
+        out_cols.push(columnar.ColumnVector.with_capacity(cd.ty, flat.row_count * on_idx.len()))
+    }
+    let eff_name_col = dedup_col_name_ci(name_col, mut used_unpiv_names)
+    out_defs.push(columnar.ColumnDef { name: move eff_name_col, ty: .Varchar })
+    out_cols.push(columnar.ColumnVector.with_capacity(.Varchar, flat.row_count * on_idx.len()))
+    let eff_val_col = dedup_col_name_ci(value_col, mut used_unpiv_names)
+    out_defs.push(columnar.ColumnDef { name: move eff_val_col, ty: val_ty })
+    out_cols.push(columnar.ColumnVector.with_capacity(val_ty, flat.row_count * on_idx.len()))
+
+    let name_pos = id_idx.len()
+    let val_pos = id_idx.len() + 1
+    for r in 0..flat.row_count {
+        for oi in on_idx {
+            let v = flat.columns[oi].get_value(r)
+            if !include_nulls && v is .Null { continue }
+            for k in 0..id_idx.len() {
+                out_cols[k].push_value(flat.columns[id_idx[k]].get_value(r))
+            }
+            let raw_cn = scan.scope.schema.columns[oi].name
+            let disp_cn = unpivot_resolve_display_name(raw_cn, col_display_aliases)
+            out_cols[name_pos].push_str(move disp_cn)
+            out_cols[val_pos].push_value(v)
+        }
+    }
+    let out_schema = columnar.Schema.new(move out_defs)
+    let chs = chunkify(columnar.DataChunk.from_columns(move out_cols))
+    let ord = apply_order_by(arena, order_by, eng.settings, out_schema, chs.view_of())?
+    let lim = apply_limit_offset(ord.view_of(), limit, offset)
+    let rc: u64 = 0
+    for c in lim { rc += c.row_count }
+    let st = scan.stats
+    st.rows_returned = rc
+    QueryResult { schema: out_schema, chunks: lim, stats: st }
+}
+
+priv fn align_chunk_by_position(
+    ch: columnar.DataChunk,
+    dst_schema: columnar.Schema,
+) -> columnar.DataChunk {
+    let n = ch.row_count
+    let out_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(dst_schema.len())
+    for ci in 0..dst_schema.len() {
+        let dty = dst_schema.columns[ci].ty
+        if ci < ch.columns.len() {
+            if ch.columns[ci].ty == dty {
+                out_cols.push(ch.columns[ci].clone())
+            } else {
+                let cv = columnar.ColumnVector.with_capacity(dty, n)
+                for r in 0..n { cv.push_value(ch.columns[ci].get_value(r)) }
+                out_cols.push(move cv)
+            }
+        } else {
+            let cv = columnar.ColumnVector.with_capacity(dty, n)
+            for _r in 0..n { cv.push_null() }
+            out_cols.push(move cv)
+        }
+    }
+    columnar.DataChunk { columns: move out_cols, row_count: n }
+}
