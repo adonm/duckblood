@@ -1,0 +1,1511 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave 34 Parquet UTF-8 Validation, Nested binary_as_string, Lazy Row-Filter
+// Validation, Page-Index/Prefetch Logging, and Parquet STATS() Conformance
+// ============================================================================
+
+/// Parse and validate `read_parquet(..., utf8_validation = ...)` option.
+pub fn w34_parse_utf8_validation_mode(val: columnar.Value) -> str fails { engine_core.Error } {
+    if val is .Null {
+        fail .Bind { message: "Binder Error: Invalid utf8_validation option: NULL (expected 'strict', 'ignore', or 'replace')" }
+    }
+    let raw = val.to_display_str()
+    let lo = uri_lower(raw.trim())
+    if lo == "strict" || lo == "ignore" || lo == "replace" {
+        return lo
+    }
+    fail .Bind {
+        message: "Binder Error: Invalid utf8_validation option '$raw' (expected 'strict', 'ignore', or 'replace')"
+    }
+}
+
+/// Active `utf8_validation` mode for the current Parquet scan (`"strict"`, `"ignore"`, `"replace"`).
+pub fn w34_active_utf8_validation(eng: Engine) -> str {
+    match eng.settings.get_view("__SCAN_UTF8_VALIDATION__") {
+        .Some(v) => v.to_owned()
+        .None => "strict"
+    }
+}
+
+/// True if a Parquet leaf column is a string column whose values may be rewritten
+/// by a repairing `utf8_validation` mode (`ignore` or `replace`).
+pub fn w34_is_repaired_parquet_string_col(leaf: formats.ParquetLeaf, eff_bin_as_str: bool) -> bool {
+    if leaf.is_json || leaf.is_uuid || leaf.is_decimal || leaf.is_time || leaf.is_unsigned
+        || leaf.is_geo_logical || leaf.converted_type == 21
+    {
+        return false
+    }
+    if leaf.logical_type is .Varchar && leaf.physical_type is .ByteArray {
+        return true
+    }
+    eff_bin_as_str && (leaf.logical_type is .Blob) && (leaf.physical_type is .ByteArray)
+}
+
+/// Check if an expression references column `col_up` (upper-cased).
+pub fn w34_expr_references_col(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    col_up: str,
+    depth: u32,
+) -> bool {
+    if depth >= 32u32 { return true }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { name, .. } => sqlparser.to_upper_ascii(name) == col_up
+        .FieldAccess { expr, .. } | .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .Collate { expr, .. } =>
+            w34_expr_references_col(arena, expr, col_up, nd)
+        .Binary { left, right, .. } =>
+            w34_expr_references_col(arena, left, col_up, nd) || w34_expr_references_col(arena, right, col_up, nd)
+        .Between { expr, lo, hi, .. } =>
+            w34_expr_references_col(arena, expr, col_up, nd)
+                || w34_expr_references_col(arena, lo, col_up, nd)
+                || w34_expr_references_col(arena, hi, col_up, nd)
+        .InList { expr, items, .. } => {
+            if w34_expr_references_col(arena, expr, col_up, nd) { return true }
+            for it in items {
+                if w34_expr_references_col(arena, it, col_up, nd) { return true }
+            }
+            false
+        }
+        .FuncCall { args, .. } => {
+            for a in args {
+                if w34_expr_references_col(arena, a, col_up, nd) { return true }
+            }
+            false
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(op) && w34_expr_references_col(arena, op, col_up, nd) { return true }
+            for w in whens {
+                if w34_expr_references_col(arena, w.0, col_up, nd)
+                    || w34_expr_references_col(arena, w.1, col_up, nd)
+                {
+                    return true
+                }
+            }
+            if else_expr is .Some(el) && w34_expr_references_col(arena, el, col_up, nd) { return true }
+            false
+        }
+        .LiteralInt(_) | .LiteralFloat(_) | .LiteralStr(_) | .LiteralBool(_) | .LiteralNull => false
+        _ => true
+    }
+}
+
+/// Collect all column names referenced by `eid` (preserving original casing in first-seen order).
+fn w34_collect_expr_cols(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    mut out: Vec<str>,
+    mut seen: Set<str>,
+    depth: u32,
+) {
+    if depth >= 32u32 { return }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { name, .. } => {
+            let up = sqlparser.to_upper_ascii(name)
+            if !seen.contains(up) {
+                let _ = seen.insert(up)
+                out.push(name.clone())
+            }
+        }
+        .FieldAccess { expr, .. } | .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .Collate { expr, .. } =>
+            w34_collect_expr_cols(arena, expr, mut out, mut seen, nd)
+        .Binary { left, right, .. } => {
+            w34_collect_expr_cols(arena, left, mut out, mut seen, nd)
+            w34_collect_expr_cols(arena, right, mut out, mut seen, nd)
+        }
+        .Between { expr, lo, hi, .. } => {
+            w34_collect_expr_cols(arena, expr, mut out, mut seen, nd)
+            w34_collect_expr_cols(arena, lo, mut out, mut seen, nd)
+            w34_collect_expr_cols(arena, hi, mut out, mut seen, nd)
+        }
+        .InList { expr, items, .. } => {
+            w34_collect_expr_cols(arena, expr, mut out, mut seen, nd)
+            for it in items { w34_collect_expr_cols(arena, it, mut out, mut seen, nd) }
+        }
+        .FuncCall { args, .. } => {
+            for a in args { w34_collect_expr_cols(arena, a, mut out, mut seen, nd) }
+        }
+        _ => {}
+    }
+}
+
+/// Evaluate a pure row-level value expression against a single row of a chunk.
+fn w34_eval_row_val(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    schema: columnar.Schema,
+    ch: columnar.DataChunk,
+    row: u64,
+    depth: u32,
+) -> Option<columnar.Value> {
+    if depth >= 24u32 { return .None }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralNull => .Some(.Null)
+        .LiteralBool(b) => .Some(.Bool(b))
+        .LiteralInt(v) => .Some(.Int64(v))
+        .LiteralFloat(f) => if (try std.num.parse_f64(f)).ok() is .Some(fv) { .Some(.Float64(fv)) } else { .None }
+        .LiteralStr(s) => .Some(.Varchar(s.clone()))
+        .ColumnRef { name, .. } => {
+            let .Some(ci) = schema.find_column(name) else { return .None }
+            if ci >= ch.columns.len() { return .None }
+            .Some(ch.columns[ci].get_value(row))
+        }
+        .Unary { op, expr } => {
+            let .Some(v) = w34_eval_row_val(arena, expr, schema, ch, row, nd) else { return .None }
+            match op {
+                .Not => match v {
+                    .Null => .Some(.Null)
+                    .Bool(b) => .Some(.Bool(!b))
+                    _ => .None
+                }
+                .Neg => match v {
+                    .Null => .Some(.Null)
+                    .Int64(x) => .Some(.Int64(-x))
+                    .Float64(f) => .Some(.Float64(-f))
+                    _ => .None
+                }
+                .IsNull => .Some(.Bool(v is .Null))
+                .IsNotNull => .Some(.Bool(!(v is .Null)))
+                _ => .None
+            }
+        }
+        .Cast { expr, target_type, .. } => {
+            let .Some(v) = w34_eval_row_val(arena, expr, schema, ch, row, nd) else { return .None }
+            if v is .Null { return .Some(.Null) }
+            let lt = columnar.LogicalType.parse(target_type.trim()) ?? return .None
+            (try engine_expr.eval_cast_value(v, lt, false)).ok()
+        }
+        .Between { expr, lo, hi, negated } => {
+            let .Some(v) = w34_eval_row_val(arena, expr, schema, ch, row, nd) else { return .None }
+            let .Some(lv) = w34_eval_row_val(arena, lo, schema, ch, row, nd) else { return .None }
+            let .Some(hv) = w34_eval_row_val(arena, hi, schema, ch, row, nd) else { return .None }
+            if v is .Null || lv is .Null || hv is .Null { return .Some(.Null) }
+            let .Some(c1) = w34_cmp_vals(v, lv) else { return .None }
+            let .Some(c2) = w34_cmp_vals(v, hv) else { return .None }
+            let inside = c1 >= 0i32 && c2 <= 0i32
+            .Some(.Bool(if negated { !inside } else { inside }))
+        }
+        .InList { expr, items, negated } => {
+            let .Some(v) = w34_eval_row_val(arena, expr, schema, ch, row, nd) else { return .None }
+            if v is .Null { return .Some(.Null) }
+            let saw_null = false
+            for it in items {
+                let .Some(iv) = w34_eval_row_val(arena, it, schema, ch, row, nd) else { return .None }
+                if iv is .Null {
+                    saw_null = true
+                } else if w34_cmp_vals(v, iv) == .Some(0i32) {
+                    return .Some(.Bool(!negated))
+                }
+            }
+            if saw_null { .Some(.Null) } else { .Some(.Bool(negated)) }
+        }
+        .Binary { op, left, right } => {
+            if op is .And {
+                let lv = w34_eval_row_val(arena, left, schema, ch, row, nd)
+                if lv is .Some(.Bool(false)) { return .Some(.Bool(false)) }
+                let rv = w34_eval_row_val(arena, right, schema, ch, row, nd)
+                if rv is .Some(.Bool(false)) { return .Some(.Bool(false)) }
+                return match (lv, rv) {
+                    (.Some(.Bool(true)), .Some(.Bool(true))) => .Some(.Bool(true))
+                    (.Some(.Null), .Some(_)) | (.Some(_), .Some(.Null)) => .Some(.Null)
+                    _ => .None
+                }
+            }
+            if op is .Or {
+                let lv = w34_eval_row_val(arena, left, schema, ch, row, nd)
+                if lv is .Some(.Bool(true)) { return .Some(.Bool(true)) }
+                let rv = w34_eval_row_val(arena, right, schema, ch, row, nd)
+                if rv is .Some(.Bool(true)) { return .Some(.Bool(true)) }
+                return match (lv, rv) {
+                    (.Some(.Bool(false)), .Some(.Bool(false))) => .Some(.Bool(false))
+                    (.Some(.Null), .Some(_)) | (.Some(_), .Some(.Null)) => .Some(.Null)
+                    _ => .None
+                }
+            }
+            let .Some(lv) = w34_eval_row_val(arena, left, schema, ch, row, nd) else { return .None }
+            let .Some(rv) = w34_eval_row_val(arena, right, schema, ch, row, nd) else { return .None }
+            if op is .IsDistinctFrom {
+                if lv is .Null && rv is .Null { return .Some(.Bool(false)) }
+                if lv is .Null || rv is .Null { return .Some(.Bool(true)) }
+                return match w34_cmp_vals(lv, rv) {
+                    .Some(c) => .Some(.Bool(c != 0i32))
+                    .None => .None
+                }
+            }
+            if op is .IsNotDistinctFrom {
+                if lv is .Null && rv is .Null { return .Some(.Bool(true)) }
+                if lv is .Null || rv is .Null { return .Some(.Bool(false)) }
+                return match w34_cmp_vals(lv, rv) {
+                    .Some(c) => .Some(.Bool(c == 0i32))
+                    .None => .None
+                }
+            }
+            if lv is .Null || rv is .Null { return .Some(.Null) }
+            match op {
+                .Eq => match w34_cmp_vals(lv, rv) { .Some(c) => .Some(.Bool(c == 0i32)), .None => .None }
+                .Ne => match w34_cmp_vals(lv, rv) { .Some(c) => .Some(.Bool(c != 0i32)), .None => .None }
+                .Lt => match w34_cmp_vals(lv, rv) { .Some(c) => .Some(.Bool(c < 0i32)), .None => .None }
+                .Le => match w34_cmp_vals(lv, rv) { .Some(c) => .Some(.Bool(c <= 0i32)), .None => .None }
+                .Gt => match w34_cmp_vals(lv, rv) { .Some(c) => .Some(.Bool(c > 0i32)), .None => .None }
+                .Ge => match w34_cmp_vals(lv, rv) { .Some(c) => .Some(.Bool(c >= 0i32)), .None => .None }
+                .Add => match (lv, rv) {
+                    (.Int64(a), .Int64(b)) => .Some(.Int64(a.wrapping_add(b)))
+                    _ => .None
+                }
+                .Sub => match (lv, rv) {
+                    (.Int64(a), .Int64(b)) => .Some(.Int64(a.wrapping_sub(b)))
+                    _ => .None
+                }
+                .Mul => match (lv, rv) {
+                    (.Int64(a), .Int64(b)) => .Some(.Int64(a.wrapping_mul(b)))
+                    _ => .None
+                }
+                .Mod => match (lv, rv) {
+                    (.Int64(a), .Int64(b)) if b != 0 => .Some(.Int64(a % b))
+                    _ => .None
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+fn w34_cmp_vals(a: columnar.Value, b: columnar.Value) -> Option<i32> {
+    match (a, b) {
+        (.Int64(x), .Int64(y)) => .Some(if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 })
+        (.Float64(x), .Float64(y)) => {
+            if std.f64.is_nan(x) || std.f64.is_nan(y) { return .None }
+            .Some(if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 })
+        }
+        (.Int64(x), .Float64(y)) => {
+            let xf = x.to_f64()
+            if std.f64.is_nan(y) { return .None }
+            .Some(if xf < y { -1i32 } else if xf > y { 1i32 } else { 0i32 })
+        }
+        (.Float64(x), .Int64(y)) => {
+            let yf = y.to_f64()
+            if std.f64.is_nan(x) { return .None }
+            .Some(if x < yf { -1i32 } else if x > yf { 1i32 } else { 0i32 })
+        }
+        (.Bool(x), .Bool(y)) => .Some(if x == y { 0i32 } else if !x && y { -1i32 } else { 1i32 })
+        (.Varchar(x), .Varchar(y)) => .Some(if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 })
+        (.Date(x), .Date(y)) => .Some(if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 })
+        (.Timestamp(x), .Timestamp(y)) => .Some(if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 })
+        _ => .None
+    }
+}
+
+/// Evaluate a row filter predicate; returns `.Some(true)` if row passes, `.Some(false)` if rejected,
+/// or `.None` if expression cannot be evaluated purely here.
+pub fn w34_eval_simple_row_filter(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    schema: columnar.Schema,
+    ch: columnar.DataChunk,
+    row: u64,
+) -> Option<bool> {
+    match w34_eval_row_val(arena, eid, schema, ch, row, 0u32) {
+        .Some(.Bool(b)) => .Some(b)
+        .Some(.Null) => .Some(false)
+        .Some(_) => .None
+        .None => .None
+    }
+}
+
+/// Decode a `columnar.format_blob_display` string (e.g. `zz\x80`) back to raw bytes.
+pub fn w34_unescape_blob_display(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' && i + 1 < b.len() {
+            if b[i + 1] == '\\' {
+                out.push('\\')
+                i += 2
+                continue
+            }
+            if (b[i + 1] == 'x' || b[i + 1] == 'X') && i + 3 < b.len() {
+                if hex_digit_val(b[i + 2]) is .Some(hi) && hex_digit_val(b[i + 3]) is .Some(lo) {
+                    out.push((hi << 4u8) | lo)
+                    i += 4
+                    continue
+                }
+            }
+        }
+        out.push(b[i])
+        i += 1
+    }
+    out
+}
+
+fn w34_node_has_blob_leaf(
+    nodes: [formats.ParquetSchemaNode],
+    leaves: [formats.ParquetLeaf],
+    node_idx: u64,
+    depth: u32,
+) -> bool {
+    if depth >= 32u32 || node_idx >= nodes.len() { return false }
+    let nd = nodes[node_idx]
+    if nd.leaf_idx >= 0 && nd.leaf_idx.to_u64() < leaves.len() {
+        let lf = leaves[nd.leaf_idx.to_u64()]
+        return (lf.physical_type is .ByteArray) && (lf.logical_type is .Blob)
+    }
+    for ci in nd.child_indices {
+        if w34_node_has_blob_leaf(nodes, leaves, ci, depth + 1u32) { return true }
+    }
+    false
+}
+
+fn w34_decode_nested_blob_json(
+    raw_json: str,
+    nodes: [formats.ParquetSchemaNode],
+    leaves: [formats.ParquetLeaf],
+    node_idx: u64,
+    utf8_mode: str,
+    uri: str,
+    depth: u32,
+) -> str fails { engine_core.Error } {
+    if depth >= 32u32 || node_idx >= nodes.len() { return raw_json.clone() }
+    let nd = nodes[node_idx]
+    let tr = raw_json.trim()
+    if tr.is_empty() || tr == "null" { return raw_json.clone() }
+    if nd.logical_kind == 2u8 && nd.child_indices.len() == 1 {
+        let rep_idx = nd.child_indices[0]
+        let rep_nd = nodes[rep_idx]
+        let is_3level = rep_nd.leaf_idx < 0 && rep_nd.child_indices.len() == 1 && rep_nd.logical_kind == 1u8
+        let elem_idx = if is_3level { rep_nd.child_indices[0] } else { rep_idx }
+        if engine_expr.parse_json_list(tr) is .Some(elems) {
+            let parts: Vec<str> = Vec.with_capacity(elems.len())
+            for el in elems {
+                match el {
+                    .Null => parts.push("null")
+                    .Varchar(es) => {
+                        if nodes[elem_idx].leaf_idx >= 0 {
+                            let lf = leaves[nodes[elem_idx].leaf_idx.to_u64()]
+                            if (lf.physical_type is .ByteArray) && (lf.logical_type is .Blob) {
+                                let raw_b = w34_unescape_blob_display(es)
+                                let dec = w34_decode_blob_as_utf8(raw_b.view_of(), utf8_mode, uri)?
+                                parts.push(std.json.encode(dec))
+                            } else {
+                                parts.push(std.json.encode(es))
+                            }
+                        } else {
+                            parts.push(w34_decode_nested_blob_json(es, nodes, leaves, elem_idx, utf8_mode, uri, depth + 1u32)?)
+                        }
+                    }
+                    _ => parts.push(rd_format_json_val(el))
+                }
+            }
+            return "[${std.text.join(parts, ",")}]"
+        }
+        return raw_json.clone()
+    }
+    if engine_expr.parse_json_object(tr) is .Some(entries) {
+        let parts: Vec<str> = Vec.with_capacity(entries.len())
+        for ent in entries {
+            let k_up = sqlparser.to_upper_ascii(ent.0)
+            let child_opt: Option<u64> = for ci in nd.child_indices {
+                if ci < nodes.len() && sqlparser.to_upper_ascii(nodes[ci].name) == k_up {
+                    break .Some(ci)
+                }
+            } else {
+                .None
+            }
+            let val_s = match (child_opt, ent.1) {
+                (_, .Null) => "null"
+                (.Some(cidx), .Varchar(vs)) => {
+                    let cnd = nodes[cidx]
+                    if cnd.leaf_idx >= 0 && cnd.leaf_idx.to_u64() < leaves.len() {
+                        let lf = leaves[cnd.leaf_idx.to_u64()]
+                        if (lf.physical_type is .ByteArray) && (lf.logical_type is .Blob) {
+                            let raw_b = w34_unescape_blob_display(vs)
+                            let dec = w34_decode_blob_as_utf8(raw_b.view_of(), utf8_mode, uri)?
+                            std.json.encode(dec)
+                        } else {
+                            std.json.encode(vs)
+                        }
+                    } else if w34_node_has_blob_leaf(nodes, leaves, cidx, depth + 1u32) {
+                        w34_decode_nested_blob_json(vs, nodes, leaves, cidx, utf8_mode, uri, depth + 1u32)?
+                    } else {
+                        rd_format_json_val(.Varchar(vs.clone()))
+                    }
+                }
+                (_, ov) => rd_format_json_val(ov)
+            }
+            parts.push("${std.json.encode(ent.0)}:$val_s")
+        }
+        return "{${std.text.join(parts, ",")}}"
+    }
+    raw_json.clone()
+}
+
+fn w34_decode_blob_as_utf8(bs: [u8], utf8_mode: str, uri: str) -> str fails { engine_core.Error } {
+    if utf8_mode == "replace" {
+        return engine_expr.decode_utf8_sanitize(bs, true)
+    }
+    if utf8_mode == "ignore" {
+        return engine_expr.decode_utf8_sanitize(bs, false)
+    }
+    try {
+        std.text.from_utf8_slice(bs)?
+    } catch {
+        std.Malformed { .. } => fail .Exec {
+            message: "Invalid Input Error: Invalid string encoding found in Parquet file \"$uri\": value is not valid UTF8"
+        }
+    }
+}
+
+/// Apply `binary_as_string` and `utf8_validation` (`strict` | `ignore` | `replace`)
+/// to a scanned Parquet result, including lazy 2048-row-vector sparse (`<= 1/64`)
+/// validation when a non-referencing `WHERE` filter is present and nested BLOB fields.
+/// Decode DuckDB display-escaped BLOB text (e.g. `a\xF0`, `zz\x80`) back into raw bytes.
+pub fn w34_decode_duckdb_blob_escapes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' && i + 3 < b.len() && (b[i + 1] == 'x' || b[i + 1] == 'X') {
+            if hex_digit_val(b[i + 2]) is .Some(hi) && hex_digit_val(b[i + 3]) is .Some(lo) {
+                out.push((hi << 4u8) | lo)
+                i += 4
+                continue
+            }
+        }
+        out.push(b[i])
+        i += 1
+    }
+    out
+}
+
+/// Parse `__duckblood_coltypes__` footer KV metadata into upper-cased column name -> SQL type.
+fn w34_parse_coltypes_kv(footer: formats.ParquetFooter) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if footer.key_value_metadata.lookup("__duckblood_coltypes__") is .Some(raw) {
+        if (try std.json.decode<Map<str, str>>(raw)).ok() is .Some(cm) {
+            let ks = cm.keys_view()
+            for i in 0..ks.len() {
+                let k = ks[i]
+                let v = cm.lookup(k) ?? ""
+                if !k.is_empty() && !v.is_empty() {
+                    out.insert(sqlparser.to_upper_ascii(k), v.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Split top-level comma-separated items inside a SQL type argument list (e.g. STRUCT/MAP).
+fn w34_split_top_level_commas(s: str) -> Vec<str> {
+    let b: [u8] = s
+    let out: Vec<str> = []
+    let depth: i32 = 0
+    let in_dq = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let ch = b[i]
+        if in_dq {
+            if ch == '"' {
+                if i + 1 < b.len() && b[i + 1] == '"' {
+                    i += 2
+                    continue
+                }
+                in_dq = false
+            }
+        } else if ch == '"' {
+            in_dq = true
+        } else if ch == '(' || ch == '[' {
+            depth += 1i32
+        } else if ch == ')' || ch == ']' {
+            if depth > 0i32 { depth -= 1i32 }
+        } else if ch == ',' && depth == 0i32 {
+            out.push(s[start..i].trim().clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if start <= b.len() {
+        let tail = s[start..b.len()].trim().clone()
+        if !tail.is_empty() { out.push(move tail) }
+    }
+    out
+}
+
+/// Split a single STRUCT field declaration `name TYPE` into `(field_name, field_type)`.
+fn w34_split_struct_field_decl(decl: str) -> Option<(str, str)> {
+    let t = decl.trim()
+    let b: [u8] = t
+    if b.is_empty() { return .None }
+    if b[0] == '"' {
+        let i: u64 = 1
+        while i < b.len() {
+            if b[i] == '"' {
+                if i + 1 < b.len() && b[i + 1] == '"' {
+                    i += 2
+                    continue
+                }
+                let nm = t[1..i].clone().replace("\"\"", "\"")
+                let rest = t[i + 1..b.len()].trim().clone()
+                if !rest.is_empty() { return .Some((move nm, move rest)) }
+                return .None
+            }
+            i += 1
+        }
+        return .None
+    }
+    let i: u64 = 0
+    while i < b.len() && b[i] != ' ' && b[i] != '\t' { i += 1 }
+    if i == 0 || i >= b.len() { return .None }
+    let nm = t[0..i].clone()
+    let rest = t[i..b.len()].trim().clone()
+    if rest.is_empty() { return .None }
+    .Some((move nm, move rest))
+}
+
+fn w34_is_blob_sql_type(up: str) -> bool {
+    up == "BLOB" || up == "BYTEA" || up == "BINARY" || up == "VARBINARY"
+}
+
+/// Recursively decode/validate/repair nested BLOB leaves inside a JSON-serialized DuckBlood
+/// STRUCT / LIST / MAP value using its `__duckblood_coltypes__` SQL type string.
+fn w34_repair_json_val_by_sql_type(
+    val: columnar.Value,
+    sql_type: str,
+    utf8_mode: str,
+    uri: str,
+    depth: u32,
+) -> str fails { engine_core.Error } {
+    if val is .Null { return "null" }
+    if depth >= 24u32 { return rd_format_json_val(val) }
+    let t = sql_type.trim()
+    let up = sqlparser.to_upper_ascii(t)
+    if w34_is_blob_sql_type(up) {
+        if val is .Varchar(vs) {
+            let raw_bs = w34_decode_duckdb_blob_escapes(vs)
+            let s = w34_decode_blob_as_utf8(raw_bs.view_of(), utf8_mode, uri)?
+            return rd_format_json_val(.Varchar(move s))
+        }
+        return rd_format_json_val(val)
+    }
+    if up.ends_with("]") {
+        let lb: Option<u64> = .None
+        let tb: [u8] = t
+        let i = tb.len()
+        while i > 0 {
+            i -= 1
+            if tb[i] == '[' { lb = .Some(i); break }
+        }
+        if lb is .Some(lbi) && val is .Varchar(arr_s) {
+            let elem_ty = t[0..lbi].trim().clone()
+            if engine_expr.parse_json_list(arr_s) is .Some(elems) {
+                let parts: Vec<str> = Vec.with_capacity(elems.len())
+                for el in elems {
+                    parts.push(w34_repair_json_val_by_sql_type(el, elem_ty, utf8_mode, uri, depth + 1u32)?)
+                }
+                return "[${std.text.join(parts, ",")}]"
+            }
+        }
+        return rd_format_json_val(val)
+    }
+    if up.starts_with("STRUCT(") && up.ends_with(")") && val is .Varchar(obj_s) {
+        let inner = t[7..t.len() - 1]
+        let decls = w34_split_top_level_commas(inner)
+        let field_tys: Map<str, str> = Map.new()
+        for d in decls {
+            if w34_split_struct_field_decl(d) is .Some((fnm, fty)) {
+                field_tys.insert(sqlparser.to_upper_ascii(fnm), move fty)
+            }
+        }
+        if engine_expr.parse_json_object(obj_s) is .Some(entries) {
+            let parts: Vec<str> = Vec.with_capacity(entries.len())
+            for ent in entries {
+                let fk = std.json.encode(ent.0)
+                let val_s = if field_tys.lookup(sqlparser.to_upper_ascii(ent.0)) is .Some(fty) {
+                    w34_repair_json_val_by_sql_type(ent.1, fty, utf8_mode, uri, depth + 1u32)?
+                } else {
+                    rd_format_json_val(ent.1)
+                }
+                parts.push("$fk:$val_s")
+            }
+            return "{${std.text.join(parts, ",")}}"
+        }
+        return rd_format_json_val(val)
+    }
+    if up.starts_with("MAP(") && up.ends_with(")") && val is .Varchar(map_s) {
+        let inner = t[4..t.len() - 1]
+        let kv_tys = w34_split_top_level_commas(inner)
+        if kv_tys.len() == 2 {
+            let k_is_blob = w34_is_blob_sql_type(sqlparser.to_upper_ascii(kv_tys[0].trim()))
+            if engine_expr.parse_json_object(map_s) is .Some(entries) {
+                let parts: Vec<str> = Vec.with_capacity(entries.len())
+                for ent in entries {
+                    let k_str = if k_is_blob {
+                        let kbs = w34_decode_duckdb_blob_escapes(ent.0)
+                        w34_decode_blob_as_utf8(kbs.view_of(), utf8_mode, uri)?
+                    } else {
+                        ent.0.clone()
+                    }
+                    let fk = std.json.encode(k_str)
+                    let val_s = w34_repair_json_val_by_sql_type(ent.1, kv_tys[1], utf8_mode, uri, depth + 1u32)?
+                    parts.push("$fk:$val_s")
+                }
+                return "{${std.text.join(parts, ",")}}"
+            }
+        }
+        return rd_format_json_val(val)
+    }
+    rd_format_json_val(val)
+}
+
+pub fn w34_apply_parquet_utf8_and_binary_as_string(
+    uri: str,
+    footer: formats.ParquetFooter,
+    eff_bin_as_str: bool,
+    utf8_mode: str,
+    arena: sqlparser.AstArena,
+    where_opt: Option<sqlparser.ExprId>,
+    move schema: columnar.Schema,
+    move chunks: Vec<columnar.DataChunk>,
+) -> (columnar.Schema, Vec<columnar.DataChunk>) fails { engine_core.Error } {
+    let repairing = utf8_mode == "ignore" || utf8_mode == "replace"
+    let replace_inv = utf8_mode == "replace"
+
+    // Identify columns needing work:
+    // 1. Top-level `.Blob` columns when `eff_bin_as_str` is true
+    // 2. Top-level nested columns containing BLOB leaves when `eff_bin_as_str` is true
+    // 3. Native `.Varchar` string columns when `repairing` is true
+    let ct_map = w34_parse_coltypes_kv(footer)
+    let ncols = schema.len()
+    let col_kind: Vec<u8> = Vec.with_capacity(ncols) // 0=none, 1=top_blob, 2=nested_blob, 3=native_varchar_repair, 4=flat_json_nested_blob
+    let col_root_node: Vec<u64> = Vec.with_capacity(ncols)
+    let col_sql_types: Vec<str> = Vec.with_capacity(ncols)
+    let any_work = false
+    for ci in 0..ncols {
+        let cdef = schema.columns[ci]
+        let cup = sqlparser.to_upper_ascii(cdef.name)
+        let ct_sql = ct_map.lookup(cup) ?? ""
+        let ct_up = sqlparser.to_upper_ascii(ct_sql.trim())
+        if eff_bin_as_str && (cdef.ty is .Blob) {
+            col_kind.push(1u8)
+            col_root_node.push(0u64)
+            col_sql_types.push("")
+            any_work = true
+            continue
+        }
+        let nested_node_opt: Option<u64> = if eff_bin_as_str && footer.has_nested_cols && (cdef.ty is .Varchar) {
+            for ri in footer.root_children {
+                if ri < footer.schema_nodes.len()
+                    && sqlparser.to_upper_ascii(footer.schema_nodes[ri].name) == cup
+                    && footer.schema_nodes[ri].leaf_idx < 0
+                    && w34_node_has_blob_leaf(footer.schema_nodes.view_of(), footer.leaves.view_of(), ri, 0u32)
+                {
+                    break .Some(ri)
+                }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        if nested_node_opt is .Some(rni) {
+            col_kind.push(2u8)
+            col_root_node.push(rni)
+            col_sql_types.push("")
+            any_work = true
+            continue
+        }
+        if eff_bin_as_str && (cdef.ty is .Varchar) && !ct_up.is_empty()
+            && (ct_up.starts_with("STRUCT(") || ct_up.starts_with("MAP(") || ct_up.ends_with("]"))
+            && (ct_up.contains("BLOB") || ct_up.contains("BYTEA") || ct_up.contains("BINARY"))
+        {
+            col_kind.push(4u8)
+            col_root_node.push(0u64)
+            col_sql_types.push(ct_sql.clone())
+            any_work = true
+            continue
+        }
+        if repairing && (cdef.ty is .Varchar) {
+            let is_non_str = ct_up == "JSON" || for l in footer.leaves {
+                if sqlparser.to_upper_ascii(l.name) == cup {
+                    if l.is_json || l.is_uuid || l.is_decimal || l.is_time || l.is_unsigned
+                        || l.is_geo_logical || l.converted_type == 21
+                    {
+                        break true
+                    }
+                }
+            } else {
+                false
+            }
+            if !is_non_str {
+                col_kind.push(3u8)
+                col_root_node.push(0u64)
+                col_sql_types.push("")
+                any_work = true
+                continue
+            }
+        }
+        col_kind.push(0u8)
+        col_root_node.push(0u64)
+        col_sql_types.push("")
+    }
+    if !any_work {
+        return (move schema, move chunks)
+    }
+
+    // Determine for each top-level BLOB column whether `where_opt` can lazily filter rows first
+    let col_can_lazy: Vec<bool> = Vec.with_capacity(ncols)
+    for ci in 0..ncols {
+        if col_kind[ci] == 1u8 && !repairing {
+            let cup = sqlparser.to_upper_ascii(schema.columns[ci].name)
+            let can_l = match where_opt {
+                .Some(wid) => !w34_expr_references_col(arena, wid, cup, 0u32)
+                .None => false
+            }
+            col_can_lazy.push(can_l)
+        } else {
+            col_can_lazy.push(false)
+        }
+    }
+
+    let new_defs = schema.columns.clone()
+    for ci in 0..ncols {
+        if col_kind[ci] == 1u8 { new_defs[ci].ty = .Varchar }
+    }
+
+    let out_chunks: Vec<columnar.DataChunk> = Vec.with_capacity(chunks.len())
+    for ch in move chunks {
+        let rc = ch.row_count
+        let any_lazy = for ci in 0..ncols { if col_can_lazy[ci] { break true } } else { false }
+        // Precompute per-row filter mask on the original chunk if any column uses lazy strict validation
+        let row_sel: Vec<bool> = if any_lazy && where_opt is .Some(wid) {
+            let m: Vec<bool> = Vec.with_capacity(rc)
+            for r in 0..rc {
+                let pass = w34_eval_simple_row_filter(arena, wid, schema, ch, r) ?? true
+                m.push(pass)
+            }
+            move m
+        } else {
+            []
+        }
+
+        let cols = ch.columns
+        for ci in 0..ncols {
+            let kind = col_kind[ci]
+            if kind == 0u8 || ci >= cols.len() { continue }
+            if kind == 1u8 {
+                let src = cols[ci]
+                let vc = columnar.ColumnVector.with_capacity(.Varchar, rc)
+                if repairing {
+                    for r in 0..rc {
+                        if !src.validity.is_valid(r) {
+                            vc.push_null()
+                        } else if src.get_value(r) is .Blob(bs) {
+                            vc.push_str(engine_expr.decode_utf8_sanitize(bs.view_of(), replace_inv))
+                        } else {
+                            vc.push_null()
+                        }
+                    }
+                } else if col_can_lazy[ci] && row_sel.len() == rc {
+                    // Process in 2048-row vector blocks matching DuckDB's <= 1/64 sparse selection rule
+                    let blk_start: u64 = 0
+                    while blk_start < rc {
+                        let blk_end = std.num.min(blk_start + 2048u64, rc)
+                        let blk_len = blk_end - blk_start
+                        let sel_cnt: u64 = 0
+                        for r in blk_start..blk_end {
+                            if row_sel[r] { sel_cnt += 1 }
+                        }
+                        if sel_cnt == 0 {
+                            for r in blk_start..blk_end {
+                                if !src.validity.is_valid(r) { vc.push_null() } else { vc.push_str("") }
+                            }
+                        } else {
+                            let is_sparse = sel_cnt * 64u64 <= blk_len
+                            for r in blk_start..blk_end {
+                                if !src.validity.is_valid(r) {
+                                    vc.push_null()
+                                } else if is_sparse && !row_sel[r] {
+                                    vc.push_str("")
+                                } else if src.get_value(r) is .Blob(bs) {
+                                    let s = w34_decode_blob_as_utf8(bs.view_of(), "strict", uri)?
+                                    vc.push_str(move s)
+                                } else {
+                                    vc.push_null()
+                                }
+                            }
+                        }
+                        blk_start = blk_end
+                    }
+                } else {
+                    for r in 0..rc {
+                        if !src.validity.is_valid(r) {
+                            vc.push_null()
+                        } else if src.get_value(r) is .Blob(bs) {
+                            let s = w34_decode_blob_as_utf8(bs.view_of(), "strict", uri)?
+                            vc.push_str(move s)
+                        } else {
+                            vc.push_null()
+                        }
+                    }
+                }
+                cols[ci] = move vc
+            } else if kind == 2u8 {
+                let src = cols[ci]
+                let vc = columnar.ColumnVector.with_capacity(.Varchar, rc)
+                let rni = col_root_node[ci]
+                for r in 0..rc {
+                    if !src.validity.is_valid(r) {
+                        vc.push_null()
+                    } else if src.get_value(r) is .Varchar(js) {
+                        let dec = w34_decode_nested_blob_json(
+                            js,
+                            footer.schema_nodes.view_of(),
+                            footer.leaves.view_of(),
+                            rni,
+                            utf8_mode,
+                            uri,
+                            0u32,
+                        )?
+                        vc.push_str(move dec)
+                    } else {
+                        vc.push_null()
+                    }
+                }
+                cols[ci] = move vc
+            } else if kind == 4u8 {
+                let sql_ty = col_sql_types[ci]
+                let src = cols[ci]
+                let vc = columnar.ColumnVector.with_capacity(.Varchar, rc)
+                for r in 0..rc {
+                    if !src.validity.is_valid(r) {
+                        vc.push_null()
+                    } else if src.get_value(r) is .Varchar(js) {
+                        let dec = w34_repair_json_val_by_sql_type(.Varchar(js.clone()), sql_ty, utf8_mode, uri, 0u32)?
+                        vc.push_str(move dec)
+                    } else {
+                        vc.push_null()
+                    }
+                }
+                cols[ci] = move vc
+            } else if kind == 3u8 {
+                let src = cols[ci]
+                let vc = columnar.ColumnVector.with_capacity(.Varchar, rc)
+                for r in 0..rc {
+                    if !src.validity.is_valid(r) {
+                        vc.push_null()
+                    } else if src.get_value(r) is .Varchar(sv) {
+                        vc.push_str(engine_expr.sanitize_lossy_utf8_str(sv, replace_inv))
+                    } else {
+                        vc.push_null()
+                    }
+                }
+                cols[ci] = move vc
+            }
+        }
+        out_chunks.push(columnar.DataChunk { columns: move cols, row_count: rc })
+    }
+    (columnar.Schema.new(move new_defs), move out_chunks)
+}
+
+/// Strictly align a chunk to `dst_schema` for non-`union_by_name` multi-file Parquet scans,
+/// evaluating `where_opt` first so rejected rows do not trigger spurious payload cast errors.
+pub fn w34_align_chunk_strict_for_parquet(
+    src_schema: columnar.Schema,
+    ch: columnar.DataChunk,
+    dst_schema: columnar.Schema,
+    arena: sqlparser.AstArena,
+    where_opt: Option<sqlparser.ExprId>,
+) -> columnar.DataChunk fails { engine_core.Error } {
+    let n = ch.row_count
+    let out_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(dst_schema.len())
+    for di in 0..dst_schema.len() {
+        let dc = dst_schema.columns[di]
+        if src_schema.find_column(dc.name) is .Some(si) {
+            let sc = ch.columns[si]
+            if sc.ty == dc.ty {
+                out_cols.push(sc.clone())
+            } else {
+                let cup = sqlparser.to_upper_ascii(dc.name)
+                let can_filter_first = match where_opt {
+                    .Some(wid) => !w34_expr_references_col(arena, wid, cup, 0u32)
+                    .None => false
+                }
+                let converted = columnar.ColumnVector.with_capacity(dc.ty, n)
+                for r in 0..n {
+                    let v = sc.get_value(r)
+                    if v is .Null {
+                        converted.push_null()
+                        continue
+                    }
+                    if can_filter_first && where_opt is .Some(wid) {
+                        if w34_eval_simple_row_filter(arena, wid, src_schema, ch, r) == .Some(false) {
+                            converted.push_null()
+                            continue
+                        }
+                    }
+                    let cast_res = try engine_expr.eval_cast_value(v, dc.ty, false)
+                    match move cast_res {
+                        .Ok(cv) => converted.push_value(cv)
+                        .Err(_) => {
+                            let src_lbl = if sc.ty is .Int64 { "INTEGER" } else { sc.ty.label() }
+                            let dst_lbl = if dc.ty is .Int64 { "INTEGER" } else { dc.ty.label() }
+                            fail .Exec {
+                                message: "Conversion Error: failed to cast column \"${dc.name}\" from type $src_lbl to $dst_lbl"
+                            }
+                        }
+                    }
+                }
+                out_cols.push(move converted)
+            }
+        } else {
+            let nulls = columnar.ColumnVector.with_capacity(dc.ty, n)
+            for _r in 0..n { nulls.push_null() }
+            out_cols.push(move nulls)
+        }
+    }
+    columnar.DataChunk { columns: move out_cols, row_count: n }
+}
+
+/// Rewrite nested `BLOB` -> `VARCHAR` inside `__COLTYPE__` entries when `binary_as_string=true`.
+pub fn w34_patch_coltypes_binary_as_string(mut eng: Engine, qual: str, schema: columnar.Schema) {
+    let qk = Engine.table_key(qual)
+    for c in schema.columns {
+        let cu = sqlparser.to_upper_ascii(c.name)
+        let key = "__COLTYPE__${qk}__$cu"
+        if eng.settings.lookup(key) is .Some(ct) {
+            if ct.contains("BLOB") {
+                eng.settings.insert(key, ct.replace("BLOB", "VARCHAR"))
+            }
+        }
+    }
+}
+
+/// Compare two signed big-endian two's-complement byte arrays (`a` vs `b`) for wide decimal stats.
+fn w34_cmp_be_signed_bytes(a: [u8], b: [u8]) -> i32 {
+    if a.is_empty() || b.is_empty() { return 0i32 }
+    let a_neg = (a[0] & 0x80u8) != 0u8
+    let b_neg = (b[0] & 0x80u8) != 0u8
+    if a_neg && !b_neg { return -1i32 }
+    if !a_neg && b_neg { return 1i32 }
+    let max_len = std.num.max(a.len(), b.len())
+    let a_pad: u8 = if a_neg { 0xFFu8 } else { 0x00u8 }
+    let b_pad: u8 = if b_neg { 0xFFu8 } else { 0x00u8 }
+    for i in 0..max_len {
+        let ab = if i + a.len() < max_len { a_pad } else { a[i + a.len() - max_len] }
+        let bb = if i + b.len() < max_len { b_pad } else { b[i + b.len() - max_len] }
+        if ab < bb { return -1i32 }
+        if ab > bb { return 1i32 }
+    }
+    0i32
+}
+
+fn w34_fmt_f64_stat_json(x: f64) -> str {
+    if std.f64.is_nan(x) { return "\"nan\"" }
+    if std.f64.is_infinite(x) {
+        return if x < 0.0 { "\"-infinity\"" } else { "\"infinity\"" }
+    }
+    let s = columnar.format_f64_clean(x)
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") { "$s.0" } else { s }
+}
+
+/// Register Parquet scan statistics metadata in `eng.settings` (`__PQ_STATS__${qk}__${col_up}`)
+/// for `STATS(col)` rewrites covering:
+/// 1. Multi-file scans without `union_by_name` (`min: null, max: null, has_null: true, has_no_null: true`)
+/// 2. Repaired `utf8_validation` (`ignore`/`replace`) omitting `min`/`max` on repaired string columns
+/// 3. Corrupt reversed wide decimal statistics (`min > max`) omitting `min`/`max`
+/// 4. Float/Double `nan_count` / `can_have_nan` optimizer statistics
+priv fn w34_register_parquet_scan_stats(
+    mut eng: Engine,
+    uris: [str],
+    qual: str,
+    union_by_name: bool,
+    eff_bin_as_str: bool,
+    utf8_mode: str,
+    eff_can_have_nan: bool,
+    schema: columnar.Schema,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let qk = Engine.table_key(qual)
+    // Clear any stale entries for these columns first
+    for c in schema.columns {
+        let cu = sqlparser.to_upper_ascii(c.name)
+        let _ = eng.settings.remove("__PQ_STATS__${qk}__$cu")
+    }
+    if uris.is_empty() { return }
+    if uris.len() > 1 && !union_by_name {
+        for c in schema.columns {
+            let cu = sqlparser.to_upper_ascii(c.name)
+            eng.settings.insert(
+                "__PQ_STATS__${qk}__$cu",
+                "{\"min\":null,\"max\":null,\"has_null\":true,\"has_no_null\":true}",
+            )
+        }
+        return
+    }
+    let .Ok((pf, _, _)) = try formats.read_parquet_footer(eng.cache, uris[0]) else { return }
+    let ct_map = w34_parse_coltypes_kv(pf)
+    let repairing = utf8_mode == "ignore" || utf8_mode == "replace"
+    for li in 0..pf.leaves.len() {
+        let lf = pf.leaves[li]
+        let cu = sqlparser.to_upper_ascii(lf.name)
+        let is_json_col = lf.is_json
+            || sqlparser.to_upper_ascii((ct_map.lookup(cu) ?? "").trim()) == "JSON"
+            || sqlparser.to_upper_ascii((eng.settings.lookup("__COLTYPE__${qk}__$cu") ?? "").trim()) == "JSON"
+        // 1. Repaired string column under utf8_validation = 'ignore'|'replace' -> strip min/max
+        if repairing && !is_json_col && w34_is_repaired_parquet_string_col(lf, eff_bin_as_str) {
+            let hn = false
+            let hnn = false
+            for rg in pf.row_groups {
+                if li < rg.columns.len() {
+                    let st = rg.columns[li].stats
+                    if !st.has_null_count {
+                        hn = true
+                        hnn = true
+                    } else {
+                        if st.null_count > 0 { hn = true }
+                        if st.null_count < rg.num_rows { hnn = true }
+                    }
+                }
+            }
+            let hnn_s = if hnn { "true" } else { "false" }
+            let hn_s = if hn { "true" } else { "false" }
+            eng.settings.insert("__PQ_STATS__${qk}__$cu", "{\"has_no_null\":$hnn_s,\"has_null\":$hn_s}")
+            continue
+        }
+        // 2. Reversed wide decimal stats (`min > max`) -> strip min/max
+        if lf.is_decimal && lf.decimal_precision > 38 {
+            let reversed = for rg in pf.row_groups {
+                if li < rg.columns.len() {
+                    let st = rg.columns[li].stats
+                    if st.has_min_max && !st.min_bytes.is_empty() && !st.max_bytes.is_empty() {
+                        if w34_cmp_be_signed_bytes(st.min_bytes.view_of(), st.max_bytes.view_of()) > 0i32 {
+                            break true
+                        }
+                    }
+                }
+            } else {
+                false
+            }
+            if reversed {
+                eng.settings.insert("__PQ_STATS__${qk}__$cu", "{\"has_no_null\":true,\"has_null\":true}")
+                continue
+            }
+        }
+        // 3. Float / Double columns: honour `nan_count` over `can_have_nan` (and legacy `can_have_nan`)
+        if (lf.physical_type is .Float || lf.physical_type is .Double) && uris.len() == 1 && !pf.row_groups.is_empty() {
+            let hn = false
+            let hnn = false
+            let has_bounds = false
+            let lo_f = 0.0
+            let hi_f = 0.0
+            let any_nan = false
+            let any_missing_nan_count = false
+            for rg in pf.row_groups {
+                if li >= rg.columns.len() { continue }
+                let cm = rg.columns[li]
+                let st = cm.stats
+                if !st.has_null_count {
+                    hn = true
+                    if rg.num_rows > 0 { hnn = true }
+                } else {
+                    if st.null_count > 0 { hn = true }
+                    if st.null_count < rg.num_rows { hnn = true }
+                }
+                if st.has_nan_count {
+                    if st.nan_count > 0 { any_nan = true }
+                } else {
+                    any_missing_nan_count = true
+                }
+                if st.has_min_max {
+                    if parquet_decode_float_stat(st.min_bytes.view_of(), lf.physical_type) is .Some(mn)
+                        && parquet_decode_float_stat(st.max_bytes.view_of(), lf.physical_type) is .Some(mx)
+                    {
+                        if !std.f64.is_nan(mn) && !std.f64.is_nan(mx) {
+                            if !has_bounds {
+                                lo_f = mn
+                                hi_f = mx
+                                has_bounds = true
+                            } else {
+                                if mn < lo_f { lo_f = mn }
+                                if mx > hi_f { hi_f = mx }
+                            }
+                        }
+                    }
+                }
+            }
+            if has_bounds {
+                let effective_nan = any_nan || (any_missing_nan_count && eff_can_have_nan)
+                let hnn_s = if hnn { "true" } else { "false" }
+                let hn_s = if hn { "true" } else { "false" }
+                let min_s = w34_fmt_f64_stat_json(lo_f)
+                let max_s = if effective_nan { "\"nan\"" } else { w34_fmt_f64_stat_json(hi_f) }
+                eng.settings.insert(
+                    "__PQ_STATS__${qk}__$cu",
+                    "{\"has_no_null\":$hnn_s,\"has_null\":$hn_s,\"max\":$max_s,\"min\":$min_s}",
+                )
+            }
+            continue
+        }
+        // 4. Single-file non-repaired Parquet string columns with long (>12-byte) footer stats
+        if !repairing && !is_json_col && uris.len() == 1 && !pf.row_groups.is_empty()
+            && (lf.logical_type is .Varchar) && (lf.physical_type is .ByteArray)
+            && !lf.is_uuid && !lf.is_decimal && !lf.is_time && !lf.is_unsigned
+            && !lf.is_geo_logical && lf.converted_type != 21
+        {
+            let hn = false
+            let hnn = false
+            let all_ok = true
+            let lo_s: Option<str> = .None
+            let hi_s: Option<str> = .None
+            for rg in pf.row_groups {
+                if li >= rg.columns.len() { all_ok = false; break }
+                let st = rg.columns[li].stats
+                if !st.has_null_count {
+                    hn = true
+                    if rg.num_rows > 0 { hnn = true }
+                } else {
+                    if st.null_count > 0 { hn = true }
+                    if st.null_count < rg.num_rows { hnn = true }
+                }
+                if !st.has_min_max || !st.has_min || !st.has_max { all_ok = false; break }
+                let .Some(smin) = (try std.text.from_utf8(st.min_bytes.clone())).ok() else { all_ok = false; break }
+                let .Some(smax) = (try std.text.from_utf8(st.max_bytes.clone())).ok() else { all_ok = false; break }
+                lo_s = match lo_s {
+                    .Some(cur) => if smin < cur { .Some(move smin) } else { .Some(move cur) }
+                    .None => .Some(move smin)
+                }
+                hi_s = match hi_s {
+                    .Some(cur) => if smax > cur { .Some(move smax) } else { .Some(move cur) }
+                    .None => .Some(move smax)
+                }
+            }
+            if all_ok && lo_s is .Some(lsv) && hi_s is .Some(hsv) && (lsv.len() > 12 || hsv.len() > 12) {
+                let hnn_s = if hnn { "true" } else { "false" }
+                let hn_s = if hn { "true" } else { "false" }
+                let min_j = std.json.encode(lsv)
+                let max_j = std.json.encode(hsv)
+                eng.settings.insert(
+                    "__PQ_STATS__${qk}__$cu",
+                    "{\"has_no_null\":$hnn_s,\"has_null\":$hn_s,\"max\":$max_j,\"min\":$min_j}",
+                )
+            }
+        }
+    }
+}
+
+/// Look up pre-registered Parquet scan stats override for `STATS(col)`.
+pub fn w34_lookup_parquet_stats_override(
+    eng: Engine,
+    scope: engine_expr.EvalScope,
+    table_ref: str,
+    col_name: str,
+) -> Option<str> {
+    let cu = sqlparser.to_upper_ascii(col_name)
+    if !table_ref.is_empty() {
+        let qk = Engine.table_key(table_ref)
+        if eng.settings.lookup("__PQ_STATS__${qk}__$cu") is .Some(v) {
+            return .Some(v)
+        }
+    }
+    for q in scope.qualifiers {
+        if q.is_empty() { continue }
+        let qk = Engine.table_key(q)
+        if eng.settings.lookup("__PQ_STATS__${qk}__$cu") is .Some(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// Emit `PhysicalOperator` (`ParquetReader` / `SkipPages`) when a Parquet scan with `where_opt`
+/// has a ColumnIndex + OffsetIndex with multiple pages on a filtered non-repaired column.
+pub fn w34_emit_parquet_page_index_skip_log(
+    mut eng: Engine,
+    uris: [str],
+    arena: sqlparser.AstArena,
+    where_opt: Option<sqlparser.ExprId>,
+    eff_bin_as_str: bool,
+    utf8_mode: str,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    if !is_log_type_active(eng, "PHYSICALOPERATOR") { return }
+    let .Some(wid) = where_opt else { return }
+    let repairing = utf8_mode == "ignore" || utf8_mode == "replace"
+    for uri in uris {
+        let .Ok((pf, _, _)) = try formats.read_parquet_footer(eng.cache, uri) else { continue }
+        let flts = extract_parquet_filters_ext(arena, .Some(wid), pf)
+        for rg_i in 0..pf.row_groups.len() {
+            let rg = pf.row_groups[rg_i]
+            for ci in 0..rg.columns.len() {
+                if ci >= pf.leaves.len() { continue }
+                let cm = rg.columns[ci]
+                if cm.column_index_length == 0 || cm.offset_index_length == 0 { continue }
+                if repairing && w34_is_repaired_parquet_string_col(pf.leaves[ci], eff_bin_as_str) { continue }
+                let col_up = sqlparser.to_upper_ascii(pf.leaves[ci].name)
+                let col_filtered = for f in flts {
+                    if f.col_idx == ci { break true }
+                } else {
+                    w34_expr_references_col(arena, wid, col_up, 0u32)
+                }
+                if !col_filtered { continue }
+                // Confirm offset index has > 1 page
+                let oi_res = try eng.cache.read_range(
+                    uri,
+                    s3fifo.ByteRange.new(cm.offset_index_offset, cm.offset_index_length),
+                )
+                if oi_res is .Ok(oi_raw) {
+                    let oix_pages = parse_parquet_offset_index(oi_raw.view_of())
+                    if oix_pages.len() > 1 {
+                        emit_physical_operator_log(mut eng, PhysicalOpLogRecord {
+                            op_type: "PARQUET_SCAN"
+                            op_name: "READ_PARQUET"
+                            class_name: "ParquetReader"
+                            event_name: "SkipPages"
+                            info_json: "{\"pages_skipped\":${oix_pages.len() - 1}}"
+                            params_json: "{}"
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn w34_emit_structured_log(mut eng: Engine, log_type: str, msg: str) {
+    let seq_id = (eng.logs.len() + 1).to_i64()
+    eng.logs.push(LogEntry {
+        context_id: seq_id
+        scope: "CONNECTION"
+        connection_id: 1
+        transaction_id: 1
+        query_id: seq_id
+        thread_id: 1
+        timestamp_us: seq_id * 1000
+        log_type: log_type.clone()
+        log_level: "INFO"
+        message: msg.clone()
+    })
+}
+
+/// Split top-level `AND` conjuncts of `eid`.
+fn w34_split_and_conjuncts(arena: sqlparser.AstArena, eid: sqlparser.ExprId, mut out: Vec<sqlparser.ExprId>, depth: u32) {
+    if depth >= 32u32 {
+        out.push(eid)
+        return
+    }
+    if arena.exprs[eid.raw.to_u64()] is .Binary { op: .And, left, right } {
+        w34_split_and_conjuncts(arena, left, mut out, depth + 1u32)
+        w34_split_and_conjuncts(arena, right, mut out, depth + 1u32)
+    } else {
+        out.push(eid)
+    }
+}
+
+/// Emit `ParquetPrefetch` and `FileSystem` structured logs when enabled on Parquet scans.
+pub fn w34_emit_parquet_prefetch_and_fs_logs(
+    mut eng: Engine,
+    uris: [str],
+    arena: sqlparser.AstArena,
+    where_opt: Option<sqlparser.ExprId>,
+    scan_schema: columnar.Schema,
+    scan_chunks: [columnar.DataChunk],
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let want_pp = is_log_type_active(eng, "PARQUETPREFETCH")
+    let want_fs = is_log_type_active(eng, "FILESYSTEM")
+    if !want_pp && !want_fs { return }
+    let .Some(wid) = where_opt else { return }
+
+    let conjuncts: Vec<sqlparser.ExprId> = []
+    w34_split_and_conjuncts(arena, wid, mut conjuncts, 0u32)
+    let all_filter_cols: Vec<str> = []
+    let all_seen: Set<str> = Set.new()
+    w34_collect_expr_cols(arena, wid, mut all_filter_cols, mut all_seen, 0u32)
+    let all_mf_parts: Vec<str> = Vec.with_capacity(all_filter_cols.len())
+    let all_filter_set: Set<str> = Set.new()
+    for mc in all_filter_cols {
+        all_mf_parts.push(std.json.encode(mc))
+        let _ = all_filter_set.insert(sqlparser.to_upper_ascii(mc))
+    }
+    let all_mf_json = "[${std.text.join(all_mf_parts, ",")}]"
+
+    // Flatten scan rows into a single offset table to inspect per-RG survival
+    let flat_ch = if scan_chunks.len() == 1 {
+        scan_chunks[0].clone()
+    } else if scan_chunks.is_empty() {
+        columnar.DataChunk { columns: [], row_count: 0 }
+    } else {
+        fast_flatten_chunks(scan_schema, scan_chunks)
+    }
+
+    for uri in uris {
+        let .Ok((pf, _, _)) = try formats.read_parquet_footer(eng.cache, uri) else { continue }
+        let row_off: u64 = 0
+        let prev_fully_filtered = false
+        for rg_i in 0..pf.row_groups.len() {
+            let rg = pf.row_groups[rg_i]
+            let rg_rows = rg.num_rows
+            let end_r = std.num.min(row_off + rg_rows, flat_ch.row_count)
+
+            // Check if any single-column conjunct already rejects every row in this row group
+            let unary_kill_col: Option<str> = for cj in conjuncts {
+                let cj_cols: Vec<str> = []
+                let cj_seen: Set<str> = Set.new()
+                w34_collect_expr_cols(arena, cj, mut cj_cols, mut cj_seen, 0u32)
+                if cj_cols.len() == 1 && end_r > row_off {
+                    let any_pass = for r in row_off..end_r {
+                        if w34_eval_simple_row_filter(arena, cj, scan_schema, flat_ch, r) != .Some(false) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !any_pass {
+                        break (try cj_cols.pop()).ok()
+                    }
+                }
+            } else {
+                Option<str>.None
+            }
+            let found_unary_kill = unary_kill_col.is_some()
+
+            let fully_filtered = if found_unary_kill {
+                true
+            } else if end_r > row_off {
+                let any_pass = for r in row_off..end_r {
+                    if w34_eval_simple_row_filter(arena, wid, scan_schema, flat_ch, r) != .Some(false) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                !any_pass
+            } else {
+                true
+            }
+
+            let strategy = if rg_i == 0 || !prev_fully_filtered { "whole_group" } else { "prefetch_filters" }
+            if want_pp {
+                let mf_json_enc = match unary_kill_col {
+                    .Some(ukc) => std.json.encode("[${std.json.encode(ukc)}]")
+                    .None => std.json.encode(all_mf_json)
+                }
+                let ff_s = if fully_filtered { "true" } else { "false" }
+                let msg = "{\"file_path\":${std.json.encode(uri)},\"row_group_id\":$rg_i,\"strategy\":${std.json.encode(strategy)},\"prefetch_groups\":\"[]\",\"accepted_column_gap\":0,\"fully_filtered\":$ff_s,\"minimal_filters\":$mf_json_enc}"
+                w34_emit_structured_log(mut eng, "ParquetPrefetch", msg)
+            }
+            if want_fs {
+                let ukc_up: Option<str> = match unary_kill_col {
+                    .Some(ukc) => .Some(sqlparser.to_upper_ascii(ukc))
+                    .None => .None
+                }
+                for ci in 0..rg.columns.len() {
+                    if ci >= pf.leaves.len() { continue }
+                    let cm = rg.columns[ci]
+                    let col_up = sqlparser.to_upper_ascii(pf.leaves[ci].name)
+                    let is_filter_col = match ukc_up {
+                        .Some(u) => col_up == u
+                        .None => all_filter_set.contains(col_up)
+                    }
+                    let should_read = is_filter_col || !fully_filtered || strategy == "whole_group"
+                    if should_read && cm.total_compressed_size > 0 {
+                        let fs_msg = "{\"fs\":\"LocalFileSystem\",\"path\":${std.json.encode(uri)},\"op\":\"READ\",\"bytes\":${cm.total_compressed_size},\"pos\":${cm.data_page_offset}}"
+                        w34_emit_structured_log(mut eng, "FileSystem", fs_msg)
+                    }
+                }
+            }
+            prev_fully_filtered = fully_filtered
+            row_off = end_r
+        }
+    }
+}
+
+/// Check during `EXPLAIN` (non-ANALYZE) whether a single-file Parquet scan's `WHERE` filter
+/// proves 0 surviving row groups via column min/max stats (respecting `nan_count`/`can_have_nan`
+/// and `utf8_validation`).
+pub fn w34_parquet_explain_all_pruned(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    ftr: sqlparser.TableRefId,
+    wid: sqlparser.ExprId,
+) -> bool needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let uri_opt: Option<str> = .None
+    let can_have_nan_opt: Option<bool> = .None
+    let utf8_mode = "strict"
+    let bin_as_str = false
+    match arena.table_refs[ftr.raw.to_u64()] {
+        .File { uri: f_uri, .. } => {
+            if !has_glob_chars(f_uri) { uri_opt = .Some(f_uri.clone()) }
+        }
+        .TableFunc { name, args, named_args, .. } => {
+            if name != "READ_PARQUET" && name != "PARQUET_SCAN" { return false }
+            if args.is_empty() { return false }
+            if arena.exprs[args[0].raw.to_u64()] is .LiteralStr(p) && !has_glob_chars(p) {
+                uri_opt = .Some(p.clone())
+            }
+            for na in named_args {
+                if na.0 == "CAN_HAVE_NAN" {
+                    if arena.exprs[na.1.raw.to_u64()] is .LiteralBool(b) { can_have_nan_opt = .Some(b) }
+                } else if na.0 == "BINARY_AS_STRING" {
+                    if arena.exprs[na.1.raw.to_u64()] is .LiteralBool(b) { bin_as_str = b }
+                } else if na.0 == "UTF8_VALIDATION" {
+                    if arena.exprs[na.1.raw.to_u64()] is .LiteralStr(s) { utf8_mode = uri_lower(s.trim()) }
+                } else if na.0 == "BOUND_SCHEMA" || na.0 == "COLUMN_STATISTICS" {
+                    return false
+                }
+            }
+        }
+        _ => return false
+    }
+    let .Some(uri) = uri_opt else { return false }
+    let .Ok((pf, _, _)) = try formats.read_parquet_footer(eng.cache, uri) else { return false }
+    if pf.row_groups.is_empty() { return false }
+    let eff_can_have_nan = can_have_nan_opt ?? (eng.settings.get_view("PARQUET_CAN_HAVE_NAN") == .Some("true"))
+    let repairing = utf8_mode == "ignore" || utf8_mode == "replace"
+    let raw_filters = extract_parquet_filters_ext(arena, .Some(wid), pf)
+    if raw_filters.is_empty() { return false }
+    let filters: Vec<formats.RowGroupFilter> = []
+    for rf in raw_filters {
+        if rf.col_idx >= pf.leaves.len() { continue }
+        let lf = pf.leaves[rf.col_idx]
+        if repairing && w34_is_repaired_parquet_string_col(lf, bin_as_str) { continue }
+        if lf.physical_type is .Float || lf.physical_type is .Double {
+            let all_trust = for ri in 0..pf.row_groups.len() {
+                if rf.col_idx < pf.row_groups[ri].columns.len()
+                    && !parquet_rg_col_trusts_nan_bounds(pf.row_groups[ri].columns[rf.col_idx], eff_can_have_nan)
+                {
+                    break false
+                }
+            } else {
+                true
+            }
+            if !all_trust { continue }
+        }
+        filters.push(rf.clone())
+    }
+    if filters.is_empty() { return false }
+    for ri in 0..pf.row_groups.len() {
+        if formats.row_group_may_match(pf, ri, filters.view_of()) {
+            return false
+        }
+    }
+    true
+}
