@@ -1,0 +1,374 @@
+namespace engine_core
+
+// ============================================================================
+// Streaming Block Spill over `s3fifo.ObjectStore` (`engine/runtime/spill_object.blood`)
+// ============================================================================
+// Streams 64–256 KiB Zstd/LZ4-compressed, CRC32C-verified `"DBSP"` v1 block
+// segments through `s3fifo.ObjectStore` (`LiveObjectStore` / `LocalFsObjectStore`
+// / `CapiLocalStore` -> real `temp_directory` files on disk, or `ObjectStore.Memory`
+// in pure hermetic tests). Peak RAM stays O(1 block) while respecting `TempDirQuota`.
+
+/// Streaming spill manifest magic (`"DBSM"` v1).
+priv const SPILL_MANIFEST_MAGIC: u32 = 0x4D534244u32
+/// Fixed manifest payload size in bytes.
+priv const SPILL_MANIFEST_BYTES: u64 = 40u64
+
+priv fn spill_object_base_path(path: str) -> str {
+    if path.ends_with(".dbsp") && path.len() > 5u64 {
+        let sl: view str = path[0..(path.len() - 5u64)]
+        sl.to_owned()
+    } else {
+        path.clone()
+    }
+}
+
+priv fn spill_object_block_path(base_path: str, blk_idx: u64) -> str {
+    "${base_path}.b${blk_idx}.dbsp"
+}
+
+priv fn spill_object_delete_blocks(base_path: str, count: u64) needs { s3fifo.ObjectStore } {
+    for bi in 0..count {
+        let bp = spill_object_block_path(base_path, bi)
+        if (try s3fifo.ObjectStore.delete(bp)).is_err() {}
+    }
+}
+
+/// Streaming `ObjectStore`-backed block spill writer with reusable Zstd/LZ4 scratch
+/// buffers and atomic `TempDirQuota` enforcement (peak RAM = O(1 block)).
+pub linear struct ObjectSpillWriter {
+    pub path: str
+    pub base_path: str
+    pub col_types: Vec<columnar.LogicalType>
+    pub codec: SpillCodec
+    pub target_block_bytes: u64
+    pub raw_buf: std.bytes.Bytes
+    pub comp_buf: Vec<u8>
+    pub frame_buf: std.bytes.Bytes
+    pub zstd_scratch: std.compress.zstd.CompressScratch
+    pub lz4_hash: Vec<u32>
+    pub blocks_written: u64
+    pub rows_written: u64
+    pub raw_bytes: u64
+    pub disk_bytes: u64
+}
+
+/// Open a streaming `ObjectSpillWriter` rooted at `path` (manifest) with `.b<n>.dbsp` segments.
+pub fn ObjectSpillWriter.open(
+    path: str,
+    schema: columnar.Schema,
+    codec: SpillCodec,
+    target_block_bytes: u64,
+    quota: TempDirQuota,
+) -> ObjectSpillWriter {
+    let clamped_block = std.num.min(
+        std.num.max(target_block_bytes, SPILL_BLOCK_MIN_BYTES),
+        SPILL_BLOCK_MAX_BYTES,
+    )
+    let col_types: Vec<columnar.LogicalType> = Vec.with_capacity(schema.columns.len())
+    for c in schema.columns { col_types.push(c.ty) }
+    let _ = quota.files_created.fetch_add(1u64, .AcqRel)
+    ObjectSpillWriter {
+        path: path.clone()
+        base_path: spill_object_base_path(path)
+        col_types: move col_types
+        codec
+        target_block_bytes: clamped_block
+        raw_buf: std.bytes.Bytes.with_capacity(clamped_block)
+        comp_buf: Vec.with_capacity(clamped_block)
+        frame_buf: std.bytes.Bytes.with_capacity(clamped_block + 64u64)
+        zstd_scratch: std.compress.zstd.CompressScratch.new()
+        lz4_hash: if codec is .Lz4 { Vec.filled(SPILL_LZ4_HASH_SIZE, 0u32) } else { [] }
+        blocks_written: 0u64
+        rows_written: 0u64
+        raw_bytes: 0u64
+        disk_bytes: 0u64
+    }
+}
+
+priv fn ObjectSpillWriter.write_single_segment(
+    mut w: ObjectSpillWriter,
+    chunk: columnar.DataChunk,
+    quota: TempDirQuota,
+) needs { s3fifo.ObjectStore } fails { Error } {
+    w.raw_buf.clear()
+    spill_encode_chunk_into(chunk, mut w.raw_buf)
+    let raw_len = w.raw_buf.len()
+    let (used_codec, payload_len) = spill_compress_raw_into(
+        w.codec, w.raw_buf.view_of(), mut w.zstd_scratch, mut w.lz4_hash, mut w.comp_buf,
+    )
+    let crc = if used_codec != 0u8 {
+        std.hash.crc32c(w.comp_buf.view_of()[0..payload_len])
+    } else {
+        std.hash.crc32c(w.raw_buf.view_of())
+    }
+
+    w.frame_buf.clear()
+    // Standalone `"DBSP"` v1 file header + schema types
+    w.frame_buf.push_u32_le(SPILL_FILE_MAGIC)
+    w.frame_buf.push_u16_le(SPILL_FORMAT_VERSION)
+    w.frame_buf.push_u16_le(0u16)
+    w.frame_buf.push_u32_le(w.col_types.len().to_u32())
+    for ty in w.col_types { w.frame_buf.push_byte(spill_ty_to_u8(ty)) }
+    // `"BLK1"` block frame header + compressed payload
+    w.frame_buf.push_u32_le(SPILL_BLOCK_MAGIC)
+    w.frame_buf.push_byte(used_codec)
+    w.frame_buf.push_byte(0u8)
+    w.frame_buf.push_u16_le(0u16)
+    w.frame_buf.push_u32_le(chunk.row_count.to_u32())
+    w.frame_buf.push_u32_le(raw_len.to_u32())
+    w.frame_buf.push_u32_le(payload_len.to_u32())
+    w.frame_buf.push_u32_le(crc)
+    if used_codec != 0u8 {
+        w.frame_buf.push_bytes(w.comp_buf.view_of()[0..payload_len])
+    } else {
+        w.frame_buf.push_bytes(w.raw_buf.view_of())
+    }
+    // `"EOF1"` segment footer
+    let foot_start = w.frame_buf.len()
+    w.frame_buf.push_u32_le(SPILL_EOF_MAGIC)
+    w.frame_buf.push_u64_le(1u64)
+    w.frame_buf.push_u64_le(chunk.row_count)
+    let fcrc = std.hash.crc32c(w.frame_buf.view_of()[foot_start..(foot_start + 20u64)])
+    w.frame_buf.push_u32_le(fcrc)
+
+    let seg_len = w.frame_buf.len()
+    if !quota.try_reserve(seg_len) {
+        fail .Exec {
+            message: "Out of Memory Error: max_temp_directory_size exceeded (${quota.used() + seg_len} > ${quota.max_bytes} bytes)"
+        }
+    }
+    let bp = spill_object_block_path(w.base_path, w.blocks_written)
+    let put_r = try s3fifo.ObjectStore.put(bp, w.frame_buf.view_of())
+    if put_r is .Err(oe) {
+        quota.release(seg_len)
+        fail .Exec { message: "failed to write spill block '$bp': ${std.text.show(oe)}" }
+    }
+    w.blocks_written += 1u64
+    w.rows_written += chunk.row_count
+    w.raw_bytes += raw_len
+    w.disk_bytes += seg_len
+}
+
+/// Stream one `DataChunk` as one or more compressed, CRC32C-verified block segments.
+pub fn ObjectSpillWriter.write_chunk(
+    mut w: ObjectSpillWriter,
+    chunk: columnar.DataChunk,
+    quota: TempDirQuota,
+) needs { s3fifo.ObjectStore } fails { Error } {
+    if chunk.row_count == 0u64 { return }
+    let est = estimate_chunks_bytes([chunk.clone()])
+    if est > w.target_block_bytes && chunk.row_count > 64u64 {
+        let rows_per_block = std.num.max((chunk.row_count * w.target_block_bytes) / est, 64u64)
+        let off: u64 = 0u64
+        while off < chunk.row_count {
+            let take = std.num.min(rows_per_block, chunk.row_count - off)
+            let sub = chunk.slice_rows(off, take)
+            w.write_single_segment(sub, quota)?
+            off += take
+        }
+        return
+    }
+    w.write_single_segment(chunk, quota)?
+}
+
+/// Finalize the spill run by writing the CRC32C-protected `"DBSM"` manifest.
+pub fn ObjectSpillWriter.finish(
+    move w: ObjectSpillWriter,
+    quota: TempDirQuota,
+) -> SpillFileStats needs { s3fifo.ObjectStore } fails { Error } {
+    let ObjectSpillWriter {
+        path: p,
+        base_path: bp,
+        blocks_written: blocks,
+        rows_written: rows,
+        raw_bytes: raw_b,
+        disk_bytes: used_so_far,
+        ..
+    } = move w
+    if !quota.try_reserve(SPILL_MANIFEST_BYTES) {
+        spill_object_delete_blocks(bp, blocks)
+        quota.release(used_so_far)
+        fail .Exec {
+            message: "Out of Memory Error: max_temp_directory_size exceeded (${quota.used() + SPILL_MANIFEST_BYTES} > ${quota.max_bytes} bytes)"
+        }
+    }
+    let total_disk = used_so_far + SPILL_MANIFEST_BYTES
+    let man = std.bytes.Bytes.with_capacity(SPILL_MANIFEST_BYTES)
+    man.push_u32_le(SPILL_MANIFEST_MAGIC)
+    man.push_u16_le(SPILL_FORMAT_VERSION)
+    man.push_u16_le(0u16)
+    man.push_u64_le(blocks)
+    man.push_u64_le(rows)
+    man.push_u64_le(total_disk)
+    let mcrc = std.hash.crc32c(man.view_of())
+    man.push_u32_le(mcrc)
+    man.push_u32_le(0u32)
+
+    let put_r = try s3fifo.ObjectStore.put(p, man.view_of())
+    if put_r is .Err(oe) {
+        spill_object_delete_blocks(bp, blocks)
+        quota.release(total_disk)
+        fail .Exec { message: "failed to write spill manifest '$p': ${std.text.show(oe)}" }
+    }
+    SpillFileStats {
+        blocks_written: blocks
+        rows_written: rows
+        raw_bytes: raw_b
+        disk_bytes: total_disk
+    }
+}
+
+/// Abort a streaming spill writer, removing all written block segments and releasing quota.
+pub fn ObjectSpillWriter.abort(move w: ObjectSpillWriter, quota: TempDirQuota) needs { s3fifo.ObjectStore } {
+    let ObjectSpillWriter { base_path: bp, blocks_written: blocks, disk_bytes: used, .. } = move w
+    spill_object_delete_blocks(bp, blocks)
+    quota.release(used)
+}
+
+priv fn spill_parse_manifest(path: str, mb: [u8]) -> (u64, u64, u64) fails { Error } {
+    if mb.len() != SPILL_MANIFEST_BYTES
+        || spill_read_u32_le(mb, 0u64) != SPILL_MANIFEST_MAGIC
+        || spill_read_u16_le(mb, 4u64) != SPILL_FORMAT_VERSION
+        || spill_read_u16_le(mb, 6u64) != 0u16
+        || spill_read_u32_le(mb, 36u64) != 0u32
+    {
+        fail .Exec { message: "corrupt spill manifest '$path': invalid DBSM header" }
+    }
+    let expect_crc = spill_read_u32_le(mb, 32u64)
+    if std.hash.crc32c(mb[0..32]) != expect_crc {
+        fail .Exec { message: "corrupt spill manifest '$path': CRC32C mismatch" }
+    }
+    (
+        spill_read_u64_le(mb, 8u64),
+        spill_read_u64_le(mb, 16u64),
+        spill_read_u64_le(mb, 24u64),
+    )
+}
+
+/// Streaming `ObjectStore`-backed spill reader fetching and verifying one block at a time.
+pub linear struct ObjectSpillReader {
+    pub path: str
+    pub base_path: str
+    pub block_count: u64
+    pub next_block: u64
+    pub rows_expected: u64
+    pub rows_read: u64
+    pub raw_buf: Vec<u8>
+    pub zstd_scratch: std.compress.zstd.DecompressScratch
+}
+
+/// Open a streaming `"DBSM"` spill run for sequential block-by-block reading.
+pub fn ObjectSpillReader.open(path: str) -> ObjectSpillReader needs { s3fifo.ObjectStore } fails { Error } {
+    let mb = try { s3fifo.ObjectStore.read_all(path)? } catch {
+        oe => fail .Exec { message: "failed to read spill manifest '$path': ${std.text.show(oe)}" }
+    }
+    let (blocks, rows_exp, _) = spill_parse_manifest(path, mb.view_of())?
+    ObjectSpillReader {
+        path: path.clone()
+        base_path: spill_object_base_path(path)
+        block_count: blocks
+        next_block: 0u64
+        rows_expected: rows_exp
+        rows_read: 0u64
+        raw_buf: Vec.with_capacity(SPILL_BLOCK_DEFAULT_BYTES)
+        zstd_scratch: std.compress.zstd.DecompressScratch.new()
+    }
+}
+
+priv fn spill_decode_segment_bytes(
+    bp: str,
+    b: [u8],
+    mut zstd_scratch: std.compress.zstd.DecompressScratch,
+    mut raw_buf: Vec<u8>,
+) -> columnar.DataChunk fails { Error } {
+    if b.len() < 12u64
+        || spill_read_u32_le(b, 0u64) != SPILL_FILE_MAGIC
+        || spill_read_u16_le(b, 4u64) != SPILL_FORMAT_VERSION
+        || spill_read_u16_le(b, 6u64) != 0u16
+    {
+        fail .Exec { message: "corrupt spill block '$bp': invalid DBSP header" }
+    }
+    let ncols = spill_read_u32_le(b, 8u64).to_u64()
+    let blk_off = 12u64 + ncols
+    if ncols > b.len() - 12u64 || blk_off + 24u64 > b.len() {
+        fail .Exec { message: "corrupt spill block '$bp': truncated schema or block header" }
+    }
+    let col_types: Vec<columnar.LogicalType> = Vec.with_capacity(ncols)
+    for i in 0..ncols { col_types.push(spill_u8_to_ty(b[12u64 + i])?) }
+
+    if spill_read_u32_le(b, blk_off) != SPILL_BLOCK_MAGIC
+        || b[blk_off + 5u64] != 0u8
+        || spill_read_u16_le(b, blk_off + 6u64) != 0u16
+    {
+        fail .Exec { message: "corrupt spill block '$bp': invalid BLK1 magic" }
+    }
+    let codec_b = b[blk_off + 4u64]
+    let hdr_rows = spill_read_u32_le(b, blk_off + 8u64).to_u64()
+    let raw_len = spill_read_u32_le(b, blk_off + 12u64).to_u64()
+    let comp_len = spill_read_u32_le(b, blk_off + 16u64).to_u64()
+    let expect_crc = spill_read_u32_le(b, blk_off + 20u64)
+    if raw_len > SPILL_MAX_RAW_BLOCK_BYTES {
+        fail .Exec { message: "corrupt spill block '$bp': raw_len $raw_len exceeds cap" }
+    }
+    let pay_off = blk_off + 24u64
+    let foot_off = pay_off + comp_len
+    if comp_len > b.len() - pay_off || foot_off + 24u64 != b.len() {
+        fail .Exec { message: "corrupt spill block '$bp': truncated or malformed payload/EOF footer" }
+    }
+    let pay = b[pay_off..foot_off]
+    if std.hash.crc32c(pay) != expect_crc {
+        fail .Exec { message: "corrupt spill block '$bp': block CRC32C mismatch" }
+    }
+    let chunk = spill_decompress_payload_slice(bp, pay, codec_b, raw_len, mut zstd_scratch, mut raw_buf)?
+    spill_verify_chunk_schema(bp, col_types.view_of(), hdr_rows, chunk)?
+    if spill_read_u32_le(b, foot_off) != SPILL_EOF_MAGIC {
+        fail .Exec { message: "corrupt spill block '$bp': missing EOF1 footer" }
+    }
+    spill_verify_eof_footer(bp, b[foot_off..(foot_off + 24u64)], 1u64, chunk.row_count)?
+    chunk
+}
+
+/// Read the next CRC32C-verified `DataChunk` segment from `r`, or `.None` at verified EOF.
+pub fn ObjectSpillReader.next_chunk(
+    mut r: ObjectSpillReader,
+) -> Option<columnar.DataChunk> needs { s3fifo.ObjectStore } fails { Error } {
+    if r.next_block >= r.block_count {
+        if r.rows_read != r.rows_expected {
+            fail .Exec { message: "corrupt spill run '${r.path}': row count mismatch (${r.rows_read} != ${r.rows_expected})" }
+        }
+        return .None
+    }
+    let bp = spill_object_block_path(r.base_path, r.next_block)
+    let raw_seg = try { s3fifo.ObjectStore.read_all(bp)? } catch {
+        oe => fail .Exec { message: "failed to read spill block '$bp': ${std.text.show(oe)}" }
+    }
+    let chunk = spill_decode_segment_bytes(bp, raw_seg.view_of(), mut r.zstd_scratch, mut r.raw_buf)?
+    r.next_block += 1u64
+    r.rows_read += chunk.row_count
+    .Some(move chunk)
+}
+
+/// Close and consume a linear `ObjectSpillReader`.
+pub fn ObjectSpillReader.close(move r: ObjectSpillReader) {
+    let ObjectSpillReader { .. } = move r
+}
+
+/// Delete a spilled run manifest and all of its `.b<n>.dbsp` block segments, releasing `quota`.
+pub fn remove_object_spill_file(path: str, quota: TempDirQuota) needs { s3fifo.ObjectStore } {
+    if path.is_empty() { return }
+    let bp = spill_object_base_path(path)
+    let blocks_and_bytes: Option<(u64, u64)> = match try s3fifo.ObjectStore.read_all(path) {
+        .Ok(mb) => match try spill_parse_manifest(path, mb.view_of()) {
+            .Ok((blks, _, disk_b)) => .Some((blks, disk_b))
+            .Err(_) => .None
+        }
+        .Err(_) => .None
+    }
+    if blocks_and_bytes is .Some((blks, disk_b)) {
+        spill_object_delete_blocks(bp, blks)
+        if (try s3fifo.ObjectStore.delete(path)).is_err() {}
+        quota.release(disk_b)
+    } else {
+        if (try s3fifo.ObjectStore.delete(path)).is_err() {}
+    }
+}
