@@ -1,0 +1,753 @@
+namespace duckblood.engine
+
+priv fn w28_expr_has_spatial_cluster_window(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> bool {
+    let stack: Vec<sqlparser.ExprId> = [eid]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        match arena.exprs[cur.raw.to_u64()] {
+            .Window { func, spec } => {
+                if arena.exprs[func.raw.to_u64()] is .FuncCall { name, .. } {
+                    let up = sqlparser.to_upper_ascii(name)
+                    if up == "ST_CLUSTERDBSCAN" || up == "ST_CLUSTERKMEANS" {
+                        return true
+                    }
+                }
+                stack.push(func)
+                for p in spec.partition_by { stack.push(p) }
+                for o in spec.order_by { stack.push(o.expr) }
+            }
+            _ => engine_expr.push_expr_children_full(arena, cur, mut stack)
+        }
+    }
+    false
+}
+
+priv fn w28_expr_has_col_ref(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> bool {
+    let stack: Vec<sqlparser.ExprId> = [eid]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        match arena.exprs[cur.raw.to_u64()] {
+            .ColumnRef { .. } | .PositionalCol(_) | .Star { .. } => return true
+            _ => engine_expr.push_expr_children_basic(arena, cur, mut stack)
+        }
+    }
+    false
+}
+
+priv fn w28_decode_val_geom_and_weight(v: columnar.Value) -> Option<(geo.Geometry, f64, bool)> fails { engine_core.Error } {
+    match v {
+        .Null => .None
+        .Blob(bs) => {
+            let b = bs.view_of()
+            let weight = 1.0
+            let has_m_weight = false
+            if b.len() >= 5 {
+                let le = b[0] != 0u8
+                let raw_ty = w28_read_u32_ord(b, 1, le)
+                let has_z = (raw_ty & 0x80000000u32) != 0u32
+                let has_m = (raw_ty & 0x40000000u32) != 0u32
+                let has_srid = (raw_ty & 0x20000000u32) != 0u32
+                let masked = raw_ty & 0x1FFFFFFFu32
+                let base = if masked >= 3000u32 && masked < 4000u32 {
+                    has_z = true
+                    has_m = true
+                    masked - 3000u32
+                } else if masked >= 2000u32 && masked < 3000u32 {
+                    has_m = true
+                    masked - 2000u32
+                } else if masked >= 1000u32 && masked < 2000u32 {
+                    has_z = true
+                    masked - 1000u32
+                } else {
+                    masked
+                }
+                if base == 1u32 && has_m {
+                    let off: u64 = 5 + (if has_srid { 4 } else { 0 }) + 16 + (if has_z { 8 } else { 0 })
+                    if off + 8 <= b.len() {
+                        weight = w28_read_f64_ord(b, off, le)
+                        has_m_weight = true
+                    }
+                }
+            }
+            let g = try { geo.parse_wkb(b)? } catch { e => fail .Ext { ext: "geo", message: e.message() } }
+            .Some((move g, weight, has_m_weight))
+        }
+        .Varchar(s) => {
+            let g = try { geo.parse_wkt(s)? } catch { e => fail .Ext { ext: "geo", message: e.message() } }
+            .Some((move g, 1.0, false))
+        }
+        _ => fail .Exec { message: "expected geometry (WKB BLOB or WKT VARCHAR)" }
+    }
+}
+
+priv fn w28_geom_is_empty(g: geo.Geometry) -> bool {
+    match g.bbox() {
+        .None => true
+        .Some(bb) => std.f64.is_nan(bb.min_x) || std.f64.is_nan(bb.min_y) || std.f64.is_nan(bb.max_x) || std.f64.is_nan(bb.max_y)
+    }
+}
+
+priv fn w28_partition_and_sort_rows(
+    arena: sqlparser.AstArena,
+    spec: sqlparser.WindowSpec,
+    scope: engine_expr.EvalScope,
+    flat: columnar.DataChunk,
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: engine_expr.SubqueryCache,
+) -> Vec<Vec<u64>> fails { engine_core.Error } {
+    let n = flat.row_count
+    if n == 0 { return [] }
+    let part_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(spec.partition_by.len())
+    for pe in spec.partition_by {
+        part_cols.push(engine_expr.eval_expr_chunk_full(arena, pe, scope, flat, fts_indexes, sq_cache)?)
+    }
+    let ord_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(spec.order_by.len())
+    for oe in spec.order_by {
+        ord_cols.push(engine_expr.eval_expr_chunk_full(arena, oe.expr, scope, flat, fts_indexes, sq_cache)?)
+    }
+    let partitions: Vec<Vec<u64>> = []
+    if part_cols.is_empty() {
+        let all_r: Vec<u64> = Vec.with_capacity(n)
+        for r in 0..n { all_r.push(r) }
+        partitions.push(move all_r)
+    } else {
+        let pmap: Map<str, u64> = Map.new()
+        for r in 0..n {
+            let kparts: Vec<str> = Vec.with_capacity(part_cols.len())
+            for pc in part_cols {
+                match pc.get_value(r) {
+                    .Null => kparts.push("\x00NULL")
+                    v => kparts.push("\x01${v.to_display_str()}")
+                }
+            }
+            let pk = std.text.join(kparts, "\x1f")
+            if pmap.get_view(pk) is .Some(pi) {
+                partitions[pi].push(r)
+            } else {
+                let pi = partitions.len()
+                pmap.insert(move pk, pi)
+                partitions.push([r])
+            }
+        }
+    }
+    if !ord_cols.is_empty() {
+        for p_rows in mut partitions {
+            if p_rows.len() > 1 {
+                p_rows.sort_by { ra, rb =>
+                    for oi in 0..spec.order_by.len() {
+                        let ob = spec.order_by[oi]
+                        let va = ord_cols[oi].get_value(ra)
+                        let vb = ord_cols[oi].get_value(rb)
+                        let a_null = va is .Null
+                        let b_null = vb is .Null
+                        if a_null && b_null { continue }
+                        if a_null {
+                            return if ob.nulls_first { .Less } else { .Greater }
+                        }
+                        if b_null {
+                            return if ob.nulls_first { .Greater } else { .Less }
+                        }
+                        let c = engine_expr.cmp_value_expr(va, vb)
+                        if !(c is .Equal) {
+                            return if ob.desc {
+                                match c {
+                                    .Less => .Greater
+                                    .Greater => .Less
+                                    .Equal => .Equal
+                                }
+                            } else {
+                                c
+                            }
+                        }
+                    }
+                    if ra < rb { .Less } else if ra > rb { .Greater } else { .Equal }
+                }
+            }
+        }
+    }
+    partitions
+}
+
+priv fn w28_bbox_within_eps(a: geo.BBox, b: geo.BBox, eps: f64) -> bool {
+    let dx = if a.max_x < b.min_x { b.min_x - a.max_x } else if b.max_x < a.min_x { a.min_x - b.max_x } else { 0.0 }
+    let dy = if a.max_y < b.min_y { b.min_y - a.max_y } else if b.max_y < a.min_y { a.min_y - b.max_y } else { 0.0 }
+    let tol = eps + 1e-12
+    dx <= tol && dy <= tol && (dx * dx + dy * dy) <= tol * tol
+}
+
+priv fn w28_eval_st_clusterdbscan(
+    arena: sqlparser.AstArena,
+    fargs: [sqlparser.ExprId],
+    fob: [sqlparser.OrderItem],
+    spec: sqlparser.WindowSpec,
+    scope: engine_expr.EvalScope,
+    flat: columnar.DataChunk,
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: engine_expr.SubqueryCache,
+) -> columnar.ColumnVector fails { engine_core.Error } {
+    if !fob.is_empty() {
+        fail .Bind { message: "Binder Error: ORDER BY is not supported in ST_ClusterDBSCAN" }
+    }
+    if fargs.len() != 3 {
+        fail .Bind { message: "Binder Error: ST_ClusterDBSCAN requires 3 arguments (geom, eps, minpoints)" }
+    }
+    if w28_expr_has_col_ref(arena, fargs[1]) {
+        fail .Bind { message: "Binder Error: eps must be a constant expression" }
+    }
+    if w28_expr_has_col_ref(arena, fargs[2]) {
+        fail .Bind { message: "Binder Error: minpoints must be a constant expression" }
+    }
+    let eval_c_ch = if flat.row_count > 0 {
+        flat.slice_rows(0, 1)
+    } else {
+        let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(scope.schema.len())
+        for c in scope.schema.columns {
+            let cv = columnar.ColumnVector.with_capacity(c.ty, 1)
+            cv.push_null()
+            cols.push(move cv)
+        }
+        columnar.DataChunk.from_columns(move cols)
+    }
+    let eps_v = engine_expr.eval_expr_chunk_full(arena, fargs[1], scope, eval_c_ch, fts_indexes, sq_cache)?.get_value(0)
+    if eps_v is .Null {
+        fail .Exec { message: "Invalid Input Error: eps must not be NULL" }
+    }
+    let eps: f64 = match eps_v {
+        .Int64(i) => i.to_f64()
+        .Float64(f) => f
+        .Varchar(s) => (try std.num.parse_f64(s.trim())).ok() ?? std.f64.NAN
+        _ => fail .Exec { message: "Invalid Input Error: eps must be a non-negative number" }
+    }
+    if std.f64.is_nan(eps) || eps < 0.0 {
+        fail .Exec { message: "Invalid Input Error: eps must be a non-negative number" }
+    }
+    let mp_v = engine_expr.eval_expr_chunk_full(arena, fargs[2], scope, eval_c_ch, fts_indexes, sq_cache)?.get_value(0)
+    if mp_v is .Null {
+        fail .Exec { message: "Invalid Input Error: minpoints must not be NULL" }
+    }
+    let minpoints: i64 = match mp_v {
+        .Int64(i) => i
+        .Float64(f) => if std.f64.is_nan(f) || f < 0.0 { -1 } else { f.to_i64() }
+        .Varchar(s) => (try std.num.parse_i64(s.trim())).ok() ?? -1
+        _ => -1
+    }
+    if minpoints < 0 {
+        fail .Exec { message: "Invalid Input Error: minpoints must be a non-negative number" }
+    }
+
+    let n = flat.row_count
+    let out_ids: Vec<i64> = Vec.with_capacity(n)
+    for _ in 0..n { out_ids.push(-1) }
+    if n == 0 {
+        return columnar.ColumnVector.with_capacity(.Int64, 0)
+    }
+    let gcol = engine_expr.eval_expr_chunk_full(arena, fargs[0], scope, flat, fts_indexes, sq_cache)?
+    let parts = w28_partition_and_sort_rows(arena, spec, scope, flat, fts_indexes, sq_cache)?
+    let cell_sz = if eps > 0.0 { eps } else { 1.0 }
+
+    for part in parts {
+        let geoms: Vec<geo.Geometry> = []
+        let bboxes: Vec<geo.BBox> = []
+        let orig_rows: Vec<u64> = []
+        for r in part {
+            if w28_decode_val_geom_and_weight(gcol.get_value(r))? is .Some((g, _, _)) {
+                if !w28_geom_is_empty(g) {
+                    if g.bbox() is .Some(bb) {
+                        geoms.push(move g)
+                        bboxes.push(bb)
+                        orig_rows.push(r)
+                    }
+                }
+            }
+        }
+        let m = geoms.len()
+        if m == 0 { continue }
+
+        let grid: Map<i64, Vec<u64>> = Map.new()
+        let oversized: Vec<u64> = []
+        for i in 0..m {
+            let bb = bboxes[i]
+            let cx0 = std.f64.floor(bb.min_x / cell_sz).to_i64()
+            let cy0 = std.f64.floor(bb.min_y / cell_sz).to_i64()
+            let cx1 = std.f64.floor(bb.max_x / cell_sz).to_i64()
+            let cy1 = std.f64.floor(bb.max_y / cell_sz).to_i64()
+            let nx = cx1 - cx0 + 1
+            let ny = cy1 - cy0 + 1
+            if nx <= 0 || ny <= 0 || nx > 8 || ny > 8 || (nx * ny) > 16 {
+                oversized.push(i)
+            } else {
+                let cx = cx0
+                while cx <= cx1 {
+                    let cy = cy0
+                    while cy <= cy1 {
+                        let hk = (cx.wrapping_mul(73856093)) ^ (cy.wrapping_mul(19349663))
+                        if grid.get_view(hk) is .Some(_) {
+                            let b = grid.remove(hk) ?? []
+                            b.push(i)
+                            grid.insert(hk, move b)
+                        } else {
+                            grid.insert(hk, [i])
+                        }
+                        cy += 1
+                    }
+                    cx += 1
+                }
+            }
+        }
+
+        let cid_arr: Vec<i64> = Vec.with_capacity(m)
+        let seen_stamp: Vec<u64> = Vec.with_capacity(m)
+        for _ in 0..m {
+            cid_arr.push(-1)
+            seen_stamp.push(0)
+        }
+        let cur_stamp: u64 = 0
+        let next_cid: i64 = 0
+        let eff_mp = if minpoints <= 1 { 1i64 } else { minpoints }
+
+        for i in 0..m {
+            if cid_arr[i] != -1 { continue }
+            cur_stamp += 1
+            let nbrs: Vec<u64> = []
+            let bb = bboxes[i]
+            let cx0 = std.f64.floor((bb.min_x - eps) / cell_sz).to_i64()
+            let cy0 = std.f64.floor((bb.min_y - eps) / cell_sz).to_i64()
+            let cx1 = std.f64.floor((bb.max_x + eps) / cell_sz).to_i64()
+            let cy1 = std.f64.floor((bb.max_y + eps) / cell_sz).to_i64()
+            let nx = cx1 - cx0 + 1
+            let ny = cy1 - cy0 + 1
+            if nx <= 0 || ny <= 0 || nx > 16 || ny > 16 || (nx * ny) > 64 {
+                for j in 0..m {
+                    if w28_bbox_within_eps(bb, bboxes[j], eps) && geo.st_dwithin(geoms[i], geoms[j], eps) {
+                        nbrs.push(j)
+                    }
+                }
+            } else {
+                let cx = cx0
+                while cx <= cx1 {
+                    let cy = cy0
+                    while cy <= cy1 {
+                        let hk = (cx.wrapping_mul(73856093)) ^ (cy.wrapping_mul(19349663))
+                        if grid.get_view(hk) is .Some(bkt) {
+                            for bi in 0..bkt.len() {
+                                let j = bkt[bi]
+                                if seen_stamp[j] == cur_stamp { continue }
+                                seen_stamp[j] = cur_stamp
+                                if w28_bbox_within_eps(bb, bboxes[j], eps) && geo.st_dwithin(geoms[i], geoms[j], eps) {
+                                    nbrs.push(j)
+                                }
+                            }
+                        }
+                        cy += 1
+                    }
+                    cx += 1
+                }
+                for j in oversized {
+                    if seen_stamp[j] == cur_stamp { continue }
+                    seen_stamp[j] = cur_stamp
+                    if w28_bbox_within_eps(bb, bboxes[j], eps) && geo.st_dwithin(geoms[i], geoms[j], eps) {
+                        nbrs.push(j)
+                    }
+                }
+            }
+            if nbrs.len().to_i64() < eff_mp { continue }
+
+            let cid = next_cid
+            next_cid += 1
+            cid_arr[i] = cid
+            let queue: Vec<u64> = []
+            for nb in nbrs {
+                if nb != i && cid_arr[nb] == -1 {
+                    queue.push(nb)
+                }
+            }
+            let qhead: u64 = 0
+            while qhead < queue.len() {
+                let cur_j = queue[qhead]
+                qhead += 1
+                if cid_arr[cur_j] != -1 { continue }
+                cid_arr[cur_j] = cid
+                cur_stamp += 1
+                let jnbrs: Vec<u64> = []
+                let jbb = bboxes[cur_j]
+                let jcx0 = std.f64.floor((jbb.min_x - eps) / cell_sz).to_i64()
+                let jcy0 = std.f64.floor((jbb.min_y - eps) / cell_sz).to_i64()
+                let jcx1 = std.f64.floor((jbb.max_x + eps) / cell_sz).to_i64()
+                let jcy1 = std.f64.floor((jbb.max_y + eps) / cell_sz).to_i64()
+                let jnx = jcx1 - jcx0 + 1
+                let jny = jcy1 - jcy0 + 1
+                if jnx <= 0 || jny <= 0 || jnx > 16 || jny > 16 || (jnx * jny) > 64 {
+                    for k in 0..m {
+                        if w28_bbox_within_eps(jbb, bboxes[k], eps) && geo.st_dwithin(geoms[cur_j], geoms[k], eps) {
+                            jnbrs.push(k)
+                        }
+                    }
+                } else {
+                    let cx = jcx0
+                    while cx <= jcx1 {
+                        let cy = jcy0
+                        while cy <= jcy1 {
+                            let hk = (cx.wrapping_mul(73856093)) ^ (cy.wrapping_mul(19349663))
+                            if grid.get_view(hk) is .Some(bkt) {
+                                for bi in 0..bkt.len() {
+                                    let k = bkt[bi]
+                                    if seen_stamp[k] == cur_stamp { continue }
+                                    seen_stamp[k] = cur_stamp
+                                    if w28_bbox_within_eps(jbb, bboxes[k], eps) && geo.st_dwithin(geoms[cur_j], geoms[k], eps) {
+                                        jnbrs.push(k)
+                                    }
+                                }
+                            }
+                            cy += 1
+                        }
+                        cx += 1
+                    }
+                    for k in oversized {
+                        if seen_stamp[k] == cur_stamp { continue }
+                        seen_stamp[k] = cur_stamp
+                        if w28_bbox_within_eps(jbb, bboxes[k], eps) && geo.st_dwithin(geoms[cur_j], geoms[k], eps) {
+                            jnbrs.push(k)
+                        }
+                    }
+                }
+                if jnbrs.len().to_i64() >= eff_mp {
+                    for k in jnbrs {
+                        if cid_arr[k] == -1 {
+                            queue.push(k)
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..m {
+            out_ids[orig_rows[i]] = cid_arr[i]
+        }
+    }
+
+    let res = columnar.ColumnVector.with_capacity(.Int64, n)
+    for r in 0..n {
+        if out_ids[r] < 0 {
+            res.push_null()
+        } else {
+            res.push_i64(out_ids[r])
+        }
+    }
+    res
+}
+
+priv fn w28_eval_st_clusterkmeans(
+    arena: sqlparser.AstArena,
+    fargs: [sqlparser.ExprId],
+    fob: [sqlparser.OrderItem],
+    spec: sqlparser.WindowSpec,
+    scope: engine_expr.EvalScope,
+    flat: columnar.DataChunk,
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: engine_expr.SubqueryCache,
+) -> columnar.ColumnVector fails { engine_core.Error } {
+    if !fob.is_empty() {
+        fail .Bind { message: "Binder Error: ORDER BY is not supported in ST_ClusterKMeans" }
+    }
+    if fargs.len() != 2 {
+        fail .Bind { message: "Binder Error: ST_ClusterKMeans requires 2 arguments (geom, k)" }
+    }
+    if w28_expr_has_col_ref(arena, fargs[1]) {
+        fail .Bind { message: "Binder Error: k must be a constant expression" }
+    }
+    let eval_c_ch = if flat.row_count > 0 {
+        flat.slice_rows(0, 1)
+    } else {
+        let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(scope.schema.len())
+        for c in scope.schema.columns {
+            let cv = columnar.ColumnVector.with_capacity(c.ty, 1)
+            cv.push_null()
+            cols.push(move cv)
+        }
+        columnar.DataChunk.from_columns(move cols)
+    }
+    let k_v = engine_expr.eval_expr_chunk_full(arena, fargs[1], scope, eval_c_ch, fts_indexes, sq_cache)?.get_value(0)
+    if k_v is .Null {
+        fail .Exec { message: "Invalid Input Error: k must not be NULL" }
+    }
+    let k_i64: i64 = match k_v {
+        .Int64(i) => i
+        .Float64(f) => if std.f64.is_nan(f) || f <= 0.0 { 0 } else { f.to_i64() }
+        .Varchar(s) => (try std.num.parse_i64(s.trim())).ok() ?? 0
+        _ => 0
+    }
+    if k_i64 <= 0 {
+        fail .Exec { message: "Invalid Input Error: k must be larger than 0" }
+    }
+    let k_req = k_i64.to_u64()
+
+    let n = flat.row_count
+    let out_ids: Vec<i64> = Vec.with_capacity(n)
+    for _ in 0..n { out_ids.push(-1) }
+    if n == 0 {
+        return columnar.ColumnVector.with_capacity(.Int64, 0)
+    }
+    let gcol = engine_expr.eval_expr_chunk_full(arena, fargs[0], scope, flat, fts_indexes, sq_cache)?
+    let expr_mcol_opt: Option<columnar.ColumnVector> = match arena.exprs[fargs[0].raw.to_u64()] {
+        .FuncCall { name: gfn, args: gargs, .. } => {
+            if gfn == "ST_MAKEPOINT" && gargs.len() == 4 {
+                .Some(engine_expr.eval_expr_chunk_full(arena, gargs[3], scope, flat, fts_indexes, sq_cache)?)
+            } else if gfn == "ST_MAKEPOINTM" && gargs.len() == 3 {
+                .Some(engine_expr.eval_expr_chunk_full(arena, gargs[2], scope, flat, fts_indexes, sq_cache)?)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    let parts = w28_partition_and_sort_rows(arena, spec, scope, flat, fts_indexes, sq_cache)?
+
+    for part in parts {
+        let px: Vec<f64> = []
+        let py: Vec<f64> = []
+        let pw: Vec<f64> = []
+        let orig_rows: Vec<u64> = []
+        for r in part {
+            if w28_decode_val_geom_and_weight(gcol.get_value(r))? is .Some((g, wt_raw, has_m_raw)) {
+                let wt = wt_raw
+                let has_m = has_m_raw
+                if !has_m && expr_mcol_opt is .Some(mcol) {
+                    match mcol.get_value(r) {
+                        .Null => {}
+                        .Int64(iv) => { wt = iv.to_f64(); has_m = true }
+                        .Float64(fv) => { wt = fv; has_m = true }
+                        .Varchar(sv) => {
+                            if (try std.num.parse_f64(sv.trim())).ok() is .Some(fv) {
+                                wt = fv
+                                has_m = true
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if has_m && (std.f64.is_nan(wt) || wt <= 0.0) {
+                    fail .Exec { message: "Invalid Input Error: Point weight (M coordinate) must be larger than 0" }
+                }
+                if !w28_geom_is_empty(g) {
+                    if geo.st_centroid(g) is .Some(c) && !std.f64.is_nan(c.x) && !std.f64.is_nan(c.y) {
+                        px.push(c.x)
+                        py.push(c.y)
+                        pw.push(wt)
+                        orig_rows.push(r)
+                    }
+                }
+            }
+        }
+        let m = px.len()
+        if m == 0 { continue }
+
+        let cx: Vec<f64> = [px[0]]
+        let cy: Vec<f64> = [py[0]]
+        let min_d2: Vec<f64> = Vec.with_capacity(m)
+        for i in 0..m {
+            let dx = px[i] - cx[0]
+            let dy = py[i] - cy[0]
+            min_d2.push(dx * dx + dy * dy)
+        }
+        while cx.len() < k_req && cx.len() < m {
+            let best_i: u64 = 0
+            let best_d: f64 = -1.0
+            for i in 0..m {
+                if min_d2[i] > best_d {
+                    best_d = min_d2[i]
+                    best_i = i
+                }
+            }
+            if best_d <= 0.0 { break }
+            let nx = px[best_i]
+            let ny = py[best_i]
+            cx.push(nx)
+            cy.push(ny)
+            for i in 0..m {
+                let dx = px[i] - nx
+                let dy = py[i] - ny
+                let d2 = dx * dx + dy * dy
+                if d2 < min_d2[i] { min_d2[i] = d2 }
+            }
+        }
+
+        let k_act = cx.len()
+        let assign: Vec<u64> = Vec.with_capacity(m)
+        for _ in 0..m { assign.push(0) }
+        for _iter in 0..500 {
+            let changed = false
+            for i in 0..m {
+                let best_c: u64 = 0
+                let best_d2: f64 = std.f64.INFINITY
+                for c in 0..k_act {
+                    let dx = px[i] - cx[c]
+                    let dy = py[i] - cy[c]
+                    let d2 = dx * dx + dy * dy
+                    if d2 < best_d2 {
+                        best_d2 = d2
+                        best_c = c
+                    }
+                }
+                if assign[i] != best_c {
+                    assign[i] = best_c
+                    changed = true
+                }
+            }
+            if !changed { break }
+            let sx: Vec<f64> = Vec.with_capacity(k_act)
+            let sy: Vec<f64> = Vec.with_capacity(k_act)
+            let sw: Vec<f64> = Vec.with_capacity(k_act)
+            for _ in 0..k_act {
+                sx.push(0.0)
+                sy.push(0.0)
+                sw.push(0.0)
+            }
+            for i in 0..m {
+                let c = assign[i]
+                let w = pw[i]
+                sx[c] = sx[c] + px[i] * w
+                sy[c] = sy[c] + py[i] * w
+                sw[c] = sw[c] + w
+            }
+            for c in 0..k_act {
+                if sw[c] > 0.0 {
+                    cx[c] = sx[c] / sw[c]
+                    cy[c] = sy[c] / sw[c]
+                }
+            }
+        }
+
+        let remap: Vec<i64> = Vec.with_capacity(k_act)
+        for _ in 0..k_act { remap.push(-1) }
+        let next_cid: i64 = 0
+        for i in 0..m {
+            let c = assign[i]
+            if remap[c] == -1 {
+                remap[c] = next_cid
+                next_cid += 1
+            }
+            out_ids[orig_rows[i]] = remap[c]
+        }
+    }
+
+    let res = columnar.ColumnVector.with_capacity(.Int64, n)
+    for r in 0..n {
+        if out_ids[r] < 0 {
+            res.push_null()
+        } else {
+            res.push_i64(out_ids[r])
+        }
+    }
+    res
+}
+
+priv fn w28_rewrite_spatial_cluster_windows_rec(
+    mut arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    named_windows: [(str, sqlparser.WindowSpec)],
+    mut scope: engine_expr.EvalScope,
+    mut flat: columnar.DataChunk,
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: engine_expr.SubqueryCache,
+    mut next_slot: u64,
+    depth: u32,
+) -> sqlparser.ExprId fails { engine_core.Error } {
+    if depth > 64u32 { return eid }
+    match arena.exprs[eid.raw.to_u64()].clone() {
+        .Window { func, spec } => {
+            if arena.exprs[func.raw.to_u64()] is .FuncCall { name, args, order_by, .. } {
+                let up = sqlparser.to_upper_ascii(name)
+                if up == "ST_CLUSTERDBSCAN" || up == "ST_CLUSTERKMEANS" {
+                    let eff_spec = engine_expr.resolve_named_window_spec(spec, named_windows)?
+                    let col = if up == "ST_CLUSTERDBSCAN" {
+                        w28_eval_st_clusterdbscan(arena, args.view_of(), order_by.view_of(), eff_spec, scope, flat, fts_indexes, sq_cache)?
+                    } else {
+                        w28_eval_st_clusterkmeans(arena, args.view_of(), order_by.view_of(), eff_spec, scope, flat, fts_indexes, sq_cache)?
+                    }
+                    let slot_name = "__w28_scluster_$next_slot"
+                    next_slot += 1
+                    scope.schema.columns.push(columnar.ColumnDef { name: slot_name.clone(), ty: col.ty })
+                    scope.qualifiers.push("")
+                    flat.columns.push(move col)
+                    return arena.add_expr(.ColumnRef { table: "", name: move slot_name })
+                }
+            }
+            eid
+        }
+        .Unary { op, expr } => {
+            let ne = w28_rewrite_spatial_cluster_windows_rec(mut arena, expr, named_windows, mut scope, mut flat, fts_indexes, sq_cache, mut next_slot, depth + 1u32)?
+            if ne == expr { return eid }
+            arena.add_expr(.Unary { op, expr: ne })
+        }
+        .Binary { op, left, right } => {
+            let nl = w28_rewrite_spatial_cluster_windows_rec(mut arena, left, named_windows, mut scope, mut flat, fts_indexes, sq_cache, mut next_slot, depth + 1u32)?
+            let nr = w28_rewrite_spatial_cluster_windows_rec(mut arena, right, named_windows, mut scope, mut flat, fts_indexes, sq_cache, mut next_slot, depth + 1u32)?
+            if nl == left && nr == right { return eid }
+            arena.add_expr(.Binary { op, left: nl, right: nr })
+        }
+        .Cast { expr, target_type, try_cast } => {
+            let ne = w28_rewrite_spatial_cluster_windows_rec(mut arena, expr, named_windows, mut scope, mut flat, fts_indexes, sq_cache, mut next_slot, depth + 1u32)?
+            if ne == expr { return eid }
+            arena.add_expr(.Cast { expr: ne, target_type, try_cast })
+        }
+        .FuncCall { name, args, named_args, distinct, filter, ignore_nulls, order_by, export_state, star_arg } => {
+            let changed = false
+            let nargs: Vec<sqlparser.ExprId> = Vec.with_capacity(args.len())
+            for a in args {
+                let na = w28_rewrite_spatial_cluster_windows_rec(mut arena, a, named_windows, mut scope, mut flat, fts_indexes, sq_cache, mut next_slot, depth + 1u32)?
+                if na != a { changed = true }
+                nargs.push(na)
+            }
+            if !changed { return eid }
+            arena.add_expr(.FuncCall { name, args: move nargs, named_args, distinct, filter, ignore_nulls, order_by, export_state, star_arg })
+        }
+        .Case { operand, whens, else_expr } => {
+            let changed = false
+            let nop: Option<sqlparser.ExprId> = match operand {
+                .Some(o) => {
+                    let no = w28_rewrite_spatial_cluster_windows_rec(mut arena, o, named_windows, mut scope, mut flat, fts_indexes, sq_cache, mut next_slot, depth + 1u32)?
+                    if no != o { changed = true }
+                    .Some(no)
+                }
+                .None => .None
+            }
+            let nwhens: Vec<(sqlparser.ExprId, sqlparser.ExprId)> = Vec.with_capacity(whens.len())
+            for w in whens {
+                let nw0 = w28_rewrite_spatial_cluster_windows_rec(mut arena, w.0, named_windows, mut scope, mut flat, fts_indexes, sq_cache, mut next_slot, depth + 1u32)?
+                let nw1 = w28_rewrite_spatial_cluster_windows_rec(mut arena, w.1, named_windows, mut scope, mut flat, fts_indexes, sq_cache, mut next_slot, depth + 1u32)?
+                if nw0 != w.0 || nw1 != w.1 { changed = true }
+                nwhens.push((nw0, nw1))
+            }
+            let nelse: Option<sqlparser.ExprId> = match else_expr {
+                .Some(el) => {
+                    let nel = w28_rewrite_spatial_cluster_windows_rec(mut arena, el, named_windows, mut scope, mut flat, fts_indexes, sq_cache, mut next_slot, depth + 1u32)?
+                    if nel != el { changed = true }
+                    .Some(nel)
+                }
+                .None => .None
+            }
+            if !changed { return eid }
+            arena.add_expr(.Case { operand: nop, whens: move nwhens, else_expr: nelse })
+        }
+        _ => eid
+    }
+}
+
+priv fn w28_expr_has_srf(arena: sqlparser.AstArena, eid: sqlparser.ExprId, depth: u32) -> bool {
+    if depth >= 32u32 { return false }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .FuncCall { name, args, named_args, .. } => {
+            if name == "UNNEST" || name == "GENERATE_SUBSCRIPTS" || name == "GENERATE_SERIES" || name == "RANGE" {
+                return true
+            }
+            for a in args { if w28_expr_has_srf(arena, a, nd) { return true } }
+            for na in named_args { if w28_expr_has_srf(arena, na.1, nd) { return true } }
+            false
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. } | .Collate { expr, .. } =>
+            w28_expr_has_srf(arena, expr, nd)
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } =>
+            w28_expr_has_srf(arena, left, nd) || w28_expr_has_srf(arena, right, nd)
+        _ => false
+    }
+}

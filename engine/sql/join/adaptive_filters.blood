@@ -1,0 +1,704 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave 24 Track B: Adaptive Stage-at-a-Time Join, Scan-Embedded Runtime Filters,
+// Cross-Join TOP_KEY_FILTER Running Bound, Late Materialization,
+// Dictionary-Code Predicate Evaluator & Decompressed Parquet Page Cache
+// ============================================================================
+
+priv const W24_EXACT_BITSET_MAX_SPAN: u64 = 524288u64 // 524K span -> 64 KiB dense bitset
+priv const W24_EXACT_I64_SET_MAX_KEYS: u64 = 16384u64 // 16K exact Set<i64> + blocked bloom
+priv const W24_EXACT_STR_SET_MAX_KEYS: u64 = 8192u64  // 8K exact Set<str> + blocked bloom
+priv const W24_TOP_KEY_MAX_K: u64 = 65536u64
+
+priv const W24_STAT_RT_PRUNED: str = "__W24_RUNTIME_PRUNED_ROWS__"
+priv const W24_STAT_TK_PRUNED: str = "__W24_TOP_KEY_PRUNED_ROWS__"
+priv const W24_STAT_DIM_DROPPED: str = "__W24_UNIQUE_DIM_DROPS__"
+
+// ----------------------------------------------------------------------------
+// 0. Engine Stats Counters (stored in `eng.settings` to avoid catalog conflicts)
+// ----------------------------------------------------------------------------
+
+priv fn w24_stat_get(eng: Engine, key: str) -> u64 {
+    match eng.settings.lookup(key) {
+        .Some(raw) => (try std.num.parse_u64(raw)).ok() ?? 0u64
+        .None => 0u64
+    }
+}
+
+priv fn w24_stat_add(mut eng: Engine, key: str, delta: u64) {
+    if delta == 0u64 { return }
+    let next = w24_stat_get(eng, key).saturating_add(delta)
+    eng.settings.insert(key.clone(), "$next")
+}
+
+// ----------------------------------------------------------------------------
+// 1. Adaptive Stage-at-a-Time Join & Scan-Embedded Runtime Key Filter
+// ----------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum W24RuntimeKeyKind {
+    Empty
+    Int64ExactBitset
+    Int64ExactSet
+    Int64Bloom
+    StrExactSet
+    StrBloom
+}
+
+@derive(Copy, Eq, Show)
+pub enum W24BuildSide {
+    BuildLeft
+    BuildRight
+}
+
+/// Exact or blocked-Bloom scan-embedded runtime key filter built from the smaller/filtered
+/// build side of an equi-join.
+pub struct W24RuntimeKeyFilter {
+    pub kind: W24RuntimeKeyKind = .Empty
+    pub is_exact: bool = true
+    pub non_null_count: u64 = 0
+    pub distinct_count: u64 = 0
+    pub unique_non_null: bool = true
+    pub has_null: bool = false
+    pub null_count: u64 = 0
+    pub min_i64: i64 = 0i64
+    pub max_i64: i64 = 0i64
+    pub bitset_words: Vec<u64> = []
+    pub i64_set: Set<i64> = Set.new()
+    pub min_len: u64 = 0
+    pub max_len: u64 = 0
+    pub str_set: Set<str> = Set.new()
+    pub bloom_words: Vec<u64> = []
+    pub bloom_mask: u64 = 0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn w24_bloom_word_idx(h: u64, mask: u64) -> u64 {
+    ((h >> 18) ^ (h >> 36)) & mask
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn w24_bloom_bit_mask(h: u64) -> u64 {
+    (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63)) | (1u64 << ((h >> 12) & 63))
+}
+
+priv fn w24_alloc_bloom_words(expected_keys: u64) -> (Vec<u64>, u64) {
+    let nw = join_bloom_pow2_words(expected_keys)
+    if nw == 0u64 { return ([], 0u64) }
+    let words: Vec<u64> = Vec.with_capacity(nw)
+    for _i in 0..nw { words.push(0u64) }
+    (move words, nw - 1u64)
+}
+
+@inline(always)
+priv fn w24_bloom_insert(mut words: Vec<u64>, mask: u64, h: u64) {
+    if words.is_empty() { return }
+    let wi = w24_bloom_word_idx(h, mask)
+    words[wi] = words[wi] | w24_bloom_bit_mask(h)
+}
+
+@inline(always)
+priv fn w24_bloom_check(words: [u64], mask: u64, h: u64) -> bool {
+    if words.is_empty() { return true }
+    let wi = w24_bloom_word_idx(h, mask)
+    let bm = w24_bloom_bit_mask(h)
+    (words[wi] & bm) == bm
+}
+
+/// Build an `i64`/`Date`/`Timestamp` runtime key filter directly from build-side chunks.
+pub fn W24RuntimeKeyFilter.build_i64(
+    chunks: [columnar.DataChunk],
+    key_col: u64,
+) -> W24RuntimeKeyFilter {
+    let min_k: i64 = 0i64
+    let max_k: i64 = 0i64
+    let nn: u64 = 0u64
+    let nulls: u64 = 0u64
+
+    for ci in 0..chunks.len() {
+        let ch = chunks[ci]
+        if ch.row_count == 0u64 || key_col >= ch.columns.len() { continue }
+        let col = ch.columns[key_col]
+        let ints = col.ints.view_of()
+        let all_v = col.validity.all_valid
+        for r in 0..col.len {
+            if all_v || col.validity.is_valid(r) {
+                let v = ints[r]
+                if nn == 0u64 {
+                    min_k = v
+                    max_k = v
+                } else {
+                    if v < min_k { min_k = v }
+                    if v > max_k { max_k = v }
+                }
+                nn += 1u64
+            } else {
+                nulls += 1u64
+            }
+        }
+    }
+
+    if nn == 0u64 {
+        return W24RuntimeKeyFilter {
+            kind: .Empty, is_exact: true, non_null_count: 0u64, distinct_count: 0u64,
+            unique_non_null: true, has_null: nulls > 0u64, null_count: nulls,
+        }
+    }
+
+    let diff = i64_u64_diff(max_k, min_k)
+    // 1. Exact dense bitset for span <= 524K
+    if diff < W24_EXACT_BITSET_MAX_SPAN {
+        let bw = (diff + 64u64) / 64u64
+        let bits: Vec<u64> = Vec.with_capacity(bw)
+        for _w in 0..bw { bits.push(0u64) }
+        let unique = true
+        let distinct: u64 = 0u64
+        for ci in 0..chunks.len() {
+            let ch = chunks[ci]
+            if ch.row_count == 0u64 || key_col >= ch.columns.len() { continue }
+            let col = ch.columns[key_col]
+            let ints = col.ints.view_of()
+            let all_v = col.validity.all_valid
+            for r in 0..col.len {
+                if !all_v && !col.validity.is_valid(r) { continue }
+                let off = i64_u64_diff(ints[r], min_k)
+                let wi = off >> 6
+                let bit = 1u64 << (off & 63)
+                let prev = bits[wi]
+                if (prev & bit) != 0u64 {
+                    unique = false
+                } else {
+                    bits[wi] = prev | bit
+                    distinct += 1u64
+                }
+            }
+        }
+        return W24RuntimeKeyFilter {
+            kind: .Int64ExactBitset, is_exact: true, non_null_count: nn, distinct_count: distinct,
+            unique_non_null: unique, has_null: nulls > 0u64, null_count: nulls,
+            min_i64: min_k, max_i64: max_k, bitset_words: move bits,
+        }
+    }
+
+    // 2. Exact Set<i64> + blocked bloom for small key counts <= 16K
+    if nn <= W24_EXACT_I64_SET_MAX_KEYS {
+        let kset: Set<i64> = Set.new()
+        let (bwords, bmask) = w24_alloc_bloom_words(nn)
+        let unique = true
+        for ci in 0..chunks.len() {
+            let ch = chunks[ci]
+            if ch.row_count == 0u64 || key_col >= ch.columns.len() { continue }
+            let col = ch.columns[key_col]
+            let ints = col.ints.view_of()
+            let all_v = col.validity.all_valid
+            for r in 0..col.len {
+                if !all_v && !col.validity.is_valid(r) { continue }
+                let v = ints[r]
+                if !kset.insert(v) {
+                    unique = false
+                } else {
+                    w24_bloom_insert(mut bwords, bmask, join_hash_i64_fast(v))
+                }
+            }
+        }
+        let dcnt = kset.len()
+        return W24RuntimeKeyFilter {
+            kind: .Int64ExactSet, is_exact: true, non_null_count: nn, distinct_count: dcnt,
+            unique_non_null: unique, has_null: nulls > 0u64, null_count: nulls,
+            min_i64: min_k, max_i64: max_k, i64_set: move kset,
+            bloom_words: move bwords, bloom_mask: bmask,
+        }
+    }
+
+    // 3. Large wide-span fallback: min/max + blocked bloom (approximate)
+    let (bwords, bmask) = w24_alloc_bloom_words(nn)
+    for ci in 0..chunks.len() {
+        let ch = chunks[ci]
+        if ch.row_count == 0u64 || key_col >= ch.columns.len() { continue }
+        let col = ch.columns[key_col]
+        let ints = col.ints.view_of()
+        let all_v = col.validity.all_valid
+        for r in 0..col.len {
+            if !all_v && !col.validity.is_valid(r) { continue }
+            w24_bloom_insert(mut bwords, bmask, join_hash_i64_fast(ints[r]))
+        }
+    }
+    W24RuntimeKeyFilter {
+        kind: .Int64Bloom, is_exact: false, non_null_count: nn, distinct_count: 0u64,
+        unique_non_null: false, has_null: nulls > 0u64, null_count: nulls,
+        min_i64: min_k, max_i64: max_k, bloom_words: move bwords, bloom_mask: bmask,
+    }
+}
+
+/// Build a `Varchar` runtime key filter directly from build-side chunks.
+pub fn W24RuntimeKeyFilter.build_str(
+    chunks: [columnar.DataChunk],
+    key_col: u64,
+) -> W24RuntimeKeyFilter {
+    let min_l: u64 = 0u64
+    let max_l: u64 = 0u64
+    let nn: u64 = 0u64
+    let nulls: u64 = 0u64
+
+    for ci in 0..chunks.len() {
+        let ch = chunks[ci]
+        if ch.row_count == 0u64 || key_col >= ch.columns.len() { continue }
+        let col = ch.columns[key_col]
+        let strs = col.strs.view_of()
+        let all_v = col.validity.all_valid
+        for r in 0..col.len {
+            if all_v || col.validity.is_valid(r) {
+                let sl = strs[r].len()
+                if nn == 0u64 {
+                    min_l = sl
+                    max_l = sl
+                } else {
+                    if sl < min_l { min_l = sl }
+                    if sl > max_l { max_l = sl }
+                }
+                nn += 1u64
+            } else {
+                nulls += 1u64
+            }
+        }
+    }
+
+    if nn == 0u64 {
+        return W24RuntimeKeyFilter {
+            kind: .Empty, is_exact: true, non_null_count: 0u64, distinct_count: 0u64,
+            unique_non_null: true, has_null: nulls > 0u64, null_count: nulls,
+        }
+    }
+
+    // 1. Exact Set<str> + blocked bloom for small Varchar key sets <= 8K
+    if nn <= W24_EXACT_STR_SET_MAX_KEYS {
+        let sset: Set<str> = Set.new()
+        let (bwords, bmask) = w24_alloc_bloom_words(nn)
+        let unique = true
+        for ci in 0..chunks.len() {
+            let ch = chunks[ci]
+            if ch.row_count == 0u64 || key_col >= ch.columns.len() { continue }
+            let col = ch.columns[key_col]
+            let strs = col.strs.view_of()
+            let all_v = col.validity.all_valid
+            for r in 0..col.len {
+                if !all_v && !col.validity.is_valid(r) { continue }
+                let s = strs[r]
+                if !sset.insert(s.clone()) {
+                    unique = false
+                } else {
+                    let sb: [u8] = s
+                    w24_bloom_insert(mut bwords, bmask, join_hash_bytes(sb))
+                }
+            }
+        }
+        let dcnt = sset.len()
+        return W24RuntimeKeyFilter {
+            kind: .StrExactSet, is_exact: true, non_null_count: nn, distinct_count: dcnt,
+            unique_non_null: unique, has_null: nulls > 0u64, null_count: nulls,
+            min_len: min_l, max_len: max_l, str_set: move sset,
+            bloom_words: move bwords, bloom_mask: bmask,
+        }
+    }
+
+    // 2. Large Varchar build side: length bounds + blocked bloom
+    let (bwords, bmask) = w24_alloc_bloom_words(nn)
+    for ci in 0..chunks.len() {
+        let ch = chunks[ci]
+        if ch.row_count == 0u64 || key_col >= ch.columns.len() { continue }
+        let col = ch.columns[key_col]
+        let strs = col.strs.view_of()
+        let all_v = col.validity.all_valid
+        for r in 0..col.len {
+            if !all_v && !col.validity.is_valid(r) { continue }
+            let sb: [u8] = strs[r]
+            w24_bloom_insert(mut bwords, bmask, join_hash_bytes(sb))
+        }
+    }
+    W24RuntimeKeyFilter {
+        kind: .StrBloom, is_exact: false, non_null_count: nn, distinct_count: 0u64,
+        unique_non_null: false, has_null: nulls > 0u64, null_count: nulls,
+        min_len: min_l, max_len: max_l, bloom_words: move bwords, bloom_mask: bmask,
+    }
+}
+
+/// Build a typed `W24RuntimeKeyFilter` when `ty` is `Int64`/`Date`/`Timestamp` or `Varchar`.
+pub fn W24RuntimeKeyFilter.build(
+    chunks: [columnar.DataChunk],
+    key_col: u64,
+    ty: columnar.LogicalType,
+) -> Option<W24RuntimeKeyFilter> {
+    match ty {
+        .Int64 | .Date | .Timestamp => .Some(W24RuntimeKeyFilter.build_i64(chunks, key_col))
+        .Varchar => .Some(W24RuntimeKeyFilter.build_str(chunks, key_col))
+        _ => .None
+    }
+}
+
+/// Fast membership test for an `i64`/`Date`/`Timestamp` key.
+@inline(always)
+pub fn w24_rf_might_contain_i64(rf: W24RuntimeKeyFilter, k: i64) -> bool {
+    match rf.kind {
+        .Empty => false
+        .Int64ExactBitset => {
+            if k < rf.min_i64 || k > rf.max_i64 { return false }
+            let off = i64_u64_diff(k, rf.min_i64)
+            ((rf.bitset_words[off >> 6] >> (off & 63)) & 1u64) != 0u64
+        }
+        .Int64ExactSet => {
+            if k < rf.min_i64 || k > rf.max_i64 { return false }
+            if !w24_bloom_check(rf.bloom_words.view_of(), rf.bloom_mask, join_hash_i64_fast(k)) {
+                return false
+            }
+            rf.i64_set.contains(k)
+        }
+        .Int64Bloom => {
+            if k < rf.min_i64 || k > rf.max_i64 { return false }
+            w24_bloom_check(rf.bloom_words.view_of(), rf.bloom_mask, join_hash_i64_fast(k))
+        }
+        _ => true
+    }
+}
+
+/// Fast membership test for a `Varchar` key.
+@inline(always)
+pub fn w24_rf_might_contain_str(rf: W24RuntimeKeyFilter, s: str) -> bool {
+    match rf.kind {
+        .Empty => false
+        .StrExactSet => {
+            let sl = s.len()
+            if sl < rf.min_len || sl > rf.max_len { return false }
+            let sb: [u8] = s
+            if !w24_bloom_check(rf.bloom_words.view_of(), rf.bloom_mask, join_hash_bytes(sb)) {
+                return false
+            }
+            rf.str_set.contains(s)
+        }
+        .StrBloom => {
+            let sl = s.len()
+            if sl < rf.min_len || sl > rf.max_len { return false }
+            let sb: [u8] = s
+            w24_bloom_check(rf.bloom_words.view_of(), rf.bloom_mask, join_hash_bytes(sb))
+        }
+        _ => true
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum W24SortDir {
+    Asc
+    Desc
+}
+
+@derive(Copy, Eq, Show)
+pub enum W24NullOrder {
+    NullsFirst
+    NullsLast
+}
+
+/// Dimension join shape passed to `w24_can_drop_unique_dim_join`.
+@derive(Copy, Eq, Show)
+pub struct W24DimDropCheck {
+    pub dim_col_count: u64
+    pub dim_non_key_cols_referenced: bool = false
+    pub has_residuals: bool = false
+    pub null_safe: bool = false
+}
+
+/// Query shape flags passed to `w24_top_key_filter_eligible`.
+@derive(Copy, Eq, Show)
+pub struct W24TopKeyQueryFlags {
+    pub has_having: bool = false
+    pub has_group_by: bool = false
+    pub has_distinct: bool = false
+    pub has_limit_percent: bool = false
+}
+
+/// Detects when a single-column key-only unique dimension table's exact keys have already been
+/// applied by the scan filter, allowing the dimension input to be dropped from the join.
+pub fn w24_can_drop_unique_dim_join(
+    kind: sqlparser.JoinKind,
+    rf: W24RuntimeKeyFilter,
+    chk: W24DimDropCheck,
+) -> bool {
+    if !(kind is .Inner || kind is .Semi) { return false }
+    if !rf.is_exact { return false }
+    if chk.dim_col_count != 1u64 || chk.dim_non_key_cols_referenced || chk.has_residuals { return false }
+    if kind is .Inner {
+        if !rf.unique_non_null { return false }
+        if chk.null_safe && rf.null_count > 1u64 { return false }
+    }
+    true
+}
+
+/// Adaptive build/probe side selection based on actual post-filter row counts.
+/// Preserves natural probe order for tiny tables (matching pre-Wave-24 join thresholds).
+pub fn w24_choose_adaptive_build_side(
+    kind: sqlparser.JoinKind,
+    left_actual_rows: u64,
+    right_actual_rows: u64,
+) -> W24BuildSide {
+    if kind is .Cross { return .BuildRight }
+    let min_flip: u64 = if kind is .Semi || kind is .Anti { 64u64 } else { 1024u64 }
+    if left_actual_rows < right_actual_rows && right_actual_rows > min_flip {
+        .BuildLeft
+    } else {
+        .BuildRight
+    }
+}
+
+/// Move-aware chunk runtime-key filter returning `(filtered_chunk, pruned_row_count)` with zero
+/// cloning when 100% of rows survive.
+priv fn w24_filter_chunk_by_runtime_keys_move(
+    rf: W24RuntimeKeyFilter,
+    move chunk: columnar.DataChunk,
+    key_col: u64,
+    null_safe: bool,
+) -> (columnar.DataChunk, u64) {
+    let rc = chunk.row_count
+    if rc == 0u64 || key_col >= chunk.columns.len() {
+        return (chunk, 0u64)
+    }
+    let keep_null = null_safe && rf.has_null
+    if rf.kind is .Empty && !keep_null {
+        let emp = w24_empty_chunk_like(chunk)
+        return (emp, rc)
+    }
+
+    let surv: Vec<u64> = Vec.with_capacity(rc)
+    let matched_ty = match chunk.columns[key_col].ty {
+        .Int64 | .Date | .Timestamp => {
+            let kcol = chunk.columns[key_col]
+            let all_v = kcol.validity.all_valid
+            let ints = kcol.ints.view_of()
+            if all_v {
+                for r in 0..rc {
+                    if w24_rf_might_contain_i64(rf, ints[r]) { surv.push(r) }
+                }
+            } else {
+                for r in 0..rc {
+                    if kcol.validity.is_valid(r) {
+                        if w24_rf_might_contain_i64(rf, ints[r]) { surv.push(r) }
+                    } else if keep_null {
+                        surv.push(r)
+                    }
+                }
+            }
+            true
+        }
+        .Varchar => {
+            let kcol = chunk.columns[key_col]
+            let all_v = kcol.validity.all_valid
+            let strs = kcol.strs.view_of()
+            if all_v {
+                for r in 0..rc {
+                    if w24_rf_might_contain_str(rf, strs[r]) { surv.push(r) }
+                }
+            } else {
+                for r in 0..rc {
+                    if kcol.validity.is_valid(r) {
+                        if w24_rf_might_contain_str(rf, strs[r]) { surv.push(r) }
+                    } else if keep_null {
+                        surv.push(r)
+                    }
+                }
+            }
+            true
+        }
+        _ => false
+    }
+    if !matched_ty { return (chunk, 0u64) }
+
+    let kept = surv.len()
+    if kept == rc { return (chunk, 0u64) }
+    let pruned = rc - kept
+    if kept == 0u64 {
+        let emp = w24_empty_chunk_like(chunk)
+        return (emp, pruned)
+    }
+    let out = w24_gather_chunk_rows_u64(chunk, surv.view_of())
+    (out, pruned)
+}
+
+// ----------------------------------------------------------------------------
+// 2. Cross-Join TOP_KEY_FILTER Running Bound Pushdown
+// ----------------------------------------------------------------------------
+
+/// Running Top-K boundary tracker for `i64`/`Date`/`Timestamp` ORDER BY keys pushed down
+/// across INNER/LEFT/SEMI joins (preserves ties and honors `NULLS FIRST`/`NULLS LAST`).
+pub struct W24TopKeyBound {
+    pub k: u64
+    pub desc: bool
+    pub nulls_first: bool
+    pub enabled: bool = true
+    pub null_seen: u64 = 0
+    pub rows_observed: u64 = 0
+    pub heap: Vec<i64> = []
+}
+
+pub fn W24TopKeyBound.new(k: u64, dir: W24SortDir, nulls: W24NullOrder) -> W24TopKeyBound {
+    let ok = k > 0u64 && k <= W24_TOP_KEY_MAX_K
+    W24TopKeyBound {
+        k
+        desc: dir is .Desc
+        nulls_first: nulls is .NullsFirst
+        enabled: ok
+        null_seen: 0u64
+        rows_observed: 0u64
+        heap: Vec.with_capacity(if ok { std.num.min(k, 1024u64) } else { 0u64 })
+    }
+}
+
+@inline(always)
+priv fn w24_tk_is_worse(desc: bool, a: i64, b: i64) -> bool {
+    if desc { a < b } else { a > b }
+}
+
+priv fn w24_tk_sift_up(mut heap: Vec<i64>, desc: bool, start_idx: u64) {
+    let idx = start_idx
+    while idx > 0u64 {
+        let parent = (idx - 1u64) / 2u64
+        let v_cur = heap[idx]
+        let v_par = heap[parent]
+        if w24_tk_is_worse(desc, v_cur, v_par) {
+            heap[idx] = v_par
+            heap[parent] = v_cur
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn w24_tk_sift_down(mut heap: Vec<i64>, desc: bool, start_idx: u64) {
+    let n = heap.len()
+    let idx = start_idx
+    while true {
+        let left = idx * 2u64 + 1u64
+        if left >= n { break }
+        let worst = idx
+        if w24_tk_is_worse(desc, heap[left], heap[worst]) { worst = left }
+        let right = left + 1u64
+        if right < n && w24_tk_is_worse(desc, heap[right], heap[worst]) { worst = right }
+        if worst == idx { break }
+        let tmp = heap[idx]
+        heap[idx] = heap[worst]
+        heap[worst] = tmp
+        idx = worst
+    }
+}
+
+priv fn w24_tk_heap_pop_root(mut heap: Vec<i64>, desc: bool) {
+    if heap.is_empty() { return }
+    let .Ok(last) = try heap.pop() else { return }
+    if !heap.is_empty() {
+        heap[0] = last
+        w24_tk_sift_down(mut heap, desc, 0u64)
+    }
+}
+
+/// Observe a surviving post-join non-null key.
+pub fn W24TopKeyBound.observe_i64(mut b: W24TopKeyBound, key: i64) {
+    if !b.enabled { return }
+    b.rows_observed += 1u64
+    let rem = if b.nulls_first {
+        if b.null_seen >= b.k { return }
+        b.k - b.null_seen
+    } else {
+        b.k
+    }
+    if rem == 0u64 { return }
+    if b.heap.len() < rem {
+        let idx = b.heap.len()
+        b.heap.push(key)
+        w24_tk_sift_up(mut b.heap, b.desc, idx)
+    } else {
+        let root = b.heap[0]
+        if w24_tk_is_worse(b.desc, root, key) {
+            b.heap[0] = key
+            w24_tk_sift_down(mut b.heap, b.desc, 0u64)
+        }
+    }
+}
+
+/// Observe a surviving post-join NULL key.
+pub fn W24TopKeyBound.observe_null(mut b: W24TopKeyBound) {
+    if !b.enabled { return }
+    b.rows_observed += 1u64
+    b.null_seen += 1u64
+    if b.nulls_first {
+        let rem = if b.null_seen >= b.k { 0u64 } else { b.k - b.null_seen }
+        while b.heap.len() > rem {
+            w24_tk_heap_pop_root(mut b.heap, b.desc)
+        }
+    }
+}
+
+/// Returns `true` if a candidate non-null `key` might still enter the Top-K (ties preserved!).
+@inline(always)
+pub fn w24_top_key_might_survive(bound: W24TopKeyBound, key: i64) -> bool {
+    if !bound.enabled { return true }
+    if bound.nulls_first && bound.null_seen >= bound.k { return false }
+    let rem = if bound.nulls_first { bound.k - bound.null_seen } else { bound.k }
+    if bound.heap.len() < rem { return true }
+    let cutoff = bound.heap[0]
+    if bound.desc { key >= cutoff } else { key <= cutoff }
+}
+
+/// Returns `true` if a candidate NULL key might still enter the Top-K.
+@inline(always)
+pub fn w24_top_key_null_might_survive(bound: W24TopKeyBound) -> bool {
+    if !bound.enabled { return true }
+    if bound.nulls_first { true } else { bound.heap.len() < bound.k }
+}
+
+/// Strict eligibility safeguard for cross-join `TOP_KEY_FILTER`:
+/// disables on `Float64`/`DOUBLE`, `Varchar`, `HAVING`, `GROUP BY`, `DISTINCT`,
+/// `RIGHT`/`FULL`/`CROSS`/`ANTI` joins, or non-bounded limits.
+pub fn w24_top_key_filter_eligible(
+    settings: Map<str, str>,
+    kind: sqlparser.JoinKind,
+    key_ty: columnar.LogicalType,
+    flags: W24TopKeyQueryFlags,
+    k_needed: u64,
+) -> bool {
+    if !engine_core.shortcut_enabled(settings, "top_key_filter") { return false }
+    if !(kind is .Inner || kind is .Left || kind is .Semi) { return false }
+    if !(key_ty is .Int64 || key_ty is .Date || key_ty is .Timestamp) { return false }
+    if flags.has_having || flags.has_group_by || flags.has_distinct || flags.has_limit_percent { return false }
+    k_needed > 0u64 && k_needed <= W24_TOP_KEY_MAX_K
+}
+
+// ----------------------------------------------------------------------------
+// 3. Late Materialization + Dictionary-Code Predicate Evaluator
+// ----------------------------------------------------------------------------
+
+/// Evaluates predicate directly on `chunk` (zero predicate-column cloning) to produce a compact
+/// surviving `SelectionVector`, then gathers only surviving rows from payload columns via `u32` indices.
+priv fn w24_late_materialize_chunk_only(
+    arena: sqlparser.AstArena,
+    pred_eid: sqlparser.ExprId,
+    scope: engine_expr.EvalScope,
+    chunk: columnar.DataChunk,
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: engine_expr.SubqueryCache,
+) -> columnar.DataChunk fails { engine_core.Error } {
+    let rc = chunk.row_count
+    if rc == 0u64 { return chunk.clone() }
+    let sel = eval_filter_sel_chain(arena, pred_eid, scope, chunk, fts_indexes, sq_cache, 0u32)?
+    let kept = sel.indices.len()
+    if kept == 0u64 { return w24_empty_chunk_like(chunk) }
+    if kept == rc {
+        let idxs = sel.indices.view_of()
+        let is_id = for i in 0..kept {
+            if idxs[i].to_u64() != i { break false }
+        } else {
+            true
+        }
+        if is_id { return chunk.clone() }
+    }
+    w24_gather_chunk_rows_u32(chunk, sel.indices.view_of())
+}

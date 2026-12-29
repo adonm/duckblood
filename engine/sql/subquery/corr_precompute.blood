@@ -1,0 +1,812 @@
+namespace duckblood.engine
+
+/// Hash-decorrelate correlated `EXISTS` / `NOT EXISTS` and single-aggregate scalar subqueries
+/// (`SELECT agg(...) FROM inner WHERE inner.k = outer.k [AND inner.ts <= outer.ts2]`) in `O(N + M)`
+/// using a flat linked hash index, writing the computed column to `__in_sq_c*` on `outer_chunks`.
+priv fn precompute_corr_subqueries(
+    mut eng: Engine,
+    mut arena: sqlparser.AstArena,
+    root_eid: sqlparser.ExprId,
+    mut outer_scope: engine_expr.EvalScope,
+    mut outer_chunks: Vec<columnar.DataChunk>,
+    ctes: Map<str, TableData>,
+    outer_vals: Map<str, columnar.Value>,
+    sq_cache: engine_expr.SubqueryCache,
+    corr_queries: Set<sqlparser.QueryId>,
+    exists_only: bool,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let outer_total: u64 = 0
+    for ch in outer_chunks { outer_total += ch.row_count }
+    if outer_total == 0 || corr_queries.is_empty() { return () }
+
+    let outer_quals: Set<str> = Set.new()
+    let outer_cols: Set<str> = Set.new()
+    for ci in 0..outer_scope.schema.len() {
+        let q = sqlparser.to_upper_ascii(outer_scope.qualifiers[ci])
+        if !q.is_empty() { let _ = outer_quals.insert(move q) }
+        let _ = outer_cols.insert(sqlparser.to_upper_ascii(outer_scope.schema.columns[ci].name))
+    }
+
+    let stack: Vec<sqlparser.ExprId> = [root_eid]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        let idx = cur.raw.to_u64()
+        match arena.exprs[idx].clone() {
+            .Exists { query, negated } => {
+                if !corr_queries.contains(query) { continue }
+                let .Select(ist) = arena.queries[query.raw.to_u64()].clone() else { continue }
+                if !ist.ctes.is_empty()
+                    || !ist.group_by.is_empty()
+                    || ist.group_by_all
+                    || ist.having.is_some()
+                    || ist.qualify.is_some()
+                    || ist.limit.is_some()
+                    || ist.limit_expr.is_some()
+                    || ist.offset.is_some()
+                    || ist.offset_expr.is_some()
+                {
+                    continue
+                }
+                let .Some(inner_from) = ist.from else { continue }
+                let .Some(inner_where) = ist.where_expr else { continue }
+                if !corr_exists_items_are_safe(arena, ist.items.view_of()) { continue }
+                let empty_local: Set<str> = Set.new()
+                if table_ref_has_table_func_or_lateral(arena, inner_from)
+                    || table_ref_refs_outer_qual_depth(arena, inner_from, outer_quals, empty_local, 0u32)
+                    || table_ref_refs_outer_col_name_depth(arena, inner_from, outer_quals, outer_cols, empty_local, 0u32)
+                {
+                    continue
+                }
+                let inner_scan = eval_table_ref_with_outer(
+                    mut eng, arena, inner_from, ctes, outer_vals, true, Set.new(), .None,
+                )?
+                let inner_only: Vec<sqlparser.ExprId> = []
+                let equi_pairs: Vec<(sqlparser.ExprId, sqlparser.ExprId, bool)> = []
+                let res_cmps: Vec<(sqlparser.BinaryOp, sqlparser.ExprId, sqlparser.ExprId)> = []
+                if !partition_corr_where_conjuncts(
+                    arena, inner_where, inner_scan.scope, outer_scope,
+                    mut inner_only, mut equi_pairs, mut res_cmps,
+                ) {
+                    continue
+                }
+                let inner_sq = init_sq_cache(mut eng)
+                let inner_chunks: Vec<columnar.DataChunk> = if !inner_only.is_empty() {
+                    let iw = inner_only[0]
+                    for ii in 1..inner_only.len() {
+                        iw = arena.add_expr(.Binary { op: .And, left: iw, right: inner_only[ii] })
+                    }
+                    filter_chunks_parallel(arena, iw, inner_scan.scope, inner_scan.chunks.view_of(), eng.fts_indexes, inner_sq)?
+                } else {
+                    inner_scan.chunks
+                }
+                let inner_flat = flatten_chunks(inner_scan.scope.schema, inner_chunks.view_of())
+                let rn = inner_flat.row_count
+                let hidden_name = "__in_sq_ce_$idx"
+                if rn == 0 {
+                    arena.exprs[idx] = .LiteralBool(negated)
+                    continue
+                }
+                let k = equi_pairs.len()
+                let in_key_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(k)
+                for p in equi_pairs {
+                    in_key_cols.push(eval_expr_chunk_seq_safe(mut eng, arena, p.0, inner_scan.scope, inner_flat, inner_sq)?)
+                }
+                let nr_res = res_cmps.len()
+                let in_res_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(nr_res)
+                for rc in res_cmps {
+                    in_res_cols.push(eval_expr_chunk_seq_safe(mut eng, arena, rc.1, inner_scan.scope, inner_flat, inner_sq)?)
+                }
+                let rhashes: Vec<u64> = []
+                for c in 0..k {
+                    columnar.hash_column_into(in_key_cols[c], mut rhashes, c > 0)
+                }
+                let head: Map<u64, u64> = Map.new()
+                let next_row: Vec<u64> = Vec.with_capacity(rn)
+                for _r in 0..rn { next_row.push(std.u64.MAX) }
+                let dedup_keys = nr_res == 0
+                for r in 0..rn {
+                    let skip_null = for c in 0..k {
+                        if !equi_pairs[c].2
+                            && (!in_key_cols[c].validity.is_valid(r) || col_has_union_active_null_at(in_key_cols[c], r))
+                        {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if skip_null { continue }
+                    let h = rhashes[r]
+                    let prev_head = head.lookup(h) ?? std.u64.MAX
+                    if dedup_keys && prev_head != std.u64.MAX {
+                        let dup = false
+                        let cur_r = prev_head
+                        let hops: u64 = 0
+                        while cur_r != std.u64.MAX && hops < 32 {
+                            let same = for c in 0..k {
+                                if !in_key_cols[c].get_value(cur_r).key_eq(in_key_cols[c].get_value(r)) { break false }
+                            } else {
+                                true
+                            }
+                            if same { dup = true; break }
+                            cur_r = next_row[cur_r]
+                            hops += 1
+                        }
+                        if dup { continue }
+                    }
+                    next_row[r] = prev_head
+                    head.insert(h, r)
+                }
+                for chi in 0..outer_chunks.len() {
+                    let ch = outer_chunks[chi]
+                    let pn = ch.row_count
+                    let out_key_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(k)
+                    let types_match = true
+                    for c in 0..k {
+                        let oc = eval_expr_chunk_seq_safe(mut eng, arena, equi_pairs[c].1, outer_scope, ch, sq_cache)?
+                        if oc.ty != in_key_cols[c].ty { types_match = false }
+                        out_key_cols.push(move oc)
+                    }
+                    let out_res_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(nr_res)
+                    for rc in res_cmps {
+                        out_res_cols.push(eval_expr_chunk_seq_safe(mut eng, arena, rc.2, outer_scope, ch, sq_cache)?)
+                    }
+                    let phashes: Vec<u64> = []
+                    if types_match {
+                        for c in 0..k {
+                            columnar.hash_column_into(out_key_cols[c], mut phashes, c > 0)
+                        }
+                    }
+                    let out_col = columnar.ColumnVector.with_capacity(.Bool, pn)
+                    let single_i64_key = k == 1 && !equi_pairs[0].2 && types_match && in_key_cols[0].ty is .Int64
+                    for r in 0..pn {
+                        let null_fail = for c in 0..k {
+                            if !equi_pairs[c].2
+                                && (!out_key_cols[c].validity.is_valid(r) || col_has_union_active_null_at(out_key_cols[c], r))
+                            {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if null_fail {
+                            out_col.push_bool(negated)
+                            continue
+                        }
+                        let found = false
+                        if types_match {
+                            let cur_r = head.lookup(phashes[r]) ?? std.u64.MAX
+                            if single_i64_key && nr_res == 0 {
+                                let pk0 = out_key_cols[0].ints[r]
+                                while cur_r != std.u64.MAX {
+                                    if in_key_cols[0].ints[cur_r] == pk0 {
+                                        found = true
+                                        break
+                                    }
+                                    cur_r = next_row[cur_r]
+                                }
+                            } else {
+                                while cur_r != std.u64.MAX {
+                                    let eq_all = for c in 0..k {
+                                        if equi_pairs[c].2 {
+                                            if !out_key_cols[c].get_value(r).key_eq(in_key_cols[c].get_value(cur_r)) {
+                                                break false
+                                            }
+                                        } else {
+                                            if !engine_expr.eq_value_deep(out_key_cols[c].get_value(r), in_key_cols[c].get_value(cur_r)) {
+                                                break false
+                                            }
+                                        }
+                                    } else {
+                                        true
+                                    }
+                                    if eq_all {
+                                        let res_ok = for ri in 0..nr_res {
+                                            let ov = out_res_cols[ri].get_value(r)
+                                            let fast_i = ov is .Int64(_)
+                                            let oi64 = if ov is .Int64(x) { x } else { 0i64 }
+                                            if !corr_cmp_col_row(res_cmps[ri].0, in_res_cols[ri], cur_r, ov, fast_i, oi64) {
+                                                break false
+                                            }
+                                        } else {
+                                            true
+                                        }
+                                        if res_ok {
+                                            found = true
+                                            break
+                                        }
+                                    }
+                                    cur_r = next_row[cur_r]
+                                }
+                            }
+                        } else {
+                            for rr in 0..rn {
+                                let eq_all = for c in 0..k {
+                                    if equi_pairs[c].2 {
+                                        if !out_key_cols[c].get_value(r).key_eq(in_key_cols[c].get_value(rr)) {
+                                            break false
+                                        }
+                                    } else {
+                                        let ov = out_key_cols[c].get_value(r)
+                                        let iv = in_key_cols[c].get_value(rr)
+                                        if ov is .Null || iv is .Null || !engine_expr.eq_value_deep(ov, iv) {
+                                            break false
+                                        }
+                                    }
+                                } else {
+                                    true
+                                }
+                                if eq_all {
+                                    let res_ok = for ri in 0..nr_res {
+                                        let ov = out_res_cols[ri].get_value(r)
+                                        if !corr_cmp_vals(res_cmps[ri].0, in_res_cols[ri].get_value(rr), ov) {
+                                            break false
+                                        }
+                                    } else {
+                                        true
+                                    }
+                                    if res_ok {
+                                        found = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        out_col.push_bool(if negated { !found } else { found })
+                    }
+                    outer_chunks[chi].columns.push(move out_col)
+                }
+                outer_scope.schema.columns.push(columnar.ColumnDef { name: hidden_name.clone(), ty: .Bool })
+                outer_scope.qualifiers.push("")
+                arena.exprs[idx] = .ColumnRef { table: "", name: hidden_name }
+            }
+            .Subquery(qid) => {
+                if exists_only || !corr_queries.contains(qid) { continue }
+                if sq_cache.settings.contains("__ARR_SQ__${qid.raw}")
+                    || sq_cache.settings.contains("__TRY_SQ__${qid.raw}")
+                    || sq_cache.settings.contains("__TRY_OUTER_SQ__${qid.raw}")
+                {
+                    continue
+                }
+                let .Select(ist) = arena.queries[qid.raw.to_u64()].clone() else { continue }
+                if !ist.ctes.is_empty()
+                    || !ist.group_by.is_empty()
+                    || ist.group_by_all
+                    || !ist.grouping_sets.is_empty()
+                    || ist.having.is_some()
+                    || ist.qualify.is_some()
+                    || ist.distinct
+                    || !ist.distinct_on.is_empty()
+                    || ist.offset.is_some()
+                    || ist.offset_expr.is_some()
+                    || ist.limit_expr.is_some()
+                    || ist.items.len() != 1
+                {
+                    continue
+                }
+                if ist.limit is .Some(lv) && lv == 0 { continue }
+                let item_e = ist.items[0].expr
+                let is_agg_sq = engine_expr.exec_expr_has_aggregate(arena, item_e)
+                if engine_expr.expr_has_window(arena, item_e)
+                    || expr_has_unnest_call(arena, item_e, 0u32)
+                {
+                    continue
+                }
+                if !is_agg_sq {
+                    if !ist.order_by.is_empty() || ist.order_by_all { continue }
+                    if ist.limit is .Some(lv) && lv != 1 { continue }
+                    if arena.exprs[item_e.raw.to_u64()] is .Star { .. } { continue }
+                }
+                let .Some(inner_from) = ist.from else { continue }
+                let .Some(inner_where) = ist.where_expr else { continue }
+                let empty_local: Set<str> = Set.new()
+                if table_ref_has_table_func_or_lateral(arena, inner_from)
+                    || table_ref_refs_outer_qual_depth(arena, inner_from, outer_quals, empty_local, 0u32)
+                    || table_ref_refs_outer_col_name_depth(arena, inner_from, outer_quals, outer_cols, empty_local, 0u32)
+                {
+                    continue
+                }
+                let inner_scan = eval_table_ref_with_outer(
+                    mut eng, arena, inner_from, ctes, outer_vals, true, Set.new(), .None,
+                )?
+                let item_bits = classify_corr_expr_scope(arena, item_e, inner_scan.scope, outer_scope, is_agg_sq, 0u32)
+                if item_bits > 1u8 { continue }
+                let inner_only: Vec<sqlparser.ExprId> = []
+                let equi_pairs: Vec<(sqlparser.ExprId, sqlparser.ExprId, bool)> = []
+                let res_cmps: Vec<(sqlparser.BinaryOp, sqlparser.ExprId, sqlparser.ExprId)> = []
+                if !partition_corr_where_conjuncts(
+                    arena, inner_where, inner_scan.scope, outer_scope,
+                    mut inner_only, mut equi_pairs, mut res_cmps,
+                ) {
+                    continue
+                }
+                let inner_sq = init_sq_cache(mut eng)
+                let inner_chunks: Vec<columnar.DataChunk> = if !inner_only.is_empty() {
+                    let iw = inner_only[0]
+                    for ii in 1..inner_only.len() {
+                        iw = arena.add_expr(.Binary { op: .And, left: iw, right: inner_only[ii] })
+                    }
+                    filter_chunks_parallel(arena, iw, inner_scan.scope, inner_scan.chunks.view_of(), eng.fts_indexes, inner_sq)?
+                } else {
+                    inner_scan.chunks
+                }
+                let inner_flat = flatten_chunks(inner_scan.scope.schema, inner_chunks.view_of())
+                let rn = inner_flat.row_count
+                if !is_agg_sq {
+                    // Hash-decorrelated SINGLE join for non-aggregate correlated scalar subquery
+                    // (e.g., `(SELECT x FROM big_s WHERE big_s.x = big_t.x)` including ARRAY/STRUCT/Varchar keys!)
+                    let limit_one = ist.limit is .Some(lv) && lv == 1
+                    let allow_multi = scalar_subquery_allows_multi(eng.settings)
+                    let in_val_col = if rn > 0 {
+                        eval_expr_chunk_seq_safe(mut eng, arena, item_e, inner_scan.scope, inner_flat, inner_sq)?
+                    } else {
+                        make_all_null_col(.Varchar, 0)
+                    }
+                    let val_ty: columnar.LogicalType = if rn > 0 {
+                        in_val_col.ty
+                    } else if arena.exprs[item_e.raw.to_u64()] is .ColumnRef { name: cn, .. } {
+                        match inner_scan.scope.schema.find_column(cn) {
+                            .Some(ci) => inner_scan.scope.schema.columns[ci].ty
+                            .None => columnar.LogicalType.Varchar
+                        }
+                    } else {
+                        columnar.LogicalType.Varchar
+                    }
+                    let k = equi_pairs.len()
+                    let in_key_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(k)
+                    for p in equi_pairs {
+                        in_key_cols.push(eval_expr_chunk_seq_safe(mut eng, arena, p.0, inner_scan.scope, inner_flat, inner_sq)?)
+                    }
+                    let nr_res = res_cmps.len()
+                    let in_res_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(nr_res)
+                    for rc in res_cmps {
+                        in_res_cols.push(eval_expr_chunk_seq_safe(mut eng, arena, rc.1, inner_scan.scope, inner_flat, inner_sq)?)
+                    }
+                    let rhashes: Vec<u64> = []
+                    if rn > 0 {
+                        for c in 0..k {
+                            columnar.hash_column_into(in_key_cols[c], mut rhashes, c > 0)
+                        }
+                    }
+                    let head: Map<u64, u64> = Map.new()
+                    let next_row: Vec<u64> = Vec.with_capacity(rn)
+                    for _r in 0..rn { next_row.push(std.u64.MAX) }
+                    let ri_b = rn
+                    while ri_b > 0 {
+                        ri_b -= 1
+                        let skip_null = for c in 0..k {
+                            if !equi_pairs[c].2
+                                && (!in_key_cols[c].validity.is_valid(ri_b) || col_has_union_active_null_at(in_key_cols[c], ri_b))
+                            {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if skip_null { continue }
+                        let h = rhashes[ri_b]
+                        let prev_head = head.lookup(h) ?? std.u64.MAX
+                        next_row[ri_b] = prev_head
+                        head.insert(h, ri_b)
+                    }
+                    let single_i64_key = k == 1 && !equi_pairs[0].2 && in_key_cols[0].ty is .Int64
+                    let single_str_key = k == 1 && !equi_pairs[0].2 && in_key_cols[0].ty is .Varchar
+                    let hidden_name = "__in_sq_cs_$idx"
+                    for chi in 0..outer_chunks.len() {
+                        let ch = outer_chunks[chi]
+                        let pn = ch.row_count
+                        if rn == 0 {
+                            outer_chunks[chi].columns.push(make_all_null_col(val_ty, pn))
+                            continue
+                        }
+                        let out_key_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(k)
+                        let types_match = true
+                        for c in 0..k {
+                            let oc = eval_expr_chunk_seq_safe(mut eng, arena, equi_pairs[c].1, outer_scope, ch, sq_cache)?
+                            if oc.ty != in_key_cols[c].ty { types_match = false }
+                            out_key_cols.push(move oc)
+                        }
+                        let out_res_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(nr_res)
+                        for rc in res_cmps {
+                            out_res_cols.push(eval_expr_chunk_seq_safe(mut eng, arena, rc.2, outer_scope, ch, sq_cache)?)
+                        }
+                        let phashes: Vec<u64> = []
+                        if types_match {
+                            for c in 0..k {
+                                columnar.hash_column_into(out_key_cols[c], mut phashes, c > 0)
+                            }
+                        }
+                        let match_rows: Vec<u32> = Vec.filled(pn, JOIN_NO_ROW)
+                        let mr_mut = match_rows.view_of_mut()
+                        let has_nulls = false
+                        for r in 0..pn {
+                            let null_fail = for c in 0..k {
+                            if !equi_pairs[c].2
+                                && (!out_key_cols[c].validity.is_valid(r) || col_has_union_active_null_at(out_key_cols[c], r))
+                            {
+                                break true
+                            }
+                            } else {
+                                false
+                            }
+                            if null_fail {
+                                has_nulls = true
+                                continue
+                            }
+                            let matched_r = JOIN_NO_ROW
+                            if types_match {
+                                let cur_r = head.lookup(phashes[r]) ?? std.u64.MAX
+                                if single_i64_key && nr_res == 0 {
+                                    let pk0 = out_key_cols[0].ints[r]
+                                    let in_ints = in_key_cols[0].ints.view_of()
+                                    while cur_r != std.u64.MAX {
+                                        if in_ints[cur_r] == pk0 {
+                                            if matched_r == JOIN_NO_ROW {
+                                                matched_r = cur_r.to_u32()
+                                                if limit_one || allow_multi { break }
+                                            } else {
+                                                fail .Exec { message: "Cardinality Error: More than one row returned by a subquery used as an expression" }
+                                            }
+                                        }
+                                        cur_r = next_row[cur_r]
+                                    }
+                                } else if single_str_key && nr_res == 0 {
+                                    let pk_s = out_key_cols[0].strs[r]
+                                    let in_strs = in_key_cols[0].strs.view_of()
+                                    while cur_r != std.u64.MAX {
+                                        let is_eq = in_strs[cur_r] == pk_s
+                                            || engine_expr.eq_value_deep(.Varchar(pk_s.clone()), .Varchar(in_strs[cur_r].clone()))
+                                        if is_eq {
+                                            if matched_r == JOIN_NO_ROW {
+                                                matched_r = cur_r.to_u32()
+                                                if limit_one || allow_multi { break }
+                                            } else {
+                                                fail .Exec { message: "Cardinality Error: More than one row returned by a subquery used as an expression" }
+                                            }
+                                        }
+                                        cur_r = next_row[cur_r]
+                                    }
+                                } else {
+                                    while cur_r != std.u64.MAX {
+                                        let eq_all = for c in 0..k {
+                                            if equi_pairs[c].2 {
+                                                if !out_key_cols[c].get_value(r).key_eq(in_key_cols[c].get_value(cur_r)) {
+                                                    break false
+                                                }
+                                            } else {
+                                                if !engine_expr.eq_value_deep(out_key_cols[c].get_value(r), in_key_cols[c].get_value(cur_r)) {
+                                                    break false
+                                                }
+                                            }
+                                        } else {
+                                            true
+                                        }
+                                        if eq_all {
+                                            let res_ok = for ri in 0..nr_res {
+                                                let ov = out_res_cols[ri].get_value(r)
+                                                let fast_i = ov is .Int64(_)
+                                                let oi64 = if ov is .Int64(x) { x } else { 0i64 }
+                                                if !corr_cmp_col_row(res_cmps[ri].0, in_res_cols[ri], cur_r, ov, fast_i, oi64) {
+                                                    break false
+                                                }
+                                            } else {
+                                                true
+                                            }
+                                            if res_ok {
+                                                if matched_r == JOIN_NO_ROW {
+                                                    matched_r = cur_r.to_u32()
+                                                    if limit_one || allow_multi { break }
+                                                } else {
+                                                    fail .Exec { message: "Cardinality Error: More than one row returned by a subquery used as an expression" }
+                                                }
+                                            }
+                                        }
+                                        cur_r = next_row[cur_r]
+                                    }
+                                }
+                            } else {
+                                for rr in 0..rn {
+                                    let eq_all = for c in 0..k {
+                                        if equi_pairs[c].2 {
+                                            if !out_key_cols[c].get_value(r).key_eq(in_key_cols[c].get_value(rr)) {
+                                                break false
+                                            }
+                                        } else {
+                                            let ov = out_key_cols[c].get_value(r)
+                                            let iv = in_key_cols[c].get_value(rr)
+                                            if ov is .Null || iv is .Null || !engine_expr.eq_value_deep(ov, iv) {
+                                                break false
+                                            }
+                                        }
+                                    } else {
+                                        true
+                                    }
+                                    if eq_all {
+                                        let res_ok = for ri in 0..nr_res {
+                                            if !corr_cmp_vals(res_cmps[ri].0, in_res_cols[ri].get_value(rr), out_res_cols[ri].get_value(r)) {
+                                                break false
+                                            }
+                                        } else {
+                                            true
+                                        }
+                                        if res_ok {
+                                            if matched_r == JOIN_NO_ROW {
+                                                matched_r = rr.to_u32()
+                                                if limit_one || allow_multi { break }
+                                            } else {
+                                                fail .Exec { message: "Cardinality Error: More than one row returned by a subquery used as an expression" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if matched_r == JOIN_NO_ROW {
+                                has_nulls = true
+                            } else {
+                                mr_mut[r] = matched_r
+                            }
+                        }
+                        let gathered = gather_join_column_range(in_val_col, match_rows.view_of(), 0, pn, has_nulls)
+                        outer_chunks[chi].columns.push(move gathered)
+                    }
+                    outer_scope.schema.columns.push(columnar.ColumnDef { name: hidden_name.clone(), ty: val_ty })
+                    outer_scope.qualifiers.push("")
+                    arena.exprs[idx] = .ColumnRef { table: "", name: hidden_name }
+                    continue
+                }
+                let agg_stmt = ist.clone()
+                agg_stmt.where_expr = .None
+                agg_stmt.order_by = []
+                agg_stmt.order_by_all = false
+                agg_stmt.limit = .None
+                agg_stmt.offset = .None
+                agg_stmt.distinct = false
+                let empty_chunks_in: Vec<columnar.DataChunk> = []
+                let (empty_sc, empty_chs) = exec_hash_aggregate(
+                    mut eng, arena, agg_stmt, inner_scan.scope, empty_chunks_in.view_of(),
+                    inner_sq, ctes, outer_vals, Set.new(),
+                )?
+                let empty_val: columnar.Value = if !empty_chs.is_empty() && empty_chs[0].row_count > 0 && !empty_chs[0].columns.is_empty() {
+                    empty_chs[0].columns[0].get_value(0)
+                } else {
+                    .Null
+                }
+                let out_ty: columnar.LogicalType = if !empty_sc.columns.is_empty() {
+                    empty_sc.columns[0].ty
+                } else {
+                    .Varchar
+                }
+                let k = equi_pairs.len()
+                let in_key_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(k)
+                for p in equi_pairs {
+                    in_key_cols.push(eval_expr_chunk_seq_safe(mut eng, arena, p.0, inner_scan.scope, inner_flat, inner_sq)?)
+                }
+                let nr_res = res_cmps.len()
+                let in_res_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(nr_res)
+                for rc in res_cmps {
+                    in_res_cols.push(eval_expr_chunk_seq_safe(mut eng, arena, rc.1, inner_scan.scope, inner_flat, inner_sq)?)
+                }
+                let rhashes: Vec<u64> = []
+                if rn > 0 {
+                    for c in 0..k {
+                        columnar.hash_column_into(in_key_cols[c], mut rhashes, c > 0)
+                    }
+                }
+                let head: Map<u64, u64> = Map.new()
+                let next_row: Vec<u64> = Vec.with_capacity(rn)
+                for _r in 0..rn { next_row.push(std.u64.MAX) }
+                // Insert in reverse order so linked-list traversal preserves original inner row order
+                let ri_b = rn
+                while ri_b > 0 {
+                    ri_b -= 1
+                    let skip_null = for c in 0..k {
+                        if !equi_pairs[c].2 && !in_key_cols[c].validity.is_valid(ri_b) { break true }
+                    } else {
+                        false
+                    }
+                    if skip_null { continue }
+                    let h = rhashes[ri_b]
+                    let prev_head = head.lookup(h) ?? std.u64.MAX
+                    next_row[ri_b] = prev_head
+                    head.insert(h, ri_b)
+                }
+                let all_chunk_vals: Vec<Vec<columnar.Value>> = Vec.with_capacity(outer_chunks.len())
+                let inferred_ty: columnar.LogicalType = if !(empty_val is .Null) { empty_val.ty() } else { .Null }
+                let single_i64_key = k == 1 && !equi_pairs[0].2 && in_key_cols[0].ty is .Int64
+                for chi in 0..outer_chunks.len() {
+                    let ch = outer_chunks[chi]
+                    let pn = ch.row_count
+                    let out_key_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(k)
+                    let types_match = true
+                    for c in 0..k {
+                        let oc = eval_expr_chunk_seq_safe(mut eng, arena, equi_pairs[c].1, outer_scope, ch, sq_cache)?
+                        if oc.ty != in_key_cols[c].ty { types_match = false }
+                        out_key_cols.push(move oc)
+                    }
+                    let out_res_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(nr_res)
+                    for rc in res_cmps {
+                        out_res_cols.push(eval_expr_chunk_seq_safe(mut eng, arena, rc.2, outer_scope, ch, sq_cache)?)
+                    }
+                    let phashes: Vec<u64> = []
+                    if types_match && rn > 0 {
+                        for c in 0..k {
+                            columnar.hash_column_into(out_key_cols[c], mut phashes, c > 0)
+                        }
+                    }
+                    let cvals: Vec<columnar.Value> = Vec.with_capacity(pn)
+                    let use_fast_i64 = single_i64_key && types_match
+                    for r in 0..pn {
+                        let null_fail = for c in 0..k {
+                            if !equi_pairs[c].2
+                                && (!out_key_cols[c].validity.is_valid(r) || col_has_union_active_null_at(out_key_cols[c], r))
+                            {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if null_fail || rn == 0 {
+                            cvals.push(empty_val.clone())
+                            continue
+                        }
+                        let sel_idx: Vec<u32> = []
+                        if types_match {
+                            let cur_r = head.lookup(phashes[r]) ?? std.u64.MAX
+                            if use_fast_i64 && nr_res == 1 && in_res_cols[0].ty is .Int64 && out_res_cols[0].ty is .Int64 {
+                                let pk0 = out_key_cols[0].ints[r]
+                                let ov_valid = out_res_cols[0].validity.is_valid(r)
+                                let ov_i64 = if ov_valid { out_res_cols[0].ints[r] } else { 0i64 }
+                                let rop = res_cmps[0].0
+                                if ov_valid {
+                                    while cur_r != std.u64.MAX {
+                                        if in_key_cols[0].ints[cur_r] == pk0
+                                            && corr_cmp_col_row(rop, in_res_cols[0], cur_r, .Null, true, ov_i64)
+                                        {
+                                            sel_idx.push(cur_r.to_u32())
+                                        }
+                                        cur_r = next_row[cur_r]
+                                    }
+                                }
+                            } else {
+                                while cur_r != std.u64.MAX {
+                                    let eq_all = for c in 0..k {
+                                        if equi_pairs[c].2 {
+                                            if !out_key_cols[c].get_value(r).key_eq(in_key_cols[c].get_value(cur_r)) {
+                                                break false
+                                            }
+                                        } else {
+                                            if !engine_expr.eq_value_deep(out_key_cols[c].get_value(r), in_key_cols[c].get_value(cur_r)) {
+                                                break false
+                                            }
+                                        }
+                                    } else {
+                                        true
+                                    }
+                                    if eq_all {
+                                        let res_ok = for ri in 0..nr_res {
+                                            let ov = out_res_cols[ri].get_value(r)
+                                            let fast_i = ov is .Int64(_)
+                                            let oi64 = if ov is .Int64(x) { x } else { 0i64 }
+                                            if !corr_cmp_col_row(res_cmps[ri].0, in_res_cols[ri], cur_r, ov, fast_i, oi64) {
+                                                break false
+                                            }
+                                        } else {
+                                            true
+                                        }
+                                        if res_ok {
+                                            sel_idx.push(cur_r.to_u32())
+                                        }
+                                    }
+                                    cur_r = next_row[cur_r]
+                                }
+                            }
+                        } else {
+                            for rr in 0..rn {
+                                let eq_all = for c in 0..k {
+                                    if equi_pairs[c].2 {
+                                        if !out_key_cols[c].get_value(r).key_eq(in_key_cols[c].get_value(rr)) {
+                                            break false
+                                        }
+                                    } else {
+                                        let ov = out_key_cols[c].get_value(r)
+                                        let iv = in_key_cols[c].get_value(rr)
+                                        if ov is .Null || iv is .Null || !engine_expr.eq_value_deep(ov, iv) {
+                                            break false
+                                        }
+                                    }
+                                } else {
+                                    true
+                                }
+                                if eq_all {
+                                    let res_ok = for ri in 0..nr_res {
+                                        if !corr_cmp_vals(res_cmps[ri].0, in_res_cols[ri].get_value(rr), out_res_cols[ri].get_value(r)) {
+                                            break false
+                                        }
+                                    } else {
+                                        true
+                                    }
+                                    if res_ok { sel_idx.push(rr.to_u32()) }
+                                }
+                            }
+                        }
+                        if sel_idx.is_empty() {
+                            cvals.push(empty_val.clone())
+                        } else {
+                            let sub_ch = inner_flat.apply_selection(columnar.SelectionVector { indices: move sel_idx })
+                            let sub_in: Vec<columnar.DataChunk> = [move sub_ch]
+                            let (_, sub_res) = exec_hash_aggregate(
+                                mut eng, arena, agg_stmt, inner_scan.scope, sub_in.view_of(),
+                                inner_sq, ctes, outer_vals, Set.new(),
+                            )?
+                            let v: columnar.Value = if !sub_res.is_empty() && sub_res[0].row_count > 0 && !sub_res[0].columns.is_empty() {
+                                sub_res[0].columns[0].get_value(0)
+                            } else {
+                                .Null
+                            }
+                            if !(v is .Null) {
+                                inferred_ty = if inferred_ty is .Null { v.ty() } else { promote_logical_type(inferred_ty, v.ty()) }
+                            }
+                            cvals.push(move v)
+                        }
+                    }
+                    all_chunk_vals.push(move cvals)
+                }
+                let final_ty = if inferred_ty is .Null { out_ty } else { inferred_ty }
+                let hidden_name = "__in_sq_cs_$idx"
+                for chi in 0..outer_chunks.len() {
+                    let col_vec = engine_expr.values_to_column(all_chunk_vals[chi].view_of(), final_ty)
+                    outer_chunks[chi].columns.push(move col_vec)
+                }
+                outer_scope.schema.columns.push(columnar.ColumnDef { name: hidden_name.clone(), ty: final_ty })
+                outer_scope.qualifiers.push("")
+                arena.exprs[idx] = .ColumnRef { table: "", name: hidden_name }
+            }
+            _ => engine_expr.push_expr_children_full(arena, cur, mut stack)
+        }
+    }
+}
+
+
+/// Short-circuit uncorrelated `expr IN (SELECT ...)` when the RHS is empty (`false`/`true`)
+/// or non-empty all-NULL (`NULL`) so the probe operand is never evaluated unnecessarily!
+priv fn simplify_const_in_subqueries(
+    mut arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    sq_cache: engine_expr.SubqueryCache,
+    corr_queries: Set<sqlparser.QueryId>,
+    in_results: Map<sqlparser.QueryId, QueryResult>,
+) {
+    let stack: Vec<sqlparser.ExprId> = [eid]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        let idx = cur.raw.to_u64()
+        match arena.exprs[idx].clone() {
+            .Subquery(_) => {}
+            .InSubquery { expr, query, negated } => {
+                if !corr_queries.contains(query) && !in_results.contains(query) {
+                    if sq_cache.lists.get_view(query) is .Some(vlist) {
+                        if vlist.is_empty() {
+                            arena.exprs[idx] = .LiteralBool(negated)
+                            continue
+                        }
+                        let all_null = for vi in 0..vlist.len() {
+                            if !(vlist[vi] is .Null) { break false }
+                        } else {
+                            true
+                        }
+                        if all_null {
+                            arena.exprs[idx] = .LiteralNull
+                            continue
+                        }
+                    }
+                }
+                stack.push(expr)
+            }
+            _ => engine_expr.push_expr_children_full(arena, cur, mut stack)
+        }
+    }
+}

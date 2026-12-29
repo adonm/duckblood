@@ -1,0 +1,1122 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Vectorized Hash Join (INNER, LEFT, RIGHT, FULL, CROSS, SEMI, ANTI, MARK)
+// ============================================================================
+
+priv fn expr_has_any_subquery(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> bool {
+    let refs = collect_expr_subquery_refs(arena, eid)
+    !refs.scalars.is_empty() || !refs.lists.is_empty() || !refs.exists.is_empty()
+}
+
+priv fn expr_has_collate(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> bool {
+    let stack: Vec<sqlparser.ExprId> = [eid]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        match arena.exprs[cur.raw.to_u64()] {
+            .Collate { .. } => return true
+            .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. } => stack.push(expr)
+            .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+                stack.push(right)
+                stack.push(left)
+            }
+            .FuncCall { args, named_args, .. } => {
+                for a in args { stack.push(a) }
+                for na in named_args { stack.push(na.1) }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn expr_refs_rowid_for_scope(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: engine_expr.EvalScope,
+) -> bool {
+    let stack: Vec<sqlparser.ExprId> = [eid]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        match arena.exprs[cur.raw.to_u64()] {
+            .ColumnRef { table, name } => {
+                if sqlparser.to_upper_ascii(name) == "ROWID" {
+                    if table.is_empty() || scope_has_qualifier(scope, table) {
+                        return true
+                    }
+                }
+            }
+            .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. }
+                | .Collate { expr, .. } | .DynamicInterval { amount: expr, .. } => stack.push(expr)
+            .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+                stack.push(left)
+                stack.push(right)
+            }
+            .Between { expr, lo, hi, .. } => {
+                stack.push(expr)
+                stack.push(lo)
+                stack.push(hi)
+            }
+            .InList { expr, items, .. } => {
+                stack.push(expr)
+                for it in items { stack.push(it) }
+            }
+            .FuncCall { args, named_args, .. } => {
+                for a in args { stack.push(a) }
+                for na in named_args { stack.push(na.1) }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn rewrite_join_on_virt_rowid_for_scope(
+    mut arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: engine_expr.EvalScope,
+) {
+    if scope.schema.find_column("__virt_rowid").is_none() { return }
+    let stack: Vec<sqlparser.ExprId> = [eid]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        match arena.exprs[cur.raw.to_u64()] {
+            .ColumnRef { table, name } => {
+                if sqlparser.to_upper_ascii(name) == "ROWID" {
+                    if scope_resolve_strict(scope, table, "__virt_rowid").is_some() {
+                        arena.exprs[cur.raw.to_u64()] = .ColumnRef {
+                            table: table.clone()
+                            name: "__virt_rowid"
+                        }
+                    }
+                }
+            }
+            .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. }
+                | .Collate { expr, .. } | .DynamicInterval { amount: expr, .. } => stack.push(expr)
+            .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+                stack.push(right)
+                stack.push(left)
+            }
+            .Between { expr, lo, hi, .. } => {
+                stack.push(hi)
+                stack.push(lo)
+                stack.push(expr)
+            }
+            .InList { expr, items, .. } => {
+                stack.push(expr)
+                for it in items { stack.push(it) }
+            }
+            .FuncCall { args, named_args, .. } => {
+                for a in args { stack.push(a) }
+                for na in named_args { stack.push(na.1) }
+            }
+            .Case { operand, whens, else_expr } => {
+                if operand is .Some(o) { stack.push(o) }
+                for w in whens {
+                    stack.push(w.0)
+                    stack.push(w.1)
+                }
+                if else_expr is .Some(el) { stack.push(el) }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn maybe_attach_join_virt_rowid(
+    eng: Engine,
+    mut scope: engine_expr.EvalScope,
+    mut chunk: columnar.DataChunk,
+) {
+    if scope.schema.find_column("rowid").is_some() || scope.schema.find_column("__virt_rowid").is_some() {
+        return
+    }
+    if scope.qualifiers.is_empty() { return }
+    let qual = scope.qualifiers[0].clone()
+    if qual.is_empty() { return }
+    let qu = sqlparser.to_upper_ascii(qual)
+    for q in scope.qualifiers {
+        if sqlparser.to_upper_ascii(q) != qu { return }
+    }
+    let tbl_key = resolve_table_key(eng, qual)
+    let del_ranges: Vec<(u64, u64)> = match eng.settings.get_view("__ROWID_DEL_RANGES__$tbl_key") {
+        .Some(rj) => decode_u64_pair_list(rj.to_owned())
+        .None => []
+    }
+    let n = chunk.row_count
+    let rid_v = columnar.ColumnVector.with_capacity(.Int64, n)
+    for rr in 0..n {
+        let real_rid = map_live_row_to_rowid(rr, del_ranges.view_of())
+        rid_v.push_i64(real_rid.to_i64())
+    }
+    chunk.columns.push(move rid_v)
+    scope.schema.columns.push(columnar.ColumnDef { name: "__virt_rowid", ty: .Int64 })
+    scope.qualifiers.push(move qual)
+}
+
+priv fn join_scope_resolve(scope: engine_expr.EvalScope, table: str, name: str) -> Option<u64> {
+    if scope_resolve_strict(scope, table, name) is .Some(ci) {
+        return .Some(ci)
+    }
+    if sqlparser.to_upper_ascii(name) == "ROWID" {
+        return scope_resolve_strict(scope, table, "__virt_rowid")
+    }
+    .None
+}
+
+priv fn join_expr_refs_scope(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: engine_expr.EvalScope,
+) -> bool {
+    let stack: Vec<sqlparser.ExprId> = [eid]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        match arena.exprs[cur.raw.to_u64()] {
+            .ColumnRef { table, name } => {
+                if join_scope_resolve(scope, table, name).is_some() { return true }
+                if !table.is_empty() && !scope_has_qualifier(scope, table) && scope_resolve_strict(scope, "", table).is_some() {
+                    return true
+                }
+            }
+            .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. }
+                | .Collate { expr, .. } | .DynamicInterval { amount: expr, .. } => stack.push(expr)
+            .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+                stack.push(left)
+                stack.push(right)
+            }
+            .Slice { expr, start, stop, step } => {
+                stack.push(expr)
+                if start is .Some(s) { stack.push(s) }
+                if stop is .Some(s) { stack.push(s) }
+                if step is .Some(s) { stack.push(s) }
+            }
+            .Between { expr, lo, hi, .. } => {
+                stack.push(expr)
+                stack.push(lo)
+                stack.push(hi)
+            }
+            .InList { expr, items, .. } => {
+                stack.push(expr)
+                for it in items { stack.push(it) }
+            }
+            .ListLit(items) | .TupleLit(items) => {
+                for it in items { stack.push(it) }
+            }
+            .StructLit(fields) => {
+                for f in fields { stack.push(f.1) }
+            }
+            .MapLit(pairs) => {
+                for pr in pairs {
+                    stack.push(pr.0)
+                    stack.push(pr.1)
+                }
+            }
+            .FuncCall { args, named_args, filter, .. } => {
+                for a in args { stack.push(a) }
+                for na in named_args { stack.push(na.1) }
+                if filter is .Some(f) { stack.push(f) }
+            }
+            .Case { operand, whens, else_expr } => {
+                if operand is .Some(o) { stack.push(o) }
+                for w in whens { stack.push(w.0); stack.push(w.1) }
+                if else_expr is .Some(el) { stack.push(el) }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn join_expr_refs_scope_excl(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: engine_expr.EvalScope,
+    other_scope: engine_expr.EvalScope,
+) -> bool {
+    let stack: Vec<sqlparser.ExprId> = [eid]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        match arena.exprs[cur.raw.to_u64()] {
+            .ColumnRef { table, name } => {
+                if join_scope_resolve(scope, table, name).is_some() { return true }
+                if !table.is_empty()
+                    && !scope_has_qualifier(scope, table)
+                    && !scope_has_qualifier(other_scope, table)
+                    && scope_resolve_strict(scope, "", table).is_some()
+                {
+                    return true
+                }
+            }
+            .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. }
+                | .Collate { expr, .. } | .DynamicInterval { amount: expr, .. } => stack.push(expr)
+            .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+                stack.push(left)
+                stack.push(right)
+            }
+            .Slice { expr, start, stop, step } => {
+                stack.push(expr)
+                if start is .Some(s) { stack.push(s) }
+                if stop is .Some(e) { stack.push(e) }
+                if step is .Some(st) { stack.push(st) }
+            }
+            .Between { expr, lo, hi, .. } => {
+                stack.push(expr)
+                stack.push(lo)
+                stack.push(hi)
+            }
+            .InList { expr, items, .. } => {
+                stack.push(expr)
+                for it in items { stack.push(it) }
+            }
+            .ListLit(items) | .TupleLit(items) => {
+                for it in items { stack.push(it) }
+            }
+            .StructLit(fields) => {
+                for f in fields { stack.push(f.1) }
+            }
+            .MapLit(pairs) => {
+                for pr in pairs {
+                    stack.push(pr.0)
+                    stack.push(pr.1)
+                }
+            }
+            .FuncCall { args, named_args, filter, .. } => {
+                for a in args { stack.push(a) }
+                for na in named_args { stack.push(na.1) }
+                if filter is .Some(f) { stack.push(f) }
+            }
+            .Case { operand, whens, else_expr } => {
+                if operand is .Some(o) { stack.push(o) }
+                for w in whens { stack.push(w.0); stack.push(w.1) }
+                if else_expr is .Some(el) { stack.push(el) }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn join_expr_belongs_strictly_to_scope(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    own_scope: engine_expr.EvalScope,
+    other_scope: engine_expr.EvalScope,
+    depth: u32,
+) -> bool {
+    if depth >= 32u32 { return false }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralNull | .LiteralBool(_) | .LiteralInt(_) | .LiteralFloat(_) | .LiteralStr(_)
+            | .LiteralDate(_) | .LiteralTimestamp(_) | .LiteralInterval { .. } => true
+        .ColumnRef { table, name } => {
+            if join_scope_resolve(own_scope, table, name).is_none() {
+                if !table.is_empty()
+                    && !scope_has_qualifier(own_scope, table)
+                    && !scope_has_qualifier(other_scope, table)
+                    && scope_resolve_strict(own_scope, "", table).is_some()
+                    && scope_resolve_strict(other_scope, "", table).is_none()
+                {
+                    return true
+                }
+                return false
+            }
+            if table.is_empty() {
+                join_scope_resolve(other_scope, "", name).is_none()
+            } else {
+                !scope_has_qualifier(other_scope, table)
+            }
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .Collate { expr, .. }
+            | .FieldAccess { expr, .. } | .DynamicInterval { amount: expr, .. } =>
+            join_expr_belongs_strictly_to_scope(arena, expr, own_scope, other_scope, nd)
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } =>
+            join_expr_belongs_strictly_to_scope(arena, left, own_scope, other_scope, nd)
+                && join_expr_belongs_strictly_to_scope(arena, right, own_scope, other_scope, nd)
+        .Slice { expr, start, stop, step } => {
+            if !join_expr_belongs_strictly_to_scope(arena, expr, own_scope, other_scope, nd) { return false }
+            if start is .Some(s) && !join_expr_belongs_strictly_to_scope(arena, s, own_scope, other_scope, nd) { return false }
+            if stop is .Some(s) && !join_expr_belongs_strictly_to_scope(arena, s, own_scope, other_scope, nd) { return false }
+            if step is .Some(s) && !join_expr_belongs_strictly_to_scope(arena, s, own_scope, other_scope, nd) { return false }
+            true
+        }
+        .Between { expr, lo, hi, .. } =>
+            join_expr_belongs_strictly_to_scope(arena, expr, own_scope, other_scope, nd)
+                && join_expr_belongs_strictly_to_scope(arena, lo, own_scope, other_scope, nd)
+                && join_expr_belongs_strictly_to_scope(arena, hi, own_scope, other_scope, nd)
+        .InList { expr, items, .. } => {
+            if !join_expr_belongs_strictly_to_scope(arena, expr, own_scope, other_scope, nd) { return false }
+            for it in items {
+                if !join_expr_belongs_strictly_to_scope(arena, it, own_scope, other_scope, nd) { return false }
+            }
+            true
+        }
+        .ListLit(items) | .TupleLit(items) => {
+            for it in items {
+                if !join_expr_belongs_strictly_to_scope(arena, it, own_scope, other_scope, nd) { return false }
+            }
+            true
+        }
+        .StructLit(fields) => {
+            for f in fields {
+                if !join_expr_belongs_strictly_to_scope(arena, f.1, own_scope, other_scope, nd) { return false }
+            }
+            true
+        }
+        .MapLit(pairs) => {
+            for pr in pairs {
+                if !join_expr_belongs_strictly_to_scope(arena, pr.0, own_scope, other_scope, nd)
+                    || !join_expr_belongs_strictly_to_scope(arena, pr.1, own_scope, other_scope, nd)
+                { return false }
+            }
+            true
+        }
+        .FuncCall { args, named_args, .. } => {
+            for a in args { if !join_expr_belongs_strictly_to_scope(arena, a, own_scope, other_scope, nd) { return false } }
+            for na in named_args { if !join_expr_belongs_strictly_to_scope(arena, na.1, own_scope, other_scope, nd) { return false } }
+            true
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(o) && !join_expr_belongs_strictly_to_scope(arena, o, own_scope, other_scope, nd) { return false }
+            for w in whens {
+                if !join_expr_belongs_strictly_to_scope(arena, w.0, own_scope, other_scope, nd)
+                    || !join_expr_belongs_strictly_to_scope(arena, w.1, own_scope, other_scope, nd)
+                { return false }
+            }
+            if else_expr is .Some(el) && !join_expr_belongs_strictly_to_scope(arena, el, own_scope, other_scope, nd) { return false }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn is_synthetic_join_qual(up: str) -> bool {
+    up.is_empty() || up == "SCAN" || up == "SUBQUERY" || up == "UNNAMED_SUBQUERY"
+        || up == "VALUES" || up == "RANGE" || up == "GENERATE_SERIES"
+        || up == "UNNEST" || up == "REPEAT"
+        || up.starts_with("READ_") || up.starts_with("DUCKDB_")
+        || up.contains("/") || up.contains(".")
+}
+
+priv fn is_mark_cmp_op(op: sqlparser.BinaryOp) -> bool {
+    op is .Eq || op is .Ne || op is .Lt || op is .Le || op is .Gt || op is .Ge
+        || op is .IsDistinctFrom || op is .IsNotDistinctFrom
+}
+
+priv fn flatten_and_conjuncts(arena: sqlparser.AstArena, eid: sqlparser.ExprId, mut out: Vec<sqlparser.ExprId>) {
+    engine_expr.jser_flatten_and(arena, eid, mut out)
+}
+
+priv struct MarkJoinPlan {
+    conjuncts: Vec<sqlparser.ExprId>
+    all_is_not_distinct: bool
+    grouped_prefix_len: u64
+    all_eq_cross: bool
+    group_l_exprs: Vec<sqlparser.ExprId>
+    group_r_exprs: Vec<sqlparser.ExprId>
+}
+
+priv fn validate_explicit_mark_on(
+    arena: sqlparser.AstArena,
+    on: Option<sqlparser.ExprId>,
+    lscope: engine_expr.EvalScope,
+    rscope: engine_expr.EvalScope,
+) -> MarkJoinPlan fails { engine_core.Error } {
+    let .Some(on_id) = on else {
+        fail .Bind { message: "Binder Error: Unsupported explicit MARK join conditions" }
+    }
+    let conjuncts: Vec<sqlparser.ExprId> = []
+    flatten_and_conjuncts(arena, on_id, mut conjuncts)
+    if conjuncts.is_empty() {
+        fail .Bind { message: "Binder Error: Unsupported explicit MARK join conditions" }
+    }
+    let ops: Vec<sqlparser.BinaryOp> = Vec.with_capacity(conjuncts.len())
+    let l_exprs: Vec<sqlparser.ExprId> = Vec.with_capacity(conjuncts.len())
+    let r_exprs: Vec<sqlparser.ExprId> = Vec.with_capacity(conjuncts.len())
+    let all_cross = true
+
+    for c in conjuncts {
+        let .Binary { op, left, right } = arena.exprs[c.raw.to_u64()] else {
+            fail .Bind { message: "Binder Error: Unsupported explicit MARK join conditions" }
+        }
+        if !is_mark_cmp_op(op) {
+            fail .Bind { message: "Binder Error: Unsupported explicit MARK join conditions" }
+        }
+        if expr_has_any_subquery(arena, left) || expr_has_any_subquery(arena, right) {
+            fail .Bind { message: "Binder Error: Unsupported explicit MARK join conditions" }
+        }
+        let ll = join_expr_refs_scope_excl(arena, left, lscope, rscope)
+        let lr = join_expr_refs_scope_excl(arena, left, rscope, lscope)
+        let rl = join_expr_refs_scope_excl(arena, right, lscope, rscope)
+        let rr = join_expr_refs_scope_excl(arena, right, rscope, lscope)
+        // A constant can belong to either side, but the operands must be separable.
+        let can_lr = !lr && !rl
+        let can_rl = !ll && !rr
+        if !can_lr && !can_rl {
+            fail .Bind { message: "Binder Error: Unsupported explicit MARK join conditions" }
+        }
+        all_cross = all_cross && ((ll && rr) || (lr && rl))
+        ops.push(op)
+        if !can_lr {
+            l_exprs.push(right)
+            r_exprs.push(left)
+        } else {
+            l_exprs.push(left)
+            r_exprs.push(right)
+        }
+    }
+
+    let k = conjuncts.len()
+    let all_eq = for op in ops {
+        if !(op is .Eq) { break false }
+    } else {
+        true
+    }
+    let nd_prefix_len: u64 = 0u64
+    for op in ops {
+        if !(op is .IsNotDistinctFrom) { break }
+        nd_prefix_len += 1u64
+    }
+    if !all_eq && nd_prefix_len < k - 1 {
+        fail .Bind { message: "Binder Error: Unsupported explicit MARK join conditions" }
+    }
+    // Comparisons with constant operands use the general three-valued MARK path.
+    let gl: Vec<sqlparser.ExprId> = []
+    let gr: Vec<sqlparser.ExprId> = []
+    let pfx_n = if all_cross { nd_prefix_len } else { 0u64 }
+    for i in 0..pfx_n {
+        gl.push(l_exprs[i])
+        gr.push(r_exprs[i])
+    }
+    MarkJoinPlan {
+        conjuncts
+        all_is_not_distinct: pfx_n == k
+        grouped_prefix_len: pfx_n
+        all_eq_cross: all_cross && all_eq
+        group_l_exprs: move gl
+        group_r_exprs: move gr
+    }
+}
+
+priv fn eval_tuple_neq_3vl(lv: columnar.Value, rv: columnar.Value) -> columnar.Value {
+    if lv is .Null || rv is .Null { return .Null }
+    if lv is .Varchar(ls) && rv is .Varchar(rs)
+        && ls.starts_with("[") && ls.ends_with("]")
+        && rs.starts_with("[") && rs.ends_with("]")
+        && (ls.contains("null") || rs.contains("null"))
+    {
+        if engine_expr.parse_json_list(ls) is .Some(la) && engine_expr.parse_json_list(rs) is .Some(ra) {
+            if la.len() != ra.len() { return .Bool(true) }
+            let saw_null = false
+            for i in 0..la.len() {
+                let c = eval_tuple_neq_3vl(la[i], ra[i])
+                if c is .Bool(true) { return .Bool(true) }
+                if c is .Null { saw_null = true }
+            }
+            return if saw_null { .Null } else { .Bool(false) }
+        }
+    }
+    engine_expr.eval_binary_scalar(.Ne, lv, rv)
+}
+
+priv fn col_has_union_value(col: columnar.ColumnVector) -> bool {
+    if !(col.ty is .Varchar) { return false }
+    for r in 0..col.strs.len() {
+        if (col.validity.all_valid || col.validity.is_valid(r))
+            && col.strs[r].contains("\"__union_tag\"")
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn col_has_nested_value(col: columnar.ColumnVector) -> bool {
+    if !(col.ty is .Varchar) { return false }
+    for r in 0..col.strs.len() {
+        if (col.validity.all_valid || col.validity.is_valid(r)) && !col.strs[r].is_empty() {
+            let b0 = col.strs[r].byte(0)
+            if b0 == '{' || b0 == '[' { return true }
+        }
+    }
+    false
+}
+
+priv fn expr_refs_union_col(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    lscope: engine_expr.EvalScope,
+    lchunk: columnar.DataChunk,
+    rscope: engine_expr.EvalScope,
+    rchunk: columnar.DataChunk,
+) -> bool {
+    let stack: Vec<sqlparser.ExprId> = [eid]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        match arena.exprs[cur.raw.to_u64()] {
+            .ColumnRef { table, name } => {
+                if scope_resolve_strict(lscope, table, name) is .Some(li)
+                    && col_has_union_value(lchunk.columns[li])
+                {
+                    return true
+                }
+                if scope_resolve_strict(rscope, table, name) is .Some(ri)
+                    && col_has_union_value(rchunk.columns[ri])
+                {
+                    return true
+                }
+            }
+            .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .Collate { expr, .. }
+                | .FieldAccess { expr, .. } => stack.push(expr)
+            .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+                stack.push(left)
+                stack.push(right)
+            }
+            .FuncCall { args, named_args, .. } => {
+                for a in args { stack.push(a) }
+                for na in named_args { stack.push(na.1) }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn exec_mark_join(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    lscan: ScanOutput,
+    rscan: ScanOutput,
+    on: Option<sqlparser.ExprId>,
+    ctes: Map<str, TableData>,
+    outer_vals: Map<str, columnar.Value>,
+) -> ScanOutput needs { std.sys.Clock, std.tasks.Tasks } fails { engine_core.Error } {
+    let plan = validate_explicit_mark_on(arena, on, lscan.scope, rscan.scope)?
+    let .Some(on_id) = on else {
+        fail .Bind { message: "Binder Error: Unsupported explicit MARK join conditions" }
+    }
+    let out_cols: Vec<columnar.ColumnDef> = []
+    let out_quals: Vec<str> = []
+    let full_cols: Vec<columnar.ColumnDef> = []
+    let full_quals: Vec<str> = []
+    for i in 0..lscan.scope.schema.len() {
+        out_cols.push(lscan.scope.schema.columns[i].clone())
+        out_quals.push(lscan.scope.qualifiers[i].clone())
+        full_cols.push(lscan.scope.schema.columns[i].clone())
+        full_quals.push(lscan.scope.qualifiers[i].clone())
+    }
+    for i in 0..rscan.scope.schema.len() {
+        full_cols.push(rscan.scope.schema.columns[i].clone())
+        full_quals.push(rscan.scope.qualifiers[i].clone())
+    }
+    out_cols.push(columnar.ColumnDef { name: "__mark_join_marker", ty: .Bool })
+    out_quals.push("")
+    let out_schema = columnar.Schema.new(move out_cols)
+    let out_scope = engine_expr.EvalScope {
+        schema: out_schema.clone()
+        qualifiers: move out_quals
+        using_bindings: lscan.scope.using_bindings.clone()
+    }
+    let full_scope = engine_expr.EvalScope {
+        schema: columnar.Schema.new(move full_cols)
+        qualifiers: move full_quals
+        using_bindings: merge_join_using_bindings(lscan.scope, rscan.scope)
+    }
+
+    // Fast chunked runtime-filtered & parallel MARK equi-join (avoids flattening probe side!).
+    if !expr_has_collate(arena, on_id) && plan.grouped_prefix_len == 0 && plan.conjuncts.len() == 1
+        && plan.all_eq_cross && !expr_has_seq_call_iter(arena, on_id)
+    {
+        if arena.exprs[plan.conjuncts[0].raw.to_u64()] is .Binary { left: l_e0, right: r_e0, .. } {
+            let (l_expr, r_expr) = if expr_refs_scope(arena, l_e0, rscan.scope) && expr_refs_scope(arena, r_e0, lscan.scope) {
+                (r_e0, l_e0)
+            } else {
+                (l_e0, r_e0)
+            }
+            if try_exec_fast_mark_join(eng.settings, arena, lscan, rscan, out_scope, l_expr, r_expr) is .Some(fast_mark) {
+                if is_log_type_active(eng, "PHYSICALOPERATOR") {
+                    let rc_log = fast_flatten_chunks(rscan.scope.schema, rscan.chunks.view_of())
+                    let r_ci_opt: Option<u64> = if arena.exprs[r_expr.raw.to_u64()] is .ColumnRef { table: rt, name: rname } {
+                        join_scope_resolve(rscan.scope, rt, rname)
+                    } else {
+                        .None
+                    }
+                    let r_col = match r_ci_opt {
+                        .Some(ri) => rc_log.columns[ri].clone()
+                        .None => columnar.ColumnVector.with_capacity(.Null, 0)
+                    }
+                    let cstr = render_expr_default_sql(arena, on_id, 0u32)
+                    w23_log_mark_join_result(
+                        mut eng, arena, rscan.scope, r_col, r_ci_opt, .Some(r_expr),
+                        1u64, false, join_chunks_total_rows(lscan.chunks.view_of()), rc_log.row_count, cstr,
+                    )
+                }
+                return fast_mark
+            }
+        }
+    }
+
+    let lchunk = fast_flatten_chunks(lscan.scope.schema, lscan.chunks.view_of())
+    let rchunk = fast_flatten_chunks(rscan.scope.schema, rscan.chunks.view_of())
+    let ln = lchunk.row_count
+    let rn = rchunk.row_count
+
+    let marker_col = columnar.ColumnVector.with_capacity(.Bool, ln)
+    if ln == 0 {
+        let mat_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(out_schema.len())
+        for ci in 0..lchunk.columns.len() {
+            mat_cols.push(columnar.ColumnVector.with_capacity(lchunk.columns[ci].ty, 0))
+        }
+        mat_cols.push(move marker_col)
+        return ScanOutput {
+            scope: out_scope
+            chunks: []
+            stats: merge_stats(lscan.stats, rscan.stats)
+        }
+    }
+
+    // Empty build input: marker is ALWAYS `false` without evaluating `on` (preserves side-effect semantics)!
+    if rn == 0 {
+        for _l in 0..ln { marker_col.push_bool(false) }
+    } else {
+        let sq_cache = init_sq_cache(mut eng)
+        sq_cache.outer_vals = outer_vals.clone()
+        let _ = ctes
+        let has_col = expr_has_collate(arena, on_id)
+
+        if !has_col && plan.grouped_prefix_len > 0 {
+            if !plan.all_is_not_distinct {
+                let tail_eid = plan.conjuncts[plan.conjuncts.len() - 1]
+                if expr_refs_union_col(arena, tail_eid, lscan.scope, lchunk, rscan.scope, rchunk) {
+                    fail .Bind { message: "Binder Error: Unsupported explicit MARK join conditions" }
+                }
+            }
+            // Hash right side by group keys (`IS NOT DISTINCT FROM` — NULLs match NULLs!)
+            let ng = plan.grouped_prefix_len
+            let r_gcols: Vec<columnar.ColumnVector> = Vec.with_capacity(ng)
+            let r_hashes: Vec<u64> = []
+            for gi in 0..ng {
+                let rc = eval_expr_chunk_seq_safe(mut eng, arena, plan.group_r_exprs[gi], rscan.scope, rchunk, sq_cache)?
+                columnar.hash_column_into(rc, mut r_hashes, gi > 0)
+                r_gcols.push(move rc)
+            }
+            let weak_m = engine_core.weak_hash_tags_enabled(eng.settings)
+            let ht: Map<u64, Vec<u64>> = Map.new()
+            for r in 0..rn {
+                let h = engine_core.weak_hash_tag(weak_m, r_hashes[r])
+                if ht.get_view(h) is .Some(_) {
+                    let b = ht.remove(h) ?? []
+                    b.push(r)
+                    ht.insert(h, move b)
+                } else {
+                    ht.insert(h, [r])
+                }
+            }
+            let l_gcols: Vec<columnar.ColumnVector> = Vec.with_capacity(ng)
+            let l_hashes: Vec<u64> = []
+            for gi in 0..ng {
+                let lc = eval_expr_chunk_seq_safe(mut eng, arena, plan.group_l_exprs[gi], lscan.scope, lchunk, sq_cache)?
+                columnar.hash_column_into(lc, mut l_hashes, gi > 0)
+                l_gcols.push(move lc)
+            }
+            let tail_eid_opt: Option<sqlparser.ExprId> = if plan.all_is_not_distinct {
+                .None
+            } else {
+                .Some(plan.conjuncts[plan.conjuncts.len() - 1])
+            }
+            for l in 0..ln {
+                let matched_r: Vec<u64> = []
+                if ht.get_view(engine_core.weak_hash_tag(weak_m, l_hashes[l])) is .Some(bucket) {
+                    for bi in 0..bucket.len() {
+                        let r = bucket[bi]
+                        let same = for gi in 0..ng {
+                            if !l_gcols[gi].get_value(l).key_eq(r_gcols[gi].get_value(r)) { break false }
+                        } else {
+                            true
+                        }
+                        if same {
+                            matched_r.push(r)
+                            if tail_eid_opt.is_none() { break }
+                        }
+                    }
+                }
+                if matched_r.is_empty() {
+                    marker_col.push_bool(false)
+                } else if tail_eid_opt is .Some(tail_eid) {
+                    let m_len = matched_r.len()
+                    let pcols: Vec<columnar.ColumnVector> = Vec.with_capacity(lchunk.columns.len() + rchunk.columns.len())
+                    for ci in 0..lchunk.columns.len() {
+                        pcols.push(columnar.ColumnVector.constant(lchunk.columns[ci].get_value(l), m_len))
+                    }
+                    for ci in 0..rchunk.columns.len() {
+                        let rc = columnar.ColumnVector.with_capacity(rchunk.columns[ci].ty, m_len)
+                        for mi in 0..m_len { rc.push_value(rchunk.columns[ci].get_value(matched_r[mi])) }
+                        pcols.push(move rc)
+                    }
+                    let pair_chunk = columnar.DataChunk.from_columns(move pcols)
+                    let res = eval_expr_chunk_seq_safe(mut eng, arena, tail_eid, full_scope, pair_chunk, sq_cache)?
+                    let saw_true = false
+                    let saw_null = false
+                    for mi in 0..m_len {
+                        match res.get_value(mi) {
+                            .Bool(true) => {
+                                saw_true = true
+                                break
+                            }
+                            .Null => { saw_null = true }
+                            _ => {}
+                        }
+                    }
+                    if saw_true { marker_col.push_bool(true) }
+                    else if saw_null { marker_col.push_null() }
+                    else { marker_col.push_bool(false) }
+                } else {
+                    marker_col.push_bool(true)
+                }
+            }
+        } else if !has_col && plan.conjuncts.len() == 1 && plan.all_eq_cross
+            && !expr_has_seq_call_iter(arena, on_id)
+        {
+            // Fast vectorized single-key `=` MARK join with NULL-only build short-circuit!
+            let .Binary { left: l_e0, right: r_e0, .. } = arena.exprs[plan.conjuncts[0].raw.to_u64()] else {
+                fail .Exec { message: "internal MARK join error" }
+            }
+            let (l_expr, r_expr) = if expr_refs_scope(arena, l_e0, rscan.scope) && expr_refs_scope(arena, r_e0, lscan.scope) {
+                (r_e0, l_e0)
+            } else {
+                (l_e0, r_e0)
+            }
+            let r_col = eval_expr_chunk_seq_safe(mut eng, arena, r_expr, rscan.scope, rchunk, sq_cache)?
+            let r_hashes: Vec<u64> = []
+            columnar.hash_column_into(r_col, mut r_hashes, false)
+            let r_ht: Map<u64, Vec<u64>> = Map.new()
+            let r_has_null = false
+            let r_non_null_cnt: u64 = 0
+            for r in 0..rn {
+                let rv = r_col.get_value(r)
+                if rv is .Null {
+                    r_has_null = true
+                } else {
+                    r_non_null_cnt += 1
+                    let h = r_hashes[r]
+                    if r_ht.get_view(h) is .Some(_) {
+                        let b = r_ht.remove(h) ?? []
+                        b.push(r)
+                        r_ht.insert(h, move b)
+                    } else {
+                        r_ht.insert(h, [r])
+                    }
+                }
+            }
+            if r_non_null_cnt == 0 && r_has_null {
+                // NULL-only build: avoid evaluating probe operand!
+                for _l in 0..ln { marker_col.push_null() }
+            } else {
+                let l_col = eval_expr_chunk_seq_safe(mut eng, arena, l_expr, lscan.scope, lchunk, sq_cache)?
+                let l_hashes: Vec<u64> = []
+                columnar.hash_column_into(l_col, mut l_hashes, false)
+                for l in 0..ln {
+                    let lv = l_col.get_value(l)
+                    if lv is .Null {
+                        marker_col.push_null()
+                    } else {
+                        let found_true = false
+                        let found_null = r_has_null
+                        if r_ht.get_view(l_hashes[l]) is .Some(bucket) {
+                            for bi in 0..bucket.len() {
+                                let rv = r_col.get_value(bucket[bi])
+                                let cmp = engine_expr.eval_binary_scalar(.Eq, lv, rv)
+                                if cmp is .Bool(true) {
+                                    found_true = true
+                                    break
+                                } else if cmp is .Null {
+                                    found_null = true
+                                }
+                            }
+                        }
+                        if found_true { marker_col.push_bool(true) }
+                        else if found_null { marker_col.push_null() }
+                        else { marker_col.push_bool(false) }
+                    }
+                }
+            }
+        } else {
+        let work_arena = arena.clone()
+        rewrite_struct_field_refs(mut work_arena, on_id, full_scope)
+        // Check for `COLLATE nocase` equality or tuple `<>` 3VL (`row(1,2) <> row(1,NULL)` -> NULL)
+        let is_nocase_eq = match work_arena.exprs[on_id.raw.to_u64()] {
+            .Binary { op: .Eq, left: bl, right: br } => {
+                let lc = work_arena.exprs[bl.raw.to_u64()] is .Collate { collation: cl, .. }
+                    && sqlparser.to_upper_ascii(cl) == "NOCASE"
+                let rc = work_arena.exprs[br.raw.to_u64()] is .Collate { collation: cr, .. }
+                    && sqlparser.to_upper_ascii(cr) == "NOCASE"
+                lc || rc
+            }
+            _ => false
+        }
+        let is_simple_neq = work_arena.exprs[on_id.raw.to_u64()] is .Binary { op: .Ne, .. }
+        if is_nocase_eq && work_arena.exprs[on_id.raw.to_u64()] is .Binary { left: bl, right: br, .. } {
+            for l in 0..ln {
+                let pcols: Vec<columnar.ColumnVector> = Vec.with_capacity(lchunk.columns.len() + rchunk.columns.len())
+                for ci in 0..lchunk.columns.len() {
+                    pcols.push(columnar.ColumnVector.constant(lchunk.columns[ci].get_value(l), rn))
+                }
+                for ci in 0..rchunk.columns.len() {
+                    pcols.push(rchunk.columns[ci].clone())
+                }
+                let pair_chunk = columnar.DataChunk.from_columns(move pcols)
+                let lv_c = eval_expr_chunk_seq_safe(mut eng, work_arena, bl, full_scope, pair_chunk, sq_cache)?
+                let rv_c = eval_expr_chunk_seq_safe(mut eng, work_arena, br, full_scope, pair_chunk, sq_cache)?
+                let saw_true = false
+                let saw_null = false
+                for r in 0..rn {
+                    let lv = lv_c.get_value(r)
+                    let rv = rv_c.get_value(r)
+                    if lv is .Null || rv is .Null {
+                        saw_null = true
+                    } else if lv is .Varchar(ls) && rv is .Varchar(rs) {
+                        if sqlparser.to_upper_ascii(ls) == sqlparser.to_upper_ascii(rs) {
+                            saw_true = true
+                            break
+                        }
+                    } else if engine_expr.eval_binary_scalar(.Eq, lv, rv) is .Bool(true) {
+                        saw_true = true
+                        break
+                    }
+                }
+                if saw_true { marker_col.push_bool(true) }
+                else if saw_null { marker_col.push_null() }
+                else { marker_col.push_bool(false) }
+            }
+        } else if is_simple_neq && work_arena.exprs[on_id.raw.to_u64()] is .Binary { left: bl, right: br, .. } {
+            for l in 0..ln {
+                let pcols: Vec<columnar.ColumnVector> = Vec.with_capacity(lchunk.columns.len() + rchunk.columns.len())
+                for ci in 0..lchunk.columns.len() {
+                    pcols.push(columnar.ColumnVector.constant(lchunk.columns[ci].get_value(l), rn))
+                }
+                for ci in 0..rchunk.columns.len() {
+                    pcols.push(rchunk.columns[ci].clone())
+                }
+                let pair_chunk = columnar.DataChunk.from_columns(move pcols)
+                let lv_c = eval_expr_chunk_seq_safe(mut eng, work_arena, bl, full_scope, pair_chunk, sq_cache)?
+                let rv_c = eval_expr_chunk_seq_safe(mut eng, work_arena, br, full_scope, pair_chunk, sq_cache)?
+                let saw_true = false
+                let saw_null = false
+                for r in 0..rn {
+                    let lv = lv_c.get_value(r)
+                    let rv = rv_c.get_value(r)
+                    let cmp = eval_tuple_neq_3vl(lv, rv)
+                    match cmp {
+                        .Bool(true) => {
+                            saw_true = true
+                            break
+                        }
+                        .Null => { saw_null = true }
+                        _ => {}
+                    }
+                }
+                if saw_true { marker_col.push_bool(true) }
+                else if saw_null { marker_col.push_null() }
+                else { marker_col.push_bool(false) }
+            }
+        } else {
+            // General vectorized 3VL MARK evaluation (handles constants, inequalities, DISTINCT, COLLATE, multi-=, etc.)
+            for l in 0..ln {
+                let pcols: Vec<columnar.ColumnVector> = Vec.with_capacity(lchunk.columns.len() + rchunk.columns.len())
+                for ci in 0..lchunk.columns.len() {
+                    pcols.push(columnar.ColumnVector.constant(lchunk.columns[ci].get_value(l), rn))
+                }
+                for ci in 0..rchunk.columns.len() {
+                    pcols.push(rchunk.columns[ci].clone())
+                }
+                let pair_chunk = columnar.DataChunk.from_columns(move pcols)
+                let res = eval_expr_chunk_seq_safe(mut eng, work_arena, on_id, full_scope, pair_chunk, sq_cache)?
+                let saw_true = false
+                let saw_null = false
+                for r in 0..rn {
+                    match res.get_value(r) {
+                        .Bool(true) => {
+                            saw_true = true
+                            break
+                        }
+                        .Null => { saw_null = true }
+                        _ => {}
+                    }
+                }
+                if saw_true { marker_col.push_bool(true) }
+                else if saw_null { marker_col.push_null() }
+                else { marker_col.push_bool(false) }
+            }
+        }
+        }
+    }
+
+    if is_log_type_active(eng, "PHYSICALOPERATOR") && ln > 0 && rn > 0 {
+        let n_eq = plan.grouped_prefix_len
+        let has_extra_m = plan.conjuncts.len() > n_eq
+        let r_col_log = if n_eq == 1 && !plan.group_r_exprs.is_empty() {
+            let sq_tmp = init_sq_cache(mut eng)
+            (try eval_expr_chunk_seq_safe(mut eng, arena, plan.group_r_exprs[0], rscan.scope, rchunk, sq_tmp)).ok()
+                ?? columnar.ColumnVector.with_capacity(.Null, 0)
+        } else {
+            columnar.ColumnVector.with_capacity(.Null, 0)
+        }
+        let r_e_opt: Option<sqlparser.ExprId> = if n_eq == 1 && !plan.group_r_exprs.is_empty() {
+            .Some(plan.group_r_exprs[0])
+        } else {
+            .None
+        }
+        let r_ci_opt: Option<u64> = if r_e_opt is .Some(re) && arena.exprs[re.raw.to_u64()] is .ColumnRef { table: rt, name: rname } {
+            join_scope_resolve(rscan.scope, rt, rname)
+        } else {
+            .None
+        }
+        let cstr = render_expr_default_sql(arena, on_id, 0u32)
+        w23_log_mark_join_result(
+            mut eng, arena, rscan.scope, r_col_log, r_ci_opt, r_e_opt,
+            n_eq, has_extra_m, ln, rn, cstr,
+        )
+    }
+
+    let mat_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(out_schema.len())
+    for ci in 0..lchunk.columns.len() {
+        mat_cols.push(lchunk.columns[ci].clone())
+    }
+    mat_cols.push(move marker_col)
+    let joined = columnar.DataChunk.from_columns(move mat_cols)
+    ScanOutput {
+        scope: out_scope
+        chunks: chunkify(joined)
+        stats: merge_stats(lscan.stats, rscan.stats)
+    }
+}
+
+priv fn validate_join_on_binding(
+    arena: sqlparser.AstArena,
+    on_id: sqlparser.ExprId,
+    lscan: ScanOutput,
+    rscan: ScanOutput,
+    full_scope: engine_expr.EvalScope,
+    outer_vals: Map<str, columnar.Value>,
+    eng_settings: Map<str, str>,
+) fails { engine_core.Error } {
+    let shadowed: Set<str> = Set.new()
+    validate_join_on_expr_depth(
+        arena,
+        on_id,
+        lscan,
+        rscan,
+        full_scope,
+        outer_vals,
+        eng_settings,
+        shadowed,
+        Set.new(),
+        0u32,
+    )?
+}
+
+
+priv fn check_expr_inner_col_shadow_rec(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    tkey: str,
+    tbl: TableData,
+    inner_qual: str,
+    depth: u32,
+) fails { engine_core.Error } {
+    if depth >= 48u32 { return }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { table, name } => {
+            if !table.is_empty() {
+                let up_t = sqlparser.to_upper_ascii(table)
+                if up_t != inner_qual && tbl.schema.find_column(table) is .Some(ci) {
+                    let decl = sqlparser.to_upper_ascii((eng.settings.lookup("__COLTYPE__${tkey}__$up_t") ?? "").trim())
+                    let is_struct = decl.starts_with("STRUCT") || decl.starts_with("UNION") || decl.starts_with("MAP")
+                    if !is_struct && !(tbl.schema.columns[ci].ty is .Varchar) {
+                        fail .Bind { message: "Binder Error: Cannot extract field '$name' from expression \"$table\"" }
+                    }
+                }
+            }
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. }
+            | .Collate { expr, .. } => {
+            check_expr_inner_col_shadow_rec(eng, arena, expr, tkey, tbl, inner_qual, nd)?
+        }
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+            check_expr_inner_col_shadow_rec(eng, arena, left, tkey, tbl, inner_qual, nd)?
+            check_expr_inner_col_shadow_rec(eng, arena, right, tkey, tbl, inner_qual, nd)?
+        }
+        .FuncCall { args, named_args, .. } => {
+            for a in args { check_expr_inner_col_shadow_rec(eng, arena, a, tkey, tbl, inner_qual, nd)? }
+            for na in named_args { check_expr_inner_col_shadow_rec(eng, arena, na.1, tkey, tbl, inner_qual, nd)? }
+        }
+        _ => {}
+    }
+}
+
+priv fn validate_join_on_subq_inner_col_shadow(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    on_id: sqlparser.ExprId,
+) fails { engine_core.Error } {
+    let refs = collect_expr_subquery_refs(arena, on_id)
+    let all_qs: Vec<sqlparser.QueryId> = []
+    for q in refs.scalars { all_qs.push(q) }
+    for q in refs.lists { all_qs.push(q) }
+    for q in refs.exists { all_qs.push(q) }
+    for qid in all_qs {
+        if arena.queries[qid.raw.to_u64()] is .Select(st) && st.from is .Some(fr) {
+            if arena.table_refs[fr.raw.to_u64()] is .Table { name: tname, alias: talias } {
+                let tkey = resolve_table_key(eng, tname)
+                if eng.tables.get_view(tkey) is .Some(itbl) {
+                    let iq = if !talias.is_empty() {
+                        sqlparser.to_upper_ascii(talias)
+                    } else {
+                        sqlparser.to_upper_ascii(last_ident_part_raw(tname))
+                    }
+                    for it in st.items {
+                        check_expr_inner_col_shadow_rec(eng, arena, it.expr, tkey, itbl, iq, 0u32)?
+                    }
+                    if st.where_expr is .Some(we) {
+                        check_expr_inner_col_shadow_rec(eng, arena, we, tkey, itbl, iq, 0u32)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn validate_join_on_subquery_depth(
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+    lscan: ScanOutput,
+    rscan: ScanOutput,
+    full_scope: engine_expr.EvalScope,
+    outer_vals: Map<str, columnar.Value>,
+    eng_settings: Map<str, str>,
+    shadowed: Set<str>,
+    local_quals: Set<str>,
+    depth: u32,
+) fails { engine_core.Error } {
+    if depth >= 64u32 { return }
+    if arena.queries[qid.raw.to_u64()] is .Select(st) && st.from.is_none() {
+        for it in st.items {
+            validate_join_on_expr_depth(arena, it.expr, lscan, rscan, full_scope, outer_vals, eng_settings, shadowed, local_quals, depth + 1u32)?
+        }
+        if st.where_expr is .Some(we) {
+            validate_join_on_expr_depth(arena, we, lscan, rscan, full_scope, outer_vals, eng_settings, shadowed, local_quals, depth + 1u32)?
+        }
+        for ge in st.group_by {
+            validate_join_on_expr_depth(arena, ge, lscan, rscan, full_scope, outer_vals, eng_settings, shadowed, local_quals, depth + 1u32)?
+        }
+        if st.having is .Some(he) {
+            validate_join_on_expr_depth(arena, he, lscan, rscan, full_scope, outer_vals, eng_settings, shadowed, local_quals, depth + 1u32)?
+        }
+    }
+}
+
+// ============================================================================
+// Zero-Allocation Join Hashing, Typed Comparison, Flat Hash Table & Gather
+// ============================================================================
