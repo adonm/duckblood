@@ -1,0 +1,488 @@
+namespace engine_expr
+
+priv struct WinAggCfg {
+    fname: str
+    fdistinct: bool
+    win_sep: str
+    win_q: f64
+    win_qs: Vec<f64>
+    win_arg_sql_ty: str
+    is_count_star_win: bool
+    has_arg2: bool
+}
+
+priv fn win_row_passes_filter(filter_col: Option<columnar.ColumnVector>, rk: u64) -> bool {
+    let .Some(fc) = filter_col else { return true }
+    if fc.ty is .Bool {
+        fc.validity.is_valid(rk) && fc.bools[rk] != 0u8
+    } else {
+        fc.get_value(rk) is .Bool(true)
+    }
+}
+
+priv fn win_agg_state_init(cfg: WinAggCfg, f_resolved_ob: [sqlparser.OrderItem]) -> AggState {
+    let st = agg_state_new(cfg.fname, cfg.fdistinct, cfg.win_sep, 4096u32, cfg.win_q, f_resolved_ob)
+    st.hist_type_hint = cfg.win_arg_sql_ty.clone()
+    st.has_arg2 = cfg.has_arg2
+    st.quantile_qs = cfg.win_qs.clone()
+    st
+}
+
+priv fn win_agg_feed_row(
+    mut st: AggState,
+    is_count_star_win: bool,
+    arg_col: Option<columnar.ColumnVector>,
+    arg2_col: Option<columnar.ColumnVector>,
+    filter_col: Option<columnar.ColumnVector>,
+    f_ord_cols: [columnar.ColumnVector],
+    has_fob: bool,
+    rk: u64,
+) {
+    if !win_row_passes_filter(filter_col, rk) { return () }
+    if has_fob {
+        let v1: columnar.Value = if arg_col is .Some(ac) { ac.get_value(rk) } else { .Null }
+        let v2: columnar.Value = if arg2_col is .Some(ac2) { ac2.get_value(rk) } else { .Null }
+        let ok: Vec<columnar.Value> = Vec.with_capacity(f_ord_cols.len())
+        for foc in f_ord_cols { ok.push(foc.get_value(rk)) }
+        st.ordered_rows.push(OrderedAggRow { val1: move v1, val2: move v2, order_keys: move ok })
+        return ()
+    }
+    if is_count_star_win {
+        agg_state_update(mut st, .Null, true)
+        return ()
+    }
+    let v1: columnar.Value = if arg_col is .Some(ac) { ac.get_value(rk) } else { .Null }
+    let v2: columnar.Value = if arg2_col is .Some(ac2) { ac2.get_value(rk) } else { .Null }
+    agg_state_update_pair(mut st, v1, v2, false)
+}
+
+priv fn win_check_arena_mem_limit(
+    is_arena_state_win_agg: bool,
+    win_mem_limit_opt: Option<u64>,
+    cum_bytes: u64,
+    st: AggState,
+) fails { engine_core.Error } {
+    if !is_arena_state_win_agg { return () }
+    let .Some(lim) = win_mem_limit_opt else { return () }
+    let st_entries = st.topk_counts.len() + st.all_vals.len() + st.nums.len()
+    let cur_est = cum_bytes.wrapping_add(st_entries.wrapping_mul(64))
+    if cur_est > lim {
+        fail .Exec { message: "Out of Memory Error: memory_limit exceeded ($cur_est > $lim bytes)" }
+    }
+}
+
+priv fn win_eval_full_partition_const(
+    cfg: WinAggCfg,
+    arg_col: Option<columnar.ColumnVector>,
+    arg2_col: Option<columnar.ColumnVector>,
+    filter_col: Option<columnar.ColumnVector>,
+    f_resolved_ob: [sqlparser.OrderItem],
+    f_ord_cols: [columnar.ColumnVector],
+    is_arena_state_win_agg: bool,
+    win_mem_limit_opt: Option<u64>,
+    mut cum_win_state_bytes: u64,
+    rows: [u64],
+    mut out_vals: Vec<columnar.Value>,
+) fails { engine_core.Error } {
+    let plen = rows.len()
+    let st = win_agg_state_init(cfg, f_resolved_ob)
+    let has_fob = !f_resolved_ob.is_empty()
+    for k in 0..plen {
+        win_agg_feed_row(mut st, cfg.is_count_star_win, arg_col, arg2_col, filter_col, f_ord_cols, has_fob, rows[k])
+        if (k & 4095) == 4095 {
+            win_check_arena_mem_limit(is_arena_state_win_agg, win_mem_limit_opt, cum_win_state_bytes, st)?
+        }
+    }
+    if is_arena_state_win_agg {
+        let st_entries = st.topk_counts.len() + st.all_vals.len() + st.nums.len()
+        cum_win_state_bytes = cum_win_state_bytes.wrapping_add(st_entries.wrapping_mul(64))
+        if win_mem_limit_opt is .Some(lim) && cum_win_state_bytes > lim {
+            fail .Exec { message: "Out of Memory Error: memory_limit exceeded ($cum_win_state_bytes > $lim bytes)" }
+        }
+    }
+    let res_v = agg_state_finalize_checked(st)?
+    if is_arena_state_win_agg && win_mem_limit_opt is .Some(lim) && res_v is .Varchar(rs) {
+        let out_est = plen.wrapping_mul(rs.len())
+        if out_est > lim {
+            fail .Exec { message: "Out of Memory Error: memory_limit exceeded ($out_est > $lim bytes)" }
+        }
+    }
+    for p in 0..plen { out_vals[rows[p]] = res_v.clone() }
+}
+
+priv fn win_eval_prefix_running_agg(
+    cfg: WinAggCfg,
+    arg_col: Option<columnar.ColumnVector>,
+    arg2_col: Option<columnar.ColumnVector>,
+    filter_col: Option<columnar.ColumnVector>,
+    use_rows_end: bool,
+    rows: [u64],
+    grp_ends: [u64],
+    pos_to_grp: [u64],
+    mut out_vals: Vec<columnar.Value>,
+) fails { engine_core.Error } {
+    let st = win_agg_state_init(cfg, [])
+    let empty_cols: Vec<columnar.ColumnVector> = []
+    let fed: u64 = 0
+    for pos in 0..rows.len() {
+        let target_hi = if use_rows_end { pos } else { grp_ends[pos_to_grp[pos]] }
+        while fed <= target_hi {
+            win_agg_feed_row(mut st, cfg.is_count_star_win, arg_col, arg2_col, filter_col, empty_cols.view_of(), false, rows[fed])
+            fed += 1
+        }
+        out_vals[rows[pos]] = agg_state_finalize_checked(st)?
+    }
+}
+
+priv fn win_prefix_step_row(
+    fname: str,
+    use_pref_int_sum: bool,
+    is_count_star_win: bool,
+    arg_col: Option<columnar.ColumnVector>,
+    filter_col: Option<columnar.ColumnVector>,
+    rk: u64,
+    mut acc_c: u64,
+    mut acc_s: i64,
+    mut pref_sum_ok: bool,
+) {
+    if !win_row_passes_filter(filter_col, rk) { return () }
+    if is_count_star_win {
+        acc_c += 1
+        return ()
+    }
+    if fname == "COUNT_IF" {
+        if win_row_passes_filter(arg_col, rk) { acc_c += 1 }
+        return ()
+    }
+    let .Some(ac) = arg_col else { return () }
+    if ac.ty is .Null || (!ac.validity.all_valid && !ac.validity.is_valid(rk)) { return () }
+    acc_c += 1
+    if use_pref_int_sum && pref_sum_ok {
+        if (try std.i64.checked_add(acc_s, ac.ints[rk])).ok() is .Some(ns) {
+            acc_s = ns
+        } else {
+            pref_sum_ok = false
+        }
+    }
+}
+
+priv fn win_build_prefix_cnt_sum(
+    fname: str,
+    use_pref_int_sum: bool,
+    is_count_star_win: bool,
+    arg_col: Option<columnar.ColumnVector>,
+    filter_col: Option<columnar.ColumnVector>,
+    rows: [u64],
+) -> (Vec<u64>, Vec<i64>, bool) {
+    let plen = rows.len()
+    let pref_cnt: Vec<u64> = Vec.with_capacity(plen + 1)
+    pref_cnt.push(0)
+    let pref_sum: Vec<i64> = if use_pref_int_sum { Vec.with_capacity(plen + 1) } else { [] }
+    if use_pref_int_sum { pref_sum.push(0) }
+    let pref_sum_ok = use_pref_int_sum
+    let acc_c: u64 = 0
+    let acc_s: i64 = 0
+    for p in 0..plen {
+        win_prefix_step_row(
+            fname, use_pref_int_sum, is_count_star_win, arg_col, filter_col,
+            rows[p], mut acc_c, mut acc_s, mut pref_sum_ok,
+        )
+        pref_cnt.push(acc_c)
+        if use_pref_int_sum { pref_sum.push(acc_s) }
+    }
+    (pref_cnt, pref_sum, pref_sum_ok)
+}
+
+priv fn win_eval_list_frame(
+    ac: columnar.ColumnVector,
+    filter_col: Option<columnar.ColumnVector>,
+    rows: [u64],
+    span: WinFrameSpan,
+) -> columnar.Value {
+    let items: Vec<str> = Vec.with_capacity(span.hi - span.lo + 1)
+    for k in span.lo..=span.hi {
+        if win_span_excludes(span, k) { continue }
+        let rk = rows[k]
+        if !win_row_passes_filter(filter_col, rk) { continue }
+        items.push(value_to_nested_json_str(ac.get_value(rk)))
+    }
+    if items.is_empty() { .Null } else { .Varchar("[${std.text.join(items, ",")}]") }
+}
+
+priv fn win_eval_string_agg_frame(
+    ac: columnar.ColumnVector,
+    filter_col: Option<columnar.ColumnVector>,
+    win_sep: str,
+    rows: [u64],
+    span: WinFrameSpan,
+) -> columnar.Value {
+    let parts: Vec<str> = Vec.with_capacity(span.hi - span.lo + 1)
+    for k in span.lo..=span.hi {
+        if win_span_excludes(span, k) { continue }
+        let rk = rows[k]
+        if !win_row_passes_filter(filter_col, rk) { continue }
+        let v = ac.get_value(rk)
+        if !(v is .Null) { parts.push(v.to_display_str()) }
+    }
+    if parts.is_empty() { .Null } else { .Varchar(std.text.join(parts, win_sep)) }
+}
+
+priv fn win_cmp_val_opt_desc(a: columnar.Value, b: columnar.Value, is_desc: bool) -> Ordering {
+    let c = a.cmp_sql(b)
+    if !is_desc { return c }
+    match c {
+        .Less => .Greater
+        .Greater => .Less
+        .Equal => .Equal
+    }
+}
+
+priv fn win_eval_minmax_k_frame(
+    fname: str,
+    ac: columnar.ColumnVector,
+    ac2: columnar.ColumnVector,
+    filter_col: Option<columnar.ColumnVector>,
+    rows: [u64],
+    span: WinFrameSpan,
+    r: u64,
+) -> columnar.Value {
+    let kv = ac2.get_value(r)
+    if kv is .Null { return .Null }
+    let .Some(ki) = val_to_i64_opt(kv) else { return .Varchar("[]") }
+    if ki <= 0 { return .Varchar("[]") }
+    let fvals: Vec<columnar.Value> = []
+    for k in span.lo..=span.hi {
+        if win_span_excludes(span, k) { continue }
+        let rk = rows[k]
+        if !win_row_passes_filter(filter_col, rk) { continue }
+        let v = ac.get_value(rk)
+        if !(v is .Null) { fvals.push(move v) }
+    }
+    if fvals.is_empty() { return .Null }
+    let is_max_k = fname == "MAX"
+    fvals.sort_by { a, b => win_cmp_val_opt_desc(a, b, is_max_k) }
+    let take = std.num.min(ki.to_u64(), fvals.len())
+    let items: Vec<str> = Vec.with_capacity(take)
+    for ti in 0..take { items.push(fvals[ti].to_display_str()) }
+    .Varchar("[${std.text.join(items, ", ")}]")
+}
+
+priv fn win_eval_arg_minmax_k_frame(
+    fname: str,
+    ac: columnar.ColumnVector,
+    ac2: columnar.ColumnVector,
+    ac3: columnar.ColumnVector,
+    filter_col: Option<columnar.ColumnVector>,
+    rows: [u64],
+    span: WinFrameSpan,
+    r: u64,
+) -> columnar.Value {
+    let kv = ac3.get_value(r)
+    if kv is .Null { return .Null }
+    let .Some(ki) = val_to_i64_opt(kv) else { return .Varchar("[]") }
+    if ki <= 0 { return .Varchar("[]") }
+    let pairs: Vec<(columnar.Value, columnar.Value)> = []
+    for k in span.lo..=span.hi {
+        if win_span_excludes(span, k) { continue }
+        let rk = rows[k]
+        if !win_row_passes_filter(filter_col, rk) { continue }
+        let vv = ac.get_value(rk)
+        let ov = ac2.get_value(rk)
+        if !(vv is .Null) && !(ov is .Null) { pairs.push((move vv, move ov)) }
+    }
+    if pairs.is_empty() { return .Null }
+    let is_max_k = fname == "ARG_MAX" || fname == "MAX_BY"
+    pairs.sort_by { a, b => win_cmp_val_opt_desc(a.1, b.1, is_max_k) }
+    let take = std.num.min(ki.to_u64(), pairs.len())
+    let items: Vec<str> = Vec.with_capacity(take)
+    for ti in 0..take { items.push(pairs[ti].0.to_display_str()) }
+    .Varchar("[${std.text.join(items, ", ")}]")
+}
+
+priv fn win_bitstring_render(fvals: [i64], has_bounds: bool, min_v: i64, max_v: i64) -> columnar.Value {
+    let lo_b = if has_bounds { min_v } else {
+        let m = fvals[0]
+        for fv in fvals { if fv < m { m = fv } }
+        m
+    }
+    let hi_b = if has_bounds { max_v } else {
+        let m = fvals[0]
+        for fv in fvals { if fv > m { m = fv } }
+        m
+    }
+    if hi_b < lo_b { return .Null }
+    let width = (hi_b - lo_b + 1).to_u64()
+    let bits: Vec<u8> = Vec.with_capacity(width)
+    for _bi in 0..width { bits.push('0') }
+    for fv in fvals {
+        let idx = (fv - lo_b).to_u64()
+        if idx < width { bits[idx] = '1' }
+    }
+    .Varchar((try std.text.from_utf8(bits)).ok() ?? "")
+}
+
+priv fn win_eval_bitstring_agg_frame(
+    ac: columnar.ColumnVector,
+    arg2_col: Option<columnar.ColumnVector>,
+    arg3_col: Option<columnar.ColumnVector>,
+    filter_col: Option<columnar.ColumnVector>,
+    rows: [u64],
+    span: WinFrameSpan,
+    r: u64,
+) -> columnar.Value fails { engine_core.Error } {
+    let has_bounds = arg2_col.is_some() && arg3_col.is_some()
+    let min_v: i64 = 0
+    let max_v: i64 = 0
+    let bounds_valid = false
+    if arg2_col is .Some(ac2) && arg3_col is .Some(ac3) {
+        if val_to_i64_opt(ac2.get_value(r)) is .Some(mn) && val_to_i64_opt(ac3.get_value(r)) is .Some(mx) {
+            min_v = mn
+            max_v = mx
+            bounds_valid = true
+        }
+    }
+    let fvals: Vec<i64> = []
+    for k in span.lo..=span.hi {
+        if win_span_excludes(span, k) { continue }
+        let rk = rows[k]
+        if !win_row_passes_filter(filter_col, rk) { continue }
+        let v = ac.get_value(rk)
+        if !(v is .Null) && val_to_i64_opt(v) is .Some(iv) {
+            if has_bounds && bounds_valid && (iv < min_v || iv > max_v) {
+                fail .Exec { message: "Out of Range Error: Value $iv is outside of provided min and max range ($min_v <-> $max_v)" }
+            }
+            fvals.push(iv)
+        }
+    }
+    if fvals.is_empty() || (has_bounds && !bounds_valid) { return .Null }
+    win_bitstring_render(fvals.view_of(), has_bounds, min_v, max_v)
+}
+
+priv fn win_collect_frame_bigdecs(
+    ac: columnar.ColumnVector,
+    filter_col: Option<columnar.ColumnVector>,
+    rows: [u64],
+    span: WinFrameSpan,
+) -> Vec<BigDec> {
+    let out: Vec<BigDec> = []
+    for k in span.lo..=span.hi {
+        if win_span_excludes(span, k) { continue }
+        let rk = rows[k]
+        if !win_row_passes_filter(filter_col, rk) { continue }
+        let v = ac.get_value(rk)
+        if !(v is .Null) && big_dec_from_value(v) is .Some(bd) {
+            out.push(move bd)
+        }
+    }
+    out
+}
+
+priv fn win_eval_decimal_sum_frame(
+    ac: columnar.ColumnVector,
+    filter_col: Option<columnar.ColumnVector>,
+    win_arg_sql_ty: str,
+    rows: [u64],
+    span: WinFrameSpan,
+) -> columnar.Value fails { engine_core.Error } {
+    let bds = win_collect_frame_bigdecs(ac, filter_col, rows, span)
+    if bds.is_empty() { return .Null }
+    let acc = bds[0].clone()
+    for i in 1..bds.len() { acc = big_dec_add_sub(acc, bds[i], false) }
+    let dec_w = match parse_decimal_type_width_scale(win_arg_sql_ty) {
+        .Some((dw, _)) => dw
+        .None => 38u64
+    }
+    let max_d = if dec_w > 38u64 { dec_w + 20u64 } else { 38u64 }
+    if acc.digits.len() > max_d {
+        fail .Exec { message: "Out of Range Error: Overflow in SUM of DECIMAL" }
+    }
+    if acc.digits.is_empty() && acc.scale > 0 {
+        let zb = std.bytes.Bytes.new()
+        zb.push_str("0.")
+        for _zi in 0..acc.scale.to_u64() { zb.push_byte('0') }
+        return .Varchar(zb.to_str() ?? "0")
+    }
+    .Varchar(big_dec_to_str(acc))
+}
+
+priv fn win_eval_hugeint_sum_frame(
+    ac: columnar.ColumnVector,
+    filter_col: Option<columnar.ColumnVector>,
+    hugeint_max_bd: Option<BigDec>,
+    hugeint_min_bd: Option<BigDec>,
+    rows: [u64],
+    span: WinFrameSpan,
+) -> columnar.Value fails { engine_core.Error } {
+    let bds = win_collect_frame_bigdecs(ac, filter_col, rows, span)
+    if bds.is_empty() { return .Null }
+    let acc = BigDec { neg: false, digits: [], scale: 0 }
+    for bd in bds {
+        acc = big_dec_add_sub(acc, bd, false)
+        if hugeint_max_bd is .Some(hmax) && big_dec_cmp(acc, hmax) is .Greater {
+            fail .Exec { message: "Out of Range Error: Overflow in HUGEINT addition" }
+        }
+        if hugeint_min_bd is .Some(hmin) && big_dec_cmp(acc, hmin) is .Less {
+            fail .Exec { message: "Out of Range Error: Overflow in HUGEINT addition" }
+        }
+    }
+    .Varchar(big_dec_to_str(acc))
+}
+
+priv fn win_eval_interval_sum_avg_frame(
+    fname: str,
+    ac: columnar.ColumnVector,
+    filter_col: Option<columnar.ColumnVector>,
+    rows: [u64],
+    span: WinFrameSpan,
+) -> columnar.Value fails { engine_core.Error } {
+    let sum_mo: i64 = 0
+    let sum_dy: i64 = 0
+    let sum_us: i64 = 0
+    let iv_cnt: i64 = 0
+    for k in span.lo..=span.hi {
+        if win_span_excludes(span, k) { continue }
+        let rk = rows[k]
+        if !win_row_passes_filter(filter_col, rk) { continue }
+        let v = ac.get_value(rk)
+        if v is .Varchar(sv) && parse_interval_string(sv) is .Some((mo, dy, us)) {
+            sum_mo += mo
+            sum_dy += dy
+            sum_us += us
+            iv_cnt += 1
+            if sum_mo > 2_147_483_647 || sum_mo < -2_147_483_648
+                || sum_dy > 2_147_483_647 || sum_dy < -2_147_483_648
+            {
+                fail .Exec { message: "Out of Range Error: Overflow in INTERVAL addition" }
+            }
+        }
+    }
+    if iv_cnt == 0 { return .Null }
+    if fname == "SUM" { return .Varchar(format_interval(sum_mo, sum_dy, sum_us)) }
+    let avg_mo = sum_mo / iv_cnt
+    let rem_mo = sum_mo % iv_cnt
+    let tot_dy = sum_dy + rem_mo * 30
+    let avg_dy = tot_dy / iv_cnt
+    let rem_dy = tot_dy % iv_cnt
+    let tot_us = sum_us + rem_dy * 86_400_000_000
+    let avg_us = tot_us / iv_cnt
+    .Varchar(format_interval(avg_mo, avg_dy, avg_us))
+}
+
+priv fn win_eval_generic_agg_frame(
+    cfg: WinAggCfg,
+    arg_col: Option<columnar.ColumnVector>,
+    arg2_col: Option<columnar.ColumnVector>,
+    filter_col: Option<columnar.ColumnVector>,
+    f_resolved_ob: [sqlparser.OrderItem],
+    f_ord_cols: [columnar.ColumnVector],
+    rows: [u64],
+    span: WinFrameSpan,
+) -> columnar.Value fails { engine_core.Error } {
+    let st = win_agg_state_init(cfg, f_resolved_ob)
+    let has_fob = !f_resolved_ob.is_empty()
+    for k in span.lo..=span.hi {
+        if win_span_excludes(span, k) { continue }
+        win_agg_feed_row(mut st, cfg.is_count_star_win, arg_col, arg2_col, filter_col, f_ord_cols, has_fob, rows[k])
+    }
+    agg_state_finalize_checked(st)?
+}
