@@ -8,6 +8,10 @@ priv fn scan_iceberg_via_manifests(
     alias: str,
     uri: str,
     needed_cols: Set<str>,
+    arena: sqlparser.AstArena,
+    where_opt: Option<sqlparser.ExprId>,
+    force_filename: bool,
+    force_file_row_number: bool,
 ) -> ScanOutput needs {
     s3fifo.ObjectStore,
     std.sys.Clock,
@@ -44,8 +48,12 @@ priv fn scan_iceberg_via_manifests(
     let base_len = out_schema.len()
     let want_row_id = meta.format_version >= 3i32 && needed_cols.contains("_ROW_ID")
     let want_updated_seq = meta.format_version >= 3i32 && needed_cols.contains("_LAST_UPDATED_SEQUENCE_NUMBER")
+    let want_filename = force_filename || (out_schema.find_column("filename").is_none() && needed_cols.contains("FILENAME"))
+    let want_frn = force_file_row_number || (out_schema.find_column("file_row_number").is_none() && needed_cols.contains("FILE_ROW_NUMBER"))
     if want_row_id { out_schema.columns.push(columnar.ColumnDef { name: "_row_id", ty: .Int64 }) }
     if want_updated_seq { out_schema.columns.push(columnar.ColumnDef { name: "_last_updated_sequence_number", ty: .Int64 }) }
+    if want_filename { out_schema.columns.push(columnar.ColumnDef { name: "filename", ty: .Varchar }) }
+    if want_frn { out_schema.columns.push(columnar.ColumnDef { name: "file_row_number", ty: .Int64 }) }
 
     let data_entries: Vec<IcebergManifestRow> = []
     let pos_del_map: Map<str, Set<i64>> = Map.new()
@@ -172,8 +180,65 @@ priv fn scan_iceberg_via_manifests(
     let out_chunks: Vec<columnar.DataChunk> = []
     let pos_keys = pos_del_map.keys_view()
 
+    let scan_preds: Vec<IceSimplePred> = []
+    if where_opt is .Some(w_id) {
+        ice_prn_extract_preds(arena, w_id, mut scan_preds)
+    }
+    let jf_by_up: Map<str, IcebergJsonField> = Map.new()
+    for jf in jfields { jf_by_up.insert(sqlparser.to_upper_ascii(jf.name), jf.clone()) }
+    let scan_log_ts = std.sys.Clock.wall().ns / 1000i64
+    let files_pruned: u64 = 0
+    let rg_scanned: u64 = 0
+
     for de in data_entries {
         let raw_fp = if de.data_file.field("file_path") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if !scan_preds.is_empty() {
+            let file_pruned = false
+            for pr in scan_preds {
+                let .Some(jf) = jf_by_up.get_view(pr.col_up) else { continue }
+                let ity = uri_lower(jf.ice_type.trim())
+                if ity != "string" && ity != "uuid" && ity != "int" && ity != "long" && ity != "date" && ity != "timestamp" && ity != "timestamptz" {
+                    continue
+                }
+                let lo_opt: Option<columnar.Value> = match avro_lookup_id_bytes(de.data_file, "lower_bounds", jf.id) {
+                    .Some(bs) => if ity == "string" {
+                        .Some(.Varchar(iceberg_repair_truncated_utf8(bs.view_of(), false)))
+                    } else if ity == "uuid" && bs.len() == 16 {
+                        .Some(.Varchar(decode_iceberg_bound_bytes(bs.view_of(), "uuid")))
+                    } else {
+                        ice_prn_decode_bound(bs.view_of(), ity)
+                    }
+                    .None => .None
+                }
+                let hi_opt: Option<columnar.Value> = match avro_lookup_id_bytes(de.data_file, "upper_bounds", jf.id) {
+                    .Some(bs) => if ity == "string" {
+                        .Some(.Varchar(iceberg_repair_truncated_utf8(bs.view_of(), true)))
+                    } else if ity == "uuid" && bs.len() == 16 {
+                        .Some(.Varchar(decode_iceberg_bound_bytes(bs.view_of(), "uuid")))
+                    } else {
+                        ice_prn_decode_bound(bs.view_of(), ity)
+                    }
+                    .None => .None
+                }
+                let vc = avro_lookup_id_i64(de.data_file, "value_counts", jf.id) ?? 1i64
+                let nc = avro_lookup_id_i64(de.data_file, "null_value_counts", jf.id) ?? 0i64
+                let has_null = nc > 0
+                let all_null = vc > 0 && nc >= vc
+                if ice_prn_range_pruned(lo_opt, hi_opt, has_null, all_null, pr) {
+                    file_pruned = true
+                    if eng.logging_enabled {
+                        eng.logs.push(LogEntry {
+                            timestamp_us: scan_log_ts
+                            log_type: "Iceberg"
+                            log_level: "INFO"
+                            message: "Iceberg Filter Pushdown, skipped 'data_file': '$raw_fp' because column '${jf.name}' does not match filter ${pr.raw_disp}"
+                        })
+                    }
+                    break
+                }
+            }
+            if file_pruned { files_pruned += 1; continue }
+        }
         let .Some(data_uri) = resolve_iceberg_data_path(eng, resolved_uri, raw_fp) else {
             fail .Exec { message: "object not found: $raw_fp" }
         }
@@ -187,6 +252,7 @@ priv fn scan_iceberg_via_manifests(
         } catch {
             e => fail .Format(e)
         }
+        rg_scanned += if pq.row_groups_total > 0 { pq.row_groups_total } else { 1 }
         let file_pos_dels: Set<i64> = Set.new()
         for pk in pos_keys {
             if iceberg_path_matches(pk, raw_fp) || iceberg_path_matches(pk, data_uri) {
@@ -265,10 +331,13 @@ priv fn scan_iceberg_via_manifests(
             let aligned_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(out_schema.len())
             for i in 0..out_schema.len() {
                 if i >= base_len {
-                    if out_schema.columns[i].name == "_row_id" {
+                    let vname = out_schema.columns[i].name
+                    if vname == "_row_id" || vname == "file_row_number" {
                         let rv = columnar.ColumnVector.with_capacity(.Int64, rc)
                         for r in 0..rc { rv.push_i64(row_offset + r.to_i64()) }
                         aligned_cols.push(move rv)
+                    } else if vname == "filename" {
+                        aligned_cols.push(columnar.ColumnVector.constant(.Varchar(raw_fp.clone()), rc))
                     } else {
                         aligned_cols.push(columnar.ColumnVector.constant(.Int64(0), rc))
                     }
@@ -360,10 +429,20 @@ priv fn scan_iceberg_via_manifests(
     }
 
     let qual = if alias.is_empty() { uri.clone() } else { alias.clone() }
+    let qk = Engine.table_key(qual)
+    for ci in 0..jfields.len() {
+        if ci < base_len {
+            let cu = sqlparser.to_upper_ascii(out_schema.columns[ci].name)
+            iceberg_set_table_coltype(mut eng, qk, cu, jfields[ci].sql_type.clone())
+            eng.iceberg.last_coltypes.insert(cu, jfields[ci].sql_type.clone())
+        }
+    }
     ScanOutput {
         scope: engine_expr.EvalScope.from_schema(out_schema, qual)
         chunks: move out_chunks
         stats: QueryStats {
+            row_groups_total: rg_scanned + files_pruned
+            row_groups_pruned: files_pruned
             cols_total: out_schema.len()
             cols_projected: out_schema.len()
         }
@@ -379,19 +458,23 @@ priv fn scan_iceberg_uri(
     needed_cols: Set<str>,
     arena: sqlparser.AstArena,
     where_opt: Option<sqlparser.ExprId>,
+    force_filename: bool = false,
+    force_file_row_number: bool = false,
 ) -> ScanOutput needs {
     s3fifo.ObjectStore,
     std.sys.Clock,
     std.tasks.Tasks,
 } fails { engine_core.Error } {
-    let (meta, resolved_uri) = try {
-        iceberg_load_metadata_w33(eng.cache, uri)?
-    } catch {
-        e => fail .Ext { ext: "iceberg", message: e.message() }
-    }
+    let (meta, resolved_uri) = iceberg_load_metadata_for_eng(mut eng, uri)?
     validate_iceberg_metadata_json(eng, resolved_uri, snap_opt)?
 
-    let use_manifest_scanner = false
+    let eff_needed = needed_cols.clone()
+    if where_opt is .Some(w_id) {
+        if expr_refs_ident_up(arena, w_id, "FILENAME", 0u32) { let _ = eff_needed.insert("FILENAME") }
+        if expr_refs_ident_up(arena, w_id, "FILE_ROW_NUMBER", 0u32) { let _ = eff_needed.insert("FILE_ROW_NUMBER") }
+    }
+    let use_manifest_scanner = force_filename || force_file_row_number
+        || eff_needed.contains("FILENAME") || eff_needed.contains("FILE_ROW_NUMBER")
     if (try eng.cache.read_all(resolved_uri)).ok() is .Some(raw_meta) {
         let mcur = std.json.Cursor.new(raw_meta.view_of())
         let fver = (try mcur.i64_or("format-version", 1)).ok() ?? 1
@@ -426,8 +509,8 @@ priv fn scan_iceberg_uri(
             }
         }
     }
-    if use_manifest_scanner {
-        return scan_iceberg_via_manifests(mut eng, resolved_uri, meta, snap_opt, alias, uri, needed_cols)?
+    if use_manifest_scanner || where_opt.is_some() {
+        return scan_iceberg_via_manifests(mut eng, resolved_uri, meta, snap_opt, alias, uri, eff_needed, arena, where_opt, force_filename, force_file_row_number)?
     }
 
     let full_schema = meta.schema()
@@ -444,7 +527,7 @@ priv fn scan_iceberg_uri(
     let res = match scan_res {
         .Ok(r) => move r
         .Err(_) => {
-            return scan_iceberg_via_manifests(mut eng, resolved_uri, meta, snap_opt, alias, uri, needed_cols)?
+            return scan_iceberg_via_manifests(mut eng, resolved_uri, meta, snap_opt, alias, uri, eff_needed, arena, where_opt, force_filename, force_file_row_number)?
         }
     }
     disambiguate_iceberg_schema_names(mut res.schema)

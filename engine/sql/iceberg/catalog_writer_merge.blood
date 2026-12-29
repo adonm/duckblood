@@ -1,0 +1,783 @@
+namespace duckblood.engine
+
+priv fn ice_cat_snappy_uncompressed_block(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(src.len() + 16)
+    // Varint uncompressed length
+    let v = src.len()
+    while v >= 128u64 {
+        out.push_byte(((v & 0x7Fu64) | 0x80u64).to_u8())
+        v = v >> 7u64
+    }
+    out.push_byte(v.to_u8())
+    // Emit raw literal chunks (up to 65536 bytes each)
+    let pos: u64 = 0
+    while pos < src.len() {
+        let rem = src.len() - pos
+        let chunk = if rem > 65536u64 { 65536u64 } else { rem }
+        let n_m1 = chunk - 1u64
+        if n_m1 < 60u64 {
+            out.push_byte((n_m1 << 2u64).to_u8())
+        } else if n_m1 < 256u64 {
+            out.push_byte((60u64 << 2u64).to_u8())
+            out.push_byte(n_m1.to_u8())
+        } else {
+            out.push_byte((61u64 << 2u64).to_u8())
+            out.push_byte((n_m1 & 0xFFu64).to_u8())
+            out.push_byte(((n_m1 >> 8u64) & 0xFFu64).to_u8())
+        }
+        for i in 0..chunk { out.push_byte(src[pos + i]) }
+        pos += chunk
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Merge compatible previous data manifests when `commit.manifest-merge.enabled` is true (default)
+/// and a `(schema_id, spec_id)` group of previous data manifests reaches
+/// `commit.manifest.min-count-to-merge` (default 100).
+/// The current commit's newly added manifest `new_m_uri` stays a separate manifest so both the
+/// merged replacement manifest and the new manifest belong to `new_m_snap_id`, while carried-over
+/// entries inside the merged manifest are demoted to status=0 (EXISTING).
+priv fn ice_cat_maybe_merge_manifests(
+    mut eng: Engine,
+    meta_j: iceberg.RJson,
+    prev_manifests: [IcePrevManifest],
+    new_m_uri: str,
+    new_m_len: i64,
+    new_m_spec_id: i64,
+    new_m_seq: i64,
+    new_m_snap_id: i64,
+    new_m_files: i64,
+    new_m_rows: i64,
+    new_m_psums: Option<Vec<IcePartFieldSummary>>,
+    loc: str,
+    fver: i64,
+    cur_schema_id: i64,
+    cur_schema_json: str,
+    part_spec_json: str,
+    pfields: [IcePartFieldSpec],
+    man_codec: str,
+    mut ml_blk: std.bytes.Bytes,
+    mut ml_count: u64,
+) -> bool needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let merge_enabled = true
+    let min_count: i64 = 100i64
+    let target_bytes: i64 = 8388608i64
+    if meta_j.get("properties") is .Some(.Obj(ppairs)) {
+        for pp in ppairs {
+            if pp.0 == "commit.manifest-merge.enabled" && pp.1 is .Str(vs) {
+                let lo = engine_expr.to_lower_ascii(vs.trim())
+                if lo == "false" { merge_enabled = false }
+            } else if pp.0 == "commit.manifest.min-count-to-merge" && pp.1 is .Str(vs) {
+                if (try std.num.parse_i64(vs.trim())).ok() is .Some(v) && v > 0 { min_count = v }
+            } else if pp.0 == "commit.manifest.target-size-bytes" && pp.1 is .Str(vs) {
+                if (try std.num.parse_i64(vs.trim())).ok() is .Some(v) && v > 0 { target_bytes = v }
+            }
+        }
+    }
+    if !merge_enabled { return false }
+
+    let grp_keys: Vec<str> = []
+    let grp_idxs: Vec<Vec<u64>> = []
+    let grp_meta: Vec<Vec<(str, str)>> = []
+    let grp_map: Map<str, u64> = Map.new()
+    let non_data: Vec<u64> = []
+
+    for pi in 0..prev_manifests.len() {
+        let pm = prev_manifests[pi]
+        if pm.content != 0 {
+            non_data.push(pi)
+            continue
+        }
+        let m_meta: Vec<(str, str)> = []
+        if (try eng.cache.read_all(pm.manifest_path)).ok() is .Some(mb) {
+            m_meta = ice_cat_read_avro_ocf_meta(mb.view_of())
+        }
+        let m_sid = ice_cat_avro_meta_lookup(m_meta.view_of(), "schema-id") ?? "$cur_schema_id"
+        let gk = "${m_sid}:${pm.spec_id}"
+        if grp_map.lookup(gk) is .Some(gi) {
+            grp_idxs[gi].push(pi)
+        } else {
+            let gi = grp_idxs.len()
+            grp_map.insert(gk.clone(), gi)
+            grp_keys.push(move gk)
+            grp_idxs.push([pi])
+            grp_meta.push(move m_meta)
+        }
+    }
+
+    let any_merged = false
+    for gi in 0..grp_idxs.len() {
+        if grp_idxs[gi].len().to_i64() >= min_count {
+            any_merged = true
+            break
+        }
+    }
+    if !any_merged { return false }
+
+    ml_blk = std.bytes.Bytes.new()
+    ml_count = 0u64
+    for ni in non_data {
+        let pm = prev_manifests[ni]
+        ice_cat_write_manifest_list_entry(
+            mut ml_blk, pm.manifest_path, pm.manifest_len, pm.spec_id, pm.content,
+            pm.seq, pm.added_snap_id, pm.added_files, pm.added_rows, pm.part_summaries.clone(),
+        )
+        ml_count += 1
+    }
+
+    let merged_seq_idx: u64 = 0
+    for gi in 0..grp_idxs.len() {
+        let g = grp_idxs[gi]
+        if g.len().to_i64() < min_count {
+            for pi in g {
+                let pm = prev_manifests[pi]
+                ice_cat_write_manifest_list_entry(
+                    mut ml_blk, pm.manifest_path, pm.manifest_len, pm.spec_id, pm.content,
+                    pm.seq, pm.added_snap_id, pm.added_files, pm.added_rows, pm.part_summaries.clone(),
+                )
+                ml_count += 1
+            }
+            continue
+        }
+        let pack_cur: Vec<u64> = []
+        let pack_bytes: i64 = 0
+        let packs: Vec<Vec<u64>> = []
+        for pi in g {
+            let mlen = prev_manifests[pi].manifest_len
+            if !pack_cur.is_empty() && (pack_bytes + mlen) > target_bytes {
+                packs.push(move pack_cur)
+                pack_cur = [pi]
+                pack_bytes = mlen
+            } else {
+                pack_cur.push(pi)
+                pack_bytes += mlen
+            }
+        }
+        if !pack_cur.is_empty() { packs.push(move pack_cur) }
+
+        let g_meta_hdr = grp_meta[gi]
+        let g_schema_id_s = ice_cat_avro_meta_lookup(g_meta_hdr.view_of(), "schema-id") ?? "$cur_schema_id"
+        let g_schema_json = ice_cat_avro_meta_lookup_or(g_meta_hdr.view_of(), "schema", cur_schema_json)
+        let g_part_spec_json = ice_cat_avro_meta_lookup_or(g_meta_hdr.view_of(), "partition-spec", part_spec_json)
+        let g_spec_id = prev_manifests[g[0]].spec_id
+        let g_pfields: Vec<IcePartFieldSpec> = if g_spec_id == new_m_spec_id {
+            pfields.to_vec()
+        } else {
+            let (g_ip, g_it) = match (try iceberg.RJson.parse(g_schema_json)).ok() {
+                .Some(gsj) => ice_cat_schema_id_maps(gsj)
+                .None => (Map<i64, Vec<str>>.new(), Map<i64, str>.new())
+            }
+            let (gp, _) = ice_cat_extract_active_part_fields(meta_j, g_spec_id, g_ip, g_it)
+            move gp
+        }
+
+        for pk in packs {
+            if pk.len().to_i64() < min_count {
+                for pi in pk {
+                    let pm = prev_manifests[pi]
+                    ice_cat_write_manifest_list_entry(
+                        mut ml_blk, pm.manifest_path, pm.manifest_len, pm.spec_id, pm.content,
+                        pm.seq, pm.added_snap_id, pm.added_files, pm.added_rows, pm.part_summaries.clone(),
+                    )
+                    ml_count += 1
+                }
+                continue
+            }
+            let merged_blk = std.bytes.Bytes.new()
+            let merged_cnt: u64 = 0
+            let merged_files: i64 = 0
+            let merged_rows: i64 = 0
+            let sum_cnull: Vec<bool> = Vec.with_capacity(g_pfields.len())
+            let sum_cnan: Vec<bool> = Vec.with_capacity(g_pfields.len())
+            let sum_min: Vec<columnar.Value> = Vec.with_capacity(g_pfields.len())
+            let sum_max: Vec<columnar.Value> = Vec.with_capacity(g_pfields.len())
+            for _ in 0..g_pfields.len() {
+                sum_cnull.push(false)
+                sum_cnan.push(false)
+                sum_min.push(.Null)
+                sum_max.push(.Null)
+            }
+            for pi in pk {
+                let cm = prev_manifests[pi]
+                let .Some(cbytes) = (try eng.cache.read_all(cm.manifest_path)).ok() else { continue }
+                let .Some(cents) = (try iceberg.read_avro_ocf(cbytes.view_of())).ok() else { continue }
+                for ent in cents {
+                    let st = if ent.field("status") is .Some(v) { v.as_i64() ?? 1 } else { 1 }
+                    if st == 2 { continue }
+                    let .Some(df) = ent.field("data_file") else { continue }
+                    let e_snap = if ent.field("snapshot_id") is .Some(v) { v.as_i64() ?? cm.added_snap_id } else { cm.added_snap_id }
+                    let e_seq = if ent.field("sequence_number") is .Some(v) { v.as_i64() ?? cm.seq } else { cm.seq }
+                    let rc = if df.field("record_count") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+                    if !g_pfields.is_empty() {
+                        let prec_opt = df.field("partition")
+                        for pfi in 0..g_pfields.len() {
+                            let pv = match prec_opt {
+                                .Some(pr) => match pr.field(g_pfields[pfi].name) {
+                                    .Some(av) => ice_cat_avro_part_val_to_col(av, g_pfields[pfi])
+                                    .None => columnar.Value.Null
+                                }
+                                .None => columnar.Value.Null
+                            }
+                            if pv is .Null {
+                                sum_cnull[pfi] = true
+                            } else if pv is .Float64(fv) && fv.is_nan() {
+                                sum_cnan[pfi] = true
+                            } else {
+                                if sum_min[pfi] is .Null || pv.cmp_sql(sum_min[pfi]) is .Less { sum_min[pfi] = pv.clone() }
+                                if sum_max[pfi] is .Null || pv.cmp_sql(sum_max[pfi]) is .Greater { sum_max[pfi] = pv.clone() }
+                            }
+                        }
+                    }
+                    ice_cat_reemit_avro_manifest_entry(mut merged_blk, 0i64, e_snap, e_seq, df, g_pfields.view_of())
+                    merged_cnt += 1
+                    merged_files += 1
+                    merged_rows += rc
+                }
+            }
+            if merged_cnt > 0 {
+                let m_schema = ice_cat_build_manifest_entry_schema(g_pfields.view_of())
+                let m_meta: Vec<(str, str)> = [
+                    ("schema", g_schema_json.clone()),
+                    ("schema-id", g_schema_id_s.clone()),
+                    ("partition-spec", g_part_spec_json.clone()),
+                    ("partition-spec-id", "$g_spec_id"),
+                    ("format-version", "$fver"),
+                    ("content", "data"),
+                ]
+                let m_ocf = ice_cat_build_avro_ocf_codec(m_schema, m_meta.view_of(), merged_cnt, merged_blk.view_of(), man_codec)
+                let merged_uri = "$loc/metadata/mm-${new_m_snap_id}-${merged_seq_idx}.avro"
+                merged_seq_idx += 1
+                let _ = try { eng.cache.put(merged_uri, m_ocf.view_of())? } catch { e => fail .Vfs(e) }
+                let m_psums_opt: Option<Vec<IcePartFieldSummary>> = if g_pfields.is_empty() {
+                    .None
+                } else {
+                    let ps: Vec<IcePartFieldSummary> = Vec.with_capacity(g_pfields.len())
+                    for pfi in 0..g_pfields.len() {
+                        let lb = ice_cat_encode_part_bound(sum_min[pfi], g_pfields[pfi].avro_type)
+                        let ub = ice_cat_encode_part_bound(sum_max[pfi], g_pfields[pfi].avro_type)
+                        ps.push(IcePartFieldSummary {
+                            contains_null: sum_cnull[pfi],
+                            contains_nan: .Some(sum_cnan[pfi]),
+                            lower_bound: move lb,
+                            upper_bound: move ub,
+                        })
+                    }
+                    .Some(move ps)
+                }
+                ice_cat_write_manifest_list_entry(
+                    mut ml_blk, merged_uri, m_ocf.len().to_i64(), g_spec_id, 0i64, new_m_seq, new_m_snap_id,
+                    merged_files, merged_rows, m_psums_opt,
+                )
+                ml_count += 1
+            }
+        }
+    }
+
+    if !new_m_uri.is_empty() {
+        ice_cat_write_manifest_list_entry(
+            mut ml_blk, new_m_uri, new_m_len, new_m_spec_id, 0i64, new_m_seq, new_m_snap_id,
+            new_m_files, new_m_rows, new_m_psums,
+        )
+        ml_count += 1
+    }
+    true
+}
+
+/// Copy-on-write partial rewrite: keep untouched data files & untouched manifests verbatim,
+/// rewrite only touched data files (plus any newly added UPDATE/MERGE rows), and emit
+/// FileSystem OPEN logs only for touched files.
+priv fn ice_cat_commit_cow_partial(
+    mut eng: Engine,
+    tbl_key: str,
+    cat_key: str,
+    ns_parts: [str],
+    tbl_name: str,
+    schema: columnar.Schema,
+    frows: [(str, u64)],
+    deleted_row_idxs: [u64],
+    added_rows: [Vec<columnar.Value>],
+    kept_chunks: [columnar.DataChunk],
+    mode_prop_key: str,
+    meta_j: iceberg.RJson,
+    mut client: iceberg.IcebergRestCatalog,
+    mut mock: iceberg.MockRestCatalog,
+    pq_codec_name: str,
+    pq_rg_rows: u64,
+    man_codec: str,
+    metrics_cfg: IceMetricsConfig,
+    wf_op: str,
+    merge_ins_count: u64 = 0u64,
+) -> bool needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    if frows.is_empty() || deleted_row_idxs.is_empty() { return false }
+    let del_set: Set<u64> = Set.new()
+    let touched: Vec<bool> = Vec.with_capacity(frows.len())
+    for _ in 0..frows.len() { touched.push(false) }
+    for dr in deleted_row_idxs {
+        let _ = del_set.insert(dr)
+        let rem = dr
+        for fi in 0..frows.len() {
+            if rem < frows[fi].1 {
+                touched[fi] = true
+                break
+            }
+            rem -= frows[fi].1
+        }
+    }
+    let touched_cnt: u64 = 0
+    for ti in 0..touched.len() { if touched[ti] { touched_cnt += 1 } }
+    if touched_cnt == 0 { return false }
+
+    let loc = match meta_j.get("location") { .Some(.Str(s)) => s, _ => return false }
+    let fver: i64 = match meta_j.get("format-version") { .Some(.Int(v)) => v, _ => 2i64 }
+    let last_seq: i64 = match meta_j.get("last-sequence-number") { .Some(.Int(v)) => v, _ => 0i64 }
+    let next_seq = last_seq + 1i64
+    let cur_snap_id: Option<i64> = match meta_j.get("current-snapshot-id") {
+        .Some(.Int(v)) if v >= 0 => .Some(v)
+        _ => .None
+    }
+    let cur_schema_id: i64 = match meta_j.get("current-schema-id") { .Some(.Int(v)) => v, _ => 0i64 }
+    let def_spec_id: i64 = match meta_j.get("default-spec-id") { .Some(.Int(v)) => v, _ => 0i64 }
+    let snap_id: i64 = 10000i64 + next_seq * 1000i64 + (eng.tables.len().to_i64() % 997i64)
+    let wall_ns = std.sys.Clock.wall().ns
+    let ts_ms: i64 = if wall_ns > 0 { wall_ns / 1_000_000 } else { 1704067200000i64 + next_seq * 1000i64 }
+
+    let field_ids: Vec<i32> = []
+    let cur_schema_json = "{}"
+    let cur_schema_fields_j: Option<iceberg.RJson> = .None
+    let id_to_path: Map<i64, Vec<str>> = Map.new()
+    let id_to_ty: Map<i64, str> = Map.new()
+    if meta_j.get("schemas") is .Some(.Arr(schs)) {
+        for sc in schs {
+            if sc.get("schema-id") == .Some(.Int(cur_schema_id)) {
+                cur_schema_json = sc.encode()
+                cur_schema_fields_j = sc.get("fields")
+                let nmap = ice_cat_schema_name_to_id(sc)
+                let (ip, it) = ice_cat_schema_id_maps(sc)
+                id_to_path = move ip
+                id_to_ty = move it
+                for col in schema.columns {
+                    let fid = nmap.lookup(sqlparser.to_upper_ascii(col.name)) ?? (field_ids.len().to_i64() + 1)
+                    field_ids.push(fid.to_i32())
+                }
+                break
+            }
+        }
+    }
+    let col_sql_types: Vec<str> = Vec.with_capacity(schema.len())
+    for col in schema.columns {
+        col_sql_types.push(lookup_table_coltype_raw(eng, tbl_key, sqlparser.to_upper_ascii(col.name)))
+    }
+    let (pfields, part_spec_json) = ice_cat_extract_active_part_fields(meta_j, def_spec_id, id_to_path, id_to_ty)
+    let data_fid_map: Map<str, i32> = Map.new()
+    for ci in 0..schema.len() {
+        let fid: i32 = if ci < field_ids.len() { field_ids[ci] } else { (ci + 1).to_i32() }
+        data_fid_map.insert(schema.columns[ci].name.clone(), fid)
+    }
+
+    let touched_paths: Set<str> = Set.new()
+    let untouched_frows: Vec<(str, u64)> = []
+    for fi in 0..frows.len() {
+        if touched[fi] {
+            let _ = touched_paths.insert(frows[fi].0.clone())
+            if eng.logging_enabled {
+                let en_types = sqlparser.to_upper_ascii(eng.settings.lookup("ENABLED_LOG_TYPES") ?? "")
+                if en_types.is_empty() || en_types.contains("FILESYSTEM") {
+                    let msg_fs = iceberg.RJson.Obj([
+                        ("fs", .Str("LocalFileSystem")),
+                        ("path", .Str(frows[fi].0.clone())),
+                        ("op", .Str("OPEN")),
+                        ("bytes", .Int(0i64)),
+                        ("pos", .Int(0i64)),
+                    ]).encode()
+                    eng.logs.push(LogEntry {
+                        timestamp_us: ts_ms * 1000i64
+                        log_type: "FileSystem"
+                        log_level: "INFO"
+                        message: move msg_fs
+                    })
+                }
+            }
+        } else {
+            untouched_frows.push((frows[fi].0.clone(), frows[fi].1))
+        }
+    }
+
+    let prev_manifests = ice_cat_collect_prev_manifests(eng, meta_j, cur_snap_id, false)
+    let ml_blk = std.bytes.Bytes.new()
+    let ml_count: u64 = 0
+    let kept_data_files: i64 = 0
+    let kept_data_rows: i64 = 0
+    let kept_data_bytes: i64 = 0
+    let del_entries_blk = std.bytes.Bytes.new()
+    let del_entries_cnt: u64 = 0
+    let deleted_files_cnt: i64 = 0
+    let deleted_rows_cnt: i64 = 0
+    let deleted_bytes_cnt: i64 = 0
+    let tot_del_files: i64 = 0
+    let tot_del_rows: i64 = 0
+
+    for pm in prev_manifests {
+        if pm.content != 0 {
+            tot_del_files += pm.added_files
+            tot_del_rows += pm.added_rows
+            ice_cat_write_manifest_list_entry(
+                mut ml_blk, pm.manifest_path, pm.manifest_len, pm.spec_id, pm.content,
+                pm.seq, pm.added_snap_id, pm.added_files, pm.added_rows, pm.part_summaries.clone(),
+            )
+            ml_count += 1
+            continue
+        }
+        let .Some(mbytes) = (try eng.cache.read_all(pm.manifest_path)).ok() else { continue }
+        let .Some(entries) = (try iceberg.read_avro_ocf(mbytes.view_of())).ok() else { continue }
+        let pm_has_touched = false
+        let pm_live_files: i64 = 0
+        let pm_live_rows: i64 = 0
+        let pm_live_bytes: i64 = 0
+        for ent in entries {
+            let st = if ent.field("status") is .Some(v) { v.as_i64() ?? 1 } else { 1 }
+            if st == 2 { continue }
+            let .Some(df) = ent.field("data_file") else { continue }
+            let fp = if df.field("file_path") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let rc = if df.field("record_count") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+            let fsz = if df.field("file_size_in_bytes") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+            if touched_paths.contains(fp) { pm_has_touched = true }
+            pm_live_files += 1
+            pm_live_rows += rc
+            pm_live_bytes += fsz
+        }
+        if !pm_has_touched {
+            kept_data_files += pm_live_files
+            kept_data_rows += pm_live_rows
+            kept_data_bytes += pm_live_bytes
+            ice_cat_write_manifest_list_entry(
+                mut ml_blk, pm.manifest_path, pm.manifest_len, pm.spec_id, pm.content,
+                pm.seq, pm.added_snap_id, pm.added_files, pm.added_rows, pm.part_summaries.clone(),
+            )
+            ml_count += 1
+            continue
+        }
+        let pm_meta_hdr = ice_cat_read_avro_ocf_meta(mbytes.view_of())
+        let pm_sid = ice_cat_avro_meta_lookup(pm_meta_hdr.view_of(), "schema-id") ?? "$cur_schema_id"
+        let pm_sjson = ice_cat_avro_meta_lookup(pm_meta_hdr.view_of(), "schema") ?? cur_schema_json.clone()
+        let pm_psjson = ice_cat_avro_meta_lookup(pm_meta_hdr.view_of(), "partition-spec") ?? part_spec_json.clone()
+        let pm_alt_pfields: Vec<IcePartFieldSpec> = if pm.spec_id == def_spec_id {
+            []
+        } else {
+            let (gp, _) = ice_cat_extract_active_part_fields(meta_j, pm.spec_id, id_to_path, id_to_ty)
+            move gp
+        }
+        let pm_pfields_v: [IcePartFieldSpec] = if pm.spec_id == def_spec_id { pfields.view_of() } else { pm_alt_pfields.view_of() }
+        let km_blk = std.bytes.Bytes.new()
+        let km_entries: u64 = 0
+        let km_rows: i64 = 0
+        for ent in entries {
+            let st = if ent.field("status") is .Some(v) { v.as_i64() ?? 1 } else { 1 }
+            if st == 2 { continue }
+            let .Some(df) = ent.field("data_file") else { continue }
+            let fp = if df.field("file_path") is .Some(v) { v.as_str() ?? "" } else { "" }
+            let rc = if df.field("record_count") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+            let fsz = if df.field("file_size_in_bytes") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+            let e_snap = if ent.field("snapshot_id") is .Some(v) { v.as_i64() ?? pm.added_snap_id } else { pm.added_snap_id }
+            let e_seq = if ent.field("sequence_number") is .Some(v) { v.as_i64() ?? pm.seq } else { pm.seq }
+            if touched_paths.contains(fp) {
+                ice_cat_reemit_avro_manifest_entry(mut del_entries_blk, 2i64, snap_id, e_seq, df, pfields.view_of())
+                del_entries_cnt += 1
+                deleted_files_cnt += 1
+                deleted_rows_cnt += rc
+                deleted_bytes_cnt += fsz
+            } else {
+                ice_cat_reemit_avro_manifest_entry(mut km_blk, 0i64, e_snap, e_seq, df, pm_pfields_v)
+                km_entries += 1
+                km_rows += rc
+                kept_data_files += 1
+                kept_data_rows += rc
+                kept_data_bytes += fsz
+            }
+        }
+        if km_entries > 0 {
+            let km_schema = ice_cat_build_manifest_entry_schema(pm_pfields_v)
+            let km_meta: Vec<(str, str)> = [
+                ("schema", pm_sjson),
+                ("schema-id", pm_sid),
+                ("partition-spec", pm_psjson),
+                ("partition-spec-id", "${pm.spec_id}"),
+                ("format-version", "$fver"),
+                ("content", "data"),
+            ]
+            let km_ocf = ice_cat_build_avro_ocf_codec(km_schema, km_meta.view_of(), km_entries, km_blk.view_of(), man_codec)
+            let km_uri = "$loc/metadata/mcowk-${snap_id}-${ml_count}.avro"
+            let _ = try { eng.cache.put(km_uri, km_ocf.view_of())? } catch { e => fail .Vfs(e) }
+            ice_cat_write_manifest_list_entry(
+                mut ml_blk, km_uri, km_ocf.len().to_i64(), pm.spec_id, 0i64, pm.seq, pm.added_snap_id,
+                km_entries.to_i64(), km_rows, .None,
+            )
+            ml_count += 1
+        }
+    }
+    if del_entries_cnt > 0 {
+        let dm_schema = ice_cat_build_manifest_entry_schema(pfields.view_of())
+        let dm_meta: Vec<(str, str)> = [
+            ("schema", cur_schema_json.clone()),
+            ("schema-id", "$cur_schema_id"),
+            ("partition-spec", part_spec_json.clone()),
+            ("partition-spec-id", "$def_spec_id"),
+            ("format-version", "$fver"),
+            ("content", "data"),
+        ]
+        let dm_ocf = ice_cat_build_avro_ocf_codec(dm_schema, dm_meta.view_of(), del_entries_cnt, del_entries_blk.view_of(), man_codec)
+        let dm_uri = "$loc/metadata/mcowd-${snap_id}.avro"
+        let _ = try { eng.cache.put(dm_uri, dm_ocf.view_of())? } catch { e => fail .Vfs(e) }
+        ice_cat_write_manifest_list_entry(
+            mut ml_blk, dm_uri, dm_ocf.len().to_i64(), def_spec_id, 0i64, next_seq, snap_id,
+            0i64, 0i64, .None,
+        )
+        ml_count += 1
+    }
+
+    let kept_all = chunks_to_rows(schema, kept_chunks)
+    let untouched_rows: Vec<Vec<columnar.Value>> = []
+    let rewrite_upd_rows: Vec<Vec<columnar.Value>> = []
+    let rewrite_ins_rows: Vec<Vec<columnar.Value>> = []
+
+    if mode_prop_key == "write.delete.mode" {
+        let orig_idx: u64 = 0
+        let kept_cursor: u64 = 0
+        for fi in 0..frows.len() {
+            let cnt = frows[fi].1
+            for _ in 0..cnt {
+                if !del_set.contains(orig_idx) {
+                    if kept_cursor < kept_all.len() {
+                        if touched[fi] { rewrite_upd_rows.push(kept_all[kept_cursor].clone()) }
+                        else { untouched_rows.push(kept_all[kept_cursor].clone()) }
+                        kept_cursor += 1
+                    }
+                }
+                orig_idx += 1
+            }
+        }
+    } else if mode_prop_key == "write.update.mode" {
+        let orig_idx: u64 = 0
+        for fi in 0..frows.len() {
+            let cnt = frows[fi].1
+            for _ in 0..cnt {
+                if orig_idx < kept_all.len() {
+                    if touched[fi] { rewrite_upd_rows.push(kept_all[orig_idx].clone()) }
+                    else { untouched_rows.push(kept_all[orig_idx].clone()) }
+                }
+                orig_idx += 1
+            }
+        }
+    } else {
+        let orig_idx: u64 = 0
+        let kept_cursor: u64 = 0
+        for fi in 0..frows.len() {
+            let cnt = frows[fi].1
+            for _ in 0..cnt {
+                if !del_set.contains(orig_idx) {
+                    if kept_cursor < kept_all.len() {
+                        if touched[fi] { rewrite_upd_rows.push(kept_all[kept_cursor].clone()) }
+                        else { untouched_rows.push(kept_all[kept_cursor].clone()) }
+                        kept_cursor += 1
+                    }
+                }
+                orig_idx += 1
+            }
+        }
+        let tail_total = if kept_all.len() > kept_cursor { kept_all.len() - kept_cursor } else { 0u64 }
+        let eff_ins = if merge_ins_count <= tail_total { merge_ins_count } else { 0u64 }
+        let tail_upd_end = kept_cursor + (tail_total - eff_ins)
+        while kept_cursor < tail_upd_end {
+            rewrite_upd_rows.push(kept_all[kept_cursor].clone())
+            kept_cursor += 1
+        }
+        while kept_cursor < kept_all.len() {
+            rewrite_ins_rows.push(kept_all[kept_cursor].clone())
+            kept_cursor += 1
+        }
+    }
+
+    let write_batches: Vec<(Vec<Vec<columnar.Value>>, str, str)> = []
+    if !rewrite_upd_rows.is_empty() {
+        write_batches.push((move rewrite_upd_rows, wf_op.clone(), "cow"))
+    }
+    if !rewrite_ins_rows.is_empty() {
+        write_batches.push((move rewrite_ins_rows, "MERGE_INSERT", "cowi"))
+    }
+
+    let new_frows: Vec<(str, u64)> = untouched_frows.clone()
+    let wf_entries: Vec<(str, i64, i64, str)> = []
+    let written_rows_ordered: Vec<Vec<columnar.Value>> = []
+    let added_files: i64 = 0
+    let added_rows_cnt: i64 = 0
+    let added_bytes: i64 = 0
+    let nm_blk = std.bytes.Bytes.new()
+    let nm_entries: u64 = 0
+
+    for wb in move write_batches {
+        let batch_rows = wb.0
+        let batch_op = wb.1
+        let batch_pfx = wb.2
+        let group_keys: Vec<str> = []
+        let group_pvals: Vec<Vec<columnar.Value>> = []
+        let group_rows: Vec<Vec<Vec<columnar.Value>>> = []
+        let key_to_idx: Map<str, u64> = Map.new()
+        if pfields.is_empty() {
+            group_keys.push("")
+            group_pvals.push([])
+            group_rows.push(move batch_rows)
+        } else {
+            for row in move batch_rows {
+                let kparts: Vec<str> = Vec.with_capacity(pfields.len())
+                let pvs: Vec<columnar.Value> = Vec.with_capacity(pfields.len())
+                for pf in pfields {
+                    let raw_v = ice_cat_extract_row_path_val(schema, row.view_of(), pf.path_parts.view_of())
+                    let tv = ice_cat_eval_sort_transform(raw_v, pf.transform)
+                    kparts.push("${pf.name}=${ice_cat_part_val_path_str(tv, pf.transform)}")
+                    pvs.push(move tv)
+                }
+                let gkey = std.text.join(kparts, "/")
+                if key_to_idx.lookup(gkey) is .Some(gi) {
+                    group_rows[gi].push(row.clone())
+                } else {
+                    let gi = group_rows.len()
+                    key_to_idx.insert(gkey.clone(), gi)
+                    group_keys.push(move gkey)
+                    group_pvals.push(move pvs)
+                    group_rows.push([row.clone()])
+                }
+            }
+        }
+        for gi in 0..group_rows.len() {
+            let grows = group_rows[gi].clone()
+            if grows.is_empty() { continue }
+            for gr in grows { written_rows_ordered.push(gr.clone()) }
+            let g_chunks = rows_to_chunks(schema, grows.view_of())
+            let g_rc = grows.len().to_i64()
+            let sub_dir = group_keys[gi]
+            let data_uri = if sub_dir.is_empty() {
+                "$loc/data/part-${snap_id}-${batch_pfx}${gi}.parquet"
+            } else {
+                "$loc/data/$sub_dir/part-${snap_id}-${batch_pfx}${gi}.parquet"
+            }
+            let pq_bytes = ice_cat_write_parquet_with_fids(schema, g_chunks.view_of(), pq_codec_name, pq_rg_rows, data_fid_map)?
+            let fsz = pq_bytes.len().to_i64()
+            let _ = try { eng.cache.put(data_uri, pq_bytes.view_of())? } catch { e => fail .Vfs(e) }
+            added_files += 1
+            added_rows_cnt += g_rc
+            added_bytes += fsz
+            new_frows.push((data_uri.clone(), g_rc.to_u64()))
+            wf_entries.push((data_uri.clone(), g_rc, fsz, batch_op.clone()))
+            ice_cat_write_manifest_entry(
+                mut nm_blk, 1i64, snap_id, next_seq, 0i64, data_uri, g_rc, fsz,
+                schema, g_chunks.view_of(), field_ids.view_of(),
+                pfields.view_of(), group_pvals[gi].view_of(), .None, .None, [],
+                .Some(metrics_cfg.clone()), col_sql_types.view_of(), cur_schema_fields_j,
+            )
+            nm_entries += 1
+        }
+    }
+    if nm_entries > 0 {
+        let nm_schema = ice_cat_build_manifest_entry_schema(pfields.view_of())
+        let nm_meta: Vec<(str, str)> = [
+            ("schema", cur_schema_json.clone()),
+            ("schema-id", "$cur_schema_id"),
+            ("partition-spec", part_spec_json.clone()),
+            ("partition-spec-id", "$def_spec_id"),
+            ("format-version", "$fver"),
+            ("content", "data"),
+        ]
+        let nm_ocf = ice_cat_build_avro_ocf_codec(nm_schema, nm_meta.view_of(), nm_entries, nm_blk.view_of(), man_codec)
+        let nm_uri = "$loc/metadata/mcowa-${snap_id}.avro"
+        let _ = try { eng.cache.put(nm_uri, nm_ocf.view_of())? } catch { e => fail .Vfs(e) }
+        ice_cat_write_manifest_list_entry(
+            mut ml_blk, nm_uri, nm_ocf.len().to_i64(), def_spec_id, 0i64, next_seq, snap_id,
+            added_files, added_rows_cnt, .None,
+        )
+        ml_count += 1
+    }
+
+    if eng.tables.remove(tbl_key) is .Some(t) {
+        let aligned: Vec<Vec<columnar.Value>> = Vec.with_capacity(untouched_rows.len() + written_rows_ordered.len())
+        for ur in move untouched_rows { aligned.push(move ur) }
+        for wr in move written_rows_ordered { aligned.push(move wr) }
+        if aligned.len() == kept_all.len() {
+            t.chunks = rows_to_chunks(schema, aligned.view_of())
+        }
+        eng.tables.insert(tbl_key.clone(), move t)
+    }
+
+    if eng.iceberg.file_deleted_pos.remove(tbl_key) is .Some(dmap) {
+        for tp in touched_paths.items_view() { let _ = dmap.remove(tp) }
+        eng.iceberg.file_deleted_pos.insert(tbl_key.clone(), move dmap)
+    }
+    ice_cat_save_file_rows(mut eng, tbl_key, new_frows.view_of())
+    let disp_tbl = iceberg_display_table_name(cat_key, ns_parts, tbl_name)
+    iceberg_record_written_files(mut eng, disp_tbl, wf_entries.view_of(), wf_op)?
+
+    let ml_meta: Vec<(str, str)> = [
+        ("snapshot-id", "$snap_id"),
+        ("sequence-number", "$next_seq"),
+        ("format-version", "$fver"),
+    ]
+    let ml_ocf = ice_cat_build_avro_ocf_codec(ICE_CAT_MANIFEST_LIST_SCHEMA, ml_meta.view_of(), ml_count, ml_blk.view_of(), man_codec)
+    let ml_uri = "$loc/metadata/snap-${snap_id}.avro"
+    let _ = try { eng.cache.put(ml_uri, ml_ocf.view_of())? } catch { e => fail .Vfs(e) }
+
+    let cow_op_str = if added_files == 0 && deleted_files_cnt > 0 { "delete" } else { "overwrite" }
+    let summary_j = iceberg.RJson.Obj([
+        ("operation", .Str(cow_op_str)),
+        ("added-data-files", .Str("$added_files")),
+        ("added-records", .Str("$added_rows_cnt")),
+        ("added-files-size", .Str("$added_bytes")),
+        ("deleted-data-files", .Str("$deleted_files_cnt")),
+        ("deleted-records", .Str("$deleted_rows_cnt")),
+        ("removed-files-size", .Str("$deleted_bytes_cnt")),
+        ("total-data-files", .Str("${kept_data_files + added_files}")),
+        ("total-records", .Str("${kept_data_rows + added_rows_cnt}")),
+        ("total-files-size", .Str("${kept_data_bytes + added_bytes}")),
+        ("total-delete-files", .Str("$tot_del_files")),
+        ("total-position-deletes", .Str("$tot_del_rows")),
+        ("total-equality-deletes", .Str("0")),
+    ])
+    let snap_pairs: Vec<(str, iceberg.RJson)> = [
+        ("snapshot-id", .Int(snap_id)),
+        ("sequence-number", .Int(next_seq)),
+        ("timestamp-ms", .Int(ts_ms)),
+        ("manifest-list", .Str(ml_uri)),
+        ("summary", move summary_j),
+        ("schema-id", .Int(cur_schema_id)),
+    ]
+    if cur_snap_id is .Some(psid) { snap_pairs.push(("parent-snapshot-id", .Int(psid))) }
+    if fver >= 3i64 {
+        let cur_next_rid: i64 = match meta_j.get("next-row-id") { .Some(.Int(v)) => v, _ => 0i64 }
+        snap_pairs.push(("first-row-id", .Int(cur_next_rid)))
+        snap_pairs.push(("added-rows", .Int(added_rows_cnt)))
+    }
+    let commit_body = iceberg.RJson.Obj([
+        ("requirements", .Arr([])),
+        ("updates", .Arr([
+            .Obj([("action", .Str("add-snapshot")), ("snapshot", .Obj(move snap_pairs))]),
+            .Obj([
+                ("action", .Str("set-snapshot-ref")),
+                ("ref-name", .Str("main")),
+                ("type", .Str("branch")),
+                ("snapshot-id", .Int(snap_id)),
+            ]),
+        ])),
+    ]).encode()
+    if (try client.commit_table_mock(mut mock, ns_parts, tbl_name, commit_body)).ok() is .Some(new_ltr) {
+        ice_cat_cache_put_metadata_json(mut eng, new_ltr.metadata_location, new_ltr.metadata_json)
+    }
+    flush_iceberg_http_logs(mut eng, mut client)
+    save_mock_catalog_to_eng(mut eng, mock)
+    save_rest_client_to_eng(mut eng, cat_key, client)
+    true
+}

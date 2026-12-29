@@ -1,0 +1,1171 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave 35: Iceberg Attached Catalog DDL / DML / Scan Integration
+//
+// Wires SQL DDL/DML/TVF operations on attached Iceberg catalogs into
+// IcebergRestCatalog + MockRestCatalog and real on-disk metadata/data files.
+// ============================================================================
+
+priv struct IcebergCatalogRef {
+    cat_key: str
+    ns_parts: Vec<str>
+    tbl_name: str
+    eng_table_key: str
+}
+
+/// Resolve a 1-, 2-, 3-, or 4+-part SQL table identifier against attached Iceberg catalogs.
+priv fn iceberg_resolve_catalog_ref(eng: Engine, raw_name: str) -> Option<IcebergCatalogRef> {
+    let trimmed = raw_name.trim()
+    if trimmed.is_empty() || trimmed.contains("/") || trimmed.contains("://") {
+        return .None
+    }
+    let raw_parts = split_ident_parts_raw(trimmed)
+    if raw_parts.is_empty() { return .None }
+    let first_up = Engine.table_key(raw_parts[0])
+    if raw_parts.len() >= 3 && eng.iceberg.attached.contains(first_up) {
+        let ns: Vec<str> = []
+        for i in 1..(raw_parts.len() - 1) { ns.push(raw_parts[i].clone()) }
+        let tbl = raw_parts[raw_parts.len() - 1].clone()
+        let ek = resolve_table_key(eng, trimmed)
+        return .Some(IcebergCatalogRef { cat_key: first_up, ns_parts: move ns, tbl_name: move tbl, eng_table_key: move ek })
+    }
+    let cur_db = current_attached_db(eng)
+    if !cur_db.is_empty() && eng.iceberg.attached.contains(cur_db) {
+        if raw_parts.len() >= 2 && !eng.attached_dbs.contains(first_up) {
+            let ns: Vec<str> = []
+            for i in 0..(raw_parts.len() - 1) { ns.push(raw_parts[i].clone()) }
+            let tbl = raw_parts[raw_parts.len() - 1].clone()
+            let ek = resolve_table_key(eng, trimmed)
+            return .Some(IcebergCatalogRef { cat_key: cur_db, ns_parts: move ns, tbl_name: move tbl, eng_table_key: move ek })
+        }
+        if raw_parts.len() == 1 {
+            let sc_raw = split_ident_parts_raw(eng.current_schema)
+            let ns: Vec<str> = []
+            if sc_raw.len() >= 2 && Engine.table_key(sc_raw[0]) == cur_db {
+                for i in 1..sc_raw.len() { ns.push(sc_raw[i].clone()) }
+            } else if !sc_raw.is_empty() && Engine.table_key(sc_raw[0]) != cur_db && Engine.table_key(sc_raw[0]) != "MAIN" {
+                for p in sc_raw { ns.push(p.clone()) }
+            } else {
+                let def_sc = (iceberg_get_opt(eng, cur_db, "DEFAULT_SCHEMA") ?? "").trim()
+                if def_sc.is_empty() { return .None }
+                for p in split_ident_parts_raw(def_sc) { ns.push(p.clone()) }
+            }
+            if ns.is_empty() { return .None }
+            let ek = resolve_table_key(eng, trimmed)
+            return .Some(IcebergCatalogRef { cat_key: cur_db, ns_parts: move ns, tbl_name: raw_parts[0].clone(), eng_table_key: move ek })
+        }
+    }
+    .None
+}
+
+priv fn iceberg_resolve_schema_ref(eng: Engine, raw_parts: [str]) -> Option<(str, Vec<str>)> {
+    if raw_parts.len() >= 2 {
+        let c0 = Engine.table_key(raw_parts[0])
+        if eng.iceberg.attached.contains(c0) {
+            let ns: Vec<str> = []
+            for i in 1..raw_parts.len() { ns.push(raw_parts[i].clone()) }
+            return .Some((c0, move ns))
+        }
+    }
+    let cur_db = current_attached_db(eng)
+    if !cur_db.is_empty() && eng.iceberg.attached.contains(cur_db) {
+        let ns: Vec<str> = []
+        for p in raw_parts { ns.push(p.clone()) }
+        if !ns.is_empty() { return .Some((cur_db, move ns)) }
+    }
+    .None
+}
+
+/// Unified Iceberg metadata loader: resolves attached catalog table refs (my_datalake.default.tbl)
+/// via REST/Mock catalog (caching metadata.json into eng.cache) OR falls back to disk URI scan.
+pub fn iceberg_load_metadata_for_eng(
+    mut eng: Engine,
+    target: str,
+) -> (iceberg.TableMetadata, str) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    if iceberg_resolve_catalog_ref(eng, target) is .Some(cref) {
+        if load_rest_client_from_eng(eng, cref.cat_key) is .Some(client)
+            && load_mock_catalog_from_eng(eng) is .Some(mock)
+        {
+            let ltr = try {
+                client.load_table_mock(mut mock, cref.ns_parts.view_of(), cref.tbl_name)?
+            } catch {
+                e => {
+                    flush_iceberg_http_logs(mut eng, mut client)
+                    save_mock_catalog_to_eng(mut eng, mock)
+                    save_rest_client_to_eng(mut eng, cref.cat_key, client)
+                    fail .Ext { ext: "iceberg", message: e.message() }
+                }
+            }
+            flush_iceberg_http_logs(mut eng, mut client)
+            save_mock_catalog_to_eng(mut eng, mock)
+            save_rest_client_to_eng(mut eng, cref.cat_key, client)
+            ice_cat_cache_put_metadata_json(mut eng, ltr.metadata_location, ltr.metadata_json)
+            let parsed = try {
+                let bs: [u8] = ltr.metadata_json
+                iceberg.parse_table_metadata_json(bs)?
+            } catch {
+                e => fail .Ext { ext: "iceberg", message: e.message() }
+            }
+            return (move parsed, ltr.metadata_location)
+        }
+    }
+    try {
+        iceberg_load_metadata_w33(eng.cache, target)?
+    } catch {
+        e => fail .Ext { ext: "iceberg", message: e.message() }
+    }
+}
+
+/// Sync CREATE SCHEMA into attached Iceberg REST / Mock catalog.
+priv fn iceberg_on_create_schema(
+    mut eng: Engine,
+    raw_parts: [str],
+    if_not_exists: bool,
+) fails { engine_core.Error } {
+    let .Some((cat_key, ns_parts)) = iceberg_resolve_schema_ref(eng, raw_parts) else { return }
+    let .Some(client) = load_rest_client_from_eng(eng, cat_key) else { return }
+    let .Some(mock) = load_mock_catalog_from_eng(eng) else { return }
+    let res = try client.create_namespace_mock(mut mock, ns_parts.view_of(), Map.new())
+    flush_iceberg_http_logs(mut eng, mut client)
+    save_mock_catalog_to_eng(mut eng, mock)
+    save_rest_client_to_eng(mut eng, cat_key, client)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            let msg = e.message()
+            if if_not_exists && (msg.contains("AlreadyExistsException") || msg.contains("409")) {
+                return
+            }
+            fail .Bind { message: "Catalog Error: $msg" }
+        }
+    }
+}
+
+/// Recursively widen DuckDB integer / HUGEINT types that have no direct Iceberg primitive equivalent:
+/// TINYINT / SMALLINT / UTINYINT / USMALLINT -> INTEGER, UINTEGER -> BIGINT, HUGEINT -> DECIMAL(38,0).
+priv fn iceberg_widen_type_str(raw_ty: str) -> str {
+    let t = raw_ty.trim()
+    let up = sqlparser.to_upper_ascii(t)
+    if up == "TINYINT" || up == "INT1" || up == "SMALLINT" || up == "INT2" || up == "SHORT"
+        || up == "UTINYINT" || up == "UINT1" || up == "USMALLINT" || up == "UINT2"
+    {
+        return "INTEGER"
+    }
+    if up == "UINTEGER" || up == "UINT4" {
+        return "BIGINT"
+    }
+    if up == "HUGEINT" || up == "INT128" {
+        return "DECIMAL(38,0)"
+    }
+    if t.ends_with("[]") {
+        let iv: view str = t[0..(t.len() - 2)]
+        return "${iceberg_widen_type_str(iv.to_owned())}[]"
+    }
+    if up.starts_with("STRUCT(") && t.ends_with(")") {
+        let iv: view str = t[7..(t.len() - 1)]
+        let parts = split_top_level_commas_str(iv.to_owned())
+        let out_p: Vec<str> = Vec.with_capacity(parts.len())
+        for p in parts {
+            let pt = p.trim()
+            if (try pt.find(" ")).ok() is .Some(sp) {
+                let nv: view str = pt[0..sp]
+                let tv: view str = pt[(sp + 1)..pt.len()]
+                out_p.push("${nv.to_owned().trim()} ${iceberg_widen_type_str(tv.to_owned())}")
+            } else {
+                out_p.push(pt)
+            }
+        }
+        return "STRUCT(${std.text.join(out_p, ", ")})"
+    }
+    if up.starts_with("MAP(") && t.ends_with(")") {
+        let iv: view str = t[4..(t.len() - 1)]
+        let parts = split_top_level_commas_str(iv.to_owned())
+        if parts.len() == 2 {
+            return "MAP(${iceberg_widen_type_str(parts[0])}, ${iceberg_widen_type_str(parts[1])})"
+        }
+    }
+    t
+}
+
+priv fn iceberg_expr_has_collate(arena: sqlparser.AstArena, eid: sqlparser.ExprId, depth: u32) -> bool {
+    if depth >= 32u32 { return false }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .Collate { .. } => true
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. } =>
+            iceberg_expr_has_collate(arena, expr, nd)
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } =>
+            iceberg_expr_has_collate(arena, left, nd) || iceberg_expr_has_collate(arena, right, nd)
+        .FuncCall { args, .. } => {
+            for a in args { if iceberg_expr_has_collate(arena, a, nd) { return true } }
+            false
+        }
+        .ListLit(items) => {
+            for a in items { if iceberg_expr_has_collate(arena, a, nd) { return true } }
+            false
+        }
+        .StructLit(pairs) => {
+            for p in pairs { if iceberg_expr_has_collate(arena, p.1, nd) { return true } }
+            false
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(o) && iceberg_expr_has_collate(arena, o, nd) { return true }
+            for w in whens {
+                if iceberg_expr_has_collate(arena, w.0, nd) || iceberg_expr_has_collate(arena, w.1, nd) { return true }
+            }
+            if else_expr is .Some(e) && iceberg_expr_has_collate(arena, e, nd) { return true }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn iceberg_query_has_collate(arena: sqlparser.AstArena, qid: sqlparser.QueryId) -> bool {
+    match arena.queries[qid.raw.to_u64()] {
+        .Select(st) => {
+            for it in st.items {
+                if iceberg_expr_has_collate(arena, it.expr, 0u32) { return true }
+            }
+            false
+        }
+        .SetOp { left, right, .. } =>
+            iceberg_query_has_collate(arena, left) || iceberg_query_has_collate(arena, right)
+        _ => false
+    }
+}
+
+/// Validate Iceberg-specific CREATE [OR REPLACE] TABLE constraints & column modifiers BEFORE touching any existing table.
+priv fn iceberg_validate_create_table_ddl(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    args: CreateTableStmtArgs,
+) fails { engine_core.Error } {
+    if args.temp { return }
+    let .Some(_) = iceberg_resolve_catalog_ref(eng, args.name) else { return }
+    let cur_sql = eng.current_query
+    let cur_up = sqlparser.to_upper_ascii(cur_sql)
+    // 1. Reject unsupported constraints (only NOT NULL is supported)
+    if !args.primary_keys.is_empty() || !args.unique_cols.is_empty() || !args.check_exprs.is_empty()
+        || cur_up.contains(" FOREIGN KEY") || cur_up.contains(" REFERENCES ")
+    {
+        fail .Bind { message: "Not implemented Error: Only NOT NULL constraints are supported for Iceberg tables" }
+    }
+    // 2. Reject generated columns
+    if !args.generated_cols.is_empty() {
+        fail .Bind { message: "Not implemented Error: Generated columns are not supported for Iceberg tables" }
+    }
+    // 3. Reject column collations (column defs & CTAS expressions)
+    for col in args.columns {
+        if sqlparser.to_upper_ascii(col.1).contains(" COLLATE ") {
+            fail .Bind { message: "Not implemented Error: Column collations are not supported for Iceberg tables" }
+        }
+    }
+    if args.as_query is .Some(qid) && iceberg_query_has_collate(arena, qid) {
+        fail .Bind { message: "Not implemented Error: Column collations are not supported for Iceberg tables" }
+    }
+    // 4. Reject column compression
+    if cur_up.contains("USING COMPRESSION") {
+        fail .Bind { message: "Not implemented Error: Column compression is not supported for Iceberg tables" }
+    }
+    // 5. Validate WITH ('write.target-file-size-bytes' = ...) upfront before running CTAS!
+    let wraw = eng.iceberg.last_create_with
+    if !wraw.is_empty() {
+        let pmap = ice_cat_parse_with_props(wraw)
+        if pmap.get_view("write.target-file-size-bytes") is .Some(tfs) {
+            let _ = ice_cat_parse_byte_size_str(tfs.to_owned(), "write.target-file-size-bytes")?
+        }
+    }
+}
+
+/// Reject ALTER TABLE DROP COLUMN on Iceberg tables when column is referenced by active sort order,
+/// active partition spec (including void transforms), or identifier-field-ids.
+priv fn iceberg_validate_drop_column(
+    eng: Engine,
+    raw_name: str,
+    col_name: str,
+) fails { engine_core.Error } {
+    let .Some(cref) = iceberg_resolve_catalog_ref(eng, raw_name) else { return }
+    let .Some(client) = load_rest_client_from_eng(eng, cref.cat_key) else { return }
+    let .Some(mock) = load_mock_catalog_from_eng(eng) else { return }
+    let .Some(ltr) = (try client.load_table_mock(mut mock, cref.ns_parts.view_of(), cref.tbl_name)).ok() else { return }
+    let .Some(meta_j) = (try iceberg.RJson.parse(ltr.metadata_json)).ok() else { return }
+    let cur_sid: i64 = match meta_j.get("current-schema-id") { .Some(.Int(v)) => v, _ => 0i64 }
+    let cur_sch_opt: Option<iceberg.RJson> = .None
+    if meta_j.get("schemas") is .Some(.Arr(schs)) {
+        for sc in schs {
+            if sc.get("schema-id") == .Some(.Int(cur_sid)) { cur_sch_opt = .Some(sc.clone()); break }
+        }
+    }
+    let .Some(cur_sch) = cur_sch_opt else { return }
+    let n2i = ice_cat_schema_name_to_id(cur_sch)
+    let .Some(fid) = n2i.lookup(sqlparser.to_upper_ascii(col_name)) else { return }
+
+    // 1. Check identifier-field-ids
+    if cur_sch.get("identifier-field-ids") is .Some(.Arr(idfs)) {
+        for idv in idfs {
+            if idv == .Int(fid) {
+                fail .Bind { message: "Invalid Input Error: Cannot drop identifier field column '$col_name'" }
+            }
+        }
+    }
+    // 2. Check active sort order
+    let def_oid: i64 = match meta_j.get("default-sort-order-id") { .Some(.Int(v)) => v, _ => 0i64 }
+    if def_oid > 0 {
+        if meta_j.get("sort-orders") is .Some(.Arr(sos)) {
+            for so in sos {
+                if so.get("order-id") == .Some(.Int(def_oid)) {
+                    if so.get("fields") is .Some(.Arr(sfs)) {
+                        for sf in sfs {
+                            if sf.get("source-id") == .Some(.Int(fid)) {
+                                fail .Bind { message: "Invalid Input Error: Cannot drop column '$col_name' because the active sort order depends on it" }
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    // 3. Check active partition spec (including void transforms!)
+    let def_spid: i64 = match meta_j.get("default-spec-id") { .Some(.Int(v)) => v, _ => 0i64 }
+    if meta_j.get("partition-specs") is .Some(.Arr(sps)) {
+        for sp in sps {
+            if sp.get("spec-id") == .Some(.Int(def_spid)) {
+                if sp.get("fields") is .Some(.Arr(pfs)) {
+                    for pf in pfs {
+                        if pf.get("source-id") == .Some(.Int(fid)) {
+                            fail .Bind { message: "Invalid Input Error: Cannot drop column '$col_name' because partition spec references it" }
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
+}
+
+/// Reject ALTER TABLE ALTER COLUMN TYPE when active sort order depends on the column.
+priv fn iceberg_validate_alter_type(
+    eng: Engine,
+    raw_name: str,
+    col_name: str,
+) fails { engine_core.Error } {
+    let .Some(cref) = iceberg_resolve_catalog_ref(eng, raw_name) else { return }
+    let .Some(client) = load_rest_client_from_eng(eng, cref.cat_key) else { return }
+    let .Some(mock) = load_mock_catalog_from_eng(eng) else { return }
+    let .Some(ltr) = (try client.load_table_mock(mut mock, cref.ns_parts.view_of(), cref.tbl_name)).ok() else { return }
+    let .Some(meta_j) = (try iceberg.RJson.parse(ltr.metadata_json)).ok() else { return }
+    let cur_sid: i64 = match meta_j.get("current-schema-id") { .Some(.Int(v)) => v, _ => 0i64 }
+    let cur_sch_opt: Option<iceberg.RJson> = .None
+    if meta_j.get("schemas") is .Some(.Arr(schs)) {
+        for sc in schs {
+            if sc.get("schema-id") == .Some(.Int(cur_sid)) { cur_sch_opt = .Some(sc.clone()); break }
+        }
+    }
+    let .Some(cur_sch) = cur_sch_opt else { return }
+    let n2i = ice_cat_schema_name_to_id(cur_sch)
+    let .Some(fid) = n2i.lookup(sqlparser.to_upper_ascii(col_name)) else { return }
+    let def_oid: i64 = match meta_j.get("default-sort-order-id") { .Some(.Int(v)) => v, _ => 0i64 }
+    if def_oid > 0 {
+        if meta_j.get("sort-orders") is .Some(.Arr(sos)) {
+            for so in sos {
+                if so.get("order-id") == .Some(.Int(def_oid)) {
+                    if so.get("fields") is .Some(.Arr(sfs)) {
+                        for sf in sfs {
+                            if sf.get("source-id") == .Some(.Int(fid)) {
+                                fail .Bind { message: "Invalid Input Error: Cannot alter type of column '$col_name' because the active sort order depends on it" }
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn ice_cat_sort_orders_match(existing_so: iceberg.RJson, want_items: [IceSortItem]) -> bool {
+    let .Some(.Arr(fs)) = existing_so.get("fields") else { return want_items.is_empty() }
+    if fs.len() != want_items.len() { return false }
+    for i in 0..fs.len() {
+        let f = fs[i]
+        let wi = want_items[i]
+        let sid_ok = f.get("source-id") == .Some(.Int(wi.source_id))
+        let tr_ok = f.get("transform") == .Some(.Str(wi.transform.clone()))
+        let dir_s = if wi.desc { "desc" } else { "asc" }
+        let no_s = if wi.nulls_first { "nulls-first" } else { "nulls-last" }
+        if !sid_ok || !tr_ok || f.get("direction") != .Some(.Str(dir_s)) || f.get("null-order") != .Some(.Str(no_s)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ice_cat_part_specs_match(existing_sp: iceberg.RJson, new_sp: iceberg.RJson) -> bool {
+    let .Some(.Arr(efs)) = existing_sp.get("fields") else { return false }
+    let .Some(.Arr(nfs)) = new_sp.get("fields") else { return false }
+    if efs.len() != nfs.len() { return false }
+    for i in 0..efs.len() {
+        if efs[i].get("source-id") != nfs[i].get("source-id")
+            || efs[i].get("transform") != nfs[i].get("transform")
+            || efs[i].get("name") != nfs[i].get("name")
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// Sync DROP SCHEMA into attached Iceberg REST / Mock catalog (enforcing Glue CASCADE rule).
+priv fn iceberg_on_drop_schema(
+    mut eng: Engine,
+    raw_parts: [str],
+    if_exists: bool,
+    cascade: bool,
+) fails { engine_core.Error } {
+    let .Some((cat_key, ns_parts)) = iceberg_resolve_schema_ref(eng, raw_parts) else { return }
+    let ep_type = sqlparser.to_upper_ascii((iceberg_get_opt(eng, cat_key, "ENDPOINT_TYPE") ?? "").trim())
+    if ep_type == "GLUE" && !cascade {
+        fail .Exec { message: "Not implemented Error: DROP SCHEMA without CASCADE is not supported for AWS Glue" }
+    }
+    if ep_type != "GLUE" && cascade {
+        fail .Exec { message: "Not implemented Error: DROP SCHEMA <schema_name> CASCADE is not supported for Iceberg schemas currently" }
+    }
+    let .Some(client) = load_rest_client_from_eng(eng, cat_key) else { return }
+    let .Some(mock) = load_mock_catalog_from_eng(eng) else { return }
+    if cascade {
+        if (try client.list_tables_mock(mut mock, ns_parts.view_of())).ok() is .Some(tbls) {
+            for t in tbls {
+                let _ = try client.drop_table_mock(mut mock, ns_parts.view_of(), t)
+            }
+        }
+    }
+    let res = try client.drop_namespace_mock(mut mock, ns_parts.view_of())
+    flush_iceberg_http_logs(mut eng, mut client)
+    save_mock_catalog_to_eng(mut eng, mock)
+    save_rest_client_to_eng(mut eng, cat_key, client)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            let msg = e.message()
+            if if_exists && (msg.contains("NoSuchNamespaceException") || msg.contains("404")) {
+                return
+            }
+            fail .Exec { message: msg }
+        }
+    }
+}
+
+priv fn ice_cat_send_create_table_rest(
+    mut client: iceberg.IcebergRestCatalog,
+    mut mock: iceberg.MockRestCatalog,
+    ns_parts: [str],
+    tbl_name: str,
+    schema_j: iceberg.RJson,
+    spec_j: iceberg.RJson,
+    order_j: iceberg.RJson,
+    props: Map<str, str>,
+) -> iceberg.LoadTableResponse fails { iceberg.Error } {
+    let enc_ns = iceberg.encode_rest_namespace(ns_parts, client.config.namespace_separator)
+    let path = client.config.api_path("/namespaces/$enc_ns/tables")
+    let ppairs: Vec<(str, iceberg.RJson)> = []
+    for k in props.keys_view() {
+        if props.lookup(k) is .Some(v) { ppairs.push((k.clone(), .Str(v))) }
+    }
+    let body_pairs: Vec<(str, iceberg.RJson)> = [
+        ("name", .Str(tbl_name.clone())),
+        ("schema", schema_j.clone()),
+        ("partition-spec", spec_j.clone()),
+        ("write-order", order_j.clone()),
+        ("properties", .Obj(move ppairs)),
+        ("stage-create", .Bool(client.config.stage_create_tables)),
+    ]
+    let resp = client.send_mock(mut mock, "POST", path, iceberg.RJson.Obj(move body_pairs).encode(), true, .None)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail .Metadata { message: "Iceberg REST create_table failed (HTTP ${resp.status}): ${resp.body}" }
+    }
+    if client.config.stage_create_tables {
+        let staged_j = iceberg.RJson.parse(resp.body)?
+        let meta_j = staged_j.get("metadata") ?? iceberg.RJson.Obj([])
+        let uuid = match meta_j.get("table-uuid") {
+            .Some(.Str(u)) => u
+            _ => ""
+        }
+        let reqs: Vec<iceberg.RJson> = [.Obj([("type", .Str("assert-create"))])]
+        let upds: Vec<iceberg.RJson> = [.Obj([("action", .Str("assign-uuid")), ("uuid", .Str(uuid))])]
+        let commit_body = iceberg.RJson.Obj([("requirements", .Arr(move reqs)), ("updates", .Arr(move upds))]).encode()
+        return client.commit_table_mock(mut mock, ns_parts, tbl_name, commit_body)?
+    }
+    client.load_table_mock(mut mock, ns_parts, tbl_name)?
+}
+
+/// Sync CREATE [OR REPLACE] TABLE (and CTAS) into attached Iceberg REST / Mock catalog
+/// and write real metadata.json + Parquet/Avro artifacts for any CTAS rows.
+priv fn iceberg_on_create_table(
+    mut eng: Engine,
+    tbl_key: str,
+    raw_name: str,
+    schema: columnar.Schema,
+    ctas_chunks: [columnar.DataChunk],
+    or_replace: bool,
+    if_not_exists: bool,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let part_raw = eng.iceberg.last_create_partitioned_by.clone()
+    let sort_raw = eng.iceberg.last_create_sorted_by.clone()
+    let with_raw = eng.iceberg.last_create_with.clone()
+    eng.iceberg.last_create_partitioned_by = ""
+    eng.iceberg.last_create_sorted_by = ""
+    eng.iceberg.last_create_with = ""
+    let .Some(cref) = iceberg_resolve_catalog_ref(eng, raw_name) else { return }
+    if !part_raw.is_empty() { eng.iceberg.table_partitioned_by.insert(tbl_key.clone(), part_raw.clone()) }
+    if !sort_raw.is_empty() { eng.iceberg.table_sorted_by.insert(tbl_key.clone(), sort_raw.clone()) }
+    let .Some(client) = load_rest_client_from_eng(eng, cref.cat_key) else { return }
+    let .Some(mock) = load_mock_catalog_from_eng(eng) else { return }
+
+    let (schema_j, _) = ice_cat_build_schema_rjson(eng, tbl_key, schema, 0i64, .None, 1i64)
+    if !sort_raw.is_empty() {
+        if (try ice_cat_validate_sort_spec(sort_raw, schema_j)) is .Err(e) {
+            let _ = eng.tables.remove(tbl_key)
+            fail e
+        }
+    }
+    let spec_j = ice_cat_parse_partition_spec_rjson(part_raw, schema_j, 0i64, 1000i64)
+    let sort_items = ice_cat_parse_sort_items(eng, sort_raw, schema_j)
+    let order_id: i64 = if sort_items.is_empty() { 0i64 } else { 1i64 }
+    let order_j = ice_cat_sort_items_to_rjson(sort_items.view_of(), order_id)
+    let props = ice_cat_parse_with_props(with_raw)
+    if props.get_view("write.target-file-size-bytes") is .Some(tfs) {
+        if (try ice_cat_parse_byte_size_str(tfs.to_owned(), "write.target-file-size-bytes")) is .Err(e) {
+            let _ = eng.tables.remove(tbl_key)
+            fail e
+        }
+    }
+    if props.get_view("comment") is .Some(cm) {
+        eng.comments.insert("TABLE:$tbl_key", cm.to_owned())
+    } else if or_replace {
+        let _ = eng.comments.remove("TABLE:$tbl_key")
+    }
+    if !props.contains("format-version") {
+        let def_fv = (eng.settings.lookup("ICEBERG_DEFAULT_FORMAT_VERSION") ?? "2").trim()
+        if def_fv == "2" || def_fv == "3" {
+            props.insert("format-version", def_fv)
+        }
+    }
+
+    let replaced_in_place: Option<iceberg.LoadTableResponse> = .None
+    if or_replace {
+        if (try client.load_table_mock(mut mock, cref.ns_parts.view_of(), cref.tbl_name)).ok() is .Some(ex_ltr) {
+            if (try iceberg.RJson.parse(ex_ltr.metadata_json)).ok() is .Some(ex_mj) {
+                let max_sid: i64 = 0
+                if ex_mj.get("schemas") is .Some(.Arr(schs)) {
+                    for sc in schs { if sc.get("schema-id") is .Some(.Int(id)) && id > max_sid { max_sid = id } }
+                }
+                let next_sid = max_sid + 1i64
+                let last_cid: i64 = match ex_mj.get("last-column-id") { .Some(.Int(v)) => v, _ => 0i64 }
+                let (rep_schema_j, _) = ice_cat_build_schema_rjson(eng, tbl_key, schema, next_sid, .None, last_cid + 1i64)
+                let rep_upds: Vec<iceberg.RJson> = [
+                    .Obj([("action", .Str("add-schema")), ("schema", rep_schema_j.clone())]),
+                    .Obj([("action", .Str("set-current-schema")), ("schema-id", .Int(next_sid))]),
+                ]
+                let max_sp: i64 = 0
+                let last_pid: i64 = match ex_mj.get("last-partition-id") { .Some(.Int(v)) => v, _ => 999i64 }
+                if ex_mj.get("partition-specs") is .Some(.Arr(sps)) {
+                    for sp in sps { if sp.get("spec-id") is .Some(.Int(id)) && id > max_sp { max_sp = id } }
+                }
+                let rep_spec_j = ice_cat_parse_partition_spec_rjson(part_raw, rep_schema_j, max_sp + 1i64, last_pid + 1i64)
+                rep_upds.push(.Obj([("action", .Str("add-spec")), ("spec", move rep_spec_j)]))
+                rep_upds.push(.Obj([("action", .Str("set-default-spec")), ("spec-id", .Int(max_sp + 1i64))]))
+                let rep_sitems = ice_cat_parse_sort_items(eng, sort_raw, rep_schema_j)
+                if rep_sitems.is_empty() {
+                    rep_upds.push(.Obj([("action", .Str("set-default-sort-order")), ("sort-order-id", .Int(0i64))]))
+                } else {
+                    let max_oid: i64 = 0
+                    if ex_mj.get("sort-orders") is .Some(.Arr(sos)) {
+                        for so in sos { if so.get("order-id") is .Some(.Int(id)) && id > max_oid { max_oid = id } }
+                    }
+                    let rep_order_j = ice_cat_sort_items_to_rjson(rep_sitems.view_of(), max_oid + 1i64)
+                    rep_upds.push(.Obj([("action", .Str("add-sort-order")), ("sort-order", move rep_order_j)]))
+                    rep_upds.push(.Obj([("action", .Str("set-default-sort-order")), ("sort-order-id", .Int(max_oid + 1i64))]))
+                }
+                let ppairs: Vec<(str, iceberg.RJson)> = []
+                for pk in props.keys_view() {
+                    if pk != "format-version" {
+                        if props.get_view(pk) is .Some(pv) { ppairs.push((pk.clone(), .Str(pv.to_owned()))) }
+                    }
+                }
+                if !ppairs.is_empty() {
+                    rep_upds.push(.Obj([("action", .Str("set-properties")), ("updates", .Obj(move ppairs))]))
+                }
+                if !props.contains("comment") {
+                    rep_upds.push(.Obj([("action", .Str("remove-properties")), ("removals", .Arr([.Str("comment")]))]))
+                }
+                let cbody = iceberg.RJson.Obj([("requirements", .Arr([])), ("updates", .Arr(move rep_upds))]).encode()
+                let _ = try client.commit_table_mock(mut mock, cref.ns_parts.view_of(), cref.tbl_name, cbody)
+                if (try client.load_table_mock(mut mock, cref.ns_parts.view_of(), cref.tbl_name)).ok() is .Some(reloaded) {
+                    replaced_in_place = .Some(move reloaded)
+                }
+            }
+        }
+    }
+    let create_res: Result<iceberg.LoadTableResponse, iceberg.Error> = match replaced_in_place {
+        .Some(rltr) => .Ok(move rltr)
+        .None => try ice_cat_send_create_table_rest(
+            mut client, mut mock, cref.ns_parts.view_of(), cref.tbl_name,
+            schema_j, spec_j, order_j, props,
+        )
+    }
+    flush_iceberg_http_logs(mut eng, mut client)
+    save_mock_catalog_to_eng(mut eng, mock)
+    save_rest_client_to_eng(mut eng, cref.cat_key, client)
+
+    let ltr = match create_res {
+        .Ok(r) => move r
+        .Err(e) => {
+            let em = e.message()
+            if if_not_exists && (em.contains("AlreadyExistsException") || em.contains("409")) {
+                return
+            }
+            let _ = eng.tables.remove(tbl_key)
+            fail .Exec { message: em }
+        }
+    }
+    ice_cat_cache_put_metadata_json(mut eng, ltr.metadata_location, ltr.metadata_json)
+    ice_cat_save_file_rows(mut eng, tbl_key, [])
+
+    let total_rows: u64 = 0
+    for ch in ctas_chunks { total_rows += ch.row_count }
+    if total_rows == 0 && or_replace {
+        ice_cat_commit_data_snapshot(
+            mut eng, tbl_key, cref.cat_key, cref.ns_parts.view_of(), cref.tbl_name,
+            schema, [], "overwrite", true,
+        )?
+    }
+    if total_rows > 0 {
+        eng.iceberg.pending_write_op = "CTAS"
+        let eff_chunks: Vec<columnar.DataChunk> = if !sort_items.is_empty() {
+            let rows = chunks_to_rows(schema, ctas_chunks)
+            ice_cat_sort_rows_by_items(schema, mut rows, sort_items.view_of())
+            let sc = rows_to_chunks(schema, rows.view_of())
+            if eng.tables.remove(tbl_key) is .Some(t) {
+                t.chunks = sc.clone()
+                eng.tables.insert(tbl_key.clone(), move t)
+            }
+            move sc
+        } else {
+            ctas_chunks.to_vec()
+        }
+        ice_cat_commit_data_snapshot(
+            mut eng, tbl_key, cref.cat_key, cref.ns_parts.view_of(), cref.tbl_name,
+            schema, eff_chunks.view_of(), "append", true,
+        )?
+    }
+}
+
+/// Sync INSERT INTO rows into attached Iceberg REST / Mock catalog (sorting if SORTED BY is set).
+priv fn iceberg_on_insert_rows(
+    mut eng: Engine,
+    tbl_key: str,
+    raw_name: str,
+    schema: columnar.Schema,
+    added_rows: [Vec<columnar.Value>],
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let .Some(cref) = iceberg_resolve_catalog_ref(eng, raw_name) else { return }
+    if added_rows.is_empty() { return }
+    let eff_rows: Vec<Vec<columnar.Value>> = added_rows.to_vec()
+    let sort_raw = eng.iceberg.table_sorted_by.lookup(tbl_key) ?? ""
+    if !sort_raw.is_empty() {
+        let (schema_j, _) = ice_cat_build_schema_rjson(eng, tbl_key, schema, 0i64, .None, 1i64)
+        let sitems = ice_cat_parse_sort_items(eng, sort_raw, schema_j)
+        if !sitems.is_empty() {
+            ice_cat_sort_rows_by_items(schema, mut eff_rows, sitems.view_of())
+            if eng.tables.remove(tbl_key) is .Some(t) {
+                let all_r = chunks_to_rows(schema, t.chunks.view_of())
+                if all_r.len() >= eff_rows.len() {
+                    let base = all_r.len() - eff_rows.len()
+                    for i in 0..eff_rows.len() {
+                        all_r[base + i] = eff_rows[i].clone()
+                    }
+                    t.chunks = rows_to_chunks(schema, all_r.view_of())
+                }
+                eng.tables.insert(tbl_key.clone(), move t)
+            }
+        }
+    }
+    let write_chunks = rows_to_chunks(schema, eff_rows.view_of())
+    ice_cat_commit_data_snapshot(
+        mut eng, tbl_key, cref.cat_key, cref.ns_parts.view_of(), cref.tbl_name,
+        schema, write_chunks.view_of(), "append", false,
+    )?
+}
+
+/// Sync DELETE / UPDATE (copy-on-write snapshot commit) into attached Iceberg REST / Mock catalog.
+priv fn iceberg_on_rewrite_table_rows(
+    mut eng: Engine,
+    tbl_key: str,
+    raw_name: str,
+    schema: columnar.Schema,
+    kept_chunks: [columnar.DataChunk],
+    op: str,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let .Some(cref) = iceberg_resolve_catalog_ref(eng, raw_name) else { return }
+    ice_cat_commit_data_snapshot(
+        mut eng, tbl_key, cref.cat_key, cref.ns_parts.view_of(), cref.tbl_name,
+        schema, kept_chunks, op, true,
+    )?
+}
+
+/// Sync DELETE / UPDATE / MERGE via merge-on-read position delete files (or COW if table property specifies).
+priv fn iceberg_on_mor_delete_or_update(
+    mut eng: Engine,
+    tbl_key: str,
+    raw_name: str,
+    schema: columnar.Schema,
+    deleted_row_idxs: [u64],
+    added_rows: [Vec<columnar.Value>],
+    kept_chunks: [columnar.DataChunk],
+    mode_prop_key: str,
+    merge_ins_count: u64 = 0u64,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let .Some(cref) = iceberg_resolve_catalog_ref(eng, raw_name) else { return }
+    ice_cat_commit_mor_delete_or_update(
+        mut eng, tbl_key, cref.cat_key, cref.ns_parts.view_of(), cref.tbl_name,
+        schema, deleted_row_idxs, added_rows, kept_chunks, mode_prop_key, merge_ins_count,
+    )?
+}
+
+/// Sync DROP TABLE into attached Iceberg REST / Mock catalog.
+priv fn iceberg_on_drop_table(
+    mut eng: Engine,
+    tbl_key: str,
+    raw_name: str,
+    if_exists: bool,
+) fails { engine_core.Error } {
+    let .Some(cref) = iceberg_resolve_catalog_ref(eng, raw_name) else { return }
+    let _ = eng.iceberg.file_rows.remove(tbl_key)
+    let _ = eng.iceberg.file_deleted_pos.remove(tbl_key)
+    let _ = eng.iceberg.table_partitioned_by.remove(tbl_key)
+    let _ = eng.iceberg.table_sorted_by.remove(tbl_key)
+    iceberg_clear_table_coltypes(mut eng, tbl_key)
+    let .Some(client) = load_rest_client_from_eng(eng, cref.cat_key) else { return }
+    let .Some(mock) = load_mock_catalog_from_eng(eng) else { return }
+    let res = try client.drop_table_mock(mut mock, cref.ns_parts.view_of(), cref.tbl_name)
+    flush_iceberg_http_logs(mut eng, mut client)
+    save_mock_catalog_to_eng(mut eng, mock)
+    save_rest_client_to_eng(mut eng, cref.cat_key, client)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            if if_exists && (e.message().contains("NoSuchTableException") || e.message().contains("404")) {
+                return
+            }
+            fail .Exec { message: e.message() }
+        }
+    }
+}
+
+/// Sync ALTER TABLE ... RENAME TO ... into attached Iceberg REST / Mock catalog.
+priv fn iceberg_on_rename_table(
+    mut eng: Engine,
+    old_key: str,
+    new_key: str,
+    old_name: str,
+    new_name: str,
+) fails { engine_core.Error } {
+    let .Some(src_ref) = iceberg_resolve_catalog_ref(eng, old_name) else { return }
+    let dst_tbl = last_ident_part_raw(new_name)
+    if eng.iceberg.file_rows.remove(old_key) is .Some(v) {
+        eng.iceberg.file_rows.insert(new_key.clone(), move v)
+    }
+    if eng.iceberg.table_partitioned_by.remove(old_key) is .Some(v) {
+        eng.iceberg.table_partitioned_by.insert(new_key.clone(), move v)
+    }
+    if eng.iceberg.table_sorted_by.remove(old_key) is .Some(v) {
+        eng.iceberg.table_sorted_by.insert(new_key.clone(), move v)
+    }
+    iceberg_rename_table_coltypes(mut eng, old_key, new_key)
+    let .Some(client) = load_rest_client_from_eng(eng, src_ref.cat_key) else { return }
+    let .Some(mock) = load_mock_catalog_from_eng(eng) else { return }
+    let res = try client.rename_table_mock(
+        mut mock, src_ref.ns_parts.view_of(), src_ref.tbl_name,
+        src_ref.ns_parts.view_of(), dst_tbl,
+    )
+    flush_iceberg_http_logs(mut eng, mut client)
+    save_mock_catalog_to_eng(mut eng, mock)
+    save_rest_client_to_eng(mut eng, src_ref.cat_key, client)
+    if res is .Err(e) {
+        fail .Exec { message: e.message() }
+    }
+}
+
+/// Sync ALTER TABLE schema changes (ADD/DROP/RENAME/ALTER TYPE) to Iceberg REST catalog.
+priv fn iceberg_on_alter_schema(
+    mut eng: Engine,
+    tbl_key: str,
+    raw_name: str,
+    new_schema: columnar.Schema,
+) fails { engine_core.Error } {
+    let .Some(cref) = iceberg_resolve_catalog_ref(eng, raw_name) else { return }
+    let .Some(client) = load_rest_client_from_eng(eng, cref.cat_key) else { return }
+    let .Some(mock) = load_mock_catalog_from_eng(eng) else { return }
+    let ltr = match (try client.load_table_mock(mut mock, cref.ns_parts.view_of(), cref.tbl_name)) {
+        .Ok(r) => move r
+        .Err(_) => return
+    }
+    let meta_j = match (try iceberg.RJson.parse(ltr.metadata_json)) {
+        .Ok(j) => move j
+        .Err(_) => return
+    }
+    let cur_sid: i64 = match meta_j.get("current-schema-id") { .Some(.Int(v)) => v, _ => 0i64 }
+    let last_cid: i64 = match meta_j.get("last-column-id") { .Some(.Int(v)) => v, _ => 0i64 }
+    let max_sid: i64 = cur_sid
+    let prev_map: Map<str, i64> = Map.new()
+    if meta_j.get("schemas") is .Some(.Arr(schs)) {
+        for sc in schs {
+            if sc.get("schema-id") is .Some(.Int(sid)) {
+                if sid > max_sid { max_sid = sid }
+                if sid == cur_sid { prev_map = ice_cat_schema_name_to_id(sc) }
+            }
+        }
+    }
+    let next_sid = max_sid + 1i64
+    let (new_sch_j, new_last_cid) = ice_cat_build_schema_rjson(
+        eng, tbl_key, new_schema, next_sid, .Some(prev_map), last_cid + 1i64,
+    )
+    let commit_body = iceberg.RJson.Obj([
+        ("requirements", .Arr([])),
+        ("updates", .Arr([
+            .Obj([
+                ("action", .Str("add-schema")),
+                ("schema", move new_sch_j),
+                ("last-column-id", .Int(if new_last_cid > last_cid { new_last_cid } else { last_cid })),
+            ]),
+            .Obj([
+                ("action", .Str("set-current-schema")),
+                ("schema-id", .Int(next_sid)),
+            ]),
+        ])),
+    ]).encode()
+    let _ = try client.commit_table_mock(mut mock, cref.ns_parts.view_of(), cref.tbl_name, commit_body)
+    flush_iceberg_http_logs(mut eng, mut client)
+    save_mock_catalog_to_eng(mut eng, mock)
+    save_rest_client_to_eng(mut eng, cref.cat_key, client)
+}
+
+/// Fast-path chunk wrapper for iceberg_on_insert_rows.
+priv fn iceberg_on_insert_chunks(
+    mut eng: Engine,
+    tbl_key: str,
+    raw_name: str,
+    schema: columnar.Schema,
+    added_chunks: [columnar.DataChunk],
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    if iceberg_resolve_catalog_ref(eng, raw_name).is_none() { return }
+    let rows = chunks_to_rows(schema, added_chunks)
+    iceberg_on_insert_rows(mut eng, tbl_key, raw_name, schema, rows.view_of())?
+}
+
+/// Sync COMMENT ON TABLE / COLUMN to attached Iceberg REST / Mock catalog.
+priv fn iceberg_on_comment_on(
+    mut eng: Engine,
+    target_kind: str,
+    object_name: str,
+    sub_name: str,
+    comment: Option<str>,
+) fails { engine_core.Error } {
+    let kind = sqlparser.to_upper_ascii(target_kind.trim())
+    if kind == "TABLE" {
+        let .Some(cref) = iceberg_resolve_catalog_ref(eng, object_name) else { return }
+        let .Some(client) = load_rest_client_from_eng(eng, cref.cat_key) else { return }
+        let .Some(mock) = load_mock_catalog_from_eng(eng) else { return }
+        let upds: Vec<iceberg.RJson> = match comment {
+            .Some(c) => [.Obj([("action", .Str("set-properties")), ("updates", .Obj([("comment", .Str(c.clone()))]))])]
+            .None => [.Obj([("action", .Str("remove-properties")), ("removals", .Arr([.Str("comment")]))])]
+        }
+        let body = iceberg.RJson.Obj([("requirements", .Arr([])), ("updates", .Arr(move upds))]).encode()
+        let _ = try client.commit_table_mock(mut mock, cref.ns_parts.view_of(), cref.tbl_name, body)
+        flush_iceberg_http_logs(mut eng, mut client)
+        save_mock_catalog_to_eng(mut eng, mock)
+        save_rest_client_to_eng(mut eng, cref.cat_key, client)
+        return
+    }
+    if kind == "COLUMN" {
+        let tbl_part = if !sub_name.trim().is_empty() {
+            object_name.trim()
+        } else if split_last_dot_ident(object_name) is .Some((tp, _)) {
+            tp
+        } else {
+            return
+        }
+        let tkey = resolve_table_key(eng, tbl_part)
+        let sch_opt: Option<columnar.Schema> = match eng.tables.get_view(tkey) {
+            .Some(t) => .Some(t.schema.clone())
+            .None => .None
+        }
+        if sch_opt is .Some(sc) {
+            iceberg_on_alter_schema(mut eng, tkey, tbl_part, sc)?
+        }
+    }
+}
+
+/// Sync ALTER TABLE ... SET/RESET PARTITIONED BY / SORTED BY / SET (...) / RESET (...) to Iceberg REST catalog.
+priv fn iceberg_on_alter_layout(
+    mut eng: Engine,
+    tbl_key: str,
+    raw_name: str,
+    action: str,
+    spec_str: str,
+    schema: columnar.Schema,
+) fails { engine_core.Error } {
+    let .Some(cref) = iceberg_resolve_catalog_ref(eng, raw_name) else { return }
+    let .Some(client) = load_rest_client_from_eng(eng, cref.cat_key) else { return }
+    let .Some(mock) = load_mock_catalog_from_eng(eng) else { return }
+    let ltr = match (try client.load_table_mock(mut mock, cref.ns_parts.view_of(), cref.tbl_name)) {
+        .Ok(r) => move r
+        .Err(_) => return
+    }
+    let meta_j = match (try iceberg.RJson.parse(ltr.metadata_json)) {
+        .Ok(j) => move j
+        .Err(_) => return
+    }
+    let cur_sid: i64 = match meta_j.get("current-schema-id") { .Some(.Int(v)) => v, _ => 0i64 }
+    let cur_sch_j: iceberg.RJson = match meta_j.get("schemas") {
+        .Some(.Arr(schs)) => {
+            for sc in schs {
+                if sc.get("schema-id") == .Some(.Int(cur_sid)) { break sc.clone() }
+            } else { ice_cat_build_schema_rjson(eng, tbl_key, schema, 0i64, .None, 1i64).0 }
+        }
+        _ => ice_cat_build_schema_rjson(eng, tbl_key, schema, 0i64, .None, 1i64).0
+    }
+    let upds: Vec<iceberg.RJson> = []
+    if action == "SET_PARTITIONED_BY" || action == "RESET_PARTITIONED_BY" {
+        let eff_str = if action == "RESET_PARTITIONED_BY" { "" } else { spec_str }
+        if !eff_str.trim().is_empty() {
+            let n2i = ice_cat_schema_name_to_id(cur_sch_j)
+            for raw_it in split_top_level_commas_str(eff_str) {
+                ice_cat_validate_transform_expr(raw_it, n2i)?
+            }
+        }
+        let max_sp: i64 = 0
+        let last_pid: i64 = match meta_j.get("last-partition-id") { .Some(.Int(v)) => v, _ => 999i64 }
+        if meta_j.get("partition-specs") is .Some(.Arr(sps)) {
+            for sp in sps {
+                if sp.get("spec-id") is .Some(.Int(id)) && id > max_sp { max_sp = id }
+            }
+        }
+        let next_sp = max_sp + 1i64
+        let new_sp = ice_cat_parse_partition_spec_rjson(eff_str, cur_sch_j, next_sp, last_pid + 1i64)
+        let reuse_sp: Option<i64> = .None
+        if meta_j.get("partition-specs") is .Some(.Arr(sps)) {
+            for sp in sps {
+                if ice_cat_part_specs_match(sp, new_sp) {
+                    if sp.get("spec-id") is .Some(.Int(eid)) { reuse_sp = .Some(eid); break }
+                }
+            }
+        }
+        if reuse_sp is .Some(eid) {
+            upds.push(.Obj([("action", .Str("set-default-spec")), ("spec-id", .Int(eid))]))
+        } else {
+            upds.push(.Obj([("action", .Str("add-spec")), ("spec", move new_sp)]))
+            upds.push(.Obj([("action", .Str("set-default-spec")), ("spec-id", .Int(next_sp))]))
+        }
+    } else if action == "SET_SORTED_BY" || action == "RESET_SORTED_BY" {
+        if action == "RESET_SORTED_BY" {
+            let has_zero = false
+            if meta_j.get("sort-orders") is .Some(.Arr(sos)) {
+                for so in sos {
+                    if so.get("order-id") == .Some(.Int(0)) { has_zero = true; break }
+                }
+            }
+            if !has_zero {
+                upds.push(.Obj([("action", .Str("add-sort-order")), ("sort-order", ice_cat_sort_items_to_rjson([], 0i64))]))
+            }
+            upds.push(.Obj([("action", .Str("set-default-sort-order")), ("sort-order-id", .Int(0))]))
+            let _ = eng.iceberg.table_sorted_by.remove(cref.eng_table_key)
+        } else {
+            ice_cat_validate_sort_spec(spec_str, cur_sch_j)?
+            let sitems = ice_cat_parse_sort_items(eng, spec_str, cur_sch_j)
+            let reuse_oid: Option<i64> = .None
+            let max_oid: i64 = 0
+            if meta_j.get("sort-orders") is .Some(.Arr(sos)) {
+                for so in sos {
+                    if so.get("order-id") is .Some(.Int(id)) {
+                        if id > max_oid { max_oid = id }
+                        if reuse_oid.is_none() && ice_cat_sort_orders_match(so, sitems.view_of()) {
+                            reuse_oid = .Some(id)
+                        }
+                    }
+                }
+            }
+            if reuse_oid is .Some(eid) {
+                upds.push(.Obj([("action", .Str("set-default-sort-order")), ("sort-order-id", .Int(eid))]))
+            } else {
+                let next_oid = max_oid + 1i64
+                let new_so = ice_cat_sort_items_to_rjson(sitems.view_of(), next_oid)
+                upds.push(.Obj([("action", .Str("add-sort-order")), ("sort-order", move new_so)]))
+                upds.push(.Obj([("action", .Str("set-default-sort-order")), ("sort-order-id", .Int(next_oid))]))
+            }
+        }
+    }
+    if action == "SET_OPTIONS" {
+        let pmap = ice_cat_parse_with_props(spec_str)
+        let pairs: Vec<(str, iceberg.RJson)> = []
+        let cur_fv: i64 = match meta_j.get("format-version") { .Some(.Int(v)) => v, _ => 2i64 }
+        for pk in pmap.keys_view() {
+            if pmap.get_view(pk) is .Some(pv) {
+                let pvs = pv.to_owned()
+                if pk == "format-version" {
+                    let nf = (try std.num.parse_i64(pvs.trim())).ok() ?? -1i64
+                    if nf < cur_fv {
+                        fail .Bind { message: "Invalid Input Error: Cannot downgrade format-version from $cur_fv to $nf" }
+                    }
+                    if nf > 3i64 || nf < 1i64 {
+                        fail .Bind { message: "Invalid Input Error: Cannot upgrade format-version to $nf, the highest supported version is 3" }
+                    }
+                    upds.push(.Obj([("action", .Str("upgrade-format-version")), ("format-version", .Int(nf))]))
+                } else {
+                    if pk == "write.target-file-size-bytes" {
+                        let _ = ice_cat_parse_byte_size_str(pvs, "write.target-file-size-bytes")?
+                    }
+                    if pk == "comment" { eng.comments.insert("TABLE:$tbl_key", pvs.clone()) }
+                    pairs.push((pk.clone(), .Str(move pvs)))
+                }
+            }
+        }
+        if !pairs.is_empty() {
+            upds.push(.Obj([("action", .Str("set-properties")), ("updates", .Obj(move pairs))]))
+        }
+    } else if action == "RESET_OPTIONS" {
+        let rem: Vec<iceberg.RJson> = []
+        for it in split_top_level_commas_str(spec_str) {
+            let k = strip_sql_quotes_single_or_double(it.trim())
+            if !k.is_empty() {
+                if engine_expr.to_lower_ascii(k) == "comment" {
+                    let _ = eng.comments.remove("TABLE:$tbl_key")
+                    let _ = eng.comments.remove("TABLE:${cref.eng_table_key}")
+                }
+                rem.push(.Str(k))
+            }
+        }
+        if !rem.is_empty() {
+            upds.push(.Obj([("action", .Str("remove-properties")), ("removals", .Arr(move rem))]))
+        }
+    }
+    if upds.is_empty() { return }
+    let commit_body = iceberg.RJson.Obj([("requirements", .Arr([])), ("updates", .Arr(move upds))]).encode()
+    let _ = try client.commit_table_mock(mut mock, cref.ns_parts.view_of(), cref.tbl_name, commit_body)
+    flush_iceberg_http_logs(mut eng, mut client)
+    save_mock_catalog_to_eng(mut eng, mock)
+    save_rest_client_to_eng(mut eng, cref.cat_key, client)
+}
+
+/// If a table was created directly via iceberg_test_catalog_request('POST', ...) and is not yet
+/// in eng.tables, hydrate its schema/data from the attached Iceberg REST / Mock catalog!
+priv fn iceberg_hydrate_table_from_mock(mut eng: Engine, raw_name: str) -> bool {
+    let .Some(cref) = iceberg_resolve_catalog_ref(eng, raw_name) else { return false }
+    if eng.tables.contains(cref.eng_table_key) { return true }
+    let .Some(client) = load_rest_client_from_eng(eng, cref.cat_key) else { return false }
+    let .Some(mock) = load_mock_catalog_from_eng(eng) else { return false }
+    let ltr = match (try client.load_table_mock(mut mock, cref.ns_parts.view_of(), cref.tbl_name)) {
+        .Ok(r) => move r
+        .Err(_) => {
+            flush_iceberg_http_logs(mut eng, mut client)
+            save_mock_catalog_to_eng(mut eng, mock)
+            save_rest_client_to_eng(mut eng, cref.cat_key, client)
+            return false
+        }
+    }
+    flush_iceberg_http_logs(mut eng, mut client)
+    save_mock_catalog_to_eng(mut eng, mock)
+    save_rest_client_to_eng(mut eng, cref.cat_key, client)
+    let meta = match (try {
+        let bs: [u8] = ltr.metadata_json
+        iceberg.parse_table_metadata_json(bs)?
+    }) {
+        .Ok(m) => move m
+        .Err(_) => return false
+    }
+    let schema = meta.schema()
+    eng.tables.insert(
+        cref.eng_table_key.clone(),
+        TableData { name: cref.tbl_name.clone(), schema, chunks: [] },
+    )
+    true
+}
+
+/// Build virtual filename and file_row_number columns for an attached Iceberg table scan.
+priv fn iceberg_append_table_virt_cols(
+    eng: Engine,
+    tbl_key: str,
+    schema: columnar.Schema,
+    chunks: [columnar.DataChunk],
+    want_fn: bool,
+    want_frn: bool,
+) -> (columnar.Schema, Vec<columnar.DataChunk>) {
+    if !want_fn && !want_frn { return (schema.clone(), chunks.to_vec()) }
+    let frows = ice_cat_load_file_rows(eng, tbl_key)
+    let flat_fn: Vec<str> = []
+    let flat_rn: Vec<i64> = []
+    for f in frows {
+        for r in 0..f.1 {
+            flat_fn.push(f.0.clone())
+            flat_rn.push(r.to_i64())
+        }
+    }
+    let out_schema = schema.clone()
+    if want_fn { out_schema.columns.push(columnar.ColumnDef { name: "filename", ty: .Varchar }) }
+    if want_frn { out_schema.columns.push(columnar.ColumnDef { name: "file_row_number", ty: .Int64 }) }
+    let out_chunks: Vec<columnar.DataChunk> = Vec.with_capacity(chunks.len())
+    let g_off: u64 = 0
+    for ch in chunks {
+        let rc = ch.row_count
+        let cols = ch.columns.clone()
+        if want_fn {
+            let cv = columnar.ColumnVector.with_capacity(.Varchar, rc)
+            for r in 0..rc {
+                let idx = g_off + r
+                if idx < flat_fn.len() { cv.push_str(flat_fn[idx].clone()) } else { cv.push_str("") }
+            }
+            cols.push(move cv)
+        }
+        if want_frn {
+            let cv = columnar.ColumnVector.with_capacity(.Int64, rc)
+            for r in 0..rc {
+                let idx = g_off + r
+                if idx < flat_rn.len() { cv.push_i64(flat_rn[idx]) } else { cv.push_i64(idx.to_i64()) }
+            }
+            cols.push(move cv)
+        }
+        g_off += rc
+        out_chunks.push(columnar.DataChunk { columns: move cols, row_count: rc })
+    }
+    (move out_schema, move out_chunks)
+}
+priv fn ice_cat_cache_put_metadata_json(mut eng: Engine, loc: str, json_str: str) needs { s3fifo.ObjectStore, std.sys.Clock } {
+    let mb = std.bytes.of_str(json_str)
+    let _ = (try eng.cache.put(loc, mb.view_of())).is_ok()
+}
