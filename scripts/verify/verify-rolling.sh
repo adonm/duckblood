@@ -11,11 +11,7 @@ expected_rev=${1:?pass the candidate revision}
 test "$(git rev-parse HEAD)" = "$(git rev-parse "$expected_rev")"
 test -z "$(git status --porcelain --untracked-files=no)"
 
-# Light lane uses modest concurrency; exclusive heavy lane in blood-slot.sh boosts to BLOOD_HEAVY_JOBS=8.
-export BLOOD_JOBS="${BLOOD_JOBS:-2}"
-export BLOOD_THREADS="${BLOOD_THREADS:-2}"
-export BLOOD_HEAVY_JOBS="${BLOOD_HEAVY_JOBS:-8}"
-export BLOOD_HEAVY_THREADS="${BLOOD_HEAVY_THREADS:-8}"
+# Let Blood's RAM-aware parallelism and blood-slot.sh manage jobs/threads (no BLOOD_JOBS=2 cap).
 export BLOOD_DAEMON=0
 export GH_HOST=github.com
 ulimit -c 0
