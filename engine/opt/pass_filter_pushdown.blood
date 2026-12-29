@@ -1,0 +1,529 @@
+namespace engine_opt
+
+// ============================================================================
+// Optimizer Passes: FilterPullup, FilterPushdown, EmptyResultPullup, ZoneMapPruning
+// ============================================================================
+
+/// Helper: test whether `eid` is a literal boolean constant matching `expected`.
+pub fn opt_is_const_bool(arena: engine_plan.PlanArena, eid: engine_plan.BoundExprId, expected: bool) -> bool {
+    if arena.get_expr(eid) is .Some(e) {
+        return e.kind is .ConstBool(b) && b == expected
+    }
+    false
+}
+
+/// Helper: test whether `eid` is `ConstBool(false)` or `ConstNull`.
+pub fn opt_is_always_false_pred(arena: engine_plan.PlanArena, eid: engine_plan.BoundExprId) -> bool {
+    if arena.get_expr(eid) is .Some(e) {
+        return e.kind is .ConstBool(false) || e.kind is .ConstNull
+    }
+    false
+}
+
+priv fn opt_split_and_conjuncts(
+    arena: engine_plan.PlanArena,
+    eid: engine_plan.BoundExprId,
+    mut out: Vec<engine_plan.BoundExprId>,
+    depth: u32,
+) {
+    if !eid.is_valid() || depth >= 32u32 { return }
+    if arena.get_expr(eid) is .Some(e) && e.kind is .Binary { op: "AND", left, right } {
+        opt_split_and_conjuncts(arena, left, mut out, depth + 1u32)
+        opt_split_and_conjuncts(arena, right, mut out, depth + 1u32)
+        return
+    }
+    out.push(eid)
+}
+
+priv fn opt_dedup_conjuncts(
+    arena: engine_plan.PlanArena,
+    preds: [engine_plan.BoundExprId],
+) -> (Vec<engine_plan.BoundExprId>, bool) {
+    let flat: Vec<engine_plan.BoundExprId> = []
+    for p in preds { opt_split_and_conjuncts(arena, p, mut flat, 0u32) }
+    let out: Vec<engine_plan.BoundExprId> = []
+    for cand in flat {
+        let dup = for ex in out {
+            if opt_expr_struct_eq(arena, cand, ex, 0u32) { break true }
+        } else {
+            false
+        }
+        if !dup { out.push(cand) }
+    }
+    let changed = out.len() != preds.len()
+    (move out, changed)
+}
+
+/// Pass: FilterPullup — normalize AND trees into flat deduplicated conjunct lists.
+priv fn opt_pass_filter_pullup(mut arena: engine_plan.PlanArena) -> u64 {
+    let changes: u64 = 0
+    for idx in 0..arena.node_count() {
+        let op_copy = arena.nodes[idx].op.clone()
+        match op_copy {
+            .Filter { predicates } => {
+                let (dedup, ch) = opt_dedup_conjuncts(arena, predicates.view_of())
+                if ch {
+                    arena.nodes[idx].op = .Filter { predicates: move dedup }
+                    changes += 1
+                }
+            }
+            .Scan { table_name, alias, table_idx, col_names, col_ids, pushed_filters, dyn_filters } => {
+                if !pushed_filters.is_empty() {
+                    let (dedup, ch) = opt_dedup_conjuncts(arena, pushed_filters.view_of())
+                    if ch {
+                        arena.nodes[idx].op = .Scan {
+                            table_name, alias, table_idx, col_names, col_ids, pushed_filters: move dedup, dyn_filters,
+                        }
+                        changes += 1
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    changes
+}
+
+/// Collect all `ColumnBinding.key()` values referenced inside `eid`.
+priv fn opt_collect_expr_binding_list(
+    arena: engine_plan.PlanArena,
+    eid: engine_plan.BoundExprId,
+    mut out: Vec<u64>,
+    depth: u32,
+) {
+    if !eid.is_valid() || depth >= 32u32 { return }
+    let .Some(e) = arena.get_expr(eid) else { return }
+    let nd = depth + 1u32
+    match e.kind {
+        .ColRef { binding, .. } => out.push(binding.key())
+        .Unary { arg, .. } | .Cast { expr: arg, .. } | .Collate { expr: arg, .. } => opt_collect_expr_binding_list(arena, arg, mut out, nd)
+        .Binary { left, right, .. } => {
+            opt_collect_expr_binding_list(arena, left, mut out, nd)
+            opt_collect_expr_binding_list(arena, right, mut out, nd)
+        }
+        .Between { expr, lo, hi, .. } => {
+            opt_collect_expr_binding_list(arena, expr, mut out, nd)
+            opt_collect_expr_binding_list(arena, lo, mut out, nd)
+            opt_collect_expr_binding_list(arena, hi, mut out, nd)
+        }
+        .InList { expr, items, .. } => {
+            opt_collect_expr_binding_list(arena, expr, mut out, nd)
+            for it in items { opt_collect_expr_binding_list(arena, it, mut out, nd) }
+        }
+        .FuncCall { args, filter, .. } => {
+            for a in args { opt_collect_expr_binding_list(arena, a, mut out, nd) }
+            if filter is .Some(f) { opt_collect_expr_binding_list(arena, f, mut out, nd) }
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(o) { opt_collect_expr_binding_list(arena, o, mut out, nd) }
+            for w in whens {
+                opt_collect_expr_binding_list(arena, w.0, mut out, nd)
+                opt_collect_expr_binding_list(arena, w.1, mut out, nd)
+            }
+            if else_expr is .Some(el) { opt_collect_expr_binding_list(arena, el, mut out, nd) }
+        }
+        .WindowFunc { args, partition_by, order_by, .. } => {
+            for a in args { opt_collect_expr_binding_list(arena, a, mut out, nd) }
+            for p in partition_by { opt_collect_expr_binding_list(arena, p, mut out, nd) }
+            for o in order_by { opt_collect_expr_binding_list(arena, o.0, mut out, nd) }
+        }
+        _ => {}
+    }
+}
+
+priv fn opt_collect_expr_bindings(
+    arena: engine_plan.PlanArena,
+    eid: engine_plan.BoundExprId,
+    mut out: Set<u64>,
+    depth: u32,
+) {
+    let list: Vec<u64> = []
+    opt_collect_expr_binding_list(arena, eid, mut list, depth)
+    for k in list {
+        let _ = out.insert(k)
+    }
+}
+
+priv fn opt_set_contains_all(sup: Set<u64>, sub: [u64]) -> bool {
+    for k in sub {
+        if !sup.contains(k) { return false }
+    }
+    true
+}
+
+priv fn opt_node_output_keys(arena: engine_plan.PlanArena, nid: engine_plan.PlanId) -> Set<u64> {
+    let keys: Set<u64> = Set.new()
+    if !nid.is_valid() || nid.raw.to_u64() >= arena.node_count() { return keys }
+    for cb in arena.nodes[nid.raw.to_u64()].outputs {
+        let _ = keys.insert(cb.key())
+    }
+    keys
+}
+
+priv fn opt_subst_expr_colrefs(
+    mut arena: engine_plan.PlanArena,
+    eid: engine_plan.BoundExprId,
+    col_map: Map<u64, engine_plan.BoundExprId>,
+    depth: u32,
+) -> Option<engine_plan.BoundExprId> {
+    if !eid.is_valid() || depth >= 24u32 { return .None }
+    let .Some(e) = arena.get_expr(eid) else { return .None }
+    let nd = depth + 1u32
+    match e.kind {
+        .ColRef { binding, .. } => col_map.lookup(binding.key())
+        .ConstNull | .ConstBool(_) | .ConstInt(_) | .ConstFloat(_) | .ConstStr(_) => .Some(eid)
+        .Unary { op, arg } => {
+            let .Some(na) = opt_subst_expr_colrefs(mut arena, arg, col_map, nd) else { return .None }
+            .Some(arena.add_expr(engine_plan.BoundExpr.new(.Unary { op: op.clone(), arg: na }, e.ty, e.orig_sql)))
+        }
+        .Binary { op, left, right } => {
+            let .Some(nl) = opt_subst_expr_colrefs(mut arena, left, col_map, nd) else { return .None }
+            let .Some(nr) = opt_subst_expr_colrefs(mut arena, right, col_map, nd) else { return .None }
+            .Some(arena.add_expr(engine_plan.BoundExpr.new(.Binary { op: op.clone(), left: nl, right: nr }, e.ty, e.orig_sql)))
+        }
+        .Between { expr, lo, hi, negated } => {
+            let .Some(ne) = opt_subst_expr_colrefs(mut arena, expr, col_map, nd) else { return .None }
+            let .Some(nl) = opt_subst_expr_colrefs(mut arena, lo, col_map, nd) else { return .None }
+            let .Some(nh) = opt_subst_expr_colrefs(mut arena, hi, col_map, nd) else { return .None }
+            .Some(arena.add_expr(engine_plan.BoundExpr.new(.Between { expr: ne, lo: nl, hi: nh, negated }, e.ty, e.orig_sql)))
+        }
+        _ => .None
+    }
+}
+
+priv fn opt_wrap_or_push_filter(
+    mut arena: engine_plan.PlanArena,
+    target_id: engine_plan.PlanId,
+    move preds: Vec<engine_plan.BoundExprId>,
+    mut pushed: u64,
+    mut pruned: u64,
+    depth: u32,
+) -> engine_plan.PlanId {
+    if preds.is_empty() { return target_id }
+    let outs = arena.nodes[target_id.raw.to_u64()].outputs.clone()
+    let est = std.num.max(1u64, arena.nodes[target_id.raw.to_u64()].estimated_cardinality / 2u64)
+    let flt = arena.add_node(engine_plan.PlanNode {
+        op: .Filter { predicates: move preds }
+        children: [target_id]
+        outputs: move outs
+        estimated_cardinality: est
+    })
+    opt_filter_pushdown_rec(mut arena, flt, mut pushed, mut pruned, depth + 1u32)
+}
+
+priv fn opt_push_filter_through_proj(
+    mut arena: engine_plan.PlanArena,
+    flt_idx: u64,
+    ch_id: engine_plan.PlanId,
+    table_idx: u32,
+    exprs: [engine_plan.BoundExprId],
+    kept: [engine_plan.BoundExprId],
+    mut pushed: u64,
+    mut pruned: u64,
+    depth: u32,
+) -> Option<engine_plan.PlanId> {
+    if arena.nodes[ch_id.raw.to_u64()].children.is_empty() { return .None }
+    let proj_ch0 = arena.nodes[ch_id.raw.to_u64()].children[0]
+    let col_map: Map<u64, engine_plan.BoundExprId> = Map.new()
+    for ei in 0..exprs.len() {
+        if arena.get_expr(exprs[ei]) is .Some(pe) && (pe.kind is .ColRef { .. } || pe.kind is .ConstInt(_) || pe.kind is .ConstBool(_) || pe.kind is .ConstStr(_)) {
+            col_map.insert(engine_plan.ColumnBinding.new(table_idx, ei.to_u32()).key(), exprs[ei])
+        }
+    }
+    let below: Vec<engine_plan.BoundExprId> = []
+    let above: Vec<engine_plan.BoundExprId> = []
+    for p in kept {
+        if opt_subst_expr_colrefs(mut arena, p, col_map, 0u32) is .Some(rew) {
+            below.push(rew)
+            pushed += 1
+        } else {
+            above.push(p)
+        }
+    }
+    if below.is_empty() { return .None }
+    let new_sub = opt_wrap_or_push_filter(mut arena, proj_ch0, move below, mut pushed, mut pruned, depth)
+    arena.nodes[ch_id.raw.to_u64()].children[0] = new_sub
+    if above.is_empty() { return .Some(ch_id) }
+    arena.nodes[flt_idx].op = .Filter { predicates: move above }
+    .Some(engine_plan.PlanId.new(flt_idx.to_u32()))
+}
+
+priv fn opt_push_filter_through_join(
+    mut arena: engine_plan.PlanArena,
+    flt_idx: u64,
+    ch_id: engine_plan.PlanId,
+    kind: str,
+    kept: [engine_plan.BoundExprId],
+    mut pushed: u64,
+    mut pruned: u64,
+    depth: u32,
+) -> Option<engine_plan.PlanId> {
+    let ch_idx = ch_id.raw.to_u64()
+    if arena.nodes[ch_idx].children.len() < 2 { return .None }
+    let l_id = arena.nodes[ch_idx].children[0]
+    let r_id = arena.nodes[ch_idx].children[1]
+    let l_keys = opt_node_output_keys(arena, l_id)
+    let r_keys = opt_node_output_keys(arena, r_id)
+    let can_push_l = kind == "INNER" || kind == "CROSS" || kind == "LEFT" || kind == "SEMI" || kind == "ANTI"
+    let can_push_r = kind == "INNER" || kind == "CROSS"
+    let to_l: Vec<engine_plan.BoundExprId> = []
+    let to_r: Vec<engine_plan.BoundExprId> = []
+    let remain: Vec<engine_plan.BoundExprId> = []
+    for p in kept {
+        let used: Vec<u64> = []
+        opt_collect_expr_binding_list(arena, p, mut used, 0u32)
+        if can_push_l && !used.is_empty() && opt_set_contains_all(l_keys, used.view_of()) {
+            to_l.push(p); pushed += 1
+        } else if can_push_r && !used.is_empty() && opt_set_contains_all(r_keys, used.view_of()) {
+            to_r.push(p); pushed += 1
+        } else {
+            remain.push(p)
+        }
+    }
+    if to_l.is_empty() && to_r.is_empty() { return .None }
+    if !to_l.is_empty() {
+        arena.nodes[ch_idx].children[0] = opt_wrap_or_push_filter(mut arena, l_id, move to_l, mut pushed, mut pruned, depth)
+    }
+    if !to_r.is_empty() {
+        arena.nodes[ch_idx].children[1] = opt_wrap_or_push_filter(mut arena, r_id, move to_r, mut pushed, mut pruned, depth)
+    }
+    if remain.is_empty() { return .Some(ch_id) }
+    arena.nodes[flt_idx].op = .Filter { predicates: move remain }
+    .Some(engine_plan.PlanId.new(flt_idx.to_u32()))
+}
+
+priv fn opt_filter_pushdown_rec(
+    mut arena: engine_plan.PlanArena,
+    nid: engine_plan.PlanId,
+    mut pushed: u64,
+    mut pruned: u64,
+    depth: u32,
+) -> engine_plan.PlanId {
+    if !nid.is_valid() || depth >= 48u32 { return nid }
+    let idx = nid.raw.to_u64()
+    if idx >= arena.node_count() { return nid }
+    let ch_len = arena.nodes[idx].children.len()
+    for ci in 0..ch_len {
+        let old_ch = arena.nodes[idx].children[ci]
+        arena.nodes[idx].children[ci] = opt_filter_pushdown_rec(mut arena, old_ch, mut pushed, mut pruned, depth + 1u32)
+    }
+    let op_copy = arena.nodes[idx].op.clone()
+    let .Filter { predicates } = op_copy else { return nid }
+    if arena.nodes[idx].children.is_empty() { return nid }
+    let flat: Vec<engine_plan.BoundExprId> = []
+    for p in predicates { opt_split_and_conjuncts(arena, p, mut flat, 0u32) }
+    let kept: Vec<engine_plan.BoundExprId> = []
+    for p in flat {
+        if opt_is_const_bool(arena, p, true) { pruned += 1 } else { kept.push(p) }
+    }
+    let ch_id = arena.nodes[idx].children[0]
+    if kept.is_empty() { return ch_id }
+    let ch_idx = ch_id.raw.to_u64()
+    if ch_idx >= arena.node_count() { return nid }
+    match arena.nodes[ch_idx].op.clone() {
+        .Scan { table_name, alias, table_idx, col_names, col_ids, pushed_filters, dyn_filters } => {
+            let merged = pushed_filters
+            for k in kept { merged.push(k); pushed += 1 }
+            arena.nodes[ch_idx].op = .Scan {
+                table_name, alias, table_idx, col_names, col_ids, pushed_filters: move merged, dyn_filters,
+            }
+            return ch_id
+        }
+        .Filter { predicates: ch_preds } => {
+            let merged = ch_preds
+            for k in kept { merged.push(k); pushed += 1 }
+            arena.nodes[ch_idx].op = .Filter { predicates: move merged }
+            return ch_id
+        }
+        .Projection { table_idx, exprs, .. } => {
+            if opt_push_filter_through_proj(mut arena, idx, ch_id, table_idx, exprs.view_of(), kept.view_of(), mut pushed, mut pruned, depth) is .Some(res_id) {
+                return res_id
+            }
+        }
+        .Join { kind, .. } => {
+            if opt_push_filter_through_join(mut arena, idx, ch_id, kind, kept.view_of(), mut pushed, mut pruned, depth) is .Some(res_id) {
+                return res_id
+            }
+        }
+        _ => {}
+    }
+    if kept.len() != predicates.len() {
+        arena.nodes[idx].op = .Filter { predicates: move kept }
+    }
+    nid
+}
+
+/// Pass: FilterPushdown — prune TRUE predicates and push conjuncts into Scans, Projections, and Joins.
+priv fn opt_pass_filter_pushdown(mut arena: engine_plan.PlanArena) -> (u64, u64) {
+    let pushed: u64 = 0
+    let pruned: u64 = 0
+    let new_root = opt_filter_pushdown_rec(mut arena, arena.root, mut pushed, mut pruned, 0u32)
+    arena.set_root(new_root)
+    (pushed, pruned)
+}
+
+// ----------------------------------------------------------------------------
+// Pass: EmptyResultPullup
+// ----------------------------------------------------------------------------
+
+priv fn opt_has_false_pred(arena: engine_plan.PlanArena, preds: [engine_plan.BoundExprId]) -> bool {
+    for p in preds {
+        if opt_is_always_false_pred(arena, p) { return true }
+    }
+    false
+}
+
+/// Mark node `idx` as `EmptyResult` while preserving `outputs` so `PlanVerifier` stays valid.
+pub fn opt_mark_node_empty(mut arena: engine_plan.PlanArena, idx: u64) {
+    let cc = arena.nodes[idx].outputs.len().to_u32()
+    arena.nodes[idx].op = .EmptyResult { col_count: cc }
+    arena.nodes[idx].children = []
+    arena.nodes[idx].estimated_cardinality = 0
+}
+
+pub fn opt_child_is_empty(arena: engine_plan.PlanArena, cid: engine_plan.PlanId) -> bool {
+    if !cid.is_valid() || cid.raw.to_u64() >= arena.node_count() { return false }
+    arena.nodes[cid.raw.to_u64()].op is .EmptyResult { .. }
+}
+
+priv fn opt_join_becomes_empty(kind: str, le: bool, re: bool) -> bool {
+    if kind == "INNER" || kind == "CROSS" { return le || re }
+    if kind == "LEFT" || kind == "SEMI" || kind == "ANTI" { return le }
+    if kind == "RIGHT" { return re }
+    if kind == "FULL" { return le && re }
+    false
+}
+
+priv fn opt_empty_pullup_rec(mut arena: engine_plan.PlanArena, nid: engine_plan.PlanId, depth: u32) -> bool {
+    if !nid.is_valid() || depth >= 64u32 { return false }
+    let idx = nid.raw.to_u64()
+    if idx >= arena.node_count() { return false }
+    let changed = false
+    let ch_len = arena.nodes[idx].children.len()
+    for ci in 0..ch_len {
+        let ch = arena.nodes[idx].children[ci]
+        if opt_empty_pullup_rec(mut arena, ch, depth + 1u32) { changed = true }
+    }
+    let op_copy = arena.nodes[idx].op.clone()
+    let ch0_empty = ch_len > 0 && opt_child_is_empty(arena, arena.nodes[idx].children[0])
+    let should_fold = match op_copy {
+        .Filter { predicates } => ch0_empty || opt_has_false_pred(arena, predicates.view_of())
+        .Scan { pushed_filters, .. } => opt_has_false_pred(arena, pushed_filters.view_of())
+        .Limit { limit, limit_percent, .. } => ch0_empty || (limit == .Some(0u64) && !limit_percent)
+        .TopN { limit, .. } => ch0_empty || limit == 0u64
+        .Projection { .. } | .Order { .. } | .Distinct { .. } | .Window { .. } => ch0_empty
+        .Aggregate { groups, .. } => ch0_empty && !groups.is_empty()
+        .Join { kind, .. } => ch_len >= 2 && opt_join_becomes_empty(kind, ch0_empty, opt_child_is_empty(arena, arena.nodes[idx].children[1]))
+        _ => false
+    }
+    if should_fold {
+        opt_mark_node_empty(mut arena, idx)
+        return true
+    }
+    changed
+}
+
+/// Pass: EmptyResultPullup — fold provably empty subtrees to `EmptyResult`.
+priv fn opt_pass_empty_result_pullup(mut arena: engine_plan.PlanArena) -> bool {
+    opt_empty_pullup_rec(mut arena, arena.root, 0u32)
+}
+
+// ----------------------------------------------------------------------------
+// Pass: ZoneMapPruning (using pure CatalogStatsView)
+// ----------------------------------------------------------------------------
+
+priv fn opt_str_to_cmp(op: str) -> Option<columnar.CmpOp> {
+    match op {
+        "=" => .Some(.Eq)
+        "<>" | "!=" => .Some(.Ne)
+        "<" => .Some(.Lt)
+        "<=" => .Some(.Le)
+        ">" => .Some(.Gt)
+        ">=" => .Some(.Ge)
+        _ => .None
+    }
+}
+
+priv fn opt_bound_const_value(arena: engine_plan.PlanArena, eid: engine_plan.BoundExprId) -> Option<columnar.Value> {
+    let .Some(e) = arena.get_expr(eid) else { return .None }
+    match e.kind {
+        .ConstInt(v) => .Some(.Int64(v))
+        .ConstFloat(f) => .Some(.Float64(f))
+        .ConstBool(b) => .Some(.Bool(b))
+        .ConstStr(s) => .Some(.Varchar(s.clone()))
+        .Cast { expr, target_type, try_cast } if !try_cast => {
+            let tu = sqlparser.to_upper_ascii(target_type.trim())
+            if tu == "INTEGER" || tu == "INT" || tu == "BIGINT" {
+                return opt_bound_const_value(arena, expr)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn opt_expr_to_zonemap_pred(
+    arena: engine_plan.PlanArena,
+    eid: engine_plan.BoundExprId,
+) -> Option<engine_plan.ZonemapPred> {
+    let .Some(e) = arena.get_expr(eid) else { return .None }
+    match e.kind {
+        .Unary { op: "IS NULL", arg } => {
+            if arena.get_expr(arg) is .Some(ae) && ae.kind is .ColRef { binding, .. } {
+                return .Some(.IsNull { col_idx: binding.col_idx.to_u64() })
+            }
+            .None
+        }
+        .Unary { op: "IS NOT NULL", arg } => {
+            if arena.get_expr(arg) is .Some(ae) && ae.kind is .ColRef { binding, .. } {
+                return .Some(.IsNotNull { col_idx: binding.col_idx.to_u64() })
+            }
+            .None
+        }
+        .Binary { op, left, right } => {
+            let .Some(cmp) = opt_str_to_cmp(op) else { return .None }
+            if arena.get_expr(left) is .Some(le) && le.kind is .ColRef { binding, .. }
+                && opt_bound_const_value(arena, right) is .Some(rv)
+            {
+                return .Some(.Cmp { col_idx: binding.col_idx.to_u64(), op: cmp, val: move rv })
+            }
+            if arena.get_expr(right) is .Some(re) && re.kind is .ColRef { binding, .. }
+                && opt_bound_const_value(arena, left) is .Some(lv)
+            {
+                return .Some(.Cmp { col_idx: binding.col_idx.to_u64(), op: engine_plan.flip_cmp(cmp), val: move lv })
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Pass: ZoneMapPruning — use `CatalogStatsView` row-group zonemaps to prune Scans or fold to EmptyResult.
+priv fn opt_pass_zonemap_pruning(
+    mut arena: engine_plan.PlanArena,
+    stats: CatalogStatsView,
+) -> (u64, bool) {
+    let pruned_scans: u64 = 0
+    let folded_empty = false
+    for idx in 0..arena.node_count() {
+        let .Scan { table_name, pushed_filters, .. } = arena.nodes[idx].op.clone() else { continue }
+        if pushed_filters.is_empty() { continue }
+        let .Some(ts) = stats.get_table_stats(table_name) else { continue }
+        if ts.row_groups.len() <= 1 { continue }
+        let zps: Vec<engine_plan.ZonemapPred> = []
+        for pf in pushed_filters {
+            if opt_expr_to_zonemap_pred(arena, pf) is .Some(zp) { zps.push(move zp) }
+        }
+        if zps.is_empty() { continue }
+        let surviving = engine_plan.estimate_zonemap_surviving_rows_full(ts, zps.view_of())
+        if surviving == 0u64 {
+            opt_mark_node_empty(mut arena, idx)
+            pruned_scans += 1
+            folded_empty = true
+        } else if surviving < arena.nodes[idx].estimated_cardinality {
+            arena.nodes[idx].estimated_cardinality = surviving
+            pruned_scans += 1
+        }
+    }
+    (pruned_scans, folded_empty)
+}

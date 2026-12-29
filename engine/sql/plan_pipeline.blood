@@ -2,558 +2,73 @@ namespace duckblood.engine
 
 // ============================================================================
 // Canonical PlanArena Optimizer Pipeline & EXPLAIN Dispatch (`plan_pipeline.blood`)
-// Wires AST -> PlanArena -> OptPass -> StatisticsPropagator -> PlanVerifier
-//       -> PhysicalPlanner.lower -> explain_render end-to-end.
+// Bridges `Engine` catalog stats -> pure `engine_opt.PlanOptimizer` ->
+// `engine_plan.PhysicalPlanner` / `engine_plan.explain_render_plan_arena`.
 // ============================================================================
 
-/// Summary returned by `PlanOptimizer.optimize`.
-@derive(Eq, Show)
-pub struct PlanOptSummary {
-    pub changed: bool = false
-    pub folded_empty: bool = false
-    pub pruned_filters: u64 = 0
-    pub pushed_filters: u64 = 0
-    pub topn_fusions: u64 = 0
-    pub simplified_exprs: u64 = 0
-    pub verified_ok: bool = true
-    pub verify_errors: Vec<str> = []
-    pub node_count: u64 = 0
-    pub expr_count: u64 = 0
-    pub root_op_code: str = ""
-}
-
-@derive(Copy)
-pub struct PlanOptimizer {}
-
-// ----------------------------------------------------------------------------
-// Pass 1: Expression Rewriter (Constant Folding on BoundExpr in PlanArena)
-// ----------------------------------------------------------------------------
-
-priv fn opt_fold_int_cmp(op: str, lv: i64, rv: i64) -> Option<bool> {
-    match op {
-        "=" => .Some(lv == rv)
-        "<>" | "!=" => .Some(lv != rv)
-        "<" => .Some(lv < rv)
-        "<=" => .Some(lv <= rv)
-        ">" => .Some(lv > rv)
-        ">=" => .Some(lv >= rv)
-        _ => .None
-    }
-}
-
-priv fn opt_fold_int_arith(op: str, lv: i64, rv: i64) -> Option<i64> {
-    match op {
-        "+" => (try std.i64.checked_add(lv, rv)).ok()
-        "-" => (try std.i64.checked_sub(lv, rv)).ok()
-        "*" => (try std.i64.checked_mul(lv, rv)).ok()
-        _ => .None
-    }
-}
-
-priv fn opt_extract_folded_int(arena: PlanArena, eid: BoundExprId) -> Option<(i64, bool)> {
-    let .Some(e) = arena.get_expr(eid) else { return .None }
-    match e.kind {
-        .ConstInt(v) => .Some((v, v < -2147483648 || v > 2147483647))
-        .Cast { expr, target_type, try_cast } if !try_cast => {
-            let tu = sqlparser.to_upper_ascii(target_type.trim())
-            if (tu == "INTEGER" || tu == "INT" || tu == "BIGINT")
-                && arena.get_expr(expr) is .Some(ie)
-                && ie.kind is .ConstInt(v)
-            {
-                return .Some((v, tu == "BIGINT" || v < -2147483648 || v > 2147483647))
-            }
-            .None
+/// Build a pure read-only `engine_opt.CatalogStatsView` snapshot for all tables
+/// referenced by `Scan` nodes in `pa`.
+pub fn build_catalog_stats_view(eng: Engine, pa: engine_plan.PlanArena) -> engine_opt.CatalogStatsView {
+    let view = engine_opt.CatalogStatsView.empty()
+    let seen: Set<str> = Set.new()
+    for node in pa.nodes {
+        let .Scan { table_name, .. } = node.op else { continue }
+        let tkey = resolve_table_key(eng, table_name)
+        if seen.contains(tkey) { continue }
+        let _ = seen.insert(tkey.clone())
+        if eng.tables.get_view(tkey) is .Some(tbl) {
+            let ts = compute_table_stats(tbl, engine_plan.DEFAULT_ROW_GROUP_SIZE)
+            view.insert_table(table_name, move ts)
+            view.insert_row_count(tkey, tbl.row_count())
         }
-        _ => .None
-    }
-}
-
-priv fn opt_fold_str_cmp(op: str, ls: str, rs: str) -> Option<bool> {
-    match op {
-        "=" => .Some(ls == rs)
-        "<>" | "!=" => .Some(ls != rs)
-        "<" => .Some(ls < rs)
-        "<=" => .Some(ls <= rs)
-        ">" => .Some(ls > rs)
-        ">=" => .Some(ls >= rs)
-        _ => .None
-    }
-}
-
-priv fn opt_fold_bool_binary(mut arena: PlanArena, op: str, nl: BoundExprId, nr: BoundExprId, lk: BoundExprKind, rk: BoundExprKind) -> Option<BoundExprId> {
-    if op == "AND" {
-        if lk is .ConstBool(false) || rk is .ConstBool(false) {
-            return .Some(arena.add_expr(BoundExpr.new(.ConstBool(false), .Bool, "FALSE")))
+        if eng.table_pks.get_view(tkey) is .Some(pk) && !pk.is_empty() {
+            view.insert_unique_key(table_name, pk.to_owned())
         }
-        if lk is .ConstBool(true) { return .Some(nr) }
-        if rk is .ConstBool(true) { return .Some(nl) }
-    } else if op == "OR" {
-        if lk is .ConstBool(true) || rk is .ConstBool(true) {
-            return .Some(arena.add_expr(BoundExpr.new(.ConstBool(true), .Bool, "TRUE")))
-        }
-        if lk is .ConstBool(false) { return .Some(nr) }
-        if rk is .ConstBool(false) { return .Some(nl) }
-    }
-    .None
-}
-
-priv fn opt_fold_int_binary(mut arena: PlanArena, op: str, lv: i64, lb: bool, rv: i64, rb: bool) -> Option<BoundExprId> {
-    if opt_fold_int_cmp(op, lv, rv) is .Some(b) {
-        return .Some(arena.add_expr(BoundExpr.new(.ConstBool(b), .Bool, if b { "TRUE" } else { "FALSE" })))
-    }
-    if opt_fold_int_arith(op, lv, rv) is .Some(v) {
-        let is_big = lb || rb || v < -2147483648 || v > 2147483647
-        let ty_s = if is_big { "BIGINT" } else { "INTEGER" }
-        let lit = arena.add_expr(BoundExpr.new(.ConstInt(v), .Int64, "$v"))
-        return .Some(arena.add_expr(BoundExpr.new(
-            .Cast { expr: lit, target_type: ty_s.clone(), try_cast: false },
-            .Int64,
-            "CAST($v AS $ty_s)",
-        )))
-    }
-    .None
-}
-
-priv fn opt_fold_binary_const(mut arena: PlanArena, op: str, nl: BoundExprId, nr: BoundExprId) -> Option<BoundExprId> {
-    let .Some(le) = arena.get_expr(nl) else { return .None }
-    let .Some(re) = arena.get_expr(nr) else { return .None }
-    if op == "AND" || op == "OR" {
-        return opt_fold_bool_binary(mut arena, op, nl, nr, le.kind, re.kind)
-    }
-    if opt_extract_folded_int(arena, nl) is .Some((lv, lb)) && opt_extract_folded_int(arena, nr) is .Some((rv, rb)) {
-        return opt_fold_int_binary(mut arena, op, lv, lb, rv, rb)
-    }
-    if le.kind is .ConstStr(ls) && re.kind is .ConstStr(rs) {
-        if opt_fold_str_cmp(op, ls, rs) is .Some(b) {
-            return .Some(arena.add_expr(BoundExpr.new(.ConstBool(b), .Bool, if b { "TRUE" } else { "FALSE" })))
-        }
-    }
-    .None
-}
-
-priv fn opt_fold_expr(mut arena: PlanArena, eid: BoundExprId, depth: u32) -> (BoundExprId, bool) {
-    if !eid.is_valid() || depth >= 32u32 {
-        return (eid, false)
-    }
-    let .Some(expr) = arena.get_expr(eid) else {
-        return (BOUND_EXPR_INVALID, false)
-    }
-    let nd = depth + 1u32
-    match expr.kind {
-        .Unary { op, arg } => {
-            let (new_arg, ch_changed) = opt_fold_expr(mut arena, arg, nd)
-            if arena.get_expr(new_arg) is .Some(ae) {
-                if op == "NOT" && ae.kind is .ConstBool(b) {
-                    let nb = !b
-                    return (arena.add_expr(BoundExpr.new(.ConstBool(nb), .Bool, if nb { "TRUE" } else { "FALSE" })), true)
-                }
-                if op == "IS NULL" && ae.kind is .ConstNull {
-                    return (arena.add_expr(BoundExpr.new(.ConstBool(true), .Bool, "TRUE")), true)
-                }
-                if op == "IS NOT NULL" && ae.kind is .ConstNull {
-                    return (arena.add_expr(BoundExpr.new(.ConstBool(false), .Bool, "FALSE")), true)
-                }
-            }
-            if ch_changed {
-                let re = arena.add_expr(BoundExpr.new(.Unary { op: op.clone(), arg: new_arg }, expr.ty, expr.orig_sql))
-                return (re, true)
-            }
-            (eid, false)
-        }
-        .Binary { op, left, right } => {
-            let (nl, lc) = opt_fold_expr(mut arena, left, nd)
-            let (nr, rc) = opt_fold_expr(mut arena, right, nd)
-            if opt_fold_binary_const(mut arena, op, nl, nr) is .Some(folded) {
-                return (folded, true)
-            }
-            if lc || rc {
-                let nb = arena.add_expr(BoundExpr.new(.Binary { op: op.clone(), left: nl, right: nr }, expr.ty, expr.orig_sql))
-                return (nb, true)
-            }
-            (eid, false)
-        }
-        _ => (eid, false)
-    }
-}
-
-priv fn opt_rewrite_pred_list(mut arena: PlanArena, preds: [BoundExprId]) -> (Vec<BoundExprId>, u64) {
-    let out: Vec<BoundExprId> = Vec.with_capacity(preds.len())
-    let count: u64 = 0
-    for p in preds {
-        let (np, ch) = opt_fold_expr(mut arena, p, 0u32)
-        if ch { count += 1 }
-        out.push(np)
-    }
-    (move out, count)
-}
-
-priv fn opt_pass_expression_rewriter(mut arena: PlanArena) -> u64 {
-    let simplified: u64 = 0
-    for idx in 0..arena.node_count() {
-        let op_copy = arena.nodes[idx].op.clone()
-        match op_copy {
-            .Filter { predicates } => {
-                let (np, cnt) = opt_rewrite_pred_list(mut arena, predicates.view_of())
-                if cnt > 0 {
-                    arena.nodes[idx].op = .Filter { predicates: move np }
-                    simplified += cnt
-                }
-            }
-            .Projection { table_idx, exprs, aliases } => {
-                let (ne, cnt) = opt_rewrite_pred_list(mut arena, exprs.view_of())
-                if cnt > 0 {
-                    arena.nodes[idx].op = .Projection {
-                        table_idx
-                        exprs: move ne
-                        aliases
-                    }
-                    simplified += cnt
-                }
-            }
-            .Scan { table_name, alias, table_idx, col_names, col_ids, pushed_filters, dyn_filters } => {
-                if !pushed_filters.is_empty() {
-                    let (np, cnt) = opt_rewrite_pred_list(mut arena, pushed_filters.view_of())
-                    if cnt > 0 {
-                        arena.nodes[idx].op = .Scan {
-                            table_name
-                            alias
-                            table_idx
-                            col_names
-                            col_ids
-                            pushed_filters: move np
-                            dyn_filters
-                        }
-                        simplified += cnt
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    simplified
-}
-
-// ----------------------------------------------------------------------------
-// Pass 2: Filter Pushdown (Filter -> Scan, Stacked Filter Merge, True Pruning)
-// ----------------------------------------------------------------------------
-
-priv fn opt_is_const_bool(arena: PlanArena, eid: BoundExprId, expected: bool) -> bool {
-    if arena.get_expr(eid) is .Some(e) {
-        return e.kind is .ConstBool(b) && b == expected
-    }
-    false
-}
-
-priv fn opt_filter_pushdown_rec(
-    mut arena: PlanArena,
-    nid: PlanId,
-    mut pushed: u64,
-    mut pruned: u64,
-    depth: u32,
-) -> PlanId {
-    if !nid.is_valid() || depth >= 64u32 { return nid }
-    let idx = nid.raw.to_u64()
-    if idx >= arena.node_count() { return nid }
-    let ch_len = arena.nodes[idx].children.len()
-    for ci in 0..ch_len {
-        let old_ch = arena.nodes[idx].children[ci]
-        let new_ch = opt_filter_pushdown_rec(mut arena, old_ch, mut pushed, mut pruned, depth + 1u32)
-        arena.nodes[idx].children[ci] = new_ch
-    }
-    let op_copy = arena.nodes[idx].op.clone()
-    if op_copy is .Filter { predicates } && !arena.nodes[idx].children.is_empty() {
-        let kept: Vec<BoundExprId> = []
-        for p in predicates {
-            if opt_is_const_bool(arena, p, true) {
-                pruned += 1
-            } else {
-                kept.push(p)
+        if eng.table_uniques.get_view(tkey) is .Some(uks) {
+            for uk in uks {
+                if !uk.is_empty() { view.insert_unique_key(table_name, uk.clone()) }
             }
         }
-        let ch_id = arena.nodes[idx].children[0]
-        if kept.is_empty() {
-            return ch_id
-        }
-        let ch_idx = ch_id.raw.to_u64()
-        if ch_idx < arena.node_count() {
-            let ch_op = arena.nodes[ch_idx].op.clone()
-            match ch_op {
-                .Scan { table_name, alias, table_idx, col_names, col_ids, pushed_filters, dyn_filters } => {
-                    let merged = pushed_filters
-                    for k in kept {
-                        merged.push(k)
-                        pushed += 1
-                    }
-                    arena.nodes[ch_idx].op = .Scan {
-                        table_name
-                        alias
-                        table_idx
-                        col_names
-                        col_ids
-                        pushed_filters: move merged
-                        dyn_filters
-                    }
-                    return ch_id
-                }
-                .Filter { predicates: ch_preds } => {
-                    let merged = ch_preds
-                    for k in kept {
-                        merged.push(k)
-                        pushed += 1
-                    }
-                    arena.nodes[ch_idx].op = .Filter { predicates: move merged }
-                    return ch_id
-                }
-                _ => {}
-            }
-        }
-        if kept.len() != predicates.len() {
-            arena.nodes[idx].op = .Filter { predicates: move kept }
-        }
-    }
-    nid
-}
-
-// ----------------------------------------------------------------------------
-// Pass 3: Top-N Fusion (Limit over Order -> TopN) & Limit Pushdown
-// ----------------------------------------------------------------------------
-
-priv fn opt_topn_and_limit_rec(
-    mut arena: PlanArena,
-    nid: PlanId,
-    allow_topn: bool,
-    allow_limit_push: bool,
-    mut topn_cnt: u64,
-    mut lim_cnt: u64,
-    depth: u32,
-) -> PlanId {
-    if !nid.is_valid() || depth >= 64u32 { return nid }
-    let idx = nid.raw.to_u64()
-    if idx >= arena.node_count() { return nid }
-    let ch_len = arena.nodes[idx].children.len()
-    for ci in 0..ch_len {
-        let old_ch = arena.nodes[idx].children[ci]
-        let new_ch = opt_topn_and_limit_rec(mut arena, old_ch, allow_topn, allow_limit_push, mut topn_cnt, mut lim_cnt, depth + 1u32)
-        arena.nodes[idx].children[ci] = new_ch
-    }
-    let op_copy = arena.nodes[idx].op.clone()
-    if op_copy is .Limit { limit, offset, limit_percent } && !arena.nodes[idx].children.is_empty() {
-        let ch_id = arena.nodes[idx].children[0]
-        let ch_idx = ch_id.raw.to_u64()
-        if ch_idx < arena.node_count() {
-            match arena.nodes[ch_idx].op.clone() {
-                .Order { keys } if allow_topn && !limit_percent => {
-                    if limit is .Some(lim) {
-                        let grand = arena.nodes[ch_idx].children.clone()
-                        arena.nodes[idx].op = .TopN { limit: lim, offset: offset ?? 0u64, keys: keys.clone() }
-                        arena.nodes[idx].children = move grand
-                        arena.nodes[idx].estimated_cardinality = std.num.min(arena.nodes[idx].estimated_cardinality, lim)
-                        topn_cnt += 1
-                    }
-                }
-                .Limit { limit: ch_lim, offset: ch_off, limit_percent: ch_pct } if allow_limit_push && !limit_percent && !ch_pct => {
-                    if (offset ?? 0u64) == 0u64 && (ch_off ?? 0u64) == 0u64 {
-                        let eff_lim: Option<u64> = match (limit, ch_lim) {
-                            (.Some(a), .Some(b)) => .Some(std.num.min(a, b))
-                            (.Some(a), .None) => .Some(a)
-                            (.None, .Some(b)) => .Some(b)
-                            (.None, .None) => .None
-                        }
-                        let grand = arena.nodes[ch_idx].children.clone()
-                        arena.nodes[idx].op = .Limit { limit: eff_lim, offset: .None, limit_percent: false }
-                        arena.nodes[idx].children = move grand
-                        lim_cnt += 1
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    nid
-}
-
-// ----------------------------------------------------------------------------
-// Pass 4: Empty Result Pullup
-// ----------------------------------------------------------------------------
-
-priv fn opt_has_const_false_pred(arena: PlanArena, preds: [BoundExprId]) -> bool {
-    for p in preds {
-        if opt_is_const_bool(arena, p, false) { return true }
-    }
-    false
-}
-
-priv fn opt_mark_node_empty(mut arena: PlanArena, idx: u64) {
-    let cc = arena.nodes[idx].outputs.len().to_u32()
-    arena.nodes[idx].op = .EmptyResult { col_count: cc }
-    arena.nodes[idx].children = []
-    arena.nodes[idx].estimated_cardinality = 0
-    arena.nodes[idx].stats = .Some(NodeStats.new(0, true))
-}
-
-priv fn opt_child_is_empty(arena: PlanArena, cid: PlanId) -> bool {
-    if arena.get_node(cid) is .Some(n) {
-        return n.op is .EmptyResult { .. }
-    }
-    false
-}
-
-priv fn opt_join_becomes_empty(kind: str, le: bool, re: bool) -> bool {
-    if (kind == "INNER" || kind == "CROSS" || kind == "SEMI") && (le || re) {
-        return true
-    }
-    if (kind == "LEFT" || kind == "ANTI") && le {
-        return true
-    }
-    kind == "RIGHT" && re
-}
-
-priv fn opt_empty_pullup_rec(mut arena: PlanArena, nid: PlanId, depth: u32) -> bool {
-    if !nid.is_valid() || depth >= 64u32 { return false }
-    let idx = nid.raw.to_u64()
-    if idx >= arena.node_count() { return false }
-    let changed = false
-    let chs = arena.nodes[idx].children.clone()
-    for cid in chs {
-        if opt_empty_pullup_rec(mut arena, cid, depth + 1u32) {
-            changed = true
-        }
-    }
-    let ch0_empty = !chs.is_empty() && opt_child_is_empty(arena, chs[0])
-    let op_copy = arena.nodes[idx].op.clone()
-    let should_empty = match op_copy {
-        .EmptyResult { .. } => false
-        .Scan { pushed_filters, .. } => opt_has_const_false_pred(arena, pushed_filters.view_of())
-        .Filter { predicates } => ch0_empty || opt_has_const_false_pred(arena, predicates.view_of())
-        .Limit { limit, limit_percent, .. } => ch0_empty || (!limit_percent && limit is .Some(0))
-        .TopN { limit, .. } => ch0_empty || limit == 0
-        .Projection { .. } | .Order { .. } | .Distinct { .. } | .Window { .. } | .Unnest { .. } => ch0_empty
-        .Aggregate { groups, .. } => !groups.is_empty() && ch0_empty
-        .Join { kind, .. } => chs.len() >= 2 && opt_join_becomes_empty(kind, ch0_empty, opt_child_is_empty(arena, chs[1]))
-        _ => false
-    }
-    if should_empty {
-        opt_mark_node_empty(mut arena, idx)
-        return true
-    }
-    changed
-}
-
-// ----------------------------------------------------------------------------
-// Canonical PlanOptimizer Driver
-// ----------------------------------------------------------------------------
-
-/// Run canonical `OptPass` passes + `StatisticsPropagator` + `PlanVerifier` over `PlanArena`.
-pub fn PlanOptimizer.optimize(
-    mut arena: PlanArena,
-    eng: Engine,
-    mut ctx: OptimizerCtx,
-) -> PlanOptSummary {
-    let summary = PlanOptSummary {}
-    if arena.node_count() == 0 || !arena.root.is_valid() {
-        summary.verified_ok = false
-        return summary
-    }
-    if ctx.enable_optimizer {
-        if ctx.is_pass_enabled(.ExpressionRewriter) {
-            let simp = opt_pass_expression_rewriter(mut arena)
-            ctx.record_pass(.ExpressionRewriter, 0u64, simp > 0)
-            if simp > 0 {
-                summary.simplified_exprs += simp
-                summary.changed = true
-            }
-        }
-        if ctx.is_pass_enabled(.FilterPushdown) {
-            let pushed: u64 = 0
-            let pruned: u64 = 0
-            let new_root = opt_filter_pushdown_rec(mut arena, arena.root, mut pushed, mut pruned, 0u32)
-            arena.set_root(new_root)
-            let fp_ch = pushed > 0 || pruned > 0
-            ctx.record_pass(.FilterPushdown, 0u64, fp_ch)
-            if fp_ch {
-                summary.pushed_filters += pushed
-                summary.pruned_filters += pruned
-                summary.changed = true
-            }
-        }
-        let allow_topn = ctx.is_pass_enabled(.TopN)
-        let allow_lim = ctx.is_pass_enabled(.LimitPushdown)
-        if allow_topn || allow_lim {
-            let topn_cnt: u64 = 0
-            let lim_cnt: u64 = 0
-            let new_root = opt_topn_and_limit_rec(mut arena, arena.root, allow_topn, allow_lim, mut topn_cnt, mut lim_cnt, 0u32)
-            arena.set_root(new_root)
-            if allow_topn { ctx.record_pass(.TopN, 0u64, topn_cnt > 0) }
-            if allow_lim { ctx.record_pass(.LimitPushdown, 0u64, lim_cnt > 0) }
-            if topn_cnt > 0 || lim_cnt > 0 {
-                summary.topn_fusions += topn_cnt
-                summary.changed = true
-            }
-        }
-        if ctx.is_pass_enabled(.EmptyResultPullup) {
-            let er_ch = opt_empty_pullup_rec(mut arena, arena.root, 0u32)
-            ctx.record_pass(.EmptyResultPullup, 0u64, er_ch)
-            if er_ch {
-                summary.folded_empty = true
-                summary.changed = true
-            }
-        }
-        if ctx.is_pass_enabled(.StatisticsPropagation) {
-            let sp = StatisticsPropagator.propagate(mut arena, arena.root, eng, ctx)
-            ctx.record_pass(.StatisticsPropagation, 0u64, sp.changed)
-            if sp.changed {
-                summary.changed = true
-                summary.pruned_filters += sp.pruned_filters
-                summary.simplified_exprs += sp.simplified_exprs
-                if sp.folded_empty {
-                    summary.folded_empty = true
-                    if ctx.is_pass_enabled(.EmptyResultPullup) {
-                        let _ = opt_empty_pullup_rec(mut arena, arena.root, 0u32)
-                    }
+        for idx_name in eng.indexes.keys_view() {
+            if eng.indexes.get_view(idx_name) is .Some(idx_def) && idx_def.unique {
+                if resolve_table_key(eng, idx_def.table) == tkey && !idx_def.cols.is_empty() {
+                    view.insert_unique_key(table_name, idx_def.cols.clone())
                 }
             }
         }
     }
-    let vr = PlanVerifier.verify(arena, arena.root)
-    summary.verified_ok = vr.ok
-    summary.verify_errors = vr.errors
-    summary.node_count = arena.node_count()
-    summary.expr_count = arena.expr_count()
-    if arena.get_node(arena.root) is .Some(rn) {
-        summary.root_op_code = rn.op.op_code()
-    }
-    summary
+    view
 }
 
-// ----------------------------------------------------------------------------
 // Production Pipeline Entry Points (`exec_explain.blood` & `opt_w23.blood`)
 // ----------------------------------------------------------------------------
 
-/// Build an `OptimizerCtx` and canonical disabled-optimizer diagnostic string for an `Engine`.
-pub fn plan_pipeline_opt_ctx_status(eng: Engine) -> (OptimizerCtx, str) {
+/// Build an `engine_plan.OptimizerCtx` and canonical disabled-optimizer diagnostic string for an `Engine`.
+pub fn plan_pipeline_opt_ctx_status(eng: Engine) -> (engine_plan.OptimizerCtx, str) {
     let raw = eng.settings.lookup("DISABLED_OPTIMIZERS") ?? ""
-    let norm = (try OptPassSet.validate_and_normalize_csv(raw)).ok() ?? ""
-    let parsed_dis = (try OptPassSet.from_disabled_csv(norm)).ok() ?? OptPassSet.from_settings(eng.settings)
-    let ctx = OptimizerCtx.from_settings(eng.settings)
-    let total_passes = OptPassSet.all().count()
+    let norm = (try engine_plan.OptPassSet.validate_and_normalize_csv(raw)).ok() ?? ""
+    let parsed_dis = (try engine_plan.OptPassSet.from_disabled_csv(norm)).ok() ?? engine_plan.OptPassSet.from_settings(eng.settings)
+    let ctx = engine_plan.OptimizerCtx.from_settings(eng.settings)
+    let total_passes = engine_plan.OptPassSet.all().count()
     let dis_csv = parsed_dis.to_csv()
     let info = "enabled=${ctx.enable_optimizer},total=${total_passes},disabled=${dis_csv}"
     (ctx, move info)
 }
 
-/// Compile a parsed query through `bind_query_to_plan_arena` -> `PlanOptimizer.optimize`.
+/// Compile a parsed query through `bind_query_to_plan_arena` -> `engine_opt.PlanOptimizer.optimize`.
 pub fn plan_pipeline_compile(
     eng: Engine,
     ast: sqlparser.AstArena,
     qid: sqlparser.QueryId,
     optimized: bool,
-) -> (PlanArena, OptimizerCtx, PlanOptSummary) {
+) -> (engine_plan.PlanArena, engine_plan.OptimizerCtx, engine_opt.PlanOptSummary) {
     let (ctx, _) = plan_pipeline_opt_ctx_status(eng)
     let pa = bind_query_to_plan_arena(eng, ast, qid)
     if !optimized {
         ctx.enable_optimizer = false
     }
-    let summary = PlanOptimizer.optimize(mut pa, eng, mut ctx)
+    let stats = build_catalog_stats_view(eng, pa)
+    let summary = engine_opt.PlanOptimizer.optimize(mut pa, stats, mut ctx)
     (move pa, move ctx, move summary)
 }
 
@@ -637,8 +152,8 @@ priv fn plan_select_sql_export_safe(ast: sqlparser.AstArena, st: sqlparser.Selec
     true
 }
 
-/// Conservative safety guard: returns true iff `qid` can be lowered through `PlanArena`
-/// and reconstructed via `explain_render_sql_from_arena` with exact SQL fidelity.
+/// Conservative safety guard: returns true iff `qid` can be lowered through `engine_plan.PlanArena`
+/// and reconstructed via `engine_plan.explain_render_sql_from_arena` with exact SQL fidelity.
 pub fn plan_pipeline_query_supported_for_sql_export(
     ast: sqlparser.AstArena,
     qid: sqlparser.QueryId,
@@ -662,7 +177,7 @@ pub fn plan_pipeline_query_supported_for_sql_export(
 }
 
 /// Production hook for `EXPLAIN (SQL)`: routes supported queries through the full
-/// `PlanArena -> PlanOptimizer -> StatisticsPropagator -> PlanVerifier -> explain_render_plan_arena(.Sql)` pipeline.
+/// `engine_plan.PlanArena -> engine_opt.PlanOptimizer -> engine_opt.StatisticsPropagator -> engine_plan.PlanVerifier -> engine_plan.explain_render_plan_arena(.Sql)` pipeline.
 pub fn plan_pipeline_try_explain_sql(
     eng: Engine,
     ast: sqlparser.AstArena,
@@ -675,11 +190,11 @@ pub fn plan_pipeline_try_explain_sql(
     if !summary.verified_ok || pa.node_count() == 0 {
         return .None
     }
-    let cfg = ExplainRenderSettings.from_settings_map(eng.settings)
-    let meta = ExplainRenderMeta {
+    let cfg = engine_plan.ExplainRenderSettings.from_settings_map(eng.settings)
+    let meta = engine_plan.ExplainRenderMeta {
         cache_chunk_size: eng.cache.stats().chunk_size
     }
-    let sql_out = explain_render_plan_arena(pa, pa.root, .Sql, .LogicalOpt, cfg, ctx, meta)
+    let sql_out = engine_plan.explain_render_plan_arena(pa, pa.root, .Sql, .LogicalOpt, cfg, ctx, meta)
     if sql_out.trim().is_empty() {
         return .None
     }
@@ -697,7 +212,7 @@ priv fn plan_pipeline_explain_mode_enabled(settings: Map<str, str>) -> bool {
 
 /// Guardable production hook for `EXPLAIN` / `EXPLAIN (FORMAT ...)` when `plan_arena_explain`
 /// or `explain_engine = 'plan_arena'` is enabled: routes ALL 8 formats and all stages
-/// (`ALL`, `OPTIMIZED_ONLY`, `PHYSICAL_ONLY`) through `PlanArena -> OptPass -> StatisticsPropagator -> PhysicalPlanner -> explain_render`.
+/// (`ALL`, `OPTIMIZED_ONLY`, `PHYSICAL_ONLY`) through `engine_plan.PlanArena -> OptPass -> engine_opt.StatisticsPropagator -> engine_plan.PhysicalPlanner -> explain_render`.
 priv fn plan_pipeline_try_explain_formatted(
     eng: Engine,
     ast: sqlparser.AstArena,
@@ -711,11 +226,11 @@ priv fn plan_pipeline_try_explain_formatted(
     if !plan_pipeline_explain_mode_enabled(eng.settings) {
         return .None
     }
-    let fmt = ExplainFormat.parse(fmt_up)
-    let cfg = ExplainRenderSettings.from_settings_map(eng.settings)
+    let fmt = engine_plan.ExplainFormat.parse(fmt_up)
+    let cfg = engine_plan.ExplainRenderSettings.from_settings_map(eng.settings)
     let _cfg_json = cfg.to_settings_json()
     let cst = eng.cache.stats()
-    let meta = ExplainRenderMeta {
+    let meta = engine_plan.ExplainRenderMeta {
         sql_str: sql_str.clone()
         cache_chunk_size: cst.chunk_size
         bytes_from_origin: cst.bytes_from_origin
@@ -725,9 +240,9 @@ priv fn plan_pipeline_try_explain_formatted(
     if mode == "ALL" {
         let (pa_lp, ctx_lp, _) = plan_pipeline_compile(eng, ast, qid, false)
         let (pa_opt, ctx_opt, _) = plan_pipeline_compile(eng, ast, qid, opt_on)
-        let lp = explain_render_plan_arena(pa_lp, pa_lp.root, fmt, .Logical, cfg, ctx_lp, meta)
-        let lo = explain_render_plan_arena(pa_opt, pa_opt.root, fmt, .LogicalOpt, cfg, ctx_opt, meta)
-        let pp = explain_render_plan_arena(pa_opt, pa_opt.root, fmt, .Physical, cfg, ctx_opt, meta)
+        let lp = engine_plan.explain_render_plan_arena(pa_lp, pa_lp.root, fmt, .Logical, cfg, ctx_lp, meta)
+        let lo = engine_plan.explain_render_plan_arena(pa_opt, pa_opt.root, fmt, .LogicalOpt, cfg, ctx_opt, meta)
+        let pp = engine_plan.explain_render_plan_arena(pa_opt, pa_opt.root, fmt, .Physical, cfg, ctx_opt, meta)
         return .Some([
             ("logical_plan", move lp),
             ("logical_opt", move lo),
@@ -736,16 +251,16 @@ priv fn plan_pipeline_try_explain_formatted(
     }
     if mode == "OPTIMIZED_ONLY" {
         let (pa_opt, ctx_opt, _) = plan_pipeline_compile(eng, ast, qid, opt_on)
-        let lo = explain_render_plan_arena(pa_opt, pa_opt.root, fmt, .LogicalOpt, cfg, ctx_opt, meta)
+        let lo = engine_plan.explain_render_plan_arena(pa_opt, pa_opt.root, fmt, .LogicalOpt, cfg, ctx_opt, meta)
         return .Some([("logical_opt", move lo)])
     }
     let (pa_pp, ctx_pp, _) = plan_pipeline_compile(eng, ast, qid, opt_on)
-    let pp = explain_render_plan_arena(pa_pp, pa_pp.root, fmt, .Physical, cfg, ctx_pp, meta)
+    let pp = engine_plan.explain_render_plan_arena(pa_pp, pa_pp.root, fmt, .Physical, cfg, ctx_pp, meta)
     .Some([("physical_plan", move pp)])
 }
 
 /// Non-destructive production verification & lowering bridge on standard `EXPLAIN`:
-/// runs `PlanArena -> PlanOptimizer -> StatisticsPropagator -> PhysicalPlanner.lower -> phys_plan_to_explain_node`
+/// runs `engine_plan.PlanArena -> engine_opt.PlanOptimizer -> engine_opt.StatisticsPropagator -> engine_plan.PhysicalPlanner.lower -> phys_plan_to_explain_node`
 /// for supported queries without mutating legacy EXPLAIN operator formatting.
 pub fn plan_pipeline_enrich_explain(
     eng: Engine,
@@ -761,7 +276,7 @@ pub fn plan_pipeline_enrich_explain(
     if !summary.verified_ok || pa.node_count() == 0 {
         return
     }
-    let phys = PhysicalPlanner.lower(pa, pa.root, ctx)
+    let phys = engine_plan.PhysicalPlanner.lower(pa, pa.root, ctx)
     let canon_node = phys_plan_to_explain_node(phys)
     if opt_on && summary.folded_empty && canon_node.est_rows == 0 && legacy.op == "EMPTY_RESULT" {
         legacy.est_rows = 0
