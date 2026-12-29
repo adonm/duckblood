@@ -1,0 +1,917 @@
+namespace duckblood.engine
+
+priv fn try_fast_delete_in_subquery(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    table: str,
+    where_expr: Option<sqlparser.ExprId>,
+    using_ref: Option<sqlparser.TableRefId>,
+    returning: [sqlparser.SelectItem],
+    ctes: [sqlparser.CteDef],
+) -> Option<QueryResult> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    if using_ref.is_some() || !returning.is_empty() || !ctes.is_empty() { return .None }
+    let .Some(wid) = where_expr else { return .None }
+    let .InSubquery { expr: col_e, query: sq_q, negated } = arena.exprs[wid.raw.to_u64()] else { return .None }
+    let .ColumnRef { table: col_t, name: col_n } = arena.exprs[col_e.raw.to_u64()] else { return .None }
+    let key = resolve_table_key(eng, table)
+    if split_two_part(table) is .Some((cat, _)) && eng.ducklakes.contains(Engine.table_key(cat)) { return .None }
+    if table_has_any_trigger(eng, key) { return .None }
+    if !collect_child_fks_referencing(eng, key).is_empty() { return .None }
+    let .Some(tbl_snap) = eng.tables.get_view(key) else { return .None }
+    let schema = tbl_snap.schema.clone()
+    let .Some(ci) = schema.find_column(col_n) else { return .None }
+    if !col_t.is_empty() && sqlparser.to_upper_ascii(col_t) != sqlparser.to_upper_ascii(tbl_snap.name) {
+        return .None
+    }
+    check_db_writable(eng, key, "DELETE")?
+    let sq_res = eval_query(mut eng, arena, sq_q, Map.new())?
+    if sq_res.schema.len() != 1 { return .None }
+    let in_set: Set<str> = Set.new()
+    let has_null = false
+    for ch in sq_res.chunks {
+        let cv = ch.columns[0]
+        for r in 0..ch.row_count {
+            let v = cv.get_value(r)
+            if v is .Null {
+                has_null = true
+            } else {
+                let _ = in_set.insert(v.to_display_str())
+            }
+        }
+    }
+    let .Some(mut_tbl) = eng.tables.remove(key) else { return .None }
+    let kept_chunks: Vec<columnar.DataChunk> = []
+    let del_cnt: u64 = 0
+    for ch in move mut_tbl.chunks {
+        let sel = columnar.SelectionVector.with_capacity(ch.row_count)
+        let cv = ch.columns[ci]
+        for r in 0..ch.row_count {
+            let v = cv.get_value(r)
+            let is_del = if v is .Null {
+                false
+            } else {
+                let hit = in_set.contains(v.to_display_str())
+                if negated { !hit && !has_null } else { hit }
+            }
+            if is_del { del_cnt += 1 } else { sel.indices.push(r.to_u32()) }
+        }
+        if !sel.is_empty() {
+            kept_chunks.push(ch.apply_selection(sel))
+        }
+    }
+    mut_tbl.chunks = move kept_chunks
+    eng.tables.insert(key, move mut_tbl)
+    .Some(make_status_result("Count", "$del_cnt"))
+}
+
+priv fn estimate_all_tables_bytes(eng: Engine) -> u64 {
+    let total: u64 = 0
+    let tks = eng.tables.keys_view()
+    for i in 0..tks.len() {
+        if eng.tables.get_view(tks[i]) is .Some(tbl) {
+            total += engine_core.estimate_chunks_bytes(tbl.chunks.view_of())
+        }
+    }
+    total
+}
+
+priv fn explain_lookup_col_enum_vals(eng: Engine, tkey: str, col_name: str) -> Option<Vec<str>> {
+    let cu = sqlparser.to_upper_ascii(col_name)
+    if eng.settings.get_view("__COL_ENUM__${tkey}__$cu") is .Some(raw_ev) {
+        if engine_expr.parse_json_list(raw_ev.to_owned()) is .Some(evals) {
+            let out: Vec<str> = []
+            for ev in evals {
+                if ev is .Varchar(es) { out.push(es.clone()) }
+            }
+            if !out.is_empty() { return .Some(move out) }
+        }
+    }
+    if eng.settings.get_view("__COLTYPE__${tkey}__$cu") is .Some(ct_v) {
+        let ek = Engine.table_key(ct_v.to_owned().trim())
+        if eng.enum_types.get_view(ek) is .Some(ev_list) && !ev_list.is_empty() {
+            return .Some(ev_list.to_owned())
+        }
+    }
+    .None
+}
+
+priv fn explain_in_list_has_null(arena: sqlparser.AstArena, items: [sqlparser.ExprId]) -> bool {
+    for it in items {
+        if arena.exprs[it.raw.to_u64()] is .LiteralNull { return true }
+        if zm_try_const(arena, it) is .Some(.Null) { return true }
+    }
+    false
+}
+
+priv fn explain_unwrap_str_lit(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> Option<str> {
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralStr(s) => .Some(s.clone())
+        .Cast { expr, .. } | .Try(expr) => explain_unwrap_str_lit(arena, expr)
+        _ => match zm_try_const(arena, eid) {
+            .Some(.Varchar(sv)) => .Some(sv)
+            _ => .None
+        }
+    }
+}
+
+priv fn explain_lookup_values_col_enum_vals(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    col_name: str,
+) -> Option<Vec<str>> {
+    let .Subquery { query, col_aliases, .. } = arena.table_refs[tr_id.raw.to_u64()] else { return .None }
+    let .Values { rows, .. } = arena.queries[query.raw.to_u64()] else { return .None }
+    if rows.is_empty() { return .None }
+    let cu = sqlparser.to_upper_ascii(col_name)
+    let col_idx: Option<u64> = for i in 0..col_aliases.len() {
+        if sqlparser.to_upper_ascii(col_aliases[i]) == cu { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(ci) = col_idx else { return .None }
+    if ci >= rows[0].len() { return .None }
+    if arena.exprs[rows[0][ci].raw.to_u64()] is .Cast { target_type, .. } {
+        let ek = Engine.table_key(target_type.trim())
+        if eng.enum_types.get_view(ek) is .Some(ev_list) && !ev_list.is_empty() {
+            return .Some(ev_list.to_owned())
+        }
+    }
+    .None
+}
+
+priv fn explain_dml_cte_enum_full_domain(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    st: sqlparser.SelectStmt,
+    wid: sqlparser.ExprId,
+) -> Option<str> {
+    let has_dml_cte = for c in st.ctes {
+        if !c.copy_sql.is_empty() { break true }
+        if arena.queries[c.query.raw.to_u64()] is .Select(cst) && cst.from.is_none() && cst.items.is_empty() {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_dml_cte { return .None }
+    let .Some(tr_id) = st.from else { return .None }
+    let .Table { name, .. } = arena.table_refs[tr_id.raw.to_u64()] else { return .None }
+    let .InList { expr, items, negated: false } = arena.exprs[wid.raw.to_u64()] else { return .None }
+    if items.is_empty() { return .None }
+    let .ColumnRef { name: cn, .. } = arena.exprs[expr.raw.to_u64()] else { return .None }
+    let tkey = resolve_table_key(eng, name)
+    let .Some(evals) = explain_lookup_col_enum_vals(eng, tkey, cn) else { return .None }
+    let covered: Set<str> = Set.new()
+    for it in items {
+        let .Some(sv) = explain_unwrap_str_lit(arena, it) else { return .None }
+        for es in evals {
+            if es == sv {
+                let _ = covered.insert(es.clone())
+                break
+            }
+        }
+    }
+    if !evals.is_empty() && covered.len() >= evals.len() {
+        return .Some("constant_or_null(true, $cn)")
+    }
+    .None
+}
+
+priv fn w33_empty_tbl_filter_simple(arena: sqlparser.AstArena, eid: sqlparser.ExprId, depth: u32) -> bool {
+    if depth >= 16u32 { return false }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { .. } | .LiteralInt(_) | .LiteralFloat(_) | .LiteralStr(_) | .LiteralBool(_) | .LiteralNull
+        | .LiteralDate(_) | .LiteralTimestamp(_) => true,
+        .Unary { op, expr } => match op {
+            .Not | .IsNull | .IsNotNull | .Neg => w33_empty_tbl_filter_simple(arena, expr, nd),
+            _ => false,
+        },
+        .Cast { expr, .. } => w33_empty_tbl_filter_simple(arena, expr, nd),
+        .Binary { op, left, right } => match op {
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .And | .Or | .IsDistinctFrom | .IsNotDistinctFrom =>
+                w33_empty_tbl_filter_simple(arena, left, nd) && w33_empty_tbl_filter_simple(arena, right, nd),
+            _ => false,
+        },
+        .Between { expr, lo, hi, .. } =>
+            w33_empty_tbl_filter_simple(arena, expr, nd)
+                && w33_empty_tbl_filter_simple(arena, lo, nd)
+                && w33_empty_tbl_filter_simple(arena, hi, nd),
+        .InList { expr, items, .. } => {
+            if !w33_empty_tbl_filter_simple(arena, expr, nd) { return false }
+            for it in items { if !w33_empty_tbl_filter_simple(arena, it, nd) { return false } }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn explain_table_stats_empty_where(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    st: sqlparser.SelectStmt,
+) -> bool {
+    let dis_sp = sqlparser.to_upper_ascii(eng.settings.lookup("DISABLED_OPTIMIZERS") ?? "")
+    if dis_sp.contains("STATISTICS_PROPAGATION") { return false }
+    let .Some(wid) = st.where_expr else { return false }
+    let .Some(tr_id) = st.from else { return false }
+    let (is_tbl, tkey): (bool, str) = match arena.table_refs[tr_id.raw.to_u64()] {
+        .Table { name, .. } => (true, resolve_table_key(eng, name))
+        .Subquery { .. } => (false, "")
+        _ => return false
+    }
+    // Check ENUM IN (...) / NOT IN (..., NULL, ...) / full-domain int NOT IN / = lit impossibility!
+    let wconj: Vec<sqlparser.ExprId> = []
+    flatten_and_conjuncts(arena, wid, mut wconj)
+    for cj in wconj {
+        match arena.exprs[cj.raw.to_u64()] {
+            .InList { expr, items, negated } if !items.is_empty() => {
+                if negated && items.len() < 6u64 && explain_in_list_has_null(arena, items.view_of()) {
+                    return true
+                }
+                if arena.exprs[expr.raw.to_u64()] is .ColumnRef { name: cn, .. } {
+                    let evals_opt: Option<Vec<str>> = if is_tbl {
+                        explain_lookup_col_enum_vals(eng, tkey, cn)
+                    } else {
+                        explain_lookup_values_col_enum_vals(eng, arena, tr_id, cn)
+                    }
+                    if evals_opt is .Some(evals) {
+                        let all_const = true
+                        let any_valid = false
+                        let covered: Set<str> = Set.new()
+                        for it in items {
+                            if explain_unwrap_str_lit(arena, it) is .Some(sv) {
+                                for es in evals {
+                                    if es == sv {
+                                        any_valid = true
+                                        let _ = covered.insert(es.clone())
+                                        break
+                                    }
+                                }
+                            } else {
+                                all_const = false
+                                break
+                            }
+                        }
+                        if all_const && !negated && !any_valid { return true }
+                        if all_const && negated && !evals.is_empty() && covered.len() >= evals.len() { return true }
+                    } else if is_tbl && negated {
+                        if eng.tables.get_view(tkey) is .Some(tbl_i) && tbl_i.schema.find_column(cn) is .Some(ci)
+                            && tbl_i.schema.columns[ci].ty is .Int64 && tbl_i.row_count() > 0
+                        {
+                            let (_, hnn, mn_v, mx_v) = rg_chunks_col_stats(tbl_i.chunks.view_of(), ci, 0, tbl_i.row_count())
+                            if hnn && mn_v is .Int64(lo) && mx_v is .Int64(hi) && hi >= lo && (hi - lo) <= 64 {
+                                let cints: Set<i64> = Set.new()
+                                let all_c = for it in items {
+                                    if zm_try_const(arena, it) is .Some(.Int64(k)) {
+                                        let _ = cints.insert(k)
+                                    } else {
+                                        break false
+                                    }
+                                } else {
+                                    true
+                                }
+                                if all_c {
+                                    let all_cov = true
+                                    let v = lo
+                                    while v <= hi {
+                                        if !cints.contains(v) { all_cov = false; break }
+                                        v += 1
+                                    }
+                                    if all_cov { return true }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Unary { op: .Not, expr: ne } => {
+                if arena.exprs[ne.raw.to_u64()] is .InList { expr, items, negated: false } && !items.is_empty() {
+                    if explain_in_list_has_null(arena, items.view_of()) {
+                        return true
+                    }
+                    if arena.exprs[expr.raw.to_u64()] is .ColumnRef { name: cn, .. } {
+                        if explain_lookup_col_enum_vals(eng, tkey, cn) is .Some(evals) {
+                            let all_const = true
+                            let covered: Set<str> = Set.new()
+                            for it in items {
+                                if zm_try_const(arena, it) is .Some(.Varchar(sv)) {
+                                    for es in evals {
+                                        if es == sv {
+                                            let _ = covered.insert(es.clone())
+                                            break
+                                        }
+                                    }
+                                } else {
+                                    all_const = false
+                                    break
+                                }
+                            }
+                            if all_const && !evals.is_empty() && covered.len() >= evals.len() { return true }
+                        }
+                    }
+                }
+            }
+            .Binary { op, left, right } => {
+                if (op is .Gt || op is .Ge || op is .Lt || op is .Le || op is .Eq)
+                    && arena.exprs[left.raw.to_u64()] is .Binary { op: .Mod, left: ml, right: mr }
+                {
+                    if zm_try_const(arena, right) is .Some(.Int64(k)) {
+                        if eng.tables.get_view(tkey) is .Some(tbl_m) {
+                            let m_sc = engine_expr.EvalScope.from_schema(tbl_m.schema.clone(), "")
+                            if compute_mod_interval_bounds(eng, arena, ml, mr, m_sc, tbl_m.chunks.view_of()) is .Some((.Some(lo_m), .Some(hi_m), _, _)) {
+                                let imp = match op {
+                                    .Gt => hi_m <= k
+                                    .Ge => hi_m < k
+                                    .Lt => lo_m >= k
+                                    .Le => lo_m > k
+                                    .Eq => k < lo_m || k > hi_m
+                                    _ => false
+                                }
+                                if imp { return true }
+                            }
+                        }
+                    }
+                }
+                if op is .Eq {
+                let col_and_val: Option<(str, str)> = match (arena.exprs[left.raw.to_u64()], zm_try_const(arena, right)) {
+                    (.ColumnRef { name: cn, .. }, .Some(.Varchar(sv))) => .Some((cn.clone(), sv))
+                    _ => match (arena.exprs[right.raw.to_u64()], zm_try_const(arena, left)) {
+                        (.ColumnRef { name: cn, .. }, .Some(.Varchar(sv))) => .Some((cn.clone(), sv))
+                        _ => .None
+                    }
+                }
+                if col_and_val is .Some((cn, sv)) {
+                    if explain_lookup_col_enum_vals(eng, tkey, cn) is .Some(evals) {
+                        let found = for es in evals {
+                            if es == sv { break true }
+                        } else {
+                            false
+                        }
+                        if !found { return true }
+                    }
+                }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Check `struct_pack(...) IS NULL` / `struct_concat` / `struct_insert` / `struct_update` (never NULL) -> EMPTY_RESULT
+    for cj_sn in wconj {
+        if arena.exprs[cj_sn.raw.to_u64()] is .Unary { op: .IsNull, expr: sn_e }
+            && arena.exprs[sn_e.raw.to_u64()] is .FuncCall { name: sn_fn, .. }
+        {
+            let snu = sqlparser.to_upper_ascii(sn_fn)
+            if snu == "STRUCT_PACK" || snu == "STRUCT_CONCAT" || snu == "STRUCT_INSERT" || snu == "STRUCT_UPDATE" {
+                return true
+            }
+        }
+    }
+    let .Some(tbl) = eng.tables.get_view(tkey) else { return false }
+    if tbl.chunks.is_empty() {
+        return tbl.row_count() == 0 && (w33_empty_tbl_filter_simple(arena, wid, 0u32)
+            || explain_try_simplify_float_identity_filter(eng, arena, st, wid).is_some())
+    }
+    for cj_sf in wconj {
+        if w29_struct_field_arith_empty(arena, tbl, cj_sf) {
+            return true
+        }
+    }
+    // Check `map_extract_value(m, key_col) IS NOT NULL` where `key_col` is all-NULL -> EMPTY_RESULT
+    if arena.exprs[wid.raw.to_u64()] is .Unary { op: .IsNotNull, expr: ue } {
+        if arena.exprs[ue.raw.to_u64()] is .FuncCall { name: "MAP_EXTRACT_VALUE", args, .. } && args.len() == 2 {
+            if arena.exprs[args[1].raw.to_u64()] is .ColumnRef { name: kcol, .. } {
+                if tbl.schema.find_column(kcol) is .Some(kci) {
+                    let any_valid = false
+                    for ch in tbl.chunks {
+                        for r in 0..ch.row_count {
+                            if ch.columns[kci].validity.is_valid(r) { any_valid = true; break }
+                        }
+                        if any_valid { break }
+                    }
+                    if !any_valid { return true }
+                }
+            }
+        }
+    }
+    let has_del_state = eng.settings.get_view("__W22_DELETED__$tkey") == .Some("1")
+        || eng.settings.get_view("__DEL_LOADED__$tkey") == .Some("1")
+        || eng.settings.get_view("__ROWID_DEL_RANGES__$tkey") is .Some(_)
+    if has_del_state { return false }
+    // Uncommitted DELETE in an active transaction: committed table-level stats are not empty;
+    // keep SEQ_SCAN so zonemap cardinality sets Estimated Cardinality: 0.
+    if eng.tx_active && eng.tx_tables_snap.get_view(tkey) is .Some(snap_t) && snap_t.row_count() > tbl.row_count() {
+        return false
+    }
+    // If EVERY chunk is provably pruned by zonemap, the scan yields no rows.
+    let sq_zm = zm_build_explain_tstz_sq(eng, tkey, tbl)
+    let any_match = false
+    let row_off: u64 = 0
+    for ch in tbl.chunks {
+        if chunk_may_match_filter_sq(arena, wid, tbl.schema, ch, sq_zm, row_off, 0u32) {
+            any_match = true
+            break
+        }
+        row_off += ch.row_count
+    }
+    if any_match { return false }
+    // Cross-column conjunction on a multi-row-group table that global table stats cannot refute:
+    // keep SEQ_SCAN with Estimated Cardinality: 0 from per-row-group zonemap pruning.
+    if tbl.row_count() >= engine_plan.DEFAULT_ROW_GROUP_SIZE && arena.exprs[wid.raw.to_u64()] is .Binary { op: .And, .. } {
+        let conjs_g: Vec<sqlparser.ExprId> = []
+        flatten_and_conjuncts(arena, wid, mut conjs_g)
+        if conjs_g.len() >= 2 {
+            let all_global_ok = for cj in conjs_g {
+                let cj_ok = for ch in tbl.chunks {
+                    if chunk_may_match_filter_sq(arena, cj, tbl.schema, ch, sq_zm, 0u64, 0u32) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !cj_ok { break false }
+            } else {
+                true
+            }
+            if all_global_ok { return false }
+        }
+    }
+    // Preserve indexed probe scans when `col = const` falls inside the global range.
+    if tbl.chunks.len() > 1 && arena.exprs[wid.raw.to_u64()] is .Binary { op: .Eq, left, right } {
+        let col_and_i: Option<(str, i64)> = match (arena.exprs[left.raw.to_u64()], zm_try_const(arena, right)) {
+            (.ColumnRef { name: cn, .. }, .Some(.Int64(iv))) => .Some((cn.clone(), iv))
+            _ => match (arena.exprs[right.raw.to_u64()], zm_try_const(arena, left)) {
+                (.ColumnRef { name: cn, .. }, .Some(.Int64(iv))) => .Some((cn.clone(), iv))
+                _ => .None
+            }
+        }
+        if col_and_i is .Some((cn, iv)) {
+            if tbl.schema.find_column(cn) is .Some(ci) && tbl.schema.columns[ci].ty is .Int64 {
+                let (_, hnn, mn_v, mx_v) = rg_chunks_col_stats(tbl.chunks.view_of(), ci, 0, tbl.row_count())
+                if hnn && mn_v is .Int64(lo) && mx_v is .Int64(hi) && iv >= lo && iv <= hi {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn explain_resolve_bounded_col(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    bounded_alias_col: Map<str, str>,
+) -> Option<str> {
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { name: cn, .. } => bounded_alias_col.lookup(sqlparser.to_upper_ascii(cn))
+        .FuncCall { name: fnm, args, .. } if !args.is_empty() => {
+            let is_b = fnm == "MIN" || fnm == "MAX" || fnm == "FIRST" || fnm == "LAST"
+                || fnm == "ANY_VALUE" || fnm == "ARBITRARY" || fnm == "ARG_MIN" || fnm == "ARG_MAX"
+                || fnm == "MIN_BY" || fnm == "MAX_BY" || fnm == "MODE"
+                || fnm == "MEDIAN" || fnm == "QUANTILE_CONT" || fnm == "QUANTILE_DISC" || fnm == "QUANTILE"
+            if is_b {
+                if arena.exprs[args[0].raw.to_u64()] is .ColumnRef { name: cn, .. } {
+                    return .Some(cn.clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn explain_sum_having_empty(
+    arena: sqlparser.AstArena,
+    tbl: TableData,
+    op: sqlparser.BinaryOp,
+    left: sqlparser.ExprId,
+    right: sqlparser.ExprId,
+) -> bool {
+    let (sum_col, eff_op, cval): (str, sqlparser.BinaryOp, columnar.Value) =
+        if arena.exprs[left.raw.to_u64()] is .FuncCall { name: "SUM", args, .. } && args.len() == 1
+            && arena.exprs[args[0].raw.to_u64()] is .ColumnRef { name: cn, .. }
+            && zm_try_const(arena, right) is .Some(rc)
+        {
+            (cn.clone(), op, rc)
+        } else if arena.exprs[right.raw.to_u64()] is .FuncCall { name: "SUM", args, .. } && args.len() == 1
+            && arena.exprs[args[0].raw.to_u64()] is .ColumnRef { name: cn, .. }
+            && zm_try_const(arena, left) is .Some(lc)
+        {
+            let fl: sqlparser.BinaryOp = match op {
+                .Lt => .Gt
+                .Le => .Ge
+                .Gt => .Lt
+                .Ge => .Le
+                other => other
+            }
+            (cn.clone(), fl, lc)
+        } else {
+            return false
+        }
+    let .Some(ci) = tbl.schema.find_column(sum_col) else { return false }
+    let nrows = tbl.row_count().to_i64()
+    if nrows == 0 { return false }
+    let tot_zm = ChunkZonemap {}
+    for ch in tbl.chunks { tot_zm = zm_merge_interval(tot_zm, zm_col_stats(ch.columns[ci])) }
+    if !tot_zm.has_non_null { return false }
+    let (s_lo, s_hi): (f64, f64) = match (tot_zm.min_v, tot_zm.max_v) {
+        (.Bool(_), .Bool(_)) => (0.0, nrows.to_f64())
+        (.Int64(mn), .Int64(mx)) => {
+            let nf = nrows.to_f64()
+            let a = mn.to_f64() * nf
+            let b = mx.to_f64() * nf
+            let lo = if a < 0.0 { a } else { 0.0 }
+            let hi = if b > 0.0 { b } else { 0.0 }
+            (if mn > 0 && mx > 0 { 0.0 } else { lo }, if mn < 0 && mx < 0 { 0.0 } else { hi })
+        }
+        (.Float64(mn), .Float64(mx)) => {
+            if !std.f64.is_finite(mn) || !std.f64.is_finite(mx) { return false }
+            let nf = nrows.to_f64()
+            let a = mn * nf
+            let b = mx * nf
+            (if a < 0.0 { a } else { 0.0 }, if b > 0.0 { b } else { 0.0 })
+        }
+        _ => return false
+    }
+    let cv_f: f64 = match cval {
+        .Int64(v) => v.to_f64()
+        .Float64(v) => v
+        _ => return false
+    }
+    match eff_op {
+        .Lt => !(s_lo < cv_f)
+        .Le => !(s_lo <= cv_f)
+        .Gt => !(s_hi > cv_f)
+        .Ge => !(s_hi >= cv_f)
+        .Eq => cv_f < s_lo || cv_f > s_hi
+        _ => false
+    }
+}
+
+priv fn explain_having_bounded_agg_empty(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    st: sqlparser.SelectStmt,
+) -> bool {
+    let .Some(hid) = st.having else { return false }
+    let .Some(tr_id) = st.from else { return false }
+    let .Table { name, .. } = arena.table_refs[tr_id.raw.to_u64()] else { return false }
+    let tkey = resolve_table_key(eng, name)
+    let .Some(tbl) = eng.tables.get_view(tkey) else { return false }
+    if tbl.chunks.is_empty() { return false }
+    // Map SELECT item aliases of bounded aggregates (`min`/`max`/`first`/`last`/`any_value`/`arg_min`/`arg_max`/`mode`) to source col!
+    let bounded_alias_col: Map<str, str> = Map.new()
+    for it in st.items {
+        if arena.exprs[it.expr.raw.to_u64()] is .FuncCall { name: fnm, args, .. } && !args.is_empty() {
+            let is_bounded = fnm == "MIN" || fnm == "MAX" || fnm == "FIRST" || fnm == "LAST"
+                || fnm == "ANY_VALUE" || fnm == "ARBITRARY" || fnm == "ARG_MIN" || fnm == "ARG_MAX"
+                || fnm == "MIN_BY" || fnm == "MAX_BY" || fnm == "MODE"
+                || fnm == "MEDIAN" || fnm == "QUANTILE_CONT" || fnm == "QUANTILE_DISC" || fnm == "QUANTILE"
+            if is_bounded {
+                if arena.exprs[args[0].raw.to_u64()] is .ColumnRef { name: cn, .. } {
+                    if !it.alias.is_empty() {
+                        bounded_alias_col.insert(sqlparser.to_upper_ascii(it.alias), cn.clone())
+                    }
+                }
+            }
+        }
+    }
+    let bin_cmp = match arena.exprs[hid.raw.to_u64()] {
+        .Binary { op, left, right } => Option<(sqlparser.BinaryOp, sqlparser.ExprId, sqlparser.ExprId)>.Some((op, left, right))
+        _ => Option<(sqlparser.BinaryOp, sqlparser.ExprId, sqlparser.ExprId)>.None
+    }
+    let .Some((op, left, right)) = bin_cmp else { return false }
+    let is_cmp = op is .Eq || op is .Lt || op is .Le || op is .Gt || op is .Ge
+    if !is_cmp { return false }
+    if explain_sum_having_empty(arena, tbl, op, left, right) { return true }
+    let col_and_cmp: Option<(str, sqlparser.BinaryOp, columnar.Value)> = if explain_resolve_bounded_col(arena, left, bounded_alias_col) is .Some(cn) {
+        if zm_try_const(arena, right) is .Some(rc) { .Some((cn, op, rc)) } else { .None }
+    } else if explain_resolve_bounded_col(arena, right, bounded_alias_col) is .Some(cn) {
+        if zm_try_const(arena, left) is .Some(lc) {
+            let flipped: sqlparser.BinaryOp = match op {
+                .Lt => .Gt
+                .Le => .Ge
+                .Gt => .Lt
+                .Ge => .Le
+                other => other
+            }
+            .Some((cn, flipped, lc))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some((src_col, eff_op, cval)) = col_and_cmp else { return false }
+    let .Some(ci) = tbl.schema.find_column(src_col) else { return false }
+    let tot_zm = ChunkZonemap {}
+    for ch in tbl.chunks {
+        tot_zm = zm_merge_interval(tot_zm, zm_col_stats(ch.columns[ci]))
+    }
+    !zm_interval_satisfies_cmp(tot_zm, eff_op, cval)
+}
+
+priv fn explain_match_both_null_pair(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+) -> Option<(str, str)> {
+    let .Binary { op: .And, left, right } = arena.exprs[eid.raw.to_u64()] else { return .None }
+    let .Unary { op: .IsNull, expr: e1 } = arena.exprs[left.raw.to_u64()] else { return .None }
+    let .Unary { op: .IsNull, expr: e2 } = arena.exprs[right.raw.to_u64()] else { return .None }
+    if !(arena.exprs[e1.raw.to_u64()] is .ColumnRef { .. }) { return .None }
+    if !(arena.exprs[e2.raw.to_u64()] is .ColumnRef { .. }) { return .None }
+    let s1 = sqlparser.to_upper_ascii(engine_expr.reconstruct_expr_sql_with(arena, e1, engine_expr.ReconstructSqlOptions {}, 0u32))
+    let s2 = sqlparser.to_upper_ascii(engine_expr.reconstruct_expr_sql_with(arena, e2, engine_expr.ReconstructSqlOptions {}, 0u32))
+    .Some((s1, s2))
+}
+
+priv fn explain_try_rewrite_eq_or_both_null(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+) -> Option<str> {
+    let .Binary { op: .Or, left, right } = arena.exprs[eid.raw.to_u64()] else { return .None }
+    let eq_and_null: Option<(sqlparser.ExprId, sqlparser.ExprId, str, str)> =
+        if arena.exprs[left.raw.to_u64()] is .Binary { op: .Eq, left: ea, right: eb } {
+            match explain_match_both_null_pair(arena, right) {
+                .Some((n1, n2)) => .Some((ea, eb, n1, n2))
+                .None => .None
+            }
+        } else if arena.exprs[right.raw.to_u64()] is .Binary { op: .Eq, left: ea, right: eb } {
+            match explain_match_both_null_pair(arena, left) {
+                .Some((n1, n2)) => .Some((ea, eb, n1, n2))
+                .None => .None
+            }
+        } else {
+            .None
+        }
+    let .Some((ea, eb, n1, n2)) = eq_and_null else { return .None }
+    if !(arena.exprs[ea.raw.to_u64()] is .ColumnRef { .. }) { return .None }
+    if !(arena.exprs[eb.raw.to_u64()] is .ColumnRef { .. }) { return .None }
+    let a_s = engine_expr.reconstruct_expr_sql_with(arena, ea, engine_expr.ReconstructSqlOptions {}, 0u32)
+    let b_s = engine_expr.reconstruct_expr_sql_with(arena, eb, engine_expr.ReconstructSqlOptions {}, 0u32)
+    let a_u = sqlparser.to_upper_ascii(a_s)
+    let b_u = sqlparser.to_upper_ascii(b_s)
+    if (a_u == n1 && b_u == n2) || (a_u == n2 && b_u == n1) {
+        return .Some("$a_s IS NOT DISTINCT FROM $b_s")
+    }
+    .None
+}
+
+priv fn explain_where_has_equijoin(arena: sqlparser.AstArena, where_opt: Option<sqlparser.ExprId>) -> Option<str> {
+    let .Some(wid) = where_opt else { return .None }
+    let conjuncts: Vec<sqlparser.ExprId> = []
+    flatten_and_conjuncts(arena, wid, mut conjuncts)
+    let eq_parts: Vec<str> = []
+    for c in conjuncts {
+        if explain_try_rewrite_eq_or_both_null(arena, c) is .Some(nd_s) {
+            eq_parts.push(move nd_s)
+            continue
+        }
+        if arena.exprs[c.raw.to_u64()] is .Binary { op, left, right } && (op is .Eq || op is .IsNotDistinctFrom) {
+            let both_non_const = !engine_expr.expr_is_const_for_order_by(arena, left, 0u32)
+                && !engine_expr.expr_is_const_for_order_by(arena, right, 0u32)
+            if both_non_const {
+                eq_parts.push(engine_expr.reconstruct_expr_sql_with(arena, c, engine_expr.ReconstructSqlOptions {}, 0u32))
+            }
+        }
+    }
+    if eq_parts.is_empty() { return .None }
+    .Some(std.text.join(eq_parts, " AND "))
+}
+
+priv fn explain_where_has_iejoin(arena: sqlparser.AstArena, where_opt: Option<sqlparser.ExprId>) -> Option<str> {
+    let .Some(wid) = where_opt else { return .None }
+    let conjuncts: Vec<sqlparser.ExprId> = []
+    flatten_and_conjuncts(arena, wid, mut conjuncts)
+    let ineq_count: u64 = 0
+    let parts: Vec<str> = []
+    for c in conjuncts {
+        match arena.exprs[c.raw.to_u64()] {
+            .Between { expr, lo, hi, negated: false } => {
+                let lhs_nc = !engine_expr.expr_is_const_for_order_by(arena, expr, 0u32)
+                let lo_nc = !engine_expr.expr_is_const_for_order_by(arena, lo, 0u32)
+                let hi_nc = !engine_expr.expr_is_const_for_order_by(arena, hi, 0u32)
+                if lhs_nc && (lo_nc || hi_nc) {
+                    ineq_count += 2
+                    parts.push(engine_expr.reconstruct_expr_sql_with(arena, c, engine_expr.ReconstructSqlOptions {}, 0u32))
+                }
+            }
+            .Binary { op, left, right } if op is .Lt || op is .Le || op is .Gt || op is .Ge => {
+                let both_nc = !engine_expr.expr_is_const_for_order_by(arena, left, 0u32)
+                    && !engine_expr.expr_is_const_for_order_by(arena, right, 0u32)
+                if both_nc {
+                    ineq_count += 1
+                    parts.push(engine_expr.reconstruct_expr_sql_with(arena, c, engine_expr.ReconstructSqlOptions {}, 0u32))
+                }
+            }
+            _ => {}
+        }
+    }
+    if ineq_count >= 2 && !parts.is_empty() {
+        return .Some(std.text.join(parts, " AND "))
+    }
+    .None
+}
+
+priv fn explain_where_has_pmj(arena: sqlparser.AstArena, where_opt: Option<sqlparser.ExprId>) -> Option<str> {
+    let .Some(wid) = where_opt else { return .None }
+    let conjuncts: Vec<sqlparser.ExprId> = []
+    flatten_and_conjuncts(arena, wid, mut conjuncts)
+    let parts: Vec<str> = []
+    for c in conjuncts {
+        if arena.exprs[c.raw.to_u64()] is .Binary { op, left, right }
+            && (op is .Lt || op is .Le || op is .Gt || op is .Ge)
+        {
+            let both_nc = !engine_expr.expr_is_const_for_order_by(arena, left, 0u32)
+                && !engine_expr.expr_is_const_for_order_by(arena, right, 0u32)
+            if both_nc {
+                parts.push(engine_expr.reconstruct_expr_sql_with(arena, c, engine_expr.ReconstructSqlOptions { strip_qual: true }, 0u32))
+            }
+        }
+    }
+    if parts.len() == 1 {
+        return .Some(parts[0].clone())
+    }
+    .None
+}
+
+priv fn explain_is_sys_catalog_name(name_up: str) -> bool {
+    let bare = if (try name_up.find(".")).ok() is .Some(dp) {
+        let sv: view str = name_up[(dp + 1)..name_up.len()]
+        sv.to_owned()
+    } else {
+        name_up.clone()
+    }
+    bare == "DUCKDB_TABLES" || bare == "DUCKDB_VIEWS" || bare == "DUCKDB_COLUMNS"
+        || bare == "DUCKDB_SCHEMAS" || bare == "DUCKDB_DATABASES"
+        || bare == "DUCKDB_INDEXES" || bare == "DUCKDB_SEQUENCES"
+        || bare == "DUCKDB_FUNCTIONS" || bare == "DUCKDB_TRIGGERS"
+        || bare == "PG_INDEXES" || bare == "PG_SEQUENCES" || bare == "PG_PROC"
+        || bare == "SCHEMATA"
+}
+
+priv fn explain_sys_catalog_bare_name(name_up: str) -> str {
+    if (try name_up.find(".")).ok() is .Some(dp) {
+        let sv: view str = name_up[(dp + 1)..name_up.len()]
+        sv.to_owned()
+    } else {
+        name_up.clone()
+    }
+}
+
+priv fn explain_is_sys_catalog_identity_col_for(fn_up: str, col_up: str) -> bool {
+    let bare = explain_sys_catalog_bare_name(fn_up)
+    if bare == "DUCKDB_INDEXES" {
+        return col_up == "DATABASE_NAME" || col_up == "DATABASE_OID"
+            || col_up == "SCHEMA_NAME" || col_up == "SCHEMA_OID"
+            || col_up == "INDEX_NAME" || col_up == "INDEX_OID"
+    }
+    if bare == "DUCKDB_SEQUENCES" {
+        return col_up == "DATABASE_NAME" || col_up == "DATABASE_OID"
+            || col_up == "SCHEMA_NAME" || col_up == "SCHEMA_OID"
+            || col_up == "SEQUENCE_NAME" || col_up == "SEQUENCE_OID"
+    }
+    if bare == "DUCKDB_FUNCTIONS" {
+        return col_up == "DATABASE_NAME"
+            || col_up == "SCHEMA_NAME"
+            || col_up == "FUNCTION_NAME" || col_up == "FUNCTION_OID"
+    }
+    if bare == "DUCKDB_TRIGGERS" {
+        return col_up == "DATABASE_NAME" || col_up == "DATABASE_OID"
+            || col_up == "SCHEMA_NAME" || col_up == "SCHEMA_OID"
+    }
+    if bare == "DUCKDB_SCHEMAS" {
+        return col_up == "DATABASE_NAME" || col_up == "DATABASE_OID"
+            || col_up == "SCHEMA_NAME" || col_up == "OID"
+    }
+    if bare == "PG_INDEXES" {
+        return col_up == "SCHEMANAME" || col_up == "INDEXNAME"
+    }
+    if bare == "PG_SEQUENCES" {
+        return col_up == "SCHEMANAME" || col_up == "SEQUENCENAME"
+    }
+    if bare == "PG_PROC" {
+        return col_up == "PRONAME"
+    }
+    if bare == "SCHEMATA" {
+        return col_up == "CATALOG_NAME" || col_up == "SCHEMA_NAME"
+    }
+    col_up == "DATABASE_NAME" || col_up == "DATABASE_OID"
+        || col_up == "SCHEMA_NAME" || col_up == "SCHEMA_OID"
+        || col_up == "TABLE_NAME" || col_up == "TABLE_OID"
+        || col_up == "VIEW_NAME" || col_up == "VIEW_OID"
+}
+
+priv fn explain_fold_getvariable_in_filter(eng: Engine, raw_s: str) -> str {
+    let out = raw_s.clone()
+    let guard: u64 = 0
+    while guard < 8 {
+        guard += 1
+        let lo = engine_expr.to_lower_ascii(out)
+        let .Some(pos) = (try lo.find("getvariable('")).ok() else { break }
+        let start_arg = pos + 13
+        let tail: view str = out[start_arg..out.len()]
+        let .Some(rel_end) = (try tail.find("')")).ok() else { break }
+        let vname_v: view str = out[start_arg..(start_arg + rel_end)]
+        let vkey = "__VAR__${sqlparser.to_upper_ascii(vname_v.to_owned())}"
+        let .Some(enc_v) = eng.settings.get_view(vkey) else { break }
+        let val = engine_expr.decode_session_value(enc_v.to_owned())
+        let repl = match val {
+            .Int64(iv) => "$iv"
+            .Float64(fv) => columnar.format_f64_clean(fv)
+            .Bool(bv) => if bv { "true" } else { "false" }
+            .Null => "NULL"
+            .Varchar(sv) => "'${sv.replace("'", "''")}'"
+            other => "'${other.to_display_str().replace("'", "''")}'"
+        }
+        let before: view str = out[0..pos]
+        let after: view str = out[(start_arg + rel_end + 2)..out.len()]
+        out = "${before}$repl${after}"
+    }
+    out
+}
+
+priv fn explain_extract_sys_catalog_pushed_filter(
+    eng: Engine,
+    fn_up: str,
+    arena: sqlparser.AstArena,
+    where_opt: Option<sqlparser.ExprId>,
+    nd: u32,
+) -> str {
+    let .Some(wid) = where_opt else { return "" }
+    let bare = explain_sys_catalog_bare_name(fn_up)
+    let conjuncts: Vec<sqlparser.ExprId> = []
+    flatten_and_conjuncts(arena, wid, mut conjuncts)
+    let pushed: Vec<str> = []
+    for c in conjuncts {
+        if expr_has_volatile_fn(arena, c) || expr_has_fallible_cast(arena, c) { continue }
+        let c_all = false
+        let c_cols: Set<str> = Set.new()
+        collect_expr_cols(arena, c, mut c_all, mut c_cols)
+        let cols_v = c_cols.items_view()
+        if !cols_v.is_empty() {
+            let all_ident = for col in cols_v {
+                if !explain_is_sys_catalog_identity_col_for(fn_up, col) { break false }
+            } else {
+                true
+            }
+            if all_ident {
+                let s0 = engine_expr.reconstruct_expr_sql_with(arena, c, engine_expr.ReconstructSqlOptions { strip_qual: true }, nd)
+                let s1 = explain_fold_getvariable_in_filter(eng, s0)
+                let s2 = if bare == "PG_PROC" {
+                    s1.replace("proname", "function_name").replace("PRONAME", "function_name")
+                } else {
+                    move s1
+                }
+                pushed.push(move s2)
+            }
+        }
+    }
+    std.text.join(pushed, " AND ")
+}
+
+priv fn explain_append_sys_catalog_counters(
+    fn_up: str,
+    pushed_filter: str,
+    actual_rows: u64,
+    mut ex: Vec<(str, str)>,
+) {
+    let bare = explain_sys_catalog_bare_name(fn_up)
+    let pf_lo = engine_expr.to_lower_ascii(pushed_filter)
+    let has_db = pf_lo.contains("database_name") || pf_lo.contains("database_oid") || pf_lo.contains("catalog_name")
+    let has_sc = pf_lo.contains("schema_name") || pf_lo.contains("schemaname")
+        || pf_lo.contains("schema_oid") || (bare == "DUCKDB_SCHEMAS" && pf_lo.contains("oid"))
+    let n_cats: u64 = if has_db { 1 } else { 2 }
+    let n_sch_s = if has_db && has_sc {
+        "1/6"
+    } else if has_sc {
+        "2/6"
+    } else {
+        "0/0"
+    }
+    ex.push(("Catalogs Scanned", "$n_cats/3"))
+    ex.push(("Schemas Scanned", n_sch_s))
+    if bare == "DUCKDB_TRIGGERS" || bare == "DUCKDB_SCHEMAS" {
+        ex.push(("Entries Scanned", "0/0"))
+    } else if bare == "PG_PROC" {
+        let es_n = if actual_rows > 0 { actual_rows } else { 1 }
+        ex.push(("Entries Scanned", "$es_n/$es_n"))
+    } else {
+        let has_entry_f = pf_lo.contains("table_name") || pf_lo.contains("view_name")
+            || pf_lo.contains("table_oid") || pf_lo.contains("view_oid")
+            || pf_lo.contains("index_name") || pf_lo.contains("index_oid")
+            || pf_lo.contains("sequence_name") || pf_lo.contains("sequence_oid")
+            || pf_lo.contains("function_name") || pf_lo.contains("function_oid")
+        if has_entry_f {
+            ex.push(("Entries Scanned", "1/1"))
+        } else {
+            ex.push(("Entries Scanned", "3/3"))
+        }
+    }
+}

@@ -1,0 +1,759 @@
+namespace duckblood.engine
+
+priv struct ExplainTrMeta {
+    optimized: bool
+    wants_mark: bool
+    pushed_filter: str
+    needs_all_cols: bool
+    actual_rows: u64
+    time_s: f64
+    stats: QueryStats
+    nd: u32
+}
+
+priv fn make_explain_tr_meta(
+    optimized: bool,
+    wants_mark: bool,
+    pushed_filter: str,
+    needs_all_cols: bool,
+    actual_rows: u64,
+    time_s: f64,
+    stats: QueryStats,
+    nd: u32,
+) -> ExplainTrMeta {
+    ExplainTrMeta {
+        optimized
+        wants_mark
+        pushed_filter: pushed_filter.clone()
+        needs_all_cols
+        actual_rows
+        time_s
+        stats: QueryStats {
+            rows_returned: stats.rows_returned
+            row_groups_total: stats.row_groups_total
+            row_groups_pruned: stats.row_groups_pruned
+            cols_total: stats.cols_total
+            cols_projected: stats.cols_projected
+            footer_cache_hit: stats.footer_cache_hit
+            dict_cache_hits: stats.dict_cache_hits
+            elapsed_ns: stats.elapsed_ns
+        }
+        nd
+    }
+}
+
+priv fn explain_table_ref_has_col_up(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    col_up: str,
+    depth: u32,
+) -> bool {
+    if depth >= 16u32 { return false }
+    let nd = depth + 1u32
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Table { name, col_aliases, .. } => {
+            for ca in col_aliases {
+                if sqlparser.to_upper_ascii(ca) == col_up { return true }
+            }
+            if eng.tables.get_view(resolve_table_key(eng, name)) is .Some(tbl) {
+                return tbl.schema.find_column(col_up).is_some()
+            }
+            false
+        }
+        .Subquery { query, col_aliases, .. } => {
+            for ca in col_aliases {
+                if sqlparser.to_upper_ascii(ca) == col_up { return true }
+            }
+            if arena.queries[query.raw.to_u64()] is .Select(ist) {
+                for it in ist.items {
+                    if !it.alias.is_empty() && sqlparser.to_upper_ascii(it.alias) == col_up {
+                        return true
+                    }
+                    if arena.exprs[it.expr.raw.to_u64()] is .ColumnRef { name: cn, .. }
+                        && sqlparser.to_upper_ascii(cn) == col_up
+                    {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        .TableFunc { col_aliases, .. } => {
+            for ca in col_aliases {
+                if sqlparser.to_upper_ascii(ca) == col_up { return true }
+            }
+            false
+        }
+        .Join { left, right, .. } =>
+            explain_table_ref_has_col_up(eng, arena, left, col_up, nd)
+                || explain_table_ref_has_col_up(eng, arena, right, col_up, nd)
+        _ => false
+    }
+}
+
+priv fn explain_table_ref_has_volatile(
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    depth: u32,
+) -> bool {
+    if depth >= 16u32 { return false }
+    let nd = depth + 1u32
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Subquery { query, .. } => match arena.queries[query.raw.to_u64()] {
+            .Select(ist) => {
+                for it in ist.items {
+                    if expr_has_volatile_fn(arena, it.expr) || expr_has_seq_call_iter(arena, it.expr) {
+                        return true
+                    }
+                }
+                if ist.from is .Some(iftr) {
+                    return explain_table_ref_has_volatile(arena, iftr, nd)
+                }
+                false
+            }
+            _ => false
+        }
+        .Join { left, right, .. } =>
+            explain_table_ref_has_volatile(arena, left, nd)
+                || explain_table_ref_has_volatile(arena, right, nd)
+        _ => false
+    }
+}
+
+priv fn explain_append_rg_scanned(stats: QueryStats, mut ex: Vec<(str, str)>) {
+    if stats.row_groups_total == 0 { return }
+    let scanned = if stats.row_groups_total >= stats.row_groups_pruned {
+        stats.row_groups_total - stats.row_groups_pruned
+    } else {
+        0
+    }
+    ex.push(("Row Groups Scanned", "$scanned / ${stats.row_groups_total}"))
+}
+
+priv fn explain_tr_recurring_cte_node(
+    name: str,
+    k: str,
+    meta: ExplainTrMeta,
+    cte_queries: Map<str, sqlparser.QueryId>,
+    active_views: Set<str>,
+) -> Option<ExplainNode> {
+    if !k.starts_with("RECURRING.") || k.len() <= 10 { return .None }
+    let base_k_v: view str = k[10..k.len()]
+    let base_k = base_k_v.to_owned()
+    if !cte_queries.contains(base_k) && !active_views.contains("__CTE__$base_k") { return .None }
+    let rex: Vec<(str, str)> = [("Table", name.clone())]
+    if !meta.pushed_filter.is_empty() {
+        rex.push(("Filters", meta.pushed_filter.clone()))
+    }
+    .Some(ExplainNode {
+        op: "REC_REC_CTE_SCAN", display: "Rec Rec CTE Scan", extra: move rex,
+        est_rows: meta.actual_rows, actual_rows: meta.actual_rows, time_s: meta.time_s, children: [],
+    })
+}
+
+priv fn explain_tr_cte_scan_node(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    name: str,
+    k: str,
+    cte_qid: sqlparser.QueryId,
+    meta: ExplainTrMeta,
+    needed_cols: Set<str>,
+    cte_queries: Map<str, sqlparser.QueryId>,
+    active_views: Set<str>,
+) -> ExplainNode {
+    let ex: Vec<(str, str)> = [("CTE Name", name.clone())]
+    let chs: Vec<ExplainNode> = if !active_views.contains("__CTE__$k") {
+        let next_av = active_views.clone()
+        let _ = next_av.insert("__CTE__$k")
+        if active_views.contains("__REC_CTE__$k") { let _ = next_av.insert("__IN_REC_CTE__") }
+        [build_explain_query_node(eng, arena, cte_qid, meta.optimized, meta.actual_rows, meta.time_s, meta.stats, cte_queries, next_av, meta.nd)]
+    } else {
+        []
+    }
+    if meta.optimized && chs.len() == 1 && chs[0].op == "EMPTY_RESULT" {
+        return chs[0].clone()
+    }
+    if meta.optimized && active_views.contains("__INLINE_CTE__$k") && chs.len() == 1 {
+        let inl = chs[0].clone()
+        if !meta.needs_all_cols && !needed_cols.is_empty() {
+            w25_prune_unused_scan_projections(mut inl, needed_cols, 0u32)
+        }
+        return inl
+    }
+    if meta.optimized && !meta.needs_all_cols && !needed_cols.is_empty() && chs.len() == 1 {
+        let c0 = chs[0].clone()
+        w25_prune_unused_scan_projections(mut c0, needed_cols, 0u32)
+        chs[0] = move c0
+    }
+    let cte_est = if meta.actual_rows > 0 {
+        meta.actual_rows
+    } else if !chs.is_empty() && chs[0].est_rows > 0 {
+        chs[0].est_rows
+    } else {
+        0
+    }
+    let is_rec_self = active_views.contains("__CTE__$k")
+    ExplainNode {
+        op: if is_rec_self { "REC_CTE_SCAN" } else { "CTE_SCAN" }
+        display: if is_rec_self { "Rec CTE Scan" } else { "CTE Scan" }
+        extra: move ex
+        est_rows: cte_est
+        actual_rows: meta.actual_rows
+        time_s: meta.time_s
+        children: move chs
+    }
+}
+
+priv fn explain_tr_secure_view_node(eng: Engine, name: str, vw: ViewDef, meta: ExplainTrMeta) -> ExplainNode {
+    let sv_ex: Vec<(str, str)> = [("View", name.clone())]
+    if meta.optimized && !meta.pushed_filter.is_empty() {
+        sv_ex.push(("Filters", meta.pushed_filter.clone()))
+    }
+    let sv_est = if meta.actual_rows > 0 {
+        meta.actual_rows
+    } else {
+        let base_est: u64 = 0
+        if vw.arena.queries[vw.query.raw.to_u64()] is .Select(vst)
+            && vst.from is .Some(vtr)
+            && vw.arena.table_refs[vtr.raw.to_u64()] is .Table { name: vtn, .. }
+            && eng.tables.get_view(resolve_table_key(eng, vtn)) is .Some(vtbl)
+        {
+            base_est = vtbl.row_count()
+        }
+        w22_estimate_non_hiding_secure_view_rows(eng, vw, meta.pushed_filter, base_est)
+    }
+    ExplainNode {
+        op: "SECURE_VIEW", display: "Secure View", extra: move sv_ex,
+        est_rows: sv_est, actual_rows: meta.actual_rows, time_s: meta.time_s,
+    }
+}
+
+priv fn explain_tr_view_node(
+    eng: Engine,
+    name: str,
+    k: str,
+    vw: ViewDef,
+    meta: ExplainTrMeta,
+    cte_queries: Map<str, sqlparser.QueryId>,
+    active_views: Set<str>,
+) -> ExplainNode {
+    if is_secure_view_key(eng, k) {
+        return explain_tr_secure_view_node(eng, name, vw, meta)
+    }
+    let next_av = active_views.clone()
+    let _ = next_av.insert(k.clone())
+    let vn = build_explain_query_node(
+        eng, vw.arena, vw.query, meta.optimized, meta.actual_rows, meta.time_s, meta.stats, cte_queries, next_av, meta.nd,
+    )
+    if meta.pushed_filter.is_empty() { return vn }
+    if meta.optimized && explain_push_filter_to_scan(mut vn, meta.pushed_filter) {
+        explain_upgrade_scan_index_type(eng, mut vn, meta.pushed_filter)
+        return vn
+    }
+    ExplainNode {
+        op: "FILTER", display: "Filter", extra: [("Expressions", meta.pushed_filter.clone())],
+        est_rows: meta.actual_rows, actual_rows: meta.actual_rows, time_s: meta.time_s, children: [move vn],
+    }
+}
+
+priv fn explain_tr_table_proj_and_rows(
+    eng: Engine,
+    name: str,
+    needs_all_cols: bool,
+    needed_cols: Set<str>,
+    actual_rows: u64,
+    mut ex: Vec<(str, str)>,
+) -> u64 {
+    let .Some(tbl) = eng.tables.get_view(resolve_table_key(eng, name)) else {
+        return actual_rows
+    }
+    let pcols: Vec<str> = []
+    for ci in 0..tbl.schema.columns.len() {
+        let cn = tbl.schema.columns[ci].name.clone()
+        if (needs_all_cols || needed_cols.contains(sqlparser.to_upper_ascii(cn))) && pcols.len() < 16 {
+            pcols.push(move cn)
+        }
+    }
+    if !pcols.is_empty() { ex.push(("Projections", std.text.join(pcols, ", "))) }
+    let rc: u64 = 0
+    for ch in tbl.chunks { rc += ch.row_count }
+    rc
+}
+
+priv fn explain_tr_table_node(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    name: str,
+    ver_opt: Option<str>,
+    meta: ExplainTrMeta,
+    needed_cols: Set<str>,
+    cte_queries: Map<str, sqlparser.QueryId>,
+    active_views: Set<str>,
+) -> ExplainNode {
+    let k = Engine.table_key(name)
+    if explain_tr_recurring_cte_node(name, k, meta, cte_queries, active_views) is .Some(rn) {
+        return rn
+    }
+    if cte_queries.lookup(k) is .Some(cte_qid) {
+        return explain_tr_cte_scan_node(eng, arena, name, k, cte_qid, meta, needed_cols, cte_queries, active_views)
+    }
+    if eng.views.get_view(k) is .Some(vw) && !active_views.contains(k) {
+        return explain_tr_view_node(eng, name, k, vw.clone(), meta, cte_queries, active_views)
+    }
+    let qual_name = if name.contains(".") {
+        name.clone()
+    } else if active_views.contains("__IN_REC_CTE__") {
+        "memory.main.$name"
+    } else {
+        "main.$name"
+    }
+    let name_up = sqlparser.to_upper_ascii(name)
+    let is_sys_cat = explain_is_sys_catalog_name(name_up)
+    let ex: Vec<(str, str)> = [("Table", qual_name)]
+    if ver_opt is .Some(v) { ex.push(("Version", v.clone())) }
+    let est = explain_tr_table_proj_and_rows(eng, name, meta.needs_all_cols, needed_cols, meta.actual_rows, mut ex)
+    let is_idx_scan = !is_sys_cat && explain_filter_uses_index_scan(eng, name, meta.pushed_filter, est, meta.actual_rows)
+    ex.push(("Type", if is_idx_scan { "Index Scan" } else { "Sequential Scan" }))
+    if !meta.pushed_filter.is_empty() {
+        ex.push(("Filters", w33_nocase_filter_display(eng, name, meta.pushed_filter)))
+    }
+    explain_append_rg_scanned(meta.stats, mut ex)
+    if is_sys_cat {
+        explain_append_sys_catalog_counters(name_up, meta.pushed_filter, meta.actual_rows, mut ex)
+    }
+    let sq_disp = sqlite_explain_adjust_scan_w32(eng, name, mut est, mut ex)
+    ExplainNode { op: "SEQ_SCAN", display: move sq_disp, extra: move ex, est_rows: est, actual_rows: meta.actual_rows, time_s: meta.time_s }
+}
+
+priv fn explain_tr_file_node(eng: Engine, uri: str, meta: ExplainTrMeta) -> ExplainNode {
+    let is_pq = infer_uri_format(uri) == "PARQUET"
+    let low_uri = engine_expr.to_lower_ascii(uri)
+    let fn_tag = if is_pq {
+        "PARQUET_SCAN"
+    } else if low_uri.ends_with(".json") || low_uri.ends_with(".ndjson") {
+        "READ_JSON"
+    } else {
+        "READ_CSV"
+    }
+    let ex: Vec<(str, str)> = [("Function", fn_tag), ("File", uri.clone())]
+    if !meta.pushed_filter.is_empty() { ex.push(("Filters", meta.pushed_filter.clone())) }
+    if is_pq { explain_append_rg_scanned(meta.stats, mut ex) }
+    let file_est = if is_pq && uri.ends_with(".parquet") {
+        w33_parquet_file_scan_est(eng, uri, meta.pushed_filter, meta.actual_rows)
+    } else {
+        meta.actual_rows
+    }
+    ExplainNode {
+        op: if is_pq { "PARQUET_SCAN" } else { "SEQ_SCAN" }
+        display: if is_pq { "Parquet Scan" } else { "Seq Scan" }
+        extra: move ex
+        est_rows: file_est
+        actual_rows: meta.actual_rows
+        time_s: meta.time_s
+    }
+}
+
+priv fn explain_tr_subst_macro_params(
+    arena: sqlparser.AstArena,
+    args: [sqlparser.ExprId],
+    mac: engine_expr.StoredMacro,
+    mut m_arena: sqlparser.AstArena,
+) {
+    let param_map: Map<str, sqlparser.Expr> = Map.new()
+    for pi in 0..mac.params.len() {
+        if pi >= args.len() { break }
+        let a_e = arena.exprs[args[pi].raw.to_u64()].clone()
+        if a_e is .LiteralStr(_) | .LiteralInt(_) | .LiteralFloat(_) | .LiteralBool(_) | .LiteralNull {
+            param_map.insert(sqlparser.to_upper_ascii(mac.params[pi].name), move a_e)
+        }
+    }
+    if param_map.is_empty() { return }
+    for ei in 0..m_arena.exprs.len() {
+        if m_arena.exprs[ei] is .ColumnRef { table: pt, name: pn } && pt.is_empty() {
+            if param_map.lookup(sqlparser.to_upper_ascii(pn)) is .Some(pe) {
+                m_arena.exprs[ei] = pe
+            }
+        }
+    }
+}
+
+priv fn explain_tr_expand_table_macro(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    name: str,
+    args: [sqlparser.ExprId],
+    meta: ExplainTrMeta,
+    cte_queries: Map<str, sqlparser.QueryId>,
+    active_views: Set<str>,
+) -> Option<ExplainNode> {
+    let tm_key = Engine.table_key(name)
+    if active_views.contains("__TMACRO__$tm_key") { return .None }
+    let mjson: str = if eng.settings.get_view("__MACRO__$name") is .Some(v) {
+        v.to_owned()
+    } else if eng.settings.get_view("__MACRO__$tm_key") is .Some(v) {
+        v.to_owned()
+    } else {
+        return .None
+    }
+    let .Some(mac) = (try std.json.decode<engine_expr.StoredMacro>(mjson)).ok() else { return .None }
+    if !mac.is_table { return .None }
+    let .Some(parsed_m) = (try sqlparser.parse_sql(mac.body_sql)).ok() else { return .None }
+    let .Query(m_qid) = parsed_m.stmt else { return .None }
+    let m_arena = parsed_m.arena
+    explain_tr_subst_macro_params(arena, args, mac, mut m_arena)
+    let next_av = active_views.clone()
+    let _ = next_av.insert("__TMACRO__$tm_key")
+    .Some(build_explain_query_node(eng, m_arena, m_qid, meta.optimized, meta.actual_rows, meta.time_s, meta.stats, cte_queries, next_av, meta.nd))
+}
+
+priv fn explain_tr_dedup_struct_paths(raw_pcols: [str]) -> Vec<str> {
+    let pcols: Vec<str> = []
+    for rc in raw_pcols {
+        let subsumed = for other in raw_pcols {
+            if other.len() < rc.len() && rc.starts_with("$other.") { break true }
+        } else {
+            false
+        }
+        if !subsumed && pcols.len() < 16 { pcols.push(rc.clone()) }
+    }
+    pcols
+}
+
+priv fn explain_tr_file_func_projections(alias: str, needed_cols: Set<str>, mut ex: Vec<(str, str)>) {
+    let al_low = engine_expr.to_lower_ascii(alias.trim())
+    let al_pfx = if !al_low.is_empty() { "$al_low." } else { "" }
+    let has_prefixed = !al_pfx.is_empty() && (for nc in needed_cols.items_view() {
+        if engine_expr.to_lower_ascii(nc).starts_with(al_pfx) { break true }
+    } else {
+        false
+    })
+    let raw_pcols: Vec<str> = []
+    for nc in needed_cols.items_view() {
+        let ncl = engine_expr.to_lower_ascii(nc)
+        let candidate = if has_prefixed {
+            if ncl.starts_with(al_pfx) && ncl.len() > al_pfx.len() { ncl[al_pfx.len()..ncl.len()].clone() } else { "" }
+        } else if raw_pcols.len() < 16 {
+            ncl
+        } else {
+            ""
+        }
+        if !candidate.is_empty() && !raw_pcols.contains(candidate) { raw_pcols.push(move candidate) }
+    }
+    let pcols = explain_tr_dedup_struct_paths(raw_pcols.view_of())
+    if !pcols.is_empty() { ex.push(("Projections", std.text.join(pcols, ", "))) }
+}
+
+priv fn explain_tr_range_step_count(sv: i64, ev: i64, step_v: i64, is_incl: bool) -> u64 {
+    if step_v == 0 { return 0u64 }
+    let (hi, lo, step_u) = if step_v > 0 {
+        (ev, sv, step_v.to_u64())
+    } else {
+        let pos_u = if step_v == std.i64.MIN { 9_223_372_036_854_775_808u64 } else { (-step_v).to_u64() }
+        (sv, ev, pos_u)
+    }
+    if is_incl {
+        if hi < lo { return 0u64 }
+        let q = range_diff_u64(hi, lo) / step_u
+        return if q == std.u64.MAX { std.u64.MAX } else { q + 1u64 }
+    }
+    if hi <= lo { return 0u64 }
+    let q = (range_diff_u64(hi, lo) - 1u64) / step_u
+    if q == std.u64.MAX { std.u64.MAX } else { q + 1u64 }
+}
+
+priv fn explain_tr_range_func_est(
+    arena: sqlparser.AstArena,
+    args: [sqlparser.ExprId],
+    is_incl: bool,
+    actual_rows: u64,
+) -> u64 {
+    let bounds_opt: Option<(i64, i64, i64)> = if args.len() == 1 {
+        match explain_const_i64(arena, args[0]) { .Some(stop_v) => .Some((0, stop_v, 1)), .None => .None }
+    } else if args.len() == 2 {
+        match (explain_const_i64(arena, args[0]), explain_const_i64(arena, args[1])) {
+            (.Some(s_v), .Some(e_v)) => .Some((s_v, e_v, 1))
+            _ => .None
+        }
+    } else {
+        match (explain_const_i64(arena, args[0]), explain_const_i64(arena, args[1]), explain_const_i64(arena, args[2])) {
+            (.Some(s_v), .Some(e_v), .Some(st_v)) => .Some((s_v, e_v, st_v))
+            _ => .None
+        }
+    }
+    match bounds_opt {
+        .Some((sv, ev, step_v)) => explain_tr_range_step_count(sv, ev, step_v, is_incl)
+        .None => actual_rows
+    }
+}
+
+priv fn explain_tr_table_func_est(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    name: str,
+    args: [sqlparser.ExprId],
+    is_pq: bool,
+    pushed_filter: str,
+    actual_rows: u64,
+) -> u64 {
+    if (name == "RANGE" || name == "GENERATE_SERIES") && !args.is_empty() && args.len() <= 3 {
+        return explain_tr_range_func_est(arena, args, name == "GENERATE_SERIES", actual_rows)
+    }
+    if is_pq && actual_rows == 0 && !args.is_empty() && arena.exprs[args[0].raw.to_u64()] is .LiteralStr(pq_uri) {
+        let base_r: u64 = if eng.settings.lookup("__PQ_ROWS__$pq_uri") is .Some(rs) {
+            (try std.num.parse_u64(rs)).ok() ?? actual_rows
+        } else {
+            actual_rows
+        }
+        return if !pushed_filter.is_empty() {
+            w33_parquet_file_scan_est(eng, pq_uri, pushed_filter, base_r)
+        } else {
+            base_r
+        }
+    }
+    actual_rows
+}
+
+priv fn explain_tr_table_func_tags(name: str, is_pq: bool) -> (str, str) {
+    let is_range = name == "RANGE" || name == "GENERATE_SERIES"
+    let op_name = if is_pq { "PARQUET_SCAN" } else if is_range { "RANGE" } else { "TABLE_FUNC" }
+    let disp_name = if name == "READ_PARQUET" {
+        "Read Parquet"
+    } else if is_pq {
+        "Parquet Scan"
+    } else if is_range {
+        "Range"
+    } else {
+        "Table Function"
+    }
+    (op_name, disp_name)
+}
+
+priv fn explain_tr_table_func_node(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    name: str,
+    args: [sqlparser.ExprId],
+    alias: str,
+    with_ordinality: bool,
+    meta: ExplainTrMeta,
+    needed_cols: Set<str>,
+    cte_queries: Map<str, sqlparser.QueryId>,
+    active_views: Set<str>,
+) -> ExplainNode {
+    if explain_tr_expand_table_macro(eng, arena, name, args, meta, cte_queries, active_views) is .Some(mn) {
+        return mn
+    }
+    let is_pq = name == "READ_PARQUET" || name == "PARQUET_SCAN" || name == "READ_SINGLE_PARQUET_FILE"
+    let is_csv_fn = name == "READ_CSV" || name == "READ_CSV_AUTO"
+    let is_file_fn = is_pq || is_csv_fn || name == "READ_JSON" || name == "READ_JSON_AUTO"
+        || name == "READ_NDJSON" || name == "READ_NDJSON_AUTO"
+    let ex: Vec<(str, str)> = [("Function", if is_file_fn { name.clone() } else { engine_expr.to_lower_ascii(name) })]
+    if is_file_fn && !args.is_empty() {
+        let fargs_s: Vec<str> = []
+        for a in args { fargs_s.push(engine_expr.reconstruct_expr_sql_with(arena, a, engine_expr.ReconstructSqlOptions {}, meta.nd)) }
+        ex.push(("File", std.text.join(fargs_s, ", ")))
+    }
+    if (is_pq || is_csv_fn) && !meta.needs_all_cols && !needed_cols.is_empty() {
+        explain_tr_file_func_projections(alias, needed_cols, mut ex)
+    }
+    if !with_ordinality && !meta.pushed_filter.is_empty() {
+        ex.push(("Filters", meta.pushed_filter.clone()))
+    }
+    if is_pq { explain_append_rg_scanned(meta.stats, mut ex) }
+    if explain_is_sys_catalog_name(name) {
+        explain_append_sys_catalog_counters(name, meta.pushed_filter, meta.actual_rows, mut ex)
+    }
+    if sqlparser.to_upper_ascii(name) == "UNNEST" && !args.is_empty() {
+        if w29_const_unnest_cardinality(arena, args[0]) is .Some(u_est) {
+            return ExplainNode {
+                op: "UNNEST", display: "Unnest", extra: [("Function", "UNNEST")],
+                est_rows: u_est, actual_rows: meta.actual_rows, time_s: meta.time_s,
+            }
+        }
+    }
+    let est_r = explain_tr_table_func_est(eng, arena, name, args, is_pq, meta.pushed_filter, meta.actual_rows)
+    let (op_name, disp_name) = explain_tr_table_func_tags(name, is_pq)
+    ExplainNode { op: op_name, display: disp_name, extra: move ex, est_rows: est_r, actual_rows: est_r, time_s: meta.time_s }
+}
+
+priv fn explain_tr_subquery_const_fold(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    query: sqlparser.QueryId,
+    meta: ExplainTrMeta,
+    needed_cols: Set<str>,
+    cte_queries: Map<str, sqlparser.QueryId>,
+    active_views: Set<str>,
+) -> Option<ExplainNode> {
+    if !meta.optimized || meta.pushed_filter.is_empty() { return .None }
+    if engine_plan.opt_pass_disabled_in_settings(eng.settings, .FilterPushdown)
+        || engine_plan.opt_pass_disabled_in_settings(eng.settings, .EmptyResultPullup)
+    {
+        return .None
+    }
+    let .Select(sqst) = arena.queries[query.raw.to_u64()] else { return .None }
+    if sqst.where_expr.is_some() || !sqst.group_by.is_empty() || sqst.group_by_all || sqst.limit.is_some() {
+        return .None
+    }
+    let .Some(sq_ftr) = sqst.from else { return .None }
+    let .Join { left: jl, right: jr, kind: jk, on: jon, using_cols: jusing } = arena.table_refs[sq_ftr.raw.to_u64()] else {
+        return .None
+    }
+    let jt_s = match jk { .Semi => "SEMI", .Anti => "ANTI", _ => "" }
+    if jt_s.is_empty() { return .None }
+    let .Some(fk) = w34_semi_anti_const_subq_fold(arena, jl, jr, jt_s, jon, jusing.view_of(), meta.pushed_filter) else {
+        return .None
+    }
+    if fk == 1u8 {
+        return .Some(ExplainNode { op: "EMPTY_RESULT", display: "Empty Result", est_rows: 0, actual_rows: 0, time_s: meta.time_s })
+    }
+    if fk == 2u8 {
+        return .Some(build_explain_table_ref_node(
+            eng, arena, jl, meta.optimized, false, meta.pushed_filter, meta.needs_all_cols, needed_cols,
+            meta.actual_rows, meta.time_s, meta.stats, cte_queries, active_views, meta.nd,
+        ))
+    }
+    .None
+}
+
+priv fn explain_tr_subquery_node(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    query: sqlparser.QueryId,
+    meta: ExplainTrMeta,
+    needed_cols: Set<str>,
+    cte_queries: Map<str, sqlparser.QueryId>,
+    active_views: Set<str>,
+) -> ExplainNode {
+    if explain_tr_subquery_const_fold(eng, arena, query, meta, needed_cols, cte_queries, active_views) is .Some(folded) {
+        return folded
+    }
+    let sq_n = build_explain_query_node(eng, arena, query, meta.optimized, meta.actual_rows, meta.time_s, meta.stats, cte_queries, active_views, meta.nd)
+    if meta.optimized && !meta.needs_all_cols && !needed_cols.is_empty() {
+        let keep = needed_cols.clone()
+        if arena.queries[query.raw.to_u64()] is .Select(ist) {
+            let dummy_all = false
+            if ist.where_expr is .Some(iw) { collect_expr_cols(arena, iw, mut dummy_all, mut keep) }
+            if ist.having is .Some(ih) { collect_expr_cols(arena, ih, mut dummy_all, mut keep) }
+            for ge in ist.group_by { collect_expr_cols(arena, ge, mut dummy_all, mut keep) }
+            for de in ist.distinct_on { collect_expr_cols(arena, de, mut dummy_all, mut keep) }
+            for ob in ist.order_by { collect_expr_cols(arena, ob.expr, mut dummy_all, mut keep) }
+        }
+        w25_prune_unused_scan_projections(mut sq_n, keep, 0u32)
+    }
+    sq_n
+}
+
+priv fn explain_tr_sample_node(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    source: sqlparser.TableRefId,
+    amount: f64,
+    is_percent: bool,
+    method: str,
+    meta: ExplainTrMeta,
+    needed_cols: Set<str>,
+    cte_queries: Map<str, sqlparser.QueryId>,
+    active_views: Set<str>,
+) -> ExplainNode {
+    let child = build_explain_table_ref_node(
+        eng, arena, source, meta.optimized, false, meta.pushed_filter, meta.needs_all_cols, needed_cols,
+        meta.actual_rows, meta.time_s, meta.stats, cte_queries, active_views, meta.nd,
+    )
+    let meth_up = sqlparser.to_upper_ascii(method.trim())
+    let is_sys = meth_up == "SYSTEM" || meth_up.is_empty()
+    let can_push_sys = meta.optimized && child.op == "SEQ_SCAN" && meta.pushed_filter.is_empty()
+        && arena.table_refs[source.raw.to_u64()] is .Table { .. }
+    if is_percent {
+        let pct_s = "${columnar.format_f64_clean(amount)}%"
+        if meth_up == "RESERVOIR" {
+            return ExplainNode {
+                op: "RESERVOIR_SAMPLE", display: "Reservoir Sample", extra: [("Reservoir", move pct_s)],
+                est_rows: child.est_rows, actual_rows: meta.actual_rows, time_s: meta.time_s, children: [move child],
+            }
+        }
+        if is_sys && can_push_sys {
+            child.extra.push(("System", move pct_s))
+            return child
+        }
+        let label = if is_sys { "System" } else { "Bernoulli" }
+        return ExplainNode {
+            op: "STREAMING_SAMPLE", display: "Streaming Sample", extra: [(label, move pct_s)],
+            est_rows: child.est_rows, actual_rows: meta.actual_rows, time_s: meta.time_s, children: [move child],
+        }
+    }
+    if is_sys {
+        let n_rows = amount.to_u64()
+        if can_push_sys {
+            child.extra.push(("System", "$n_rows rows"))
+            return child
+        }
+        return ExplainNode {
+            op: "STREAMING_SAMPLE", display: "Streaming Sample", extra: [("System", "$n_rows rows")],
+            est_rows: n_rows, actual_rows: meta.actual_rows, time_s: meta.time_s, children: [move child],
+        }
+    }
+    ExplainNode {
+        op: "SAMPLE", display: "Sample", extra: [("Amount", columnar.format_f64_clean(amount))],
+        est_rows: meta.actual_rows, actual_rows: meta.actual_rows, time_s: meta.time_s, children: [move child],
+    }
+}
+
+priv fn build_explain_table_ref_node(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    optimized: bool,
+    wants_mark: bool,
+    pushed_filter: str,
+    needs_all_cols: bool,
+    needed_cols: Set<str>,
+    actual_rows: u64,
+    time_s: f64,
+    stats: QueryStats,
+    cte_queries: Map<str, sqlparser.QueryId>,
+    active_views: Set<str>,
+    depth: u32,
+) -> ExplainNode {
+    if depth >= 32u32 {
+        return ExplainNode { op: "SCAN", display: "Scan" }
+    }
+    let nd = depth + 1u32
+    let meta = make_explain_tr_meta(optimized, wants_mark, pushed_filter, needs_all_cols, actual_rows, time_s, stats, nd)
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Table { name, version, .. } => {
+            let ver_opt: Option<str> = match version { .Some(v) => .Some("$v"), .None => .None }
+            explain_tr_table_node(eng, arena, name, ver_opt, meta, needed_cols, cte_queries, active_views)
+        }
+        .File { uri, .. } => explain_tr_file_node(eng, uri, meta)
+        .TableFunc { name, args, alias, with_ordinality, .. } => explain_tr_table_func_node(
+            eng, arena, name, args.view_of(), alias, with_ordinality, meta, needed_cols, cte_queries, active_views,
+        )
+        .Subquery { query, .. } => explain_tr_subquery_node(eng, arena, query, meta, needed_cols, cte_queries, active_views)
+        .Join { left, right, kind, on, using_cols } => {
+            let jspec = ExplainJoinSpec { left, right, kind, on }
+            explain_tr_join_node(eng, arena, jspec, using_cols.view_of(), meta, needed_cols, cte_queries, active_views)
+        }
+        .Pivot { source, .. } => ExplainNode {
+            op: "PIVOT", display: "Pivot", est_rows: actual_rows, actual_rows, time_s,
+            children: [build_explain_table_ref_node(eng, arena, source, optimized, false, "", true, Set.new(), actual_rows, time_s, stats, cte_queries, active_views, nd)],
+        }
+        .Unpivot { source, .. } => ExplainNode {
+            op: "UNPIVOT", display: "Unpivot", est_rows: actual_rows, actual_rows, time_s,
+            children: [build_explain_table_ref_node(eng, arena, source, optimized, false, "", true, Set.new(), actual_rows, time_s, stats, cte_queries, active_views, nd)],
+        }
+        .Sample { source, amount, is_percent, method, .. } => explain_tr_sample_node(
+            eng, arena, source, amount, is_percent, method, meta, needed_cols, cte_queries, active_views,
+        )
+        .MatchRecognize { source, .. } => ExplainNode {
+            op: "MATCH_RECOGNIZE", display: "Match Recognize", est_rows: actual_rows, actual_rows, time_s,
+            children: [build_explain_table_ref_node(eng, arena, source, optimized, false, "", true, Set.new(), actual_rows, time_s, stats, cte_queries, active_views, nd)],
+        }
+        .DescribeSubquery { alias, .. } => ExplainNode {
+            op: "DESCRIBE_SUBQUERY", display: "Describe", extra: [("Alias", alias.clone())],
+            est_rows: actual_rows, actual_rows, time_s,
+        }
+    }
+}
