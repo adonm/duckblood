@@ -1,0 +1,875 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave 34 Live PostgreSQL Remote Pushdown Planner & Executor
+// ============================================================================
+
+priv struct PgPushdownPlan {
+    cat_key: str
+    pg_url: str
+    sql: str
+    numeric_sum_cols: Vec<bool>
+}
+
+priv struct PgPushdownScope {
+    col_names: Map<str, str>
+    col_types: Map<str, str>
+    qual_names: Map<str, str>
+    qual_col_names: Map<str, Map<str, str>>
+    qual_col_types: Map<str, Map<str, str>>
+}
+
+priv fn pg_pd_scope_new() -> PgPushdownScope {
+    PgPushdownScope {
+        col_names: Map.new()
+        col_types: Map.new()
+        qual_names: Map.new()
+        qual_col_names: Map.new()
+        qual_col_types: Map.new()
+    }
+}
+
+priv fn pg_pd_is_setting_false(eng: Engine, key: str) -> bool {
+    if eng.settings.lookup(key) is .Some(v) {
+        let u = sqlparser.to_upper_ascii(engine_expr.strip_ident_quotes(v.trim()))
+        return u == "FALSE" || u == "0"
+    }
+    false
+}
+
+priv fn pg_pd_is_setting_true(eng: Engine, key: str) -> bool {
+    if eng.settings.lookup(key) is .Some(v) {
+        let u = sqlparser.to_upper_ascii(engine_expr.strip_ident_quotes(v.trim()))
+        return u == "TRUE" || u == "1"
+    }
+    false
+}
+
+/// Capture remote-pushdown and parallel-scan capability flags at `ATTACH` time.
+priv fn pg_capture_attach_pushdown_flags(mut eng: Engine, key: str, opt_use_text: bool) {
+    let rp_enabled = !pg_pd_is_setting_false(eng, "PG_ENABLE_REMOTE_PUSHDOWN")
+    eng.settings.insert("__PG_REMOTE_PUSHDOWN__$key", if rp_enabled { "1" } else { "0" })
+
+    let ctid_on = !pg_pd_is_setting_false(eng, "PG_USE_CTID_SCAN")
+    let text_setting = pg_pd_is_setting_true(eng, "PG_USE_TEXT_PROTOCOL")
+    let qmode = sqlparser.to_upper_ascii(engine_expr.strip_ident_quotes((eng.settings.lookup("PG_QUERY_MODE") ?? "").trim()))
+    let allow_parallel = ctid_on && !text_setting && !opt_use_text && qmode != "PLAIN_QUERY_TEXT"
+    eng.settings.insert("__PG_ALLOW_PARALLEL_SCAN__$key", if allow_parallel { "1" } else { "0" })
+}
+
+priv fn pg_pd_expr_has_subquery_or_agg(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    depth: u32,
+) -> (bool, bool) {
+    if depth >= 32u32 { return (false, false) }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .Subquery(_) | .InSubquery { .. } | .Exists { .. } => (true, false)
+        .QuantifiedCmp { right_query, left, right_expr, .. } => {
+            let (s1, a1) = pg_pd_expr_has_subquery_or_agg(arena, left, nd)
+            let (s2, a2) = if right_expr is .Some(re) {
+                pg_pd_expr_has_subquery_or_agg(arena, re, nd)
+            } else {
+                (false, false)
+            }
+            (s1 || s2 || right_query.is_some(), a1 || a2)
+        }
+        .FuncCall { name, args, .. } => {
+            let up = sqlparser.to_upper_ascii(name)
+            let is_agg = up == "SUM" || up == "COUNT" || up == "COUNT_STAR" || up == "AVG"
+                || up == "MIN" || up == "MAX" || up == "BOOL_AND" || up == "BOOL_OR"
+                || up == "BIT_AND" || up == "BIT_OR" || up == "BIT_XOR" || up == "STRING_AGG"
+                || up == "STDDEV_SAMP" || up == "STDDEV_POP" || up == "VAR_SAMP" || up == "VAR_POP"
+                || up == "MODE" || up == "MEDIAN" || up == "ANY_VALUE" || up == "FIRST" || up == "LAST"
+                || up == "LIST" || up == "ARRAY_AGG"
+            let has_s = false
+            let has_a = is_agg
+            for a in args {
+                let (s1, a1) = pg_pd_expr_has_subquery_or_agg(arena, a, nd)
+                if s1 { has_s = true }
+                if a1 { has_a = true }
+            }
+            (has_s, has_a)
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Collate { expr, .. } => {
+            pg_pd_expr_has_subquery_or_agg(arena, expr, nd)
+        }
+        .Binary { left, right, .. } => {
+            let (s1, a1) = pg_pd_expr_has_subquery_or_agg(arena, left, nd)
+            let (s2, a2) = pg_pd_expr_has_subquery_or_agg(arena, right, nd)
+            (s1 || s2, a1 || a2)
+        }
+        .Between { expr, lo, hi, .. } => {
+            let (s1, a1) = pg_pd_expr_has_subquery_or_agg(arena, expr, nd)
+            let (s2, a2) = pg_pd_expr_has_subquery_or_agg(arena, lo, nd)
+            let (s3, a3) = pg_pd_expr_has_subquery_or_agg(arena, hi, nd)
+            (s1 || s2 || s3, a1 || a2 || a3)
+        }
+        .InList { expr, items, .. } => {
+            let (has_s, has_a) = pg_pd_expr_has_subquery_or_agg(arena, expr, nd)
+            for it in items {
+                let (s1, a1) = pg_pd_expr_has_subquery_or_agg(arena, it, nd)
+                if s1 { has_s = true }
+                if a1 { has_a = true }
+            }
+            (has_s, has_a)
+        }
+        .Case { operand, whens, else_expr } => {
+            let has_s = false
+            let has_a = false
+            if operand is .Some(oe) {
+                let (s1, a1) = pg_pd_expr_has_subquery_or_agg(arena, oe, nd)
+                if s1 { has_s = true }
+                if a1 { has_a = true }
+            }
+            for w in whens {
+                let (s1, a1) = pg_pd_expr_has_subquery_or_agg(arena, w.0, nd)
+                let (s2, a2) = pg_pd_expr_has_subquery_or_agg(arena, w.1, nd)
+                if s1 || s2 { has_s = true }
+                if a1 || a2 { has_a = true }
+            }
+            if else_expr is .Some(ee) {
+                let (s1, a1) = pg_pd_expr_has_subquery_or_agg(arena, ee, nd)
+                if s1 { has_s = true }
+                if a1 { has_a = true }
+            }
+            (has_s, has_a)
+        }
+        _ => (false, false)
+    }
+}
+
+priv fn pg_pd_collect_cats_table_ref(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    mut cat_key: str,
+    mut pg_url: str,
+    depth: u32,
+) -> bool {
+    if depth >= 24u32 { return false }
+    let nd = depth + 1u32
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Table { name, col_aliases, version, .. } => {
+            if !col_aliases.is_empty() || version.is_some() { return false }
+            let .Some((ck, u, _, _)) = pg_resolve_target_table(eng, name) else { return false }
+            if cat_key.is_empty() {
+                cat_key = ck
+                pg_url = u
+            } else if cat_key != ck {
+                return false
+            }
+            true
+        }
+        .Join { left, right, kind, on, .. } => {
+            let ok_kind = match kind {
+                .Inner | .Left | .Right | .Full | .Cross => true
+                _ => false
+            }
+            if !ok_kind { return false }
+            if !pg_pd_collect_cats_table_ref(eng, arena, left, mut cat_key, mut pg_url, nd) { return false }
+            if !pg_pd_collect_cats_table_ref(eng, arena, right, mut cat_key, mut pg_url, nd) { return false }
+            if on is .Some(oe) {
+                if !pg_pd_collect_cats_expr(eng, arena, oe, mut cat_key, mut pg_url, nd) { return false }
+            }
+            true
+        }
+        .Subquery { query, col_aliases, lateral, .. } => {
+            if lateral || !col_aliases.is_empty() { return false }
+            let .Select(sub_st) = arena.queries[query.raw.to_u64()] else { return false }
+            pg_pd_collect_cats_select(eng, arena, sub_st, mut cat_key, mut pg_url, nd)
+        }
+        _ => false
+    }
+}
+
+priv fn pg_pd_collect_cats_expr(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    mut cat_key: str,
+    mut pg_url: str,
+    depth: u32,
+) -> bool {
+    if depth >= 32u32 { return false }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .Subquery(qid) => {
+            let .Select(sub_st) = arena.queries[qid.raw.to_u64()] else { return false }
+            pg_pd_collect_cats_select(eng, arena, sub_st, mut cat_key, mut pg_url, nd)
+        }
+        .InSubquery { expr, query, .. } => {
+            if !pg_pd_collect_cats_expr(eng, arena, expr, mut cat_key, mut pg_url, nd) { return false }
+            let .Select(sub_st) = arena.queries[query.raw.to_u64()] else { return false }
+            pg_pd_collect_cats_select(eng, arena, sub_st, mut cat_key, mut pg_url, nd)
+        }
+        .Exists { query, .. } => {
+            let .Select(sub_st) = arena.queries[query.raw.to_u64()] else { return false }
+            pg_pd_collect_cats_select(eng, arena, sub_st, mut cat_key, mut pg_url, nd)
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } => {
+            pg_pd_collect_cats_expr(eng, arena, expr, mut cat_key, mut pg_url, nd)
+        }
+        .Binary { left, right, .. } => {
+            pg_pd_collect_cats_expr(eng, arena, left, mut cat_key, mut pg_url, nd)
+                && pg_pd_collect_cats_expr(eng, arena, right, mut cat_key, mut pg_url, nd)
+        }
+        .Between { expr, lo, hi, .. } => {
+            pg_pd_collect_cats_expr(eng, arena, expr, mut cat_key, mut pg_url, nd)
+                && pg_pd_collect_cats_expr(eng, arena, lo, mut cat_key, mut pg_url, nd)
+                && pg_pd_collect_cats_expr(eng, arena, hi, mut cat_key, mut pg_url, nd)
+        }
+        .InList { expr, items, .. } => {
+            if !pg_pd_collect_cats_expr(eng, arena, expr, mut cat_key, mut pg_url, nd) { return false }
+            for it in items {
+                if !pg_pd_collect_cats_expr(eng, arena, it, mut cat_key, mut pg_url, nd) { return false }
+            }
+            true
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(oe) {
+                if !pg_pd_collect_cats_expr(eng, arena, oe, mut cat_key, mut pg_url, nd) { return false }
+            }
+            for w in whens {
+                if !pg_pd_collect_cats_expr(eng, arena, w.0, mut cat_key, mut pg_url, nd) { return false }
+                if !pg_pd_collect_cats_expr(eng, arena, w.1, mut cat_key, mut pg_url, nd) { return false }
+            }
+            if else_expr is .Some(ee) {
+                if !pg_pd_collect_cats_expr(eng, arena, ee, mut cat_key, mut pg_url, nd) { return false }
+            }
+            true
+        }
+        .FuncCall { args, .. } => {
+            for a in args {
+                if !pg_pd_collect_cats_expr(eng, arena, a, mut cat_key, mut pg_url, nd) { return false }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+priv fn pg_pd_collect_cats_select(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    st: sqlparser.SelectStmt,
+    mut cat_key: str,
+    mut pg_url: str,
+    depth: u32,
+) -> bool {
+    if depth >= 24u32 { return false }
+    if !st.ctes.is_empty() || !st.grouping_sets.is_empty() || !st.distinct_on.is_empty()
+        || st.qualify.is_some() || !st.named_windows.is_empty() || st.sample.is_some()
+        || st.group_by_all || st.order_by_all || st.limit_percent
+        || st.limit_expr.is_some() || st.offset_expr.is_some()
+    {
+        return false
+    }
+    let .Some(tr_id) = st.from else { return false }
+    if !pg_pd_collect_cats_table_ref(eng, arena, tr_id, mut cat_key, mut pg_url, depth + 1u32) {
+        return false
+    }
+    for it in st.items {
+        if !pg_pd_collect_cats_expr(eng, arena, it.expr, mut cat_key, mut pg_url, depth + 1u32) {
+            return false
+        }
+    }
+    if st.where_expr is .Some(we) {
+        if !pg_pd_collect_cats_expr(eng, arena, we, mut cat_key, mut pg_url, depth + 1u32) {
+            return false
+        }
+    }
+    for ge in st.group_by {
+        if !pg_pd_collect_cats_expr(eng, arena, ge, mut cat_key, mut pg_url, depth + 1u32) {
+            return false
+        }
+    }
+    if st.having is .Some(he) {
+        if !pg_pd_collect_cats_expr(eng, arena, he, mut cat_key, mut pg_url, depth + 1u32) {
+            return false
+        }
+    }
+    for ob in st.order_by {
+        if !pg_pd_collect_cats_expr(eng, arena, ob.expr, mut cat_key, mut pg_url, depth + 1u32) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pg_pd_resolve_col(scope: PgPushdownScope, table: str, name: str) -> (str, str) {
+    let col_up = sqlparser.to_upper_ascii(engine_expr.strip_ident_quotes(name))
+    if !table.is_empty() {
+        let t_up = sqlparser.to_upper_ascii(engine_expr.strip_ident_quotes(table))
+        let q_disp = scope.qual_names.lookup(t_up) ?? engine_expr.strip_ident_quotes(table)
+        let actual_c = if scope.qual_col_names.get_view(t_up) is .Some(cm) {
+            cm.lookup(col_up) ?? engine_expr.to_lower_ascii(engine_expr.strip_ident_quotes(name))
+        } else {
+            scope.col_names.lookup(col_up) ?? engine_expr.to_lower_ascii(engine_expr.strip_ident_quotes(name))
+        }
+        return (q_disp, actual_c)
+    }
+    let actual_c = scope.col_names.lookup(col_up) ?? engine_expr.to_lower_ascii(engine_expr.strip_ident_quotes(name))
+    ("", actual_c)
+}
+
+priv fn pg_pd_col_is_non_integer(scope: PgPushdownScope, arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> bool {
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralFloat(_) => true
+        .ColumnRef { table, name } => {
+            let col_up = sqlparser.to_upper_ascii(engine_expr.strip_ident_quotes(name))
+            let ty_opt: Option<str> = if !table.is_empty() {
+                let t_up = sqlparser.to_upper_ascii(engine_expr.strip_ident_quotes(table))
+                if scope.qual_col_types.get_view(t_up) is .Some(tm) { tm.lookup(col_up) } else { .None }
+            } else {
+                scope.col_types.lookup(col_up)
+            }
+            if ty_opt is .Some(ty) {
+                let u = sqlparser.to_upper_ascii(ty)
+                return u == "FLOAT" || u == "DOUBLE" || u == "REAL" || u == "DOUBLE PRECISION"
+                    || u.starts_with("DECIMAL") || u.starts_with("NUMERIC") || u == "INTERVAL"
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn pg_pd_raw_expr_label(arena: sqlparser.AstArena, eid: sqlparser.ExprId, depth: u32) -> str {
+    if depth >= 16u32 { return "" }
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { table, name } => {
+            let n = engine_expr.strip_ident_quotes(name)
+            if table.is_empty() { n } else { "${engine_expr.strip_ident_quotes(table)}.$n" }
+        }
+        .LiteralInt(v) => "$v"
+        .LiteralFloat(s) => s.clone()
+        .LiteralStr(s) => pg_quote_str_literal(s)
+        .LiteralBool(b) => if b { "true" } else { "false" }
+        .LiteralNull => "NULL"
+        .FuncCall { name, args, star_arg, .. } => {
+            let low = engine_expr.to_lower_ascii(name)
+            if (low == "count" && (star_arg || args.is_empty())) || low == "count_star" {
+                return "count_star()"
+            }
+            let ps: Vec<str> = Vec.with_capacity(args.len())
+            for a in args { ps.push(pg_pd_raw_expr_label(arena, a, depth + 1u32)) }
+            "$low(${std.text.join(ps, ", ")})"
+        }
+        _ => ""
+    }
+}
+
+priv fn pg_pd_render_expr(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: PgPushdownScope,
+    cat_key: str,
+    pg_url: str,
+    mut subq_counter: u64,
+    depth: u32,
+) -> Option<str> needs { HostExt } {
+    if depth >= 32u32 { return .None }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralNull => .Some("NULL")
+        .LiteralBool(b) => .Some(if b { "TRUE" } else { "FALSE" })
+        .LiteralInt(n) => .Some("$n")
+        .LiteralFloat(s) => .Some(s.clone())
+        .LiteralStr(s) => .Some(pg_quote_str_literal(s))
+        .LiteralDate(s) => .Some("DATE ${pg_quote_str_literal(s)}")
+        .LiteralTimestamp(s) => .Some("TIMESTAMP ${pg_quote_str_literal(s)}")
+        .ColumnRef { table, name } => {
+            let (q, c) = pg_pd_resolve_col(scope, table, name)
+            if q.is_empty() {
+                .Some(pg_quote_ident_sql(c))
+            } else {
+                .Some("${pg_quote_ident_sql(q)}.${pg_quote_ident_sql(c)}")
+            }
+        }
+        .Star { table, exclude, replace, rename } => {
+            if !exclude.is_empty() || !replace.is_empty() || !rename.is_empty() { return .None }
+            if table.is_empty() {
+                .Some("*")
+            } else {
+                let t_up = sqlparser.to_upper_ascii(engine_expr.strip_ident_quotes(table))
+                let q = scope.qual_names.lookup(t_up) ?? engine_expr.strip_ident_quotes(table)
+                .Some("${pg_quote_ident_sql(q)}.*")
+            }
+        }
+        .Unary { op, expr } => {
+            let .Some(es) = pg_pd_render_expr(eng, arena, expr, scope, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+            match op {
+                .Neg => .Some("(-$es)")
+                .Not => .Some("(NOT $es)")
+                .IsNull => .Some("($es IS NULL)")
+                .IsNotNull => .Some("($es IS NOT NULL)")
+                .IsTrue => .Some("($es IS TRUE)")
+                .IsNotTrue => .Some("($es IS NOT TRUE)")
+                .IsFalse => .Some("($es IS FALSE)")
+                .IsNotFalse => .Some("($es IS NOT FALSE)")
+                _ => .None
+            }
+        }
+        .Binary { op, left, right } => {
+            let .Some(ls) = pg_pd_render_expr(eng, arena, left, scope, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+            let .Some(rs) = pg_pd_render_expr(eng, arena, right, scope, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+            match op {
+                .Like => .Some("($ls LIKE $rs ESCAPE '')")
+                .ILike => .Some("($ls ILIKE $rs ESCAPE '')")
+                .Add => .Some("($ls + $rs)")
+                .Sub => .Some("($ls - $rs)")
+                .Mul => .Some("($ls * $rs)")
+                .Div => .Some("($ls / $rs)")
+                .Mod => .Some("($ls % $rs)")
+                .Concat => .Some("($ls || $rs)")
+                .Eq => .Some("($ls = $rs)")
+                .Ne => .Some("($ls <> $rs)")
+                .Lt => .Some("($ls < $rs)")
+                .Le => .Some("($ls <= $rs)")
+                .Gt => .Some("($ls > $rs)")
+                .Ge => .Some("($ls >= $rs)")
+                .And => .Some("($ls AND $rs)")
+                .Or => .Some("($ls OR $rs)")
+                .IsDistinctFrom => .Some("($ls IS DISTINCT FROM $rs)")
+                .IsNotDistinctFrom => .Some("($ls IS NOT DISTINCT FROM $rs)")
+                _ => .None
+            }
+        }
+        .Between { expr, lo, hi, negated } => {
+            let .Some(es) = pg_pd_render_expr(eng, arena, expr, scope, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+            let .Some(los) = pg_pd_render_expr(eng, arena, lo, scope, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+            let .Some(his) = pg_pd_render_expr(eng, arena, hi, scope, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+            let neg = if negated { "NOT " } else { "" }
+            .Some("($es ${neg}BETWEEN $los AND $his)")
+        }
+        .InList { expr, items, negated } => {
+            let .Some(es) = pg_pd_render_expr(eng, arena, expr, scope, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+            let ps: Vec<str> = Vec.with_capacity(items.len())
+            for it in items {
+                let .Some(is_s) = pg_pd_render_expr(eng, arena, it, scope, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+                ps.push(move is_s)
+            }
+            let neg = if negated { "NOT " } else { "" }
+            .Some("($es ${neg}IN (${std.text.join(ps, ", ")}))")
+        }
+        .InSubquery { expr, query, negated } => {
+            let .Some(es) = pg_pd_render_expr(eng, arena, expr, scope, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+            let .Select(sub_st) = arena.queries[query.raw.to_u64()] else { return .None }
+            let .Some((sub_sql, _, _)) = pg_pd_render_select(eng, arena, sub_st, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+            let neg = if negated { "NOT " } else { "" }
+            .Some("($es ${neg}IN ($sub_sql))")
+        }
+        .Exists { query, negated } => {
+            let .Select(sub_st) = arena.queries[query.raw.to_u64()] else { return .None }
+            let .Some((sub_sql, _, _)) = pg_pd_render_select(eng, arena, sub_st, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+            let neg = if negated { "NOT " } else { "" }
+            .Some("(${neg}EXISTS ($sub_sql))")
+        }
+        .Subquery(qid) => {
+            let .Select(sub_st) = arena.queries[qid.raw.to_u64()] else { return .None }
+            let .Some((sub_sql, _, _)) = pg_pd_render_select(eng, arena, sub_st, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+            .Some("($sub_sql)")
+        }
+        .Case { operand, whens, else_expr } => {
+            let parts: Vec<str> = ["CASE"]
+            if operand is .Some(oe) {
+                let .Some(os) = pg_pd_render_expr(eng, arena, oe, scope, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+                parts.push(move os)
+            }
+            for w in whens {
+                let .Some(ws) = pg_pd_render_expr(eng, arena, w.0, scope, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+                let .Some(ts) = pg_pd_render_expr(eng, arena, w.1, scope, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+                parts.push("WHEN $ws THEN $ts")
+            }
+            if else_expr is .Some(ee) {
+                let .Some(es) = pg_pd_render_expr(eng, arena, ee, scope, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+                parts.push("ELSE $es")
+            }
+            parts.push("END")
+            .Some("(${std.text.join(parts, " ")})")
+        }
+        .Cast { expr, target_type, try_cast } => {
+            if try_cast { return .None }
+            let .Some(es) = pg_pd_render_expr(eng, arena, expr, scope, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+            .Some("CAST($es AS ${pg_duck_type_to_pg_ddl(target_type)})")
+        }
+        .FuncCall { name, args, named_args, distinct, star_arg, filter, order_by, ignore_nulls, export_state } => {
+            if !named_args.is_empty() || filter.is_some() || !order_by.is_empty() || ignore_nulls || export_state {
+                return .None
+            }
+            let up = sqlparser.to_upper_ascii(name)
+            if up == "COUNT_STAR" || (up == "COUNT" && (star_arg || args.is_empty())) {
+                return .Some("count(*)")
+            }
+            if up == "SUM" && args.len() == 1 {
+                let .Some(as0) = pg_pd_render_expr(eng, arena, args[0], scope, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+                let dist = if distinct { "DISTINCT " } else { "" }
+                if pg_pd_col_is_non_integer(scope, arena, args[0]) {
+                    return .Some("sum($dist$as0)")
+                }
+                return .Some("CAST(sum($dist$as0) AS NUMERIC(38,0))")
+            }
+            let supported = up == "COUNT" || up == "AVG" || up == "MIN" || up == "MAX"
+                || up == "BOOL_AND" || up == "BOOL_OR" || up == "BIT_AND" || up == "BIT_OR" || up == "BIT_XOR"
+                || up == "STDDEV_SAMP" || up == "STDDEV_POP" || up == "VAR_SAMP" || up == "VAR_POP"
+                || up == "LOWER" || up == "UPPER" || up == "LENGTH" || up == "CHAR_LENGTH"
+                || up == "COALESCE" || up == "NULLIF" || up == "ABS" || up == "CEIL" || up == "FLOOR"
+                || up == "ROUND" || up == "TRIM" || up == "LTRIM" || up == "RTRIM"
+                || up == "SUBSTRING" || up == "SUBSTR" || up == "CONCAT"
+                || up == "LEFT" || up == "RIGHT" || up == "REPLACE"
+            if !supported { return .None }
+            let ps: Vec<str> = Vec.with_capacity(args.len())
+            for a in args {
+                let .Some(as_i) = pg_pd_render_expr(eng, arena, a, scope, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+                ps.push(move as_i)
+            }
+            let dist = if distinct { "DISTINCT " } else { "" }
+            .Some("${engine_expr.to_lower_ascii(up)}($dist${std.text.join(ps, ", ")})")
+        }
+        _ => .None
+    }
+}
+
+priv fn pg_pd_render_table_ref(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    cat_key: str,
+    pg_url: str,
+    mut scope: PgPushdownScope,
+    mut subq_counter: u64,
+    depth: u32,
+) -> Option<str> needs { HostExt } {
+    if depth >= 24u32 { return .None }
+    let nd = depth + 1u32
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Table { name, alias, .. } => {
+            let .Some((_, _, sc_nm, tb_nm)) = pg_resolve_target_table(eng, name) else { return .None }
+            let (actual_sc, actual_tb) = pg_resolve_live_table_ident(pg_url, sc_nm, tb_nm)
+            let meta = (try pg_fetch_live_table_meta(eng, PgTableTarget { cat_key: cat_key.clone(), pg_url: pg_url.clone(), schema_name: actual_sc.clone(), table_name: actual_tb.clone() })).ok() ?? []
+            let t_names: Map<str, str> = Map.new()
+            let t_types: Map<str, str> = Map.new()
+            for m in meta {
+                let cu = sqlparser.to_upper_ascii(m.name)
+                t_names.insert(cu.clone(), m.name.clone())
+                t_types.insert(cu.clone(), m.duck_type.clone())
+                scope.col_names.insert(cu.clone(), m.name.clone())
+                scope.col_types.insert(move cu, m.duck_type.clone())
+            }
+            let eff_alias = if alias.is_empty() { actual_tb.clone() } else { engine_expr.strip_ident_quotes(alias) }
+            let qual_up = sqlparser.to_upper_ascii(eff_alias)
+            scope.qual_names.insert(qual_up.clone(), eff_alias.clone())
+            scope.qual_col_names.insert(qual_up.clone(), t_names.clone())
+            scope.qual_col_types.insert(move qual_up, t_types.clone())
+            if !alias.is_empty() {
+                let tb_up = sqlparser.to_upper_ascii(actual_tb)
+                if !scope.qual_col_names.contains(tb_up) {
+                    scope.qual_names.insert(tb_up.clone(), eff_alias.clone())
+                    scope.qual_col_names.insert(tb_up.clone(), move t_names)
+                    scope.qual_col_types.insert(move tb_up, move t_types)
+                }
+                .Some("${pg_quote_ident_sql(actual_sc)}.${pg_quote_ident_sql(actual_tb)} AS ${pg_quote_ident_sql(eff_alias)}")
+            } else {
+                .Some("${pg_quote_ident_sql(actual_sc)}.${pg_quote_ident_sql(actual_tb)}")
+            }
+        }
+        .Join { left, right, kind, on, using_cols } => {
+            let .Some(ls) = pg_pd_render_table_ref(eng, arena, left, cat_key, pg_url, mut scope, mut subq_counter, nd) else { return .None }
+            let .Some(rs) = pg_pd_render_table_ref(eng, arena, right, cat_key, pg_url, mut scope, mut subq_counter, nd) else { return .None }
+            let jkw = match kind {
+                .Inner => "INNER JOIN"
+                .Left => "LEFT JOIN"
+                .Right => "RIGHT JOIN"
+                .Full => "FULL JOIN"
+                .Cross => "CROSS JOIN"
+                _ => return .None
+            }
+            if !using_cols.is_empty() {
+                let ucs: Vec<str> = Vec.with_capacity(using_cols.len())
+                for uc in using_cols {
+                    let (_, actual_c) = pg_pd_resolve_col(scope, "", uc)
+                    ucs.push(pg_quote_ident_sql(actual_c))
+                }
+                .Some("$ls $jkw $rs USING (${std.text.join(ucs, ", ")})")
+            } else if on is .Some(oe) {
+                let .Some(ons) = pg_pd_render_expr(eng, arena, oe, scope, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+                .Some("$ls $jkw $rs ON $ons")
+            } else {
+                .Some("$ls $jkw $rs")
+            }
+        }
+        .Subquery { query, alias, .. } => {
+            let .Select(sub_st) = arena.queries[query.raw.to_u64()] else { return .None }
+            let .Some((sub_sql, sub_cols, _)) = pg_pd_render_select(eng, arena, sub_st, cat_key, pg_url, mut subq_counter, nd) else { return .None }
+            let eff_alias = if alias.is_empty() {
+                let a = "__subq_$subq_counter"
+                subq_counter += 1
+                a
+            } else {
+                engine_expr.strip_ident_quotes(alias)
+            }
+            let s_names: Map<str, str> = Map.new()
+            for sc in sub_cols {
+                let cu = sqlparser.to_upper_ascii(sc)
+                s_names.insert(cu.clone(), sc.clone())
+                scope.col_names.insert(move cu, sc.clone())
+            }
+            let q_up = sqlparser.to_upper_ascii(eff_alias)
+            scope.qual_names.insert(q_up.clone(), eff_alias.clone())
+            scope.qual_col_names.insert(move q_up, move s_names)
+            .Some("($sub_sql) AS ${pg_quote_ident_sql(eff_alias)}")
+        }
+        _ => .None
+    }
+}
+
+priv fn pg_pd_render_select(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    st: sqlparser.SelectStmt,
+    cat_key: str,
+    pg_url: str,
+    mut subq_counter: u64,
+    depth: u32,
+) -> Option<(str, Vec<str>, Vec<bool>)> needs { HostExt } {
+    if depth >= 24u32 { return .None }
+    let nd = depth + 1u32
+    let .Some(from_id) = st.from else { return .None }
+    let scope = pg_pd_scope_new()
+    let .Some(from_sql) = pg_pd_render_table_ref(eng, arena, from_id, cat_key, pg_url, mut scope, mut subq_counter, nd) else {
+        return .None
+    }
+
+    let item_sqls: Vec<str> = Vec.with_capacity(st.items.len())
+    let out_cols: Vec<str> = Vec.with_capacity(st.items.len())
+    let numeric_sum_cols: Vec<bool> = Vec.with_capacity(st.items.len())
+
+    for it in st.items {
+        let .Some(es) = pg_pd_render_expr(eng, arena, it.expr, scope, cat_key, pg_url, mut subq_counter, nd) else {
+            return .None
+        }
+        let is_num_sum = match arena.exprs[it.expr.raw.to_u64()] {
+            .FuncCall { name, args, .. } => {
+                sqlparser.to_upper_ascii(name) == "SUM"
+                    && args.len() == 1
+                    && !pg_pd_col_is_non_integer(scope, arena, args[0])
+            }
+            _ => false
+        }
+        numeric_sum_cols.push(is_num_sum)
+        if !it.alias.is_empty() {
+            let al = engine_expr.strip_ident_quotes(it.alias)
+            item_sqls.push("$es AS ${pg_quote_ident_sql(al)}")
+            out_cols.push(move al)
+        } else {
+            match arena.exprs[it.expr.raw.to_u64()] {
+                .ColumnRef { table, name } => {
+                    let (_, actual_c) = pg_pd_resolve_col(scope, table, name)
+                    item_sqls.push(move es)
+                    out_cols.push(move actual_c)
+                }
+                .Star { .. } => {
+                    item_sqls.push(move es)
+                }
+                .FuncCall { .. } => {
+                    let lbl = pg_pd_raw_expr_label(arena, it.expr, 0u32)
+                    if !lbl.is_empty() {
+                        item_sqls.push("$es AS ${pg_quote_ident_sql(lbl)}")
+                        out_cols.push(move lbl)
+                    } else {
+                        item_sqls.push(move es)
+                    }
+                }
+                _ => {
+                    item_sqls.push(move es)
+                }
+            }
+        }
+    }
+
+    let dist_kw = if st.distinct { "DISTINCT " } else { "" }
+    let parts: Vec<str> = ["SELECT $dist_kw${std.text.join(item_sqls, ", ")} FROM $from_sql"]
+
+    if st.where_expr is .Some(we) {
+        let .Some(ws) = pg_pd_render_expr(eng, arena, we, scope, cat_key, pg_url, mut subq_counter, nd) else {
+            return .None
+        }
+        parts.push("WHERE $ws")
+    }
+
+    if !st.group_by.is_empty() {
+        let gbs: Vec<str> = Vec.with_capacity(st.group_by.len())
+        for ge in st.group_by {
+            let .Some(gs) = pg_pd_render_expr(eng, arena, ge, scope, cat_key, pg_url, mut subq_counter, nd) else {
+                return .None
+            }
+            gbs.push(move gs)
+        }
+        parts.push("GROUP BY ${std.text.join(gbs, ", ")}")
+    }
+
+    if st.having is .Some(he) {
+        let .Some(hs) = pg_pd_render_expr(eng, arena, he, scope, cat_key, pg_url, mut subq_counter, nd) else {
+            return .None
+        }
+        parts.push("HAVING $hs")
+    }
+
+    if !st.order_by.is_empty() {
+        let obs: Vec<str> = Vec.with_capacity(st.order_by.len())
+        for ob in st.order_by {
+            let .Some(os) = pg_pd_render_expr(eng, arena, ob.expr, scope, cat_key, pg_url, mut subq_counter, nd) else {
+                return .None
+            }
+            let dir = if ob.desc { "DESC" } else { "ASC" }
+            let nulls = if ob.nulls_specified && ob.nulls_first { "NULLS FIRST" } else { "NULLS LAST" }
+            obs.push("$os $dir $nulls")
+        }
+        parts.push("ORDER BY ${std.text.join(obs, ", ")}")
+    }
+
+    if st.limit is .Some(lim) {
+        parts.push("LIMIT $lim")
+    }
+    if st.offset is .Some(off) {
+        parts.push("OFFSET $off")
+    }
+
+    .Some((std.text.join(parts, " "), move out_cols, move numeric_sum_cols))
+}
+
+/// Try to build a remote pushdown plan for a `SELECT` query targeting a single attached PostgreSQL catalog.
+priv fn pg_try_build_pushdown_plan(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    st: sqlparser.SelectStmt,
+) -> Option<PgPushdownPlan> needs { HostExt } {
+    if eng.pg_catalogs.is_empty() { return .None }
+    let cat_key = ""
+    let pg_url = ""
+    if !pg_pd_collect_cats_select(eng, arena, st, mut cat_key, mut pg_url, 0u32) {
+        return .None
+    }
+    if cat_key.is_empty() || pg_url.is_empty() { return .None }
+    if eng.settings.get_view("__PG_REMOTE_PUSHDOWN__$cat_key") == .Some("0") {
+        return .None
+    }
+
+    // Plain single-table scans without agg/group/distinct/order/limit/subquery stay on the
+    // regular parallel table scan when parallel scans (ctid + binary protocol) were allowed at ATTACH time.
+    let is_plain_single_table = match st.from {
+        .Some(tr_id) => arena.table_refs[tr_id.raw.to_u64()] is .Table { .. }
+        .None => false
+    }
+    if is_plain_single_table && !st.distinct && st.group_by.is_empty()
+        && st.having.is_none() && st.order_by.is_empty()
+        && st.limit.is_none() && st.offset.is_none()
+    {
+        let has_sq_or_agg = for it in st.items {
+            let (hs, ha) = pg_pd_expr_has_subquery_or_agg(arena, it.expr, 0u32)
+            if hs || ha { break true }
+        } else {
+            false
+        }
+        if !has_sq_or_agg && st.where_expr is .Some(we) {
+            let (hs, ha) = pg_pd_expr_has_subquery_or_agg(arena, we, 0u32)
+            if hs || ha { has_sq_or_agg = true }
+        }
+        if !has_sq_or_agg && eng.settings.get_view("__PG_ALLOW_PARALLEL_SCAN__$cat_key") != .Some("0") {
+            return .None
+        }
+    }
+
+    let subq_counter: u64 = 0
+    let .Some((sql, _, numeric_sum_cols)) = pg_pd_render_select(eng, arena, st, cat_key, pg_url, mut subq_counter, 0u32) else {
+        return .None
+    }
+    .Some(PgPushdownPlan {
+        cat_key: move cat_key
+        pg_url: move pg_url
+        sql: move sql
+        numeric_sum_cols: move numeric_sum_cols
+    })
+}
+
+/// Execute a PostgreSQL remote pushdown plan against the live server and convert
+/// integer `CAST(sum(...) AS NUMERIC(38,0))` columns back to `.Int64` when they fit.
+priv fn pg_exec_pushdown_plan(
+    plan: PgPushdownPlan,
+) -> QueryResult needs { HostExt } fails { engine_core.Error } {
+    let (schema, chunks) = HostExt.pg_query(plan.pg_url, plan.sql)?
+    let need_conv = for ci in 0..schema.len() {
+        if ci < plan.numeric_sum_cols.len() && plan.numeric_sum_cols[ci] && schema.columns[ci].ty is .Varchar {
+            break true
+        }
+    } else {
+        false
+    }
+    if !need_conv {
+        let rc: u64 = 0
+        for ch in chunks { rc += ch.row_count }
+        return QueryResult { schema, chunks: move chunks, stats: QueryStats { rows_returned: rc } }
+    }
+    // Check whether all non-null values in each numeric_sum column fit in i64
+    let conv_flags: Vec<bool> = Vec.with_capacity(schema.len())
+    for ci in 0..schema.len() {
+        let want = ci < plan.numeric_sum_cols.len() && plan.numeric_sum_cols[ci] && schema.columns[ci].ty is .Varchar
+        if !want {
+            conv_flags.push(false)
+            continue
+        }
+        let all_fit = for ch in chunks {
+            let ok_ch = for r in 0..ch.row_count {
+                match ch.columns[ci].get_value(r) {
+                    .Null => {}
+                    .Varchar(s) => {
+                        if (try std.num.parse_i64(s.trim())).ok().is_none() { break false }
+                    }
+                    _ => break false
+                }
+            } else {
+                true
+            }
+            if !ok_ch { break false }
+        } else {
+            true
+        }
+        conv_flags.push(all_fit)
+    }
+    let new_defs = schema.columns.clone()
+    for ci in 0..new_defs.len() {
+        if conv_flags[ci] { new_defs[ci].ty = .Int64 }
+    }
+    let new_schema = columnar.Schema.new(move new_defs)
+    let out_chunks: Vec<columnar.DataChunk> = Vec.with_capacity(chunks.len())
+    let total_rows: u64 = 0
+    for ch in chunks {
+        total_rows += ch.row_count
+        let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(ch.columns.len())
+        for ci in 0..ch.columns.len() {
+            if !conv_flags[ci] {
+                cols.push(ch.columns[ci].clone())
+            } else {
+                let cv = columnar.ColumnVector.with_capacity(.Int64, ch.row_count)
+                for r in 0..ch.row_count {
+                    match ch.columns[ci].get_value(r) {
+                        .Varchar(s) => {
+                            if (try std.num.parse_i64(s.trim())).ok() is .Some(v) {
+                                cv.push_i64(v)
+                            } else {
+                                cv.push_null()
+                            }
+                        }
+                        _ => cv.push_null()
+                    }
+                }
+                cols.push(move cv)
+            }
+        }
+        out_chunks.push(columnar.DataChunk.from_columns(move cols))
+    }
+    QueryResult { schema: new_schema, chunks: move out_chunks, stats: QueryStats { rows_returned: total_rows } }
+}
