@@ -68,11 +68,52 @@ pub fn pivot_format_output_col_name(
 /// - rejects window functions and qualified column references
 /// - requires at least one aggregate per USING item
 /// - rejects duplicate identical aggregates with conflicting explicit aliases
+priv fn pivot_expr_has_subquery(arena: sqlparser.AstArena, eid: sqlparser.ExprId, depth: u32) -> bool {
+    if depth >= 32u32 { return false }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .Subquery(_) | .InSubquery { .. } | .Exists { .. } => true
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .Collate { expr, .. } | .FieldAccess { expr, .. } =>
+            pivot_expr_has_subquery(arena, expr, nd)
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } =>
+            pivot_expr_has_subquery(arena, left, nd) || pivot_expr_has_subquery(arena, right, nd)
+        .Between { expr, lo, hi, .. } =>
+            pivot_expr_has_subquery(arena, expr, nd) || pivot_expr_has_subquery(arena, lo, nd) || pivot_expr_has_subquery(arena, hi, nd)
+        .InList { expr, items, .. } => {
+            if pivot_expr_has_subquery(arena, expr, nd) { return true }
+            for it in items { if pivot_expr_has_subquery(arena, it, nd) { return true } }
+            false
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(o) && pivot_expr_has_subquery(arena, o, nd) { return true }
+            for w in whens {
+                if pivot_expr_has_subquery(arena, w.0, nd) || pivot_expr_has_subquery(arena, w.1, nd) { return true }
+            }
+            if else_expr is .Some(el) && pivot_expr_has_subquery(arena, el, nd) { return true }
+            false
+        }
+        .FuncCall { args, named_args, filter, .. } => {
+            for a in args { if pivot_expr_has_subquery(arena, a, nd) { return true } }
+            for na in named_args { if pivot_expr_has_subquery(arena, na.1, nd) { return true } }
+            if filter is .Some(fe) && pivot_expr_has_subquery(arena, fe, nd) { return true }
+            false
+        }
+        .ListLit(els) | .TupleLit(els) => {
+            for e in els { if pivot_expr_has_subquery(arena, e, nd) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
 pub fn pivot_validate_using_clause(
     arena: sqlparser.AstArena,
     using_exprs: [sqlparser.SelectItem],
 ) fails { engine_core.Error } {
     for u in using_exprs {
+        if pivot_expr_has_subquery(arena, u.expr, 0u32) {
+            fail .Bind { message: "Binder Error: PIVOT expression cannot contain subqueries" }
+        }
         if engine_expr.expr_has_window(arena, u.expr) {
             fail .Bind { message: "Binder Error: PIVOT expression cannot contain window functions" }
         }
@@ -242,13 +283,14 @@ pub fn unpivot_bind_schema_cols(
 }
 
 /// Strip PostgreSQL `CONCURRENTLY` keyword from `CREATE [UNIQUE] INDEX CONCURRENTLY ...`
-/// outside quoted string literals and identifiers.
+/// and normalize extended PIVOT / UNPIVOT SQL syntax outside quoted literals and identifiers.
 pub fn normalize_create_index_concurrently_sql(sql_in: str) -> str {
-    let up = sqlparser.to_upper_ascii(sql_in)
+    let cur = rewrite_pivot_table_alias_cols_sql(rewrite_multi_for_pivot_sql(sql_in))
+    let up = sqlparser.to_upper_ascii(cur)
     if !up.contains("CONCURRENTLY") || !up.contains("INDEX") {
-        return sql_in.clone()
+        return cur
     }
-    let b: [u8] = sql_in
+    let b: [u8] = cur
     let out = std.bytes.Bytes.with_capacity(b.len())
     let i: u64 = 0
     let in_sq = false
@@ -293,7 +335,7 @@ pub fn normalize_create_index_concurrently_sql(sql_in: str) -> str {
                     break
                 }
             }
-            let wv: view str = sql_in[start..i]
+            let wv: view str = cur[start..i]
             let w = wv.to_owned()
             let wu = sqlparser.to_upper_ascii(w)
             if prev_was_index && wu == "CONCURRENTLY" {
@@ -312,5 +354,1792 @@ pub fn normalize_create_index_concurrently_sql(sql_in: str) -> str {
         out.push_byte(c)
         i += 1
     }
-    out.to_str() ?? sql_in.clone()
+    out.to_str() ?? cur
+}
+
+// ============================================================================
+// Pre-Parser SQL Rewriters for PIVOT / UNPIVOT Extensions
+// - Multi-column SQL-standard UNPIVOT: `FROM src UNPIVOT ((v1, v2) FOR n IN ((c1, c2) AS 'lbl', ...))`
+// - Multi-column DuckDB UNPIVOT stmt: `UNPIVOT src ON (c1, c2), (c3, c4) INTO NAME n VALUE[S] v1, v2`
+// - Multi-FOR PIVOT: `PIVOT (aggs FOR c1 IN (...) c2 IN (...))` -> Cartesian tuple `FOR (c1, c2) IN (...)`
+// - Table alias with column list after `PIVOT(...)` / `UNPIVOT(...)`: `AS p (c1, c2, ...)`
+// ============================================================================
+
+priv fn pr_is_word_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn pr_is_word_ch(c: u8) -> bool {
+    pr_is_word_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn pr_is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+priv fn pr_skip_ws(b: [u8], pos_in: u64) -> u64 {
+    let i = pos_in
+    while i < b.len() && pr_is_ws(b[i]) { i += 1 }
+    i
+}
+
+priv fn pr_find_matching_rparen(s: str, lp: u64) -> Option<u64> {
+    let b: [u8] = s
+    if lp >= b.len() || b[lp] != '(' { return .None }
+    let depth: i32 = 0i32
+    let in_sq = false
+    let in_dq = false
+    let i = lp
+    while i < b.len() {
+        let c = b[i]
+        if in_sq {
+            if c == '\'' {
+                if i + 1 < b.len() && b[i + 1] == '\'' { i += 2; continue }
+                in_sq = false
+            }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if c == '"' {
+                if i + 1 < b.len() && b[i + 1] == '"' { i += 2; continue }
+                in_dq = false
+            }
+            i += 1
+            continue
+        }
+        if c == '\'' { in_sq = true; i += 1; continue }
+        if c == '"' { in_dq = true; i += 1; continue }
+        if c == '(' { depth += 1i32 }
+        else if c == ')' {
+            depth -= 1i32
+            if depth == 0i32 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn pr_split_top_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let depth: i32 = 0i32
+    let in_sq = false
+    let in_dq = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if in_sq {
+            if c == '\'' {
+                if i + 1 < b.len() && b[i + 1] == '\'' { i += 2; continue }
+                in_sq = false
+            }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if c == '"' {
+                if i + 1 < b.len() && b[i + 1] == '"' { i += 2; continue }
+                in_dq = false
+            }
+            i += 1
+            continue
+        }
+        if c == '\'' { in_sq = true; i += 1; continue }
+        if c == '"' { in_dq = true; i += 1; continue }
+        if c == '(' || c == '[' || c == '{' { depth += 1i32 }
+        else if c == ')' || c == ']' || c == '}' { depth -= 1i32 }
+        else if c == ',' && depth == 0i32 {
+            let pv: view str = s[start..i]
+            out.push(pv.to_owned().trim())
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail_v: view str = s[start..b.len()]
+    let tail = tail_v.to_owned().trim()
+    if !tail.is_empty() || !out.is_empty() {
+        out.push(move tail)
+    }
+    out
+}
+
+priv fn pr_find_top_kw(s: str, from_pos: u64, kw_upper: str) -> Option<u64> {
+    let b: [u8] = s
+    let depth: i32 = 0i32
+    let in_sq = false
+    let in_dq = false
+    let i = from_pos
+    while i < b.len() {
+        let c = b[i]
+        if in_sq {
+            if c == '\'' {
+                if i + 1 < b.len() && b[i + 1] == '\'' { i += 2; continue }
+                in_sq = false
+            }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if c == '"' {
+                if i + 1 < b.len() && b[i + 1] == '"' { i += 2; continue }
+                in_dq = false
+            }
+            i += 1
+            continue
+        }
+        if c == '\'' { in_sq = true; i += 1; continue }
+        if c == '"' { in_dq = true; i += 1; continue }
+        if c == '(' { depth += 1i32; i += 1; continue }
+        if c == ')' { depth -= 1i32; i += 1; continue }
+        if depth == 0i32 && pr_is_word_start(c) {
+            let st = i
+            while i < b.len() && pr_is_word_ch(b[i]) { i += 1 }
+            let wv: view str = s[st..i]
+            if sqlparser.to_upper_ascii(wv.to_owned()) == kw_upper {
+                return .Some(st)
+            }
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn pr_unquote_label(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2 && t.starts_with("'") && t.ends_with("'") {
+        let iv: view str = t[1..(t.len() - 1)]
+        return iv.to_owned().replace("''", "'")
+    }
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        let iv: view str = t[1..(t.len() - 1)]
+        return iv.to_owned().replace("\"\"", "\"")
+    }
+    t
+}
+
+
+priv fn pr_quote_dq(s: str) -> str {
+    "\"${s.replace("\"", "\"\"")}\""
+}
+
+/// Split an `IN` item into `(expr_part, Option<explicit_alias_unquoted>)`.
+priv fn pr_split_as_alias(item: str) -> (str, Option<str>) {
+    let t = item.trim()
+    if pr_find_top_kw(t, 0, "AS") is .Some(ap) {
+        let ev: view str = t[0..ap]
+        let av: view str = t[(ap + 2)..t.len()]
+        return (ev.to_owned().trim(), .Some(pr_unquote_label(av.to_owned())))
+    }
+    (t, .None)
+}
+
+
+/// Find the start index of the source table/subquery immediately preceding `kw_pos`
+/// (e.g. `FROM <src> PIVOT(...)` or `FROM <src> UNPIVOT(...)`).
+priv fn pr_find_source_start_before(s: str, kw_pos: u64) -> Option<u64> {
+    let b: [u8] = s
+    if kw_pos == 0 { return .None }
+    let i = kw_pos
+    while i > 0 && pr_is_ws(b[i - 1]) { i -= 1 }
+    if i == 0 { return .None }
+    // Scan backwards past a single table/subquery source (possibly with `AS alias`)
+    // Stop at top-level `FROM`, `JOIN`, `,`, or `(` (matching open paren of enclosing subquery).
+    let depth: i32 = 0i32
+    let in_sq = false
+    let in_dq = false
+    let j = i
+    while j > 0 {
+        j -= 1
+        let c = b[j]
+        if in_sq {
+            if c == '\'' { in_sq = false }
+            continue
+        }
+        if in_dq {
+            if c == '"' { in_dq = false }
+            continue
+        }
+        if c == '\'' { in_sq = true; continue }
+        if c == '"' { in_dq = true; continue }
+        if c == ')' { depth += 1i32; continue }
+        if c == '(' {
+            if depth == 0i32 {
+                return .Some(pr_skip_ws(b, j + 1))
+            }
+            depth -= 1i32
+            continue
+        }
+        if depth == 0i32 {
+            if c == ',' {
+                return .Some(pr_skip_ws(b, j + 1))
+            }
+            if pr_is_word_ch(c) {
+                let wend = j + 1
+                while j > 0 && pr_is_word_ch(b[j - 1]) { j -= 1 }
+                let wv: view str = s[j..wend]
+                let wu = sqlparser.to_upper_ascii(wv.to_owned())
+                if wu == "FROM" || wu == "JOIN" {
+                    return .Some(pr_skip_ws(b, wend))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Pre-check Cartesian product column count for multi-FOR `PIVOT(aggs FOR c1 IN (...) c2 IN (...))`
+/// against `pivot_limit` before expanding the SQL text.
+pub fn check_multi_for_pivot_limit(sql_in: str, piv_lim: i64) fails { engine_core.Error } {
+    if piv_lim <= 0 { return }
+    let up = sqlparser.to_upper_ascii(sql_in)
+    if !up.contains("PIVOT") || !up.contains("FOR") || !up.contains("IN") {
+        return
+    }
+    let b: [u8] = sql_in
+    let n = b.len()
+    let i: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    while i < n {
+        let c = b[i]
+        if in_sq {
+            if c == '\'' {
+                if i + 1 < n && b[i + 1] == '\'' { i += 2; continue }
+                in_sq = false
+            }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if c == '"' {
+                if i + 1 < n && b[i + 1] == '"' { i += 2; continue }
+                in_dq = false
+            }
+            i += 1
+            continue
+        }
+        if c == '\'' { in_sq = true; i += 1; continue }
+        if c == '"' { in_dq = true; i += 1; continue }
+        if pr_is_word_start(c) {
+            let st = i
+            while i < n && pr_is_word_ch(b[i]) { i += 1 }
+            let wv: view str = sql_in[st..i]
+            if sqlparser.to_upper_ascii(wv.to_owned()) == "PIVOT" {
+                let lp = pr_skip_ws(b, i)
+                if lp < n && b[lp] == '(' {
+                    if pr_find_matching_rparen(sql_in, lp) is .Some(rp) {
+                        let inner_v: view str = sql_in[(lp + 1)..rp]
+                        let inner = inner_v.to_owned()
+                        if pr_find_top_kw(inner, 0, "FOR") is .Some(fp) {
+                            let aggs_v: view str = inner[0..fp]
+                            let aggs = pr_split_top_commas(aggs_v.to_owned())
+                            let nu: i64 = if aggs.is_empty() { 1 } else { aggs.len().to_i64() }
+                            let tail_v: view str = inner[(fp + 3)..inner.len()]
+                            let tail = tail_v.to_owned()
+                            let pos: u64 = 0
+                            let tb: [u8] = tail
+                            let dims: u64 = 0
+                            let prod: i64 = nu
+                            let ok = true
+                            while pos < tb.len() {
+                                pos = pr_skip_ws(tb, pos)
+                                if pos >= tb.len() { break }
+                                let .Some(in_p) = pr_find_top_kw(tail, pos, "IN") else {
+                                    ok = false
+                                    break
+                                }
+                                let ilp = pr_skip_ws(tb, in_p + 2)
+                                if ilp >= tb.len() || tb[ilp] != '(' { ok = false; break }
+                                let .Some(irp) = pr_find_matching_rparen(tail, ilp) else {
+                                    ok = false
+                                    break
+                                }
+                                let items_v: view str = tail[(ilp + 1)..irp]
+                                let raw_items = pr_split_top_commas(items_v.to_owned())
+                                if raw_items.is_empty() { ok = false; break }
+                                dims += 1
+                                let cnt = raw_items.len().to_i64()
+                                if prod >= piv_lim || cnt >= piv_lim || (cnt > 0 && prod > piv_lim / cnt) {
+                                    prod = piv_lim
+                                } else {
+                                    prod = prod * cnt
+                                }
+                                pos = irp + 1
+                            }
+                            if ok && dims >= 2 && prod >= piv_lim {
+                                fail .Bind { message: "Binder Error: Pivot column limit of $piv_lim exceeded. Use SET pivot_limit=X to increase the limit." }
+                            }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+}
+
+/// Rewrite SQL-standard multi-FOR `PIVOT(aggs FOR c1 IN (...) c2 IN (...))` into Cartesian tuple
+/// `PIVOT(aggs FOR (c1, c2) IN ((v1, v2) AS "lbl", ...))`.
+priv fn rewrite_multi_for_pivot_sql(sql_in: str) -> str {
+    let up = sqlparser.to_upper_ascii(sql_in)
+    if !up.contains("PIVOT") || !up.contains("FOR") || !up.contains("IN") {
+        return sql_in.clone()
+    }
+    let b: [u8] = sql_in
+    let n = b.len()
+    let i: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    while i < n {
+        let c = b[i]
+        if in_sq {
+            if c == '\'' {
+                if i + 1 < n && b[i + 1] == '\'' { i += 2; continue }
+                in_sq = false
+            }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if c == '"' {
+                if i + 1 < n && b[i + 1] == '"' { i += 2; continue }
+                in_dq = false
+            }
+            i += 1
+            continue
+        }
+        if c == '\'' { in_sq = true; i += 1; continue }
+        if c == '"' { in_dq = true; i += 1; continue }
+        if pr_is_word_start(c) {
+            let st = i
+            while i < n && pr_is_word_ch(b[i]) { i += 1 }
+            let wv: view str = sql_in[st..i]
+            if sqlparser.to_upper_ascii(wv.to_owned()) == "PIVOT" {
+                let lp = pr_skip_ws(b, i)
+                if lp < n && b[lp] == '(' {
+                    if pr_find_matching_rparen(sql_in, lp) is .Some(rp) {
+                        let inner_v: view str = sql_in[(lp + 1)..rp]
+                        let inner = inner_v.to_owned()
+                        if pr_find_top_kw(inner, 0, "FOR") is .Some(fp) {
+                            let aggs_v: view str = inner[0..fp]
+                            let aggs = aggs_v.to_owned().trim()
+                            let tail_v: view str = inner[(fp + 3)..inner.len()]
+                            let tail = tail_v.to_owned()
+                            // Parse sequence of `<col> IN (<items>)`
+                            let cols: Vec<str> = []
+                            let dim_lists: Vec<Vec<(str, str)>> = []
+                            let pos: u64 = 0
+                            let tb: [u8] = tail
+                            let ok = true
+                            while pos < tb.len() {
+                                pos = pr_skip_ws(tb, pos)
+                                if pos >= tb.len() { break }
+                                let .Some(in_p) = pr_find_top_kw(tail, pos, "IN") else {
+                                    ok = false
+                                    break
+                                }
+                                let col_v: view str = tail[pos..in_p]
+                                let col_s = col_v.to_owned().trim()
+                                if col_s.is_empty() { ok = false; break }
+                                let ilp = pr_skip_ws(tb, in_p + 2)
+                                if ilp >= tb.len() || tb[ilp] != '(' { ok = false; break }
+                                let .Some(irp) = pr_find_matching_rparen(tail, ilp) else {
+                                    ok = false
+                                    break
+                                }
+                                let items_v: view str = tail[(ilp + 1)..irp]
+                                let raw_items = pr_split_top_commas(items_v.to_owned())
+                                if raw_items.is_empty() { ok = false; break }
+                                let parsed_items: Vec<(str, str)> = []
+                                for ri in raw_items {
+                                    if ri.is_empty() { ok = false; break }
+                                    let (ve, al_opt) = pr_split_as_alias(ri)
+                                    let lbl = match al_opt {
+                                        .Some(al) => al
+                                        .None => pr_unquote_label(ve)
+                                    }
+                                    parsed_items.push((move ve, move lbl))
+                                }
+                                if !ok { break }
+                                cols.push(move col_s)
+                                dim_lists.push(move parsed_items)
+                                pos = irp + 1
+                            }
+                            if ok && cols.len() >= 2 {
+                                // Check product size to avoid runaway memory
+                                let prod: u64 = 1
+                                for dl in dim_lists { prod = prod * dl.len() }
+                                if prod > 0 && prod <= 15000 {
+                                    // Compute Cartesian product iteratively
+                                    let acc: Vec<(Vec<str>, str)> = []
+                                    for it0 in dim_lists[0] {
+                                        acc.push(([it0.0.clone()], it0.1.clone()))
+                                    }
+                                    for d in 1..dim_lists.len() {
+                                        let next_acc: Vec<(Vec<str>, str)> = Vec.with_capacity(acc.len() * dim_lists[d].len())
+                                        for prev in acc {
+                                            for cur in dim_lists[d] {
+                                                let vs = prev.0.clone()
+                                                vs.push(cur.0.clone())
+                                                let lbl = "${prev.1}_${cur.1}"
+                                                next_acc.push((move vs, move lbl))
+                                            }
+                                        }
+                                        acc = move next_acc
+                                    }
+                                    let in_buf = std.bytes.Bytes.with_capacity(acc.len() * 24)
+                                    for ai in 0..acc.len() {
+                                        if ai > 0 { in_buf.push_str(", ") }
+                                        in_buf.push_byte('(')
+                                        in_buf.push_str(std.text.join(acc[ai].0, ", "))
+                                        in_buf.push_str(") AS ")
+                                        in_buf.push_str(pr_quote_dq(acc[ai].1))
+                                    }
+                                    let pfx_v: view str = sql_in[0..(lp + 1)]
+                                    let sfx_v: view str = sql_in[rp..n]
+                                    let rebuilt = "${pfx_v.to_owned()}$aggs FOR (${std.text.join(cols, ", ")}) IN (${in_buf.to_str() ?? ""})${sfx_v.to_owned()}"
+                                    return rewrite_multi_for_pivot_sql(rebuilt)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    sql_in.clone()
+}
+
+
+/// Rewrite `FROM <src> PIVOT(...) AS p(c1, c2, ...)` and `FROM <src> UNPIVOT(...) AS p(c1, c2, ...)`
+/// into `FROM (SELECT * FROM <src> PIVOT(...)) AS p(c1, c2, ...)` so table column aliases parse cleanly.
+priv fn rewrite_pivot_table_alias_cols_sql(sql_in: str) -> str {
+    let up = sqlparser.to_upper_ascii(sql_in)
+    if !up.contains("PIVOT") { return sql_in.clone() }
+    let b: [u8] = sql_in
+    let n = b.len()
+    let i: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    while i < n {
+        let c = b[i]
+        if in_sq {
+            if c == '\'' {
+                if i + 1 < n && b[i + 1] == '\'' { i += 2; continue }
+                in_sq = false
+            }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if c == '"' {
+                if i + 1 < n && b[i + 1] == '"' { i += 2; continue }
+                in_dq = false
+            }
+            i += 1
+            continue
+        }
+        if c == '\'' { in_sq = true; i += 1; continue }
+        if c == '"' { in_dq = true; i += 1; continue }
+        if pr_is_word_start(c) {
+            let st = i
+            while i < n && pr_is_word_ch(b[i]) { i += 1 }
+            let wv: view str = sql_in[st..i]
+            let wu = sqlparser.to_upper_ascii(wv.to_owned())
+            if wu == "PIVOT" || wu == "UNPIVOT" {
+                let p = pr_skip_ws(b, i)
+                if wu == "UNPIVOT" && p < n && pr_is_word_start(b[p]) {
+                    let we = p
+                    while we < n && pr_is_word_ch(b[we]) { we += 1 }
+                    let kw1_v: view str = sql_in[p..we]
+                    let kw1 = sqlparser.to_upper_ascii(kw1_v.to_owned())
+                    if kw1 == "INCLUDE" || kw1 == "EXCLUDE" {
+                        let p2 = pr_skip_ws(b, we)
+                        let we2 = p2
+                        while we2 < n && pr_is_word_ch(b[we2]) { we2 += 1 }
+                        let kw2_v: view str = sql_in[p2..we2]
+                        if sqlparser.to_upper_ascii(kw2_v.to_owned()) == "NULLS" {
+                            p = pr_skip_ws(b, we2)
+                        }
+                    }
+                }
+                if p < n && b[p] == '(' {
+                    if pr_find_matching_rparen(sql_in, p) is .Some(rp) {
+                        let piv_in_v: view str = sql_in[(p + 1)..rp]
+                        let piv_in_s = piv_in_v.to_owned().trim()
+                        if pr_find_top_kw(piv_in_s, 0, "FOR").is_none() {
+                            continue
+                        }
+                        // Check if followed by `[AS] <ident> (<col_list>)`
+                        let after = pr_skip_ws(b, rp + 1)
+                        let scan = after
+                        if scan < n && pr_is_word_start(b[scan]) {
+                            let w1e = scan
+                            while w1e < n && pr_is_word_ch(b[w1e]) { w1e += 1 }
+                            let w1v: view str = sql_in[scan..w1e]
+                            let w1u = sqlparser.to_upper_ascii(w1v.to_owned())
+                            if w1u == "AS" {
+                                scan = pr_skip_ws(b, w1e)
+                            }
+                            if scan < n && (pr_is_word_start(b[scan]) || b[scan] == '"') {
+                                let a_end = scan
+                                if b[scan] == '"' {
+                                    a_end += 1
+                                    while a_end < n && b[a_end] != '"' { a_end += 1 }
+                                    if a_end < n { a_end += 1 }
+                                } else {
+                                    while a_end < n && pr_is_word_ch(b[a_end]) { a_end += 1 }
+                                }
+                                let av: view str = sql_in[scan..a_end]
+                                let au = sqlparser.to_upper_ascii(av.to_owned())
+                                let is_clause_kw = au == "WHERE" || au == "ORDER" || au == "GROUP"
+                                    || au == "LIMIT" || au == "HAVING" || au == "UNION"
+                                    || au == "INTERSECT" || au == "EXCEPT" || au == "JOIN"
+                                    || au == "INNER" || au == "LEFT" || au == "RIGHT"
+                                    || au == "FULL" || au == "CROSS" || au == "ON"
+                                if !is_clause_kw {
+                                    let lp2 = pr_skip_ws(b, a_end)
+                                    if lp2 < n && b[lp2] == '(' {
+                                        if pr_find_source_start_before(sql_in, st) is .Some(src_start) {
+                                            let pfx_v: view str = sql_in[0..src_start]
+                                            let body_v: view str = sql_in[src_start..(rp + 1)]
+                                            let sfx_v: view str = sql_in[(rp + 1)..n]
+                                            return "${pfx_v.to_owned()}(SELECT * FROM ${body_v.to_owned()})${sfx_v.to_owned()}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    sql_in.clone()
+}
+
+/// Desugar top-level `CREATE [OR REPLACE] [TEMP] TABLE <tbl> AS PIVOT <src> ON <on> [USING <using>] [ORDER BY ...]`
+/// into DuckDB's canonical SQL-standard PIVOT statement text for `current_query()`.
+pub fn pivot_desugar_current_query(raw_sql: str) -> Option<str> {
+    let t = raw_sql.trim()
+    while t.ends_with(";") { t = t[0..(t.len() - 1)].trim() }
+    let up = sqlparser.to_upper_ascii(t)
+    if !up.starts_with("CREATE ") || !up.contains("PIVOT") { return .None }
+    let .Some(as_p) = pr_find_top_kw(t, 6, "AS") else { return .None }
+    let pfx_v: view str = t[0..(as_p + 2)]
+    let prefix = pfx_v.to_owned().trim()
+    let body_v: view str = t[(as_p + 2)..t.len()]
+    let body = body_v.to_owned().trim()
+    let body_up = sqlparser.to_upper_ascii(body)
+    if !(body_up.starts_with("PIVOT ") || body_up.starts_with("PIVOT\t") || body_up.starts_with("PIVOT\n")) {
+        return .None
+    }
+    let .Some(on_p) = pr_find_top_kw(body, 5, "ON") else { return .None }
+    let src_v: view str = body[5..on_p]
+    let src = src_v.to_owned().trim()
+    let using_p_opt = pr_find_top_kw(body, on_p + 2, "USING")
+    let group_p_opt = pr_find_top_kw(body, on_p + 2, "GROUP")
+    let order_p_opt = pr_find_top_kw(body, on_p + 2, "ORDER")
+    let limit_p_opt = pr_find_top_kw(body, on_p + 2, "LIMIT")
+    let on_end = match using_p_opt {
+        .Some(p) => p
+        .None => match group_p_opt {
+            .Some(p) => p
+            .None => match order_p_opt {
+                .Some(p) => p
+                .None => limit_p_opt ?? body.len()
+            }
+        }
+    }
+    let on_v: view str = body[(on_p + 2)..on_end]
+    let on_s = on_v.to_owned().trim()
+    let using_s = match using_p_opt {
+        .Some(up_pos) => {
+            let u_end = match group_p_opt {
+                .Some(p) => p
+                .None => match order_p_opt {
+                    .Some(p) => p
+                    .None => limit_p_opt ?? body.len()
+                }
+            }
+            let uv: view str = body[(up_pos + 5)..u_end]
+            pr_lowercase_fn_names(uv.to_owned().trim())
+        }
+        .None => "count_star()"
+    }
+    let tail_start = match group_p_opt {
+        .Some(p) => p
+        .None => match order_p_opt {
+            .Some(p) => p
+            .None => limit_p_opt ?? body.len()
+        }
+    }
+    let tail_v: view str = body[tail_start..body.len()]
+    let tail = tail_v.to_owned().trim()
+    let tail_part = if tail.is_empty() { "" } else { " $tail" }
+    .Some("$prefix SELECT * FROM $src PIVOT ($using_s FOR ($on_s) IN \"__pivot_enum_00000000-0000-0000-0000-000000000000\")$tail_part")
+}
+
+priv fn pr_lowercase_fn_names(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    while i < n {
+        let c = b[i]
+        if in_sq {
+            out.push_byte(c)
+            if c == '\'' { in_sq = false }
+            i += 1
+            continue
+        }
+        if in_dq {
+            out.push_byte(c)
+            if c == '"' { in_dq = false }
+            i += 1
+            continue
+        }
+        if c == '\'' { in_sq = true; out.push_byte(c); i += 1; continue }
+        if c == '"' { in_dq = true; out.push_byte(c); i += 1; continue }
+        if pr_is_word_start(c) {
+            let st = i
+            while i < n && pr_is_word_ch(b[i]) { i += 1 }
+            let wv: view str = s[st..i]
+            let w = wv.to_owned()
+            let nx = pr_skip_ws(b, i)
+            if nx < n && b[nx] == '(' {
+                out.push_str(engine_expr.to_lower_ascii(w))
+            } else {
+                out.push_str(w)
+            }
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn pr_expr_is_simple_const(arena: sqlparser.AstArena, eid: sqlparser.ExprId, depth: u32) -> bool {
+    if depth >= 16u32 { return true }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralInt(_) | .LiteralFloat(_) | .LiteralStr(_) | .LiteralBool(_) | .LiteralNull => true
+        .Unary { op, expr } if op is .Neg => pr_expr_is_simple_const(arena, expr, nd)
+        .TupleLit(es) => {
+            for e in es { if !pr_expr_is_simple_const(arena, e, nd) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn pr_format_non_const_expr(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> str {
+    match arena.exprs[eid.raw.to_u64()] {
+        .Case { operand, whens, else_expr } => {
+            let out = std.bytes.Bytes.with_capacity(64)
+            out.push_str("CASE ")
+            if operand is .Some(op) {
+                out.push_str(engine_expr.reconstruct_expr_sql_with(arena, op, engine_expr.ReconstructSqlOptions {}, 0u32))
+            }
+            for w in whens {
+                let cs = engine_expr.reconstruct_expr_sql_with(arena, w.0, engine_expr.ReconstructSqlOptions {}, 0u32)
+                let rs = engine_expr.reconstruct_expr_sql_with(arena, w.1, engine_expr.ReconstructSqlOptions {}, 0u32)
+                out.push_str(" WHEN ($cs) THEN ($rs)")
+            }
+            match else_expr {
+                .Some(el) => {
+                    let es = engine_expr.reconstruct_expr_sql_with(arena, el, engine_expr.ReconstructSqlOptions {}, 0u32)
+                    out.push_str(" ELSE $es END")
+                }
+                .None => out.push_str(" ELSE NULL END")
+            }
+            out.to_str() ?? "CASE"
+        }
+        _ => engine_expr.reconstruct_expr_sql_with(arena, eid, engine_expr.ReconstructSqlOptions {}, 0u32)
+    }
+}
+
+/// Return formatted text of the first non-constant expression in a `PIVOT ... IN (...)` clause,
+/// used to enforce DuckDB v1.4.4 storage-version view serialization restrictions (`pivot_star.test`).
+pub fn pivot_query_non_const_in_expr(arena: sqlparser.AstArena, qid: sqlparser.QueryId) -> Option<str> {
+    match arena.queries[qid.raw.to_u64()] {
+        .Pivot { on_col, .. } => {
+            if arena.exprs[on_col.raw.to_u64()] is .InList { items, .. } {
+                for it in items {
+                    if !pr_expr_is_simple_const(arena, it, 0u32) {
+                        return .Some(pr_format_non_const_expr(arena, it))
+                    }
+                }
+            }
+            .None
+        }
+        .Select(st) => {
+            if st.from is .Some(tr_id) {
+                if arena.table_refs[tr_id.raw.to_u64()] is .Pivot { on_col, .. } {
+                    if arena.exprs[on_col.raw.to_u64()] is .InList { items, .. } {
+                        for it in items {
+                            if !pr_expr_is_simple_const(arena, it, 0u32) {
+                                return .Some(pr_format_non_const_expr(arena, it))
+                            }
+                        }
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Handle `CREATE [OR REPLACE] [TEMP] VIEW <name> AS ... UNPIVOT (... IN (* | expr))` when the
+/// base parser rejects `*` or non-identifier expressions inside `UNPIVOT (... IN (...))`.
+pub fn try_exec_create_view_unpivot_sql(
+    mut eng: Engine,
+    sql_text: str,
+) -> Option<QueryResult> fails { engine_core.Error } {
+    if (try sqlparser.parse_sql(sql_text)).is_ok() {
+        return .None
+    }
+    let clean = sql_text.trim()
+    while clean.ends_with(";") { clean = clean[0..(clean.len() - 1)].trim() }
+    let b: [u8] = clean
+    let p = sql_skip_ws_and_comments(b, 0)
+    let .Some(p1) = sql_match_kw_at(clean, b, p, "CREATE") else { return .None }
+    p = sql_skip_ws_and_comments(b, p1)
+    let or_replace = false
+    if sql_match_kw_at(clean, b, p, "OR") is .Some(p_or) {
+        let p_or2 = sql_skip_ws_and_comments(b, p_or)
+        if sql_match_kw_at(clean, b, p_or2, "REPLACE") is .Some(p_rep) {
+            or_replace = true
+            p = sql_skip_ws_and_comments(b, p_rep)
+        }
+    }
+    let is_temp = false
+    if sql_match_kw_at(clean, b, p, "TEMP") is .Some(pt) {
+        is_temp = true
+        p = sql_skip_ws_and_comments(b, pt)
+    } else if sql_match_kw_at(clean, b, p, "TEMPORARY") is .Some(pt) {
+        is_temp = true
+        p = sql_skip_ws_and_comments(b, pt)
+    }
+    let .Some(pv) = sql_match_kw_at(clean, b, p, "VIEW") else { return .None }
+    p = sql_skip_ws_and_comments(b, pv)
+    let if_not_exists = false
+    if sql_match_kw_at(clean, b, p, "IF") is .Some(pif) {
+        let pnot = sql_skip_ws_and_comments(b, pif)
+        if sql_match_kw_at(clean, b, pnot, "NOT") is .Some(pn) {
+            let pex = sql_skip_ws_and_comments(b, pn)
+            if sql_match_kw_at(clean, b, pex, "EXISTS") is .Some(pe) {
+                if_not_exists = true
+                p = sql_skip_ws_and_comments(b, pe)
+            }
+        }
+    }
+    let .Some((vname, p_after_name)) = fk_read_ident_or_quoted(clean, b, p) else { return .None }
+    p = sql_skip_ws_and_comments(b, p_after_name)
+    let .Some(p_as) = sql_match_kw_at(clean, b, p, "AS") else { return .None }
+    let vbody_v: view str = clean[p_as..clean.len()]
+    let vbody = vbody_v.to_owned().trim()
+    if !sqlparser.to_upper_ascii(vbody).contains("UNPIVOT") { return .None }
+    let key = create_table_key(eng, vname)
+    if eng.views.contains(key) {
+        if if_not_exists {
+            return .Some(make_status_result("status", "View $vname already exists"))
+        }
+        if !or_replace {
+            fail .Bind { message: "view '$vname' already exists" }
+        }
+    }
+    let dummy = try { sqlparser.parse_sql("SELECT 1")? } catch { e => fail .Sql(e) }
+    let .Query(dqid) = dummy.stmt else { return .None }
+    eng.views.insert(key.clone(), ViewDef { name: vname.clone(), arena: dummy.arena, query: dqid })
+    eng.settings.insert("__RAW_VIEW_SQL__$key", move vbody)
+    if is_temp {
+        eng.settings.insert("__TEMP_VIEW__$key", "1")
+    }
+    .Some(make_status_result("status", "Created view $vname"))
+}
+
+priv fn pr_expr_has_subquery(arena: sqlparser.AstArena, eid: sqlparser.ExprId, depth: u32) -> bool {
+    if depth >= 32u32 { return false }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .Subquery(_) | .InSubquery { .. } | .Exists { .. } => true
+        .Binary { left, right, .. } => pr_expr_has_subquery(arena, left, nd) || pr_expr_has_subquery(arena, right, nd)
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .Collate { expr, .. } | .FieldAccess { expr, .. } =>
+            pr_expr_has_subquery(arena, expr, nd)
+        .FuncCall { args, named_args, .. } => {
+            for a in args { if pr_expr_has_subquery(arena, a, nd) { return true } }
+            for na in named_args { if pr_expr_has_subquery(arena, na.1, nd) { return true } }
+            false
+        }
+        .ListLit(es) | .TupleLit(es) => {
+            for e in es { if pr_expr_has_subquery(arena, e, nd) { return true } }
+            false
+        }
+        .StructLit(fs) => {
+            for f in fs { if pr_expr_has_subquery(arena, f.1, nd) { return true } }
+            false
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(op) && pr_expr_has_subquery(arena, op, nd) { return true }
+            for w in whens {
+                if pr_expr_has_subquery(arena, w.0, nd) || pr_expr_has_subquery(arena, w.1, nd) { return true }
+            }
+            if else_expr is .Some(el) && pr_expr_has_subquery(arena, el, nd) { return true }
+            false
+        }
+        .Between { expr, lo, hi, .. } =>
+            pr_expr_has_subquery(arena, expr, nd) || pr_expr_has_subquery(arena, lo, nd) || pr_expr_has_subquery(arena, hi, nd)
+        .InList { expr, items, .. } => {
+            if pr_expr_has_subquery(arena, expr, nd) { return true }
+            for it in items { if pr_expr_has_subquery(arena, it, nd) { return true } }
+            false
+        }
+        .Subscript { expr, index } => pr_expr_has_subquery(arena, expr, nd) || pr_expr_has_subquery(arena, index, nd)
+        _ => false
+    }
+}
+
+priv fn pr_collect_unpivot_col_refs(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    mut out: Vec<(str, str)>,
+    depth: u32,
+) {
+    if depth >= 32u32 { return }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { table, name } => out.push((table.clone(), name.clone()))
+        .Binary { left, right, .. } => {
+            pr_collect_unpivot_col_refs(arena, left, mut out, nd)
+            pr_collect_unpivot_col_refs(arena, right, mut out, nd)
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .Collate { expr, .. } | .FieldAccess { expr, .. } =>
+            pr_collect_unpivot_col_refs(arena, expr, mut out, nd)
+        .FuncCall { args, named_args, .. } => {
+            for a in args { pr_collect_unpivot_col_refs(arena, a, mut out, nd) }
+            for na in named_args { pr_collect_unpivot_col_refs(arena, na.1, mut out, nd) }
+        }
+        .ListLit(es) | .TupleLit(es) => {
+            for e in es { pr_collect_unpivot_col_refs(arena, e, mut out, nd) }
+        }
+        .StructLit(fs) => {
+            for f in fs { pr_collect_unpivot_col_refs(arena, f.1, mut out, nd) }
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(op) { pr_collect_unpivot_col_refs(arena, op, mut out, nd) }
+            for w in whens {
+                pr_collect_unpivot_col_refs(arena, w.0, mut out, nd)
+                pr_collect_unpivot_col_refs(arena, w.1, mut out, nd)
+            }
+            if else_expr is .Some(el) { pr_collect_unpivot_col_refs(arena, el, mut out, nd) }
+        }
+        .Between { expr, lo, hi, .. } => {
+            pr_collect_unpivot_col_refs(arena, expr, mut out, nd)
+            pr_collect_unpivot_col_refs(arena, lo, mut out, nd)
+            pr_collect_unpivot_col_refs(arena, hi, mut out, nd)
+        }
+        .InList { expr, items, .. } => {
+            pr_collect_unpivot_col_refs(arena, expr, mut out, nd)
+            for it in items { pr_collect_unpivot_col_refs(arena, it, mut out, nd) }
+        }
+        .Subscript { expr, index } => {
+            pr_collect_unpivot_col_refs(arena, expr, mut out, nd)
+            pr_collect_unpivot_col_refs(arena, index, mut out, nd)
+        }
+        _ => {}
+    }
+}
+
+priv fn pr_find_columns_call(s: str) -> Option<(u64, u64, str)> {
+    let b: [u8] = s
+    let n = b.len()
+    let i: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    while i < n {
+        let c = b[i]
+        if in_sq {
+            if c == '\'' {
+                if i + 1 < n && b[i + 1] == '\'' { i += 2; continue }
+                in_sq = false
+            }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if c == '"' {
+                if i + 1 < n && b[i + 1] == '"' { i += 2; continue }
+                in_dq = false
+            }
+            i += 1
+            continue
+        }
+        if c == '\'' { in_sq = true; i += 1; continue }
+        if c == '"' { in_dq = true; i += 1; continue }
+        if pr_is_word_start(c) {
+            let st = i
+            while i < n && pr_is_word_ch(b[i]) { i += 1 }
+            let wv: view str = s[st..i]
+            if sqlparser.to_upper_ascii(wv.to_owned()) == "COLUMNS" {
+                let lp = pr_skip_ws(b, i)
+                if lp < n && b[lp] == '(' {
+                    if pr_find_matching_rparen(s, lp) is .Some(rp) {
+                        let inv: view str = s[(lp + 1)..rp]
+                        return .Some((st, rp + 1, inv.to_owned().trim()))
+                    }
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn pr_match_star_or_columns_indices(spec: str, schema: columnar.Schema) -> Option<Vec<u64>> {
+    let t = spec.trim()
+    let up = sqlparser.to_upper_ascii(t)
+    if t == "*" {
+        let out: Vec<u64> = []
+        for ci in 0..schema.len() { out.push(ci) }
+        return .Some(move out)
+    }
+    if t.starts_with("*") {
+        let rest_v: view str = t[1..t.len()]
+        let rest = rest_v.to_owned().trim()
+        let rest_up = sqlparser.to_upper_ascii(rest)
+        if rest_up.starts_with("EXCLUDE") {
+            let rb: [u8] = rest
+            let lp = pr_skip_ws(rb, 7)
+            let excl: Set<str> = Set.new()
+            if lp < rb.len() && rb[lp] == '(' {
+                if pr_find_matching_rparen(rest, lp) is .Some(rp) {
+                    let ev: view str = rest[(lp + 1)..rp]
+                    for ex in pr_split_top_commas(ev.to_owned()) {
+                        let _ = excl.insert(sqlparser.to_upper_ascii(pr_unquote_label(ex)))
+                    }
+                }
+            } else if lp < rb.len() {
+                let ev: view str = rest[lp..rest.len()]
+                let _ = excl.insert(sqlparser.to_upper_ascii(pr_unquote_label(ev.to_owned())))
+            }
+            let out: Vec<u64> = []
+            for ci in 0..schema.len() {
+                if !excl.contains(sqlparser.to_upper_ascii(schema.columns[ci].name)) {
+                    out.push(ci)
+                }
+            }
+            return .Some(move out)
+        }
+    }
+    if t.starts_with("'") && t.ends_with("'") && t.len() >= 2 {
+        let pat_v: view str = t[1..(t.len() - 1)]
+        let pat = pat_v.to_owned().replace("''", "'")
+        let out: Vec<u64> = []
+        for ci in 0..schema.len() {
+            if engine_expr.sql_regex_match(schema.columns[ci].name, pat, false) {
+                out.push(ci)
+            }
+        }
+        return .Some(move out)
+    }
+    let _ = up
+    .None
+}
+
+priv fn pr_find_schema_col_ci(schema: columnar.Schema, raw_ident: str) -> Option<u64> {
+    let unq = pr_unquote_label(raw_ident)
+    let want = sqlparser.to_upper_ascii(unq)
+    for ci in 0..schema.len() {
+        if sqlparser.to_upper_ascii(schema.columns[ci].name) == want {
+            return .Some(ci)
+        }
+    }
+    .None
+}
+
+priv fn pr_infer_src_sql_types(
+    eng: Engine,
+    src_sql: str,
+    schema: columnar.Schema,
+    sq_cache: engine_expr.SubqueryCache,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(schema.len())
+    for cd in schema.columns { out.push(cd.ty.label()) }
+    let t = src_sql.trim()
+    let inner = if t.starts_with("(") && t.ends_with(")") && t.len() >= 2 {
+        let iv: view str = t[1..(t.len() - 1)]
+        iv.to_owned().trim()
+    } else {
+        t.clone()
+    }
+    if (try sqlparser.parse_sql(inner)).ok() is .Some(pq) {
+        if pq.stmt is .Query(qid) && pq.arena.queries[qid.raw.to_u64()] is .Select(st) {
+            if st.items.len() == schema.len() {
+                let dummy_scope = engine_expr.EvalScope.from_schema(columnar.Schema.new([]), "")
+                for i in 0..st.items.len() {
+                    if engine_expr.infer_typeof_sql_str(pq.arena, st.items[i].expr, dummy_scope, sq_cache) is .Some(ty_s) {
+                        if !ty_s.is_empty() { out[i] = move ty_s }
+                    }
+                }
+            }
+        }
+    }
+    let _ = eng
+    out
+}
+
+priv fn pr_eval_unpivot_core(
+    mut eng: Engine,
+    src_sql: str,
+    include_nulls: bool,
+    val_cols_raw: [str],
+    name_col_raw: str,
+    raw_items: [str],
+    tail_sql: str,
+    ctes: Map<str, TableData>,
+) -> (QueryResult, Vec<str>) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    // 1. Validate FOR <name> (single column name only)
+    let nt = name_col_raw.trim()
+    if nt.starts_with("(") && nt.ends_with(")") && nt.contains(",") {
+        fail .Bind { message: "Binder Error: UNPIVOT requires a single column name" }
+    }
+    let name_col = pr_unquote_label(nt)
+    let val_cols: Vec<str> = Vec.with_capacity(val_cols_raw.len())
+    for vc in val_cols_raw { val_cols.push(pr_unquote_label(vc)) }
+    if val_cols.is_empty() {
+        fail .Sql(sqlparser.ParseError { message: "Parser Error: syntax error in UNPIVOT value list", offset: 0 })
+    }
+
+    // 2. Validate non-empty IN / ON item list
+    let non_empty_items: Vec<str> = []
+    for it in raw_items {
+        let itt = it.trim()
+        if !itt.is_empty() { non_empty_items.push(move itt) }
+    }
+    if non_empty_items.is_empty() {
+        fail .Sql(sqlparser.ParseError { message: "Parser Error: syntax error at or near \")\"", offset: 0 })
+    }
+
+    // 3. Evaluate source relation
+    let src_parse = try { sqlparser.parse_sql("SELECT * FROM $src_sql")? } catch { e => fail .Sql(e) }
+    let .Query(src_qid) = src_parse.stmt else {
+        fail .Bind { message: "Binder Error: invalid UNPIVOT source" }
+    }
+    let src_res = eval_query(mut eng, src_parse.arena, src_qid, ctes)?
+    let flat = flatten_chunks(src_res.schema, src_res.chunks.view_of())
+    let src_scope = engine_expr.EvalScope.from_schema(src_res.schema, "")
+    let sq_cache = init_sq_cache(mut eng)
+    let src_sql_types = pr_infer_src_sql_types(eng, src_sql, src_res.schema, sq_cache)
+
+    // 4. Determine whether this is multi-column UNPIVOT vs single-column UNPIVOT (and validate counts)
+    let k = val_cols.len()
+    let has_multi_tuple_item = false
+    let first_tuple_len: Option<u64> = .None
+    let mixed_tuple_widths = false
+    for it in non_empty_items {
+        let (ep, _) = pr_split_as_alias(it)
+        if ep.starts_with("(") && ep.ends_with(")") && pr_find_matching_rparen(ep, 0) == .Some(ep.len() - 1) {
+            let inv: view str = ep[1..(ep.len() - 1)]
+            let parts = pr_split_top_commas(inv.to_owned())
+            if parts.len() >= 2 {
+                // Distinguish multi-col tuple `(jan, feb)` from single-col tuple expression `(c1, 40 + 2)`
+                let col_part_count: u64 = 0
+                for p in parts {
+                    if pr_find_schema_col_ci(src_res.schema, p).is_some() { col_part_count += 1 }
+                }
+                if k >= 2 || col_part_count >= 2 {
+                    has_multi_tuple_item = true
+                    match first_tuple_len {
+                        .None => first_tuple_len = .Some(parts.len())
+                        .Some(fl) if fl != parts.len() => mixed_tuple_widths = true
+                        _ => {}
+                    }
+                    continue
+                }
+            }
+        }
+        match first_tuple_len {
+            .None => first_tuple_len = .Some(1u64)
+            .Some(fl) if fl != 1u64 => mixed_tuple_widths = true
+            _ => {}
+        }
+    }
+    if mixed_tuple_widths {
+        fail .Bind { message: "Binder Error: UNPIVOT value count mismatch" }
+    }
+    if k >= 2 || has_multi_tuple_item {
+        let eff_w = first_tuple_len ?? 1u64
+        if eff_w != k {
+            fail .Bind { message: "Binder Error: UNPIVOT name count mismatch - expected $k names, got $eff_w" }
+        }
+        // Multi-column UNPIVOT execution preserving exact source schema casing
+        let groups: Vec<(Vec<u64>, str)> = []
+        let unpiv_set: Set<u64> = Set.new()
+        let val_tys: Vec<columnar.LogicalType> = Vec.with_capacity(k)
+        let val_has_vc: Vec<bool> = Vec.with_capacity(k)
+        let val_has_non_vc: Vec<bool> = Vec.with_capacity(k)
+        let val_sql_tys: Vec<str> = Vec.with_capacity(k)
+        for _vi in 0..k {
+            val_tys.push(.Null)
+            val_has_vc.push(false)
+            val_has_non_vc.push(false)
+            val_sql_tys.push("")
+        }
+        for it in non_empty_items {
+            let (ep, al_opt) = pr_split_as_alias(it)
+            let inv: view str = ep[1..(ep.len() - 1)]
+            let parts = pr_split_top_commas(inv.to_owned())
+            let idxs: Vec<u64> = Vec.with_capacity(k)
+            let disp_parts: Vec<str> = Vec.with_capacity(k)
+            for vi in 0..k {
+                let .Some(ci) = pr_find_schema_col_ci(src_res.schema, parts[vi]) else {
+                    fail .Bind { message: "Binder Error: Column \"${pr_unquote_label(parts[vi])}\" referenced in UNPIVOT but no matching entry was found in the table" }
+                }
+                idxs.push(ci)
+                let _ = unpiv_set.insert(ci)
+                disp_parts.push(src_res.schema.columns[ci].name.clone())
+                let cty = src_res.schema.columns[ci].ty
+                if cty is .Varchar { val_has_vc[vi] = true }
+                else if !(cty is .Null) { val_has_non_vc[vi] = true }
+                val_tys[vi] = promote_logical_type(val_tys[vi], cty)
+                val_sql_tys[vi] = if val_sql_tys[vi].is_empty() {
+                    src_sql_types[ci].clone()
+                } else {
+                    engine_expr.combine_numeric_types_for_typeof(val_sql_tys[vi], src_sql_types[ci])
+                }
+            }
+            let lbl = match al_opt {
+                .Some(al) => al
+                .None => std.text.join(disp_parts, "_")
+            }
+            groups.push((move idxs, move lbl))
+        }
+        for vi in 0..k {
+            if val_has_vc[vi] && val_has_non_vc[vi] {
+                fail .Bind { message: "Binder Error: Cannot unpivot columns of incompatible types - an explicit cast is required" }
+            }
+            if val_tys[vi] is .Null { val_tys[vi] = .Varchar }
+        }
+        let id_idx: Vec<u64> = []
+        for ci in 0..src_res.schema.len() {
+            if !unpiv_set.contains(ci) { id_idx.push(ci) }
+        }
+        let out_defs: Vec<columnar.ColumnDef> = []
+        let out_cols: Vec<columnar.ColumnVector> = []
+        let out_sql_tys: Vec<str> = []
+        let used_nm: Set<str> = Set.new()
+        let est_rows = flat.row_count * groups.len()
+        for ci in id_idx {
+            let cd = src_res.schema.columns[ci]
+            let nm = dedup_col_name_ci(cd.name, mut used_nm)
+            out_defs.push(columnar.ColumnDef { name: move nm, ty: cd.ty })
+            out_cols.push(columnar.ColumnVector.with_capacity(cd.ty, est_rows))
+            out_sql_tys.push(src_sql_types[ci].clone())
+        }
+        let eff_name = dedup_col_name_ci(name_col, mut used_nm)
+        out_defs.push(columnar.ColumnDef { name: move eff_name, ty: .Varchar })
+        out_cols.push(columnar.ColumnVector.with_capacity(.Varchar, est_rows))
+        out_sql_tys.push("VARCHAR")
+        for vi in 0..k {
+            let eff_v = dedup_col_name_ci(val_cols[vi], mut used_nm)
+            out_defs.push(columnar.ColumnDef { name: move eff_v, ty: val_tys[vi] })
+            out_cols.push(columnar.ColumnVector.with_capacity(val_tys[vi], est_rows))
+            out_sql_tys.push(if val_sql_tys[vi].is_empty() { val_tys[vi].label() } else { val_sql_tys[vi].clone() })
+        }
+        let name_pos = id_idx.len()
+        for r in 0..flat.row_count {
+            for g in groups {
+                if !include_nulls {
+                    let any_nn = for vi in 0..k {
+                        if !(flat.columns[g.0[vi]].get_value(r) is .Null) { break true }
+                    } else {
+                        false
+                    }
+                    if !any_nn { continue }
+                }
+                for ii in 0..id_idx.len() {
+                    out_cols[ii].push_value(flat.columns[id_idx[ii]].get_value(r))
+                }
+                out_cols[name_pos].push_str(g.1.clone())
+                for vi in 0..k {
+                    out_cols[name_pos + 1 + vi].push_value(flat.columns[g.0[vi]].get_value(r))
+                }
+            }
+        }
+        let out_schema = columnar.Schema.new(move out_defs)
+        let chs = chunkify(columnar.DataChunk.from_columns(move out_cols))
+        let res = pr_apply_unpivot_tail(mut eng, out_schema, chs, tail_sql, ctes)?
+        return (res, out_sql_tys)
+    }
+
+    // 5. Single-column UNPIVOT (supports *, * EXCLUDE, COLUMNS(...), general expressions, aliases)
+    let entries_vec: Vec<columnar.ColumnVector> = []
+    let entries_lbl: Vec<str> = []
+    let entries_sql_ty: Vec<str> = []
+    let unpiv_set: Set<u64> = Set.new()
+    for it in non_empty_items {
+        let (ep_raw, al_opt) = pr_split_as_alias(it)
+        let ep = ep_raw.trim()
+        // 5a. Bare `*` or `* EXCLUDE (...)`
+        if ep.starts_with("*") && !ep.contains("::") {
+            if pr_match_star_or_columns_indices(ep, src_res.schema) is .Some(idxs) {
+                for ci in idxs {
+                    let _ = unpiv_set.insert(ci)
+                    entries_vec.push(flat.columns[ci].clone())
+                    entries_lbl.push(src_res.schema.columns[ci].name.clone())
+                    entries_sql_ty.push(src_sql_types[ci].clone())
+                }
+                continue
+            }
+        }
+        // 5b. `COLUMNS(...)` (bare or inside an expression like `COLUMNS(*)::VARCHAR`)
+        if pr_find_columns_call(ep) is .Some((cs, ce, cinner)) {
+            let .Some(idxs) = pr_match_star_or_columns_indices(cinner, src_res.schema) else {
+                fail .Bind { message: "Binder Error: unsupported COLUMNS() specification '$cinner' in UNPIVOT" }
+            }
+            let pfx_v: view str = ep[0..cs]
+            let sfx_v: view str = ep[ce..ep.len()]
+            let pfx = pfx_v.to_owned()
+            let sfx = sfx_v.to_owned()
+            let is_bare_cols = pfx.trim().is_empty() && sfx.trim().is_empty()
+            for ci in idxs {
+                let cname = src_res.schema.columns[ci].name.clone()
+                let _ = unpiv_set.insert(ci)
+                let lbl = match al_opt {
+                    .Some(al) => al.clone()
+                    .None => cname.clone()
+                }
+                if is_bare_cols {
+                    entries_vec.push(flat.columns[ci].clone())
+                    entries_lbl.push(move lbl)
+                    entries_sql_ty.push(src_sql_types[ci].clone())
+                } else {
+                    let sub_expr = "${pfx}${pr_quote_dq(cname)}${sfx}"
+                    let pe = try { sqlparser.parse_sql("SELECT $sub_expr")? } catch { e => fail .Sql(e) }
+                    let .Query(pqid) = pe.stmt else { fail .Bind { message: "Binder Error: invalid UNPIVOT expression '$sub_expr'" } }
+                    let .Select(pst) = pe.arena.queries[pqid.raw.to_u64()] else { fail .Bind { message: "Binder Error: invalid UNPIVOT expression '$sub_expr'" } }
+                    let eid = pst.items[0].expr
+                    let cv = engine_expr.eval_expr_chunk_full(pe.arena, eid, src_scope, flat, eng.fts_indexes, sq_cache)?
+                    let st_ty = engine_expr.infer_typeof_sql_str(pe.arena, eid, src_scope, sq_cache) ?? cv.ty.label()
+                    entries_vec.push(move cv)
+                    entries_lbl.push(move lbl)
+                    entries_sql_ty.push(move st_ty)
+                }
+            }
+            continue
+        }
+        // 5c. Direct schema column reference (fast path, also handles empty column name `""`)
+        let is_plain_ident = !ep.contains("(") && !ep.contains("::") && !ep.contains("+")
+            && !ep.contains("-") && !ep.contains("*") && !ep.contains("/") && !ep.contains(" ") && !ep.contains(".")
+        if is_plain_ident {
+            if pr_find_schema_col_ci(src_res.schema, ep) is .Some(ci) {
+                let _ = unpiv_set.insert(ci)
+                entries_vec.push(flat.columns[ci].clone())
+                let lbl = match al_opt {
+                    .Some(al) => al
+                    .None => src_res.schema.columns[ci].name.clone()
+                }
+                entries_lbl.push(move lbl)
+                entries_sql_ty.push(src_sql_types[ci].clone())
+                continue
+            }
+            if ep == "''" || ep == "\"\"" {
+                fail .Bind { message: "Binder Error: Column \"\" referenced in UNPIVOT but no matching entry was found in the table" }
+            }
+            fail .Bind { message: "Binder Error: Column \"${pr_unquote_label(ep)}\" referenced in UNPIVOT but no matching entry was found in the table" }
+        }
+        // 5d. General expression (e.g. `col1::VARCHAR`, `(col1 + 100)::VARCHAR`, `(c1, 40 + 2)`)
+        let pe = try { sqlparser.parse_sql("SELECT $ep")? } catch { e => fail .Sql(e) }
+        let .Query(pqid) = pe.stmt else { fail .Bind { message: "Binder Error: invalid UNPIVOT expression '$ep'" } }
+        let .Select(pst) = pe.arena.queries[pqid.raw.to_u64()] else { fail .Bind { message: "Binder Error: invalid UNPIVOT expression '$ep'" } }
+        if pst.items.len() != 1 {
+            fail .Bind { message: "Binder Error: UNPIVOT clause must contain exactly one column" }
+        }
+        let eid = pst.items[0].expr
+        if pr_expr_has_subquery(pe.arena, eid, 0u32) {
+            fail .Bind { message: "Binder Error: UNPIVOT list cannot contain subqueries" }
+        }
+        let refs: Vec<(str, str)> = []
+        pr_collect_unpivot_col_refs(pe.arena, eid, mut refs, 0u32)
+        let matched_cis: Set<u64> = Set.new()
+        let first_ci: Option<u64> = .None
+        for rf in refs {
+            if !rf.0.is_empty() {
+                fail .Bind { message: "Binder Error: Referenced table \"${rf.0}\" not found" }
+            }
+            let .Some(ci) = pr_find_schema_col_ci(src_res.schema, rf.1) else {
+                fail .Bind { message: "Binder Error: Column \"${rf.1}\" referenced in UNPIVOT but no matching entry was found in the table" }
+            }
+            if first_ci.is_none() { first_ci = .Some(ci) }
+            let _ = matched_cis.insert(ci)
+        }
+        if matched_cis.len() != 1 {
+            fail .Bind { message: "Binder Error: UNPIVOT clause must contain exactly one column" }
+        }
+        let ref_ci = first_ci ?? 0u64
+        let _ = unpiv_set.insert(ref_ci)
+        let cv = engine_expr.eval_expr_chunk_full(pe.arena, eid, src_scope, flat, eng.fts_indexes, sq_cache)?
+        let st_ty = engine_expr.infer_typeof_sql_str(pe.arena, eid, src_scope, sq_cache) ?? cv.ty.label()
+        let lbl = match al_opt {
+            .Some(al) => al
+            .None => src_res.schema.columns[ref_ci].name.clone()
+        }
+        entries_vec.push(move cv)
+        entries_lbl.push(move lbl)
+        entries_sql_ty.push(move st_ty)
+    }
+
+    if entries_vec.is_empty() {
+        fail .Bind { message: "Binder Error: UNPIVOT clause must unpivot on at least one column" }
+    }
+
+    // 6. Type compatibility & promotion across unpivoted value vectors
+    let val_ty: columnar.LogicalType = .Null
+    let has_vc = false
+    let has_non_vc = false
+    let comb_sql_ty = ""
+    for i in 0..entries_vec.len() {
+        let ety = entries_vec[i].ty
+        if ety is .Varchar { has_vc = true }
+        else if !(ety is .Null) { has_non_vc = true }
+        val_ty = promote_logical_type(val_ty, ety)
+        let st_i = entries_sql_ty[i]
+        if !st_i.is_empty() {
+            comb_sql_ty = if comb_sql_ty.is_empty() {
+                st_i.clone()
+            } else {
+                engine_expr.combine_numeric_types_for_typeof(comb_sql_ty, st_i)
+            }
+        }
+    }
+    if has_vc && has_non_vc {
+        fail .Bind { message: "Binder Error: Cannot unpivot columns of incompatible types - an explicit cast is required" }
+    }
+    if val_ty is .Null { val_ty = .Varchar }
+    let dec_ps = engine_expr.parse_decimal_prec_scale_local(comb_sql_ty)
+
+    let id_idx: Vec<u64> = []
+    for ci in 0..src_res.schema.len() {
+        if !unpiv_set.contains(ci) { id_idx.push(ci) }
+    }
+    let out_defs: Vec<columnar.ColumnDef> = []
+    let out_cols: Vec<columnar.ColumnVector> = []
+    let out_sql_tys: Vec<str> = []
+    let used_nm: Set<str> = Set.new()
+    let est_rows = flat.row_count * entries_vec.len()
+    for ci in id_idx {
+        let cd = src_res.schema.columns[ci]
+        let nm = dedup_col_name_ci(cd.name, mut used_nm)
+        out_defs.push(columnar.ColumnDef { name: move nm, ty: cd.ty })
+        out_cols.push(columnar.ColumnVector.with_capacity(cd.ty, est_rows))
+        out_sql_tys.push(src_sql_types[ci].clone())
+    }
+    let eff_name = dedup_col_name_ci(name_col, mut used_nm)
+    out_defs.push(columnar.ColumnDef { name: move eff_name, ty: .Varchar })
+    out_cols.push(columnar.ColumnVector.with_capacity(.Varchar, est_rows))
+    out_sql_tys.push("VARCHAR")
+    let eff_val_ty = if dec_ps.is_some() { columnar.LogicalType.Varchar } else { val_ty }
+    let eff_val = dedup_col_name_ci(val_cols[0], mut used_nm)
+    out_defs.push(columnar.ColumnDef { name: move eff_val, ty: eff_val_ty })
+    out_cols.push(columnar.ColumnVector.with_capacity(eff_val_ty, est_rows))
+    out_sql_tys.push(if comb_sql_ty.is_empty() { val_ty.label() } else { comb_sql_ty.clone() })
+
+    let name_pos = id_idx.len()
+    let val_pos = id_idx.len() + 1
+    for r in 0..flat.row_count {
+        for ei in 0..entries_vec.len() {
+            let v = entries_vec[ei].get_value(r)
+            if !include_nulls && v is .Null { continue }
+            for ii in 0..id_idx.len() {
+                out_cols[ii].push_value(flat.columns[id_idx[ii]].get_value(r))
+            }
+            out_cols[name_pos].push_str(entries_lbl[ei].clone())
+            if dec_ps is .Some((dp, ds)) {
+                if v is .Null {
+                    out_cols[val_pos].push_null()
+                } else {
+                    let raw_s = v.to_display_str()
+                    let fmt_s = engine_expr.format_decimal_fixed(raw_s, dp, ds) ?? raw_s
+                    out_cols[val_pos].push_str(move fmt_s)
+                }
+            } else {
+                out_cols[val_pos].push_value(v)
+            }
+        }
+    }
+    let out_schema = columnar.Schema.new(move out_defs)
+    let chs = chunkify(columnar.DataChunk.from_columns(move out_cols))
+    let res = pr_apply_unpivot_tail(mut eng, out_schema, chs, tail_sql, ctes)?
+    (res, out_sql_tys)
+}
+
+priv fn pr_apply_unpivot_tail(
+    mut eng: Engine,
+    schema: columnar.Schema,
+    chunks: Vec<columnar.DataChunk>,
+    tail_sql: str,
+    ctes: Map<str, TableData>,
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let tt = tail_sql.trim()
+    if tt.is_empty() {
+        let rc: u64 = 0
+        for c in chunks { rc += c.row_count }
+        return QueryResult { schema: schema.clone(), chunks: chunks.clone(), stats: QueryStats { rows_returned: rc } }
+    }
+    let tmp_t = "__duckblood_unpiv_tail"
+    let eff_ctes = ctes.clone()
+    eff_ctes.insert(
+        Engine.table_key(tmp_t),
+        TableData { name: tmp_t.clone(), schema: schema.clone(), chunks: chunks.clone() },
+    )
+    let pq = try { sqlparser.parse_sql("SELECT * FROM $tmp_t $tt")? } catch { e => fail .Sql(e) }
+    let .Query(qid) = pq.stmt else { fail .Bind { message: "Binder Error: invalid UNPIVOT tail clause" } }
+    eval_query(mut eng, pq.arena, qid, eff_ctes)?
+}
+
+priv fn pr_eval_top_level_unpivot_with_types(
+    mut eng: Engine,
+    sql_in: str,
+    ctes: Map<str, TableData>,
+) -> Option<(QueryResult, Vec<str>)> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let clean = sql_in.trim()
+    while clean.ends_with(";") { clean = clean[0..(clean.len() - 1)].trim() }
+    let up = sqlparser.to_upper_ascii(clean)
+    if !(up.starts_with("UNPIVOT ") || up.starts_with("UNPIVOT\t") || up.starts_with("UNPIVOT\n")) {
+        return .None
+    }
+    let .Some(on_p) = pr_find_top_kw(clean, 7, "ON") else { return .None }
+    let src_raw_v: view str = clean[7..on_p]
+    let src_raw = src_raw_v.to_owned().trim()
+    let include_nulls = false
+    let src_u = sqlparser.to_upper_ascii(src_raw)
+    let src_clean = src_raw.clone()
+    if src_u.starts_with("INCLUDE NULLS ") || src_u.starts_with("INCLUDE NULLS\t") || src_u.starts_with("INCLUDE NULLS\n") {
+        include_nulls = true
+        let sv: view str = src_raw[13..src_raw.len()]
+        src_clean = sv.to_owned().trim()
+    } else if src_u.starts_with("EXCLUDE NULLS ") || src_u.starts_with("EXCLUDE NULLS\t") || src_u.starts_with("EXCLUDE NULLS\n") {
+        let sv: view str = src_raw[13..src_raw.len()]
+        src_clean = sv.to_owned().trim()
+    }
+    let into_p_opt = pr_find_top_kw(clean, on_p + 2, "INTO")
+    let order_p_opt = pr_find_top_kw(clean, on_p + 2, "ORDER")
+    let limit_p_opt = pr_find_top_kw(clean, on_p + 2, "LIMIT")
+    let on_end = match into_p_opt {
+        .Some(p) => p
+        .None => match order_p_opt {
+            .Some(p) => p
+            .None => limit_p_opt ?? clean.len()
+        }
+    }
+    let on_seg_v: view str = clean[(on_p + 2)..on_end]
+    let raw_items = pr_split_top_commas(on_seg_v.to_owned())
+    let name_col = "name"
+    let val_cols: Vec<str> = ["value"]
+    let tail_sql = ""
+    match into_p_opt {
+        .Some(ip) => {
+            let after_v: view str = clean[(ip + 4)..clean.len()]
+            let after = after_v.to_owned()
+            let .Some(np) = pr_find_top_kw(after, 0, "NAME") else { return .None }
+            let vp_opt: Option<(u64, u64)> = match pr_find_top_kw(after, np + 4, "VALUES") {
+                .Some(p) => .Some((p, 6u64))
+                .None => match pr_find_top_kw(after, np + 4, "VALUE") {
+                    .Some(p) => .Some((p, 5u64))
+                    .None => .None
+                }
+            }
+            let .Some((vp, vlen)) = vp_opt else { return .None }
+            let nv: view str = after[(np + 4)..vp]
+            name_col = nv.to_owned().trim()
+            let v_end = match pr_find_top_kw(after, vp + vlen, "ORDER") {
+                .Some(p) => p
+                .None => match pr_find_top_kw(after, vp + vlen, "LIMIT") {
+                    .Some(p) => p
+                    .None => after.len()
+                }
+            }
+            let vv: view str = after[(vp + vlen)..v_end]
+            val_cols = pr_split_top_commas(vv.to_owned())
+            let tv: view str = after[v_end..after.len()]
+            tail_sql = tv.to_owned().trim()
+        }
+        .None => {
+            let tv: view str = clean[on_end..clean.len()]
+            tail_sql = tv.to_owned().trim()
+        }
+    }
+    .Some(pr_eval_unpivot_core(
+        mut eng,
+        src_clean,
+        include_nulls,
+        val_cols.view_of(),
+        name_col,
+        raw_items.view_of(),
+        tail_sql,
+        ctes,
+    )?)
+}
+
+priv fn pr_build_describe_result(schema: columnar.Schema, rich_types: [str]) -> QueryResult {
+    let out_s = columnar.Schema.new([
+        columnar.ColumnDef { name: "column_name", ty: .Varchar },
+        columnar.ColumnDef { name: "column_type", ty: .Varchar },
+        columnar.ColumnDef { name: "null", ty: .Varchar },
+        columnar.ColumnDef { name: "key", ty: .Varchar },
+        columnar.ColumnDef { name: "default", ty: .Varchar },
+        columnar.ColumnDef { name: "extra", ty: .Varchar },
+    ])
+    let n = schema.len()
+    let cn = columnar.ColumnVector.with_capacity(.Varchar, n)
+    let ct = columnar.ColumnVector.with_capacity(.Varchar, n)
+    let cnull = columnar.ColumnVector.with_capacity(.Varchar, n)
+    let ckey = columnar.ColumnVector.with_capacity(.Varchar, n)
+    let cdef = columnar.ColumnVector.with_capacity(.Varchar, n)
+    let cext = columnar.ColumnVector.with_capacity(.Varchar, n)
+    for i in 0..n {
+        cn.push_str(schema.columns[i].name.clone())
+        let ty_s = if i < rich_types.len() && !rich_types[i].is_empty() {
+            rich_types[i].clone()
+        } else {
+            schema.columns[i].ty.label()
+        }
+        ct.push_str(move ty_s)
+        cnull.push_str("YES")
+        ckey.push_null()
+        cdef.push_null()
+        cext.push_null()
+    }
+    QueryResult {
+        schema: out_s
+        chunks: [columnar.DataChunk.from_columns([move cn, move ct, move cnull, move ckey, move cdef, move cext])]
+        stats: QueryStats { rows_returned: n }
+    }
+}
+
+/// Engine-aware unified UNPIVOT evaluator covering:
+/// - `(DESCRIBE UNPIVOT ...)` with full SQL type inference (`INTEGER`, `STRUCT(...)`)
+/// - `(UNPIVOT ...)` subqueries (`ON COLUMNS(...)`, `ON * EXCLUDE (...)`, `ON col AS "alias"`)
+/// - Top-level `UNPIVOT [INCLUDE|EXCLUDE NULLS] <src> ON ... [INTO NAME ... VALUE[S] ...]`
+/// - SQL-standard `<src> UNPIVOT [INCLUDE|EXCLUDE NULLS] (<vals> FOR <name> IN (...))`
+///   including multi-column UNPIVOT with exact schema casing, expressions, `COLUMNS(...)`,
+///   and full DuckDB binder/parser error checks.
+pub fn try_exec_general_unpivot_sql(
+    mut eng: Engine,
+    sql_in: str,
+    ctes: Map<str, TableData>,
+) -> Option<QueryResult> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let clean = sql_in.trim()
+    while clean.ends_with(";") { clean = clean[0..(clean.len() - 1)].trim() }
+    let up = sqlparser.to_upper_ascii(clean)
+    if !up.contains("UNPIVOT") || up.starts_with("EXPLAIN") || up.starts_with("CREATE ") || up.starts_with("PREPARE ") {
+        return .None
+    }
+
+    // A. Top-level `UNPIVOT <src> ON ...`
+    if up.starts_with("UNPIVOT ") || up.starts_with("UNPIVOT\t") || up.starts_with("UNPIVOT\n") {
+        if pr_eval_top_level_unpivot_with_types(mut eng, clean, ctes)? is .Some((qr, _)) {
+            return .Some(qr)
+        }
+    }
+
+    // B. Parenthesized `(DESCRIBE UNPIVOT ...)` or `(UNPIVOT ...)` subqueries
+    let b: [u8] = clean
+    let n = b.len()
+    let i: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    while i < n {
+        let c = b[i]
+        if in_sq {
+            if c == '\'' {
+                if i + 1 < n && b[i + 1] == '\'' { i += 2; continue }
+                in_sq = false
+            }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if c == '"' {
+                if i + 1 < n && b[i + 1] == '"' { i += 2; continue }
+                in_dq = false
+            }
+            i += 1
+            continue
+        }
+        if c == '\'' { in_sq = true; i += 1; continue }
+        if c == '"' { in_dq = true; i += 1; continue }
+        if c == '(' {
+            if pr_find_matching_rparen(clean, i) is .Some(rp) {
+                let sub_v: view str = clean[(i + 1)..rp]
+                let sub = sub_v.to_owned().trim()
+                let sub_up = sqlparser.to_upper_ascii(sub)
+                if sub_up.starts_with("DESCRIBE ") {
+                    let inner_d_v: view str = sub[9..sub.len()]
+                    let inner_d = inner_d_v.to_owned().trim()
+                    let id_up = sqlparser.to_upper_ascii(inner_d)
+                    if id_up.starts_with("UNPIVOT ") || id_up.starts_with("UNPIVOT\t") || id_up.starts_with("UNPIVOT\n") {
+                        if pr_eval_top_level_unpivot_with_types(mut eng, inner_d, ctes)? is .Some((uqr, rtys)) {
+                            let desc_qr = pr_build_describe_result(uqr.schema, rtys.view_of())
+                            let tmp_d = "__duckblood_unpiv_desc"
+                            let eff_ctes = ctes.clone()
+                            eff_ctes.insert(
+                                Engine.table_key(tmp_d),
+                                TableData { name: tmp_d.clone(), schema: desc_qr.schema, chunks: desc_qr.chunks },
+                            )
+                            let pfx_v: view str = clean[0..i]
+                            let sfx_v: view str = clean[(rp + 1)..n]
+                            let rew = "${pfx_v.to_owned()}(SELECT * FROM $tmp_d)${sfx_v.to_owned()}"
+                            let pq = try { sqlparser.parse_sql(rew)? } catch { e => fail .Sql(e) }
+                            if pq.stmt is .Query(qid) {
+                                return .Some(eval_query(mut eng, pq.arena, qid, eff_ctes)?)
+                            }
+                        }
+                    }
+                }
+                if sub_up.starts_with("UNPIVOT ") || sub_up.starts_with("UNPIVOT\t") || sub_up.starts_with("UNPIVOT\n") {
+                    if pr_eval_top_level_unpivot_with_types(mut eng, sub, ctes)? is .Some((uqr, _)) {
+                        let tmp_s = "__duckblood_unpiv_sub"
+                        let eff_ctes = ctes.clone()
+                        eff_ctes.insert(
+                            Engine.table_key(tmp_s),
+                            TableData { name: tmp_s.clone(), schema: uqr.schema, chunks: uqr.chunks },
+                        )
+                        let pfx_v: view str = clean[0..i]
+                        let sfx_v: view str = clean[(rp + 1)..n]
+                        let rew = "${pfx_v.to_owned()}(SELECT * FROM $tmp_s)${sfx_v.to_owned()}"
+                        let pq = try { sqlparser.parse_sql(rew)? } catch { e => fail .Sql(e) }
+                        if pq.stmt is .Query(qid) {
+                            return .Some(eval_query(mut eng, pq.arena, qid, eff_ctes)?)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    // C. SQL-standard `<src> UNPIVOT [INCLUDE|EXCLUDE NULLS] (<vals> FOR <name> IN (<items>))`
+    if pr_find_top_kw(clean, 0, "UNPIVOT") is .Some(up_pos) {
+        let p = pr_skip_ws(b, up_pos + 7)
+        let include_nulls = false
+        if p < n && pr_is_word_start(b[p]) {
+            let wst = p
+            let we = p
+            while we < n && pr_is_word_ch(b[we]) { we += 1 }
+            let kw1_v: view str = clean[wst..we]
+            let kw1 = sqlparser.to_upper_ascii(kw1_v.to_owned())
+            if kw1 == "INCLUDE" || kw1 == "EXCLUDE" {
+                let p2 = pr_skip_ws(b, we)
+                let we2 = p2
+                while we2 < n && pr_is_word_ch(b[we2]) { we2 += 1 }
+                let kw2_v: view str = clean[p2..we2]
+                if sqlparser.to_upper_ascii(kw2_v.to_owned()) == "NULLS" {
+                    include_nulls = kw1 == "INCLUDE"
+                    p = pr_skip_ws(b, we2)
+                }
+            }
+        }
+        if p < n && b[p] == '(' {
+            if pr_find_matching_rparen(clean, p) is .Some(rp) {
+                let inner_v: view str = clean[(p + 1)..rp]
+                let inner = inner_v.to_owned().trim()
+                if pr_find_top_kw(inner, 0, "FOR") is .Some(fp) {
+                    if pr_find_top_kw(inner, fp + 3, "IN") is .Some(ip) {
+                        let vals_v: view str = inner[0..fp]
+                        let vals_s = vals_v.to_owned().trim()
+                        // Reject aggregate expressions like `SUM(sales)` in SQL-standard UNPIVOT
+                        let val_cols: Vec<str> = if vals_s.starts_with("(") && vals_s.ends_with(")")
+                            && pr_find_matching_rparen(vals_s, 0) == .Some(vals_s.len() - 1)
+                        {
+                            let viv: view str = vals_s[1..(vals_s.len() - 1)]
+                            pr_split_top_commas(viv.to_owned())
+                        } else if vals_s.contains("(") {
+                            fail .Sql(sqlparser.ParseError { message: "Parser Error: syntax error at or near \"(\"", offset: 0 })
+                        } else {
+                            [vals_s.clone()]
+                        }
+                        let nc_v: view str = inner[(fp + 3)..ip]
+                        let name_col = nc_v.to_owned().trim()
+                        let ib: [u8] = inner
+                        let ilp = pr_skip_ws(ib, ip + 2)
+                        if ilp < ib.len() && ib[ilp] == '(' {
+                            if pr_find_matching_rparen(inner, ilp) is .Some(irp) {
+                                let in_v: view str = inner[(ilp + 1)..irp]
+                                let raw_items = pr_split_top_commas(in_v.to_owned())
+                                if pr_find_source_start_before(clean, up_pos) is .Some(src_start) {
+                                    let pre_lat_v: view str = clean[0..src_start]
+                                    let pre_lat_up = sqlparser.to_upper_ascii(pre_lat_v.to_owned().trim())
+                                    let src_v: view str = clean[src_start..up_pos]
+                                    let src_sql = src_v.to_owned().trim()
+                                    let src_up_chk = sqlparser.to_upper_ascii(src_sql)
+                                    if !src_sql.is_empty() && !pre_lat_up.ends_with("LATERAL") && !src_up_chk.starts_with("LATERAL") {
+                                        let (uqr, _) = pr_eval_unpivot_core(
+                                            mut eng,
+                                            src_sql,
+                                            include_nulls,
+                                            val_cols.view_of(),
+                                            name_col,
+                                            raw_items.view_of(),
+                                            "",
+                                            ctes,
+                                        )?
+                                        let tmp_u = "__duckblood_unpiv_res"
+                                        let eff_ctes = ctes.clone()
+                                        eff_ctes.insert(
+                                            Engine.table_key(tmp_u),
+                                            TableData { name: tmp_u.clone(), schema: uqr.schema, chunks: uqr.chunks },
+                                        )
+                                        let pfx_v: view str = clean[0..src_start]
+                                        let sfx_v: view str = clean[(rp + 1)..n]
+                                        let rew = "${pfx_v.to_owned()}$tmp_u${sfx_v.to_owned()}"
+                                        let pq = try { sqlparser.parse_sql(rew)? } catch { e => fail .Sql(e) }
+                                        if pq.stmt is .Query(qid) {
+                                            return .Some(eval_query(mut eng, pq.arena, qid, eff_ctes)?)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    .None
 }
