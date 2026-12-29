@@ -1,0 +1,299 @@
+namespace engine_opt
+
+// ============================================================================
+// Optimizer Passes: TopNFusion, LimitPushdown, UnusedColumns, RedundantDistinct
+// ============================================================================
+
+priv fn opt_try_fuse_limit_order(
+    mut arena: engine_plan.PlanArena,
+    idx: u64,
+    ch_id: engine_plan.PlanId,
+    lim: u64,
+    offset: Option<u64>,
+    mut topn_cnt: u64,
+) -> bool {
+    let ch_idx = ch_id.raw.to_u64()
+    let .Order { keys } = arena.nodes[ch_idx].op.clone() else { return false }
+    let grand = arena.nodes[ch_idx].children.clone()
+    let off = offset ?? 0u64
+    arena.nodes[idx].op = .TopN { limit: lim, offset: off, keys }
+    arena.nodes[idx].children = move grand
+    arena.nodes[idx].estimated_cardinality = std.num.min(arena.nodes[idx].estimated_cardinality, lim)
+    topn_cnt += 1
+    true
+}
+
+priv fn opt_try_merge_stacked_limit(
+    mut arena: engine_plan.PlanArena,
+    idx: u64,
+    ch_id: engine_plan.PlanId,
+    limit: Option<u64>,
+    offset: Option<u64>,
+    mut lim_cnt: u64,
+) -> bool {
+    let ch_idx = ch_id.raw.to_u64()
+    let .Limit { limit: ch_lim, offset: ch_off, limit_percent: ch_pct } = arena.nodes[ch_idx].op.clone() else { return false }
+    if ch_pct { return false }
+    let eff_off = (offset ?? 0u64).saturating_add(ch_off ?? 0u64)
+    let eff_lim: Option<u64> = match (limit, ch_lim) {
+        (.Some(a), .Some(b)) => {
+            let rem = if b > (offset ?? 0u64) { b - (offset ?? 0u64) } else { 0u64 }
+            .Some(std.num.min(a, rem))
+        }
+        (.Some(a), .None) => .Some(a)
+        (.None, .Some(b)) => .Some(if b > (offset ?? 0u64) { b - (offset ?? 0u64) } else { 0u64 })
+        (.None, .None) => .None
+    }
+    let grand = arena.nodes[ch_idx].children.clone()
+    arena.nodes[idx].op = .Limit {
+        limit: eff_lim
+        offset: if eff_off > 0 { .Some(eff_off) } else { .None }
+        limit_percent: false
+    }
+    arena.nodes[idx].children = move grand
+    lim_cnt += 1
+    true
+}
+
+priv fn opt_topn_and_limit_rec(
+    mut arena: engine_plan.PlanArena,
+    nid: engine_plan.PlanId,
+    allow_topn: bool,
+    allow_lim: bool,
+    mut topn_cnt: u64,
+    mut lim_cnt: u64,
+    depth: u32,
+) -> engine_plan.PlanId {
+    if !nid.is_valid() || depth >= 64u32 { return nid }
+    let idx = nid.raw.to_u64()
+    if idx >= arena.node_count() { return nid }
+    let ch_len = arena.nodes[idx].children.len()
+    for ci in 0..ch_len {
+        let old_ch = arena.nodes[idx].children[ci]
+        arena.nodes[idx].children[ci] = opt_topn_and_limit_rec(mut arena, old_ch, allow_topn, allow_lim, mut topn_cnt, mut lim_cnt, depth + 1u32)
+    }
+    let .Limit { limit, offset, limit_percent } = arena.nodes[idx].op.clone() else { return nid }
+    if ch_len == 0 || limit_percent { return nid }
+    let ch_id = arena.nodes[idx].children[0]
+    let ch_idx = ch_id.raw.to_u64()
+    if ch_idx >= arena.node_count() { return nid }
+    if allow_topn && limit is .Some(lim) && opt_try_fuse_limit_order(mut arena, idx, ch_id, lim, offset, mut topn_cnt) {
+        return nid
+    }
+    if allow_lim {
+        let _ = opt_try_merge_stacked_limit(mut arena, idx, ch_id, limit, offset, mut lim_cnt)
+    }
+    nid
+}
+
+/// Pass: TopNFusion & LimitPushdown.
+priv fn opt_pass_topn_and_limit(
+    mut arena: engine_plan.PlanArena,
+    allow_topn: bool,
+    allow_lim: bool,
+) -> (u64, u64) {
+    let topn_cnt: u64 = 0
+    let lim_cnt: u64 = 0
+    let new_root = opt_topn_and_limit_rec(mut arena, arena.root, allow_topn, allow_lim, mut topn_cnt, mut lim_cnt, 0u32)
+    arena.set_root(new_root)
+    (topn_cnt, lim_cnt)
+}
+
+// ----------------------------------------------------------------------------
+// Pass: RedundantDistinct (eliminate DISTINCT over unique-key Scan / Projection)
+// ----------------------------------------------------------------------------
+
+priv fn opt_resolve_scan_col_name(
+    sc_outputs: [engine_plan.ColumnBinding],
+    col_names: [str],
+    binding: engine_plan.ColumnBinding,
+    fallback: str,
+) -> str {
+    for oi in 0..sc_outputs.len() {
+        if sc_outputs[oi] == binding && oi < col_names.len() {
+            return col_names[oi].clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn opt_proj_covers_unique_key(
+    arena: engine_plan.PlanArena,
+    ch: engine_plan.PlanNode,
+    exprs: [engine_plan.BoundExprId],
+    stats: CatalogStatsView,
+) -> bool {
+    if ch.children.is_empty() { return false }
+    let sc_id = ch.children[0]
+    if !sc_id.is_valid() || sc_id.raw.to_u64() >= arena.node_count() { return false }
+    let sc_node = arena.nodes[sc_id.raw.to_u64()]
+    let .Scan { table_name, col_names, .. } = sc_node.op else { return false }
+    let proj_names: Vec<str> = []
+    for e in exprs {
+        if arena.get_expr(e) is .Some(be) && be.kind is .ColRef { binding, name } {
+            proj_names.push(opt_resolve_scan_col_name(sc_node.outputs.view_of(), col_names.view_of(), binding, name))
+        }
+    }
+    stats.cols_cover_unique_key(table_name, proj_names.view_of())
+}
+
+priv fn opt_child_covers_unique_key(
+    arena: engine_plan.PlanArena,
+    cid: engine_plan.PlanId,
+    stats: CatalogStatsView,
+) -> bool {
+    if !cid.is_valid() || cid.raw.to_u64() >= arena.node_count() { return false }
+    let ch = arena.nodes[cid.raw.to_u64()]
+    match ch.op {
+        .Scan { table_name, col_names, .. } => stats.cols_cover_unique_key(table_name, col_names.view_of())
+        .Projection { exprs, .. } => opt_proj_covers_unique_key(arena, ch, exprs.view_of(), stats)
+        _ => false
+    }
+}
+
+priv fn opt_redundant_distinct_rec(
+    mut arena: engine_plan.PlanArena,
+    nid: engine_plan.PlanId,
+    stats: CatalogStatsView,
+    mut removed: u64,
+    depth: u32,
+) -> engine_plan.PlanId {
+    if !nid.is_valid() || depth >= 64u32 { return nid }
+    let idx = nid.raw.to_u64()
+    if idx >= arena.node_count() { return nid }
+    let ch_len = arena.nodes[idx].children.len()
+    for ci in 0..ch_len {
+        let old_ch = arena.nodes[idx].children[ci]
+        arena.nodes[idx].children[ci] = opt_redundant_distinct_rec(mut arena, old_ch, stats, mut removed, depth + 1u32)
+    }
+    let .Distinct { on_exprs } = arena.nodes[idx].op.clone() else { return nid }
+    if !on_exprs.is_empty() || ch_len == 0 { return nid }
+    let ch_id = arena.nodes[idx].children[0]
+    if opt_child_covers_unique_key(arena, ch_id, stats) {
+        removed += 1
+        return ch_id
+    }
+    nid
+}
+
+/// Pass: RedundantDistinct — remove DISTINCT when child outputs cover a unique key.
+priv fn opt_pass_redundant_distinct(
+    mut arena: engine_plan.PlanArena,
+    stats: CatalogStatsView,
+) -> u64 {
+    let removed: u64 = 0
+    let new_root = opt_redundant_distinct_rec(mut arena, arena.root, stats, mut removed, 0u32)
+    arena.set_root(new_root)
+    removed
+}
+
+// ----------------------------------------------------------------------------
+// Pass: UnusedColumns / ProjectionPushdown (prune unused non-root Scan columns)
+// ----------------------------------------------------------------------------
+
+priv fn opt_collect_expr_slice(
+    arena: engine_plan.PlanArena,
+    exprs: [engine_plan.BoundExprId],
+    mut req: Set<u64>,
+) {
+    for e in exprs { opt_collect_expr_bindings(arena, e, mut req, 0u32) }
+}
+
+priv fn opt_collect_key_slice(
+    arena: engine_plan.PlanArena,
+    keys: [(engine_plan.BoundExprId, bool, bool)],
+    mut req: Set<u64>,
+) {
+    for k in keys { opt_collect_expr_bindings(arena, k.0, mut req, 0u32) }
+}
+
+priv fn opt_collect_op_expr_bindings(
+    arena: engine_plan.PlanArena,
+    op: engine_plan.LogicalOp,
+    mut req: Set<u64>,
+) {
+    match op {
+        .Scan { pushed_filters, .. } => opt_collect_expr_slice(arena, pushed_filters.view_of(), mut req)
+        .Filter { predicates } => opt_collect_expr_slice(arena, predicates.view_of(), mut req)
+        .Projection { exprs, .. } => opt_collect_expr_slice(arena, exprs.view_of(), mut req)
+        .Aggregate { groups, aggregates, .. } => {
+            opt_collect_expr_slice(arena, groups.view_of(), mut req)
+            opt_collect_expr_slice(arena, aggregates.view_of(), mut req)
+        }
+        .Join { conditions, .. } => opt_collect_expr_slice(arena, conditions.view_of(), mut req)
+        .DelimJoin { delim_cols, conditions, .. } => {
+            for dc in delim_cols { let _ = req.insert(dc.key()) }
+            opt_collect_expr_slice(arena, conditions.view_of(), mut req)
+        }
+        .Order { keys } => opt_collect_key_slice(arena, keys.view_of(), mut req)
+        .TopN { keys, .. } => opt_collect_key_slice(arena, keys.view_of(), mut req)
+        .Distinct { on_exprs } => opt_collect_expr_slice(arena, on_exprs.view_of(), mut req)
+        .Window { exprs, .. } => opt_collect_expr_slice(arena, exprs.view_of(), mut req)
+        .Unnest { exprs, .. } => opt_collect_expr_slice(arena, exprs.view_of(), mut req)
+        _ => {}
+    }
+}
+
+priv fn opt_collect_required_bindings(
+    arena: engine_plan.PlanArena,
+    nid: engine_plan.PlanId,
+    mut req: Set<u64>,
+    depth: u32,
+) {
+    if !nid.is_valid() || depth >= 64u32 || nid.raw.to_u64() >= arena.node_count() { return }
+    let node = arena.nodes[nid.raw.to_u64()]
+    opt_collect_op_expr_bindings(arena, node.op, mut req)
+    if node.op is .SetOp { .. } || node.op is .MaterializedCte { .. } || node.op is .RecursiveCte { .. } {
+        for ch in node.children {
+            if ch.is_valid() && ch.raw.to_u64() < arena.node_count() {
+                for cb in arena.nodes[ch.raw.to_u64()].outputs { let _ = req.insert(cb.key()) }
+            }
+        }
+    }
+    for ch in node.children {
+        opt_collect_required_bindings(arena, ch, mut req, depth + 1u32)
+    }
+}
+
+/// Pass: UnusedColumns / ProjectionPushdown — prune unreferenced columns from non-root Scans.
+priv fn opt_pass_unused_columns(mut arena: engine_plan.PlanArena) -> u64 {
+    if !arena.root.is_valid() || arena.root.raw.to_u64() >= arena.node_count() { return 0u64 }
+    for ex in arena.exprs {
+        if ex.kind is .RawSql(_) { return 0u64 }
+    }
+    let req: Set<u64> = Set.new()
+    for cb in arena.nodes[arena.root.raw.to_u64()].outputs {
+        let _ = req.insert(cb.key())
+    }
+    opt_collect_required_bindings(arena, arena.root, mut req, 0u32)
+    let pruned: u64 = 0
+    for idx in 0..arena.node_count() {
+        if idx == arena.root.raw.to_u64() { continue }
+        let .Scan { table_name, alias, table_idx, col_names, col_ids, pushed_filters, dyn_filters } = arena.nodes[idx].op.clone() else { continue }
+        let outs = arena.nodes[idx].outputs.clone()
+        if col_names.len() <= 1 || col_names.len() != col_ids.len() || col_ids.len() != outs.len() { continue }
+        let new_names: Vec<str> = []
+        let new_ids: Vec<u32> = []
+        let new_outs: Vec<engine_plan.ColumnBinding> = []
+        for ci in 0..outs.len() {
+            if req.contains(outs[ci].key()) {
+                new_names.push(col_names[ci].clone())
+                new_ids.push(col_ids[ci])
+                new_outs.push(outs[ci])
+            }
+        }
+        if new_outs.is_empty() {
+            new_names.push(col_names[0].clone())
+            new_ids.push(col_ids[0])
+            new_outs.push(outs[0])
+        }
+        if new_outs.len() < outs.len() {
+            pruned += outs.len() - new_outs.len()
+            arena.nodes[idx].op = .Scan {
+                table_name, alias, table_idx, col_names: move new_names, col_ids: move new_ids, pushed_filters, dyn_filters,
+            }
+            arena.nodes[idx].outputs = move new_outs
+        }
+    }
+    pruned
+}
