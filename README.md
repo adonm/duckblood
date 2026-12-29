@@ -179,7 +179,7 @@ ln -sf "$(pwd)/.tmp/duckblood" .tmp/ogr2ogr   # BusyBox-style argv[0] multi-call
 | **[`adonm/blood-bm25`](https://github.com/adonm/blood-bm25)** (`v0.2.0`) | `bm25` | BM25 + Roaring bitmap full-text search index |
 | **[`adonm/blood-xlsx`](https://github.com/adonm/blood-xlsx)** (`v0.2.0`) | `xlsx` | Pure-Blood Excel `.xlsx` reader & writer |
 
-Cross-repo maintenance (status, verification, and Blood toolchain bumps across all 9 repos in topological order) is automated by [`scripts/ecosystem.sh`](scripts/ecosystem.sh).
+Cross-repo maintenance (status, verification, and Blood toolchain bumps across all 9 repos in topological order) is automated by `just ecosystem` (`tools/xtask/ecosystem.blood`).
 
 ## Documentation
 
