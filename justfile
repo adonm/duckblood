@@ -62,7 +62,7 @@ xtask-build:
         stale=1
     fi
     if [[ "$stale" -eq 1 ]]; then
-        scripts/blood-slot.sh blood build --dev duckblood_xtask.main -o "$output"
+        blood build --dev duckblood_xtask.main -o "$output"
         staged=$(mktemp .tmp/.xtask.XXXXXX)
         trap 'rm -f "$staged"' EXIT
         cp -p "$output" "$staged"
@@ -70,17 +70,54 @@ xtask-build:
         mv -f "$staged" .tmp/xtask
     fi
 
-# Run all Blood unit, object-cache, Parquet, SQL, and HTTP Range tests (file-targeted via xtask)
+# Fast inner-loop Blood tests (VM lane, single cohorted invocation; pass args to forward directly to blood test)
 alias t := test
 test *args:
-    @if [ -z "{{args}}" ]; then just xtask-build && .tmp/xtask unit-tests; else scripts/blood-slot.sh blood test {{args}}; fi
+    @if [ -z "{{args}}" ]; then BLOOD_TEST_VM=1 blood test --skip-tag slow --skip-tag conformance --skip-tag gdal-oracle --skip-tag xfail; else blood test {{args}}; fi
 
-# Run unit tests filtered by package or filename substring (e.g. just test-pkg engine/core)
-test-pkg pkg: xtask-build
-    .tmp/xtask unit-tests --pkg "{{pkg}}"
+# Single cohorted workspace test run (includes slow & conformance; excludes gdal-oracle and xfail)
+test-all *args:
+    blood test --skip-tag gdal-oracle --skip-tag xfail {{args}}
 
-test-filter substr: xtask-build
-    .tmp/xtask unit-tests --filter "{{substr}}"
+# Run pure engine leaf package tests strictly on the Blood VM
+test-vm *args:
+    BLOOD_TEST_VM=1 blood test --engine vm engine/types engine/plan engine/opt engine/fts {{args}}
+
+# Run native Blood property-based test suites (@tag("pbt")) in VM lane
+test-pbt *args:
+    BLOOD_TEST_VM=1 blood test --tag pbt {{args}}
+
+# Run tests tagged @tag("slow")
+test-slow *args:
+    blood test --tag slow {{args}}
+
+# Re-run only tests that failed in the last run
+test-failed *args:
+    blood test --failed {{args}}
+
+# Show the last saved Blood test report
+test-last *args:
+    blood test --last {{args}}
+
+# Show the N slowest tests from a cohorted run
+test-slowest n="20" *args:
+    blood test --slowest {{n}} {{args}}
+
+# Run unit tests scoped to a package or directory
+test-pkg pkg *args:
+    BLOOD_TEST_VM=1 blood test "{{pkg}}" --skip-tag gdal-oracle --skip-tag xfail {{args}}
+
+# Run unit tests filtered by filename substring via xtask
+test-filter substr *args: xtask-build
+    .tmp/xtask unit-tests --vm --filter "{{substr}}" {{args}}
+
+# Run native Blood microbenchmarks (supports --save / --compare)
+bench-blood *args:
+    blood bench {{args}}
+
+# Run native Blood profiler (supports --alloc / --against / --save / --compare)
+profile-blood *args:
+    blood profile {{args}}
 
 # Build native Blood CLI binary into .tmp/duckblood and print its size
 alias b := build
@@ -90,7 +127,8 @@ build: (_build-app "default")
 build-opt: (_build-app "opt3-thin" "--opt 3 --lto thin")
 
 # Blood keys its finished-build receipt on the output path. Keep each profile's
-# output stable and publish a separate copy at the usual CLI path.
+# output stable under .tmp/build/{dev,default,opt3-thin,slt-dev,slt-opt1} and
+# stage a separate copy at the usual CLI path.
 _build-app profile flags="":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -103,6 +141,18 @@ _build-app profile flags="":
     mv -f "$staged" .tmp/duckblood
     ls -lh .tmp/duckblood
 
+_build-slt profile bin_name flags="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    output=".tmp/build/{{profile}}/{{bin_name}}"
+    mkdir -p "$(dirname "$output")"
+    blood build duckblood.slt.main {{flags}} -o "$output"
+    staged=$(mktemp ".tmp/.{{bin_name}}.XXXXXX")
+    trap 'rm -f "$staged"' EXIT
+    cp -p "$output" "$staged"
+    mv -f "$staged" ".tmp/{{bin_name}}"
+    ls -lh ".tmp/{{bin_name}}"
+
 # Build PGO-optimized native Blood CLI binary (instrument -> --bench -> llvm-profdata merge -> use)
 build-pgo:
     mkdir -p .tmp/pgo
@@ -114,21 +164,16 @@ build-pgo:
     ls -lh .tmp/duckblood
 
 # Build SQLLogicTest runner binary into .tmp/duckblood-slt
-build-slt:
-    mkdir -p .tmp
-    blood build duckblood.slt.main -o .tmp/duckblood-slt
-    ls -lh .tmp/duckblood-slt
+build-slt: (_build-slt "default" "duckblood-slt")
 
 # Build fast dev SQLLogicTest runner binary (--opt 1 --lto off) into .tmp/duckblood-slt-fast
-build-slt-fast:
-    mkdir -p .tmp
-    blood build --opt 1 --lto off duckblood.slt.main -o .tmp/duckblood-slt-fast
-    ls -lh .tmp/duckblood-slt-fast
+build-slt-fast: (_build-slt "slt-opt1" "duckblood-slt-fast" "--opt 1 --lto off")
+
+# Build unoptimized dev SQLLogicTest runner binary (--opt 0 --lto off) into .tmp/duckblood-slt-dev
+build-slt-dev: (_build-slt "slt-dev" "duckblood-slt-dev" "--opt 0 --lto off")
 
 # Run one SQLLogicTest with the unoptimized native runner for fast edit/replay cycles
-slt-test file *args:
-    mkdir -p .tmp
-    scripts/blood-slot.sh blood build --opt 0 --lto off duckblood.slt.main -o .tmp/duckblood-slt-dev
+slt-test file *args: build-slt-dev
     .tmp/duckblood-slt-dev --slt "{{file}}" --slt-verbose {{args}}
 
 # Build C-ABI shared library and emit .tmp/duckblood.h
@@ -179,7 +224,7 @@ worktree *args: xtask-build
 slt-cat cats baseline=".tmp/w23-baseline.json": xtask-build
     .tmp/xtask slt-sweep --cat "{{cats}}" --baseline "{{baseline}}"
 
-# Run full 6,156-file upstream DuckDB SLT sweep (batched workers)
+# Run full upstream DuckDB SLT sweep (batched workers)
 slt-sweep out=".tmp/slt-sweep.json" baseline=".tmp/w25-final.json" *args: xtask-build
     .tmp/xtask slt-sweep --out "{{out}}" --baseline "{{baseline}}" {{args}}
 
@@ -191,14 +236,9 @@ slt-sweep-fast out=".tmp/slt-sweep-fast.json" baseline=".tmp/w25-final.json" *ar
 slt-failed baseline=".tmp/w25-final.json" *args: xtask-build build-slt-fast
     .tmp/xtask slt-sweep --bin .tmp/duckblood-slt-fast --batch 16 --failed-only --baseline "{{baseline}}" {{args}}
 
-# Run native Blood property-based test suites (VM lane for pure expr/geo PBTs + native SQL metamorphic PBTs)
-test-pbt *args:
-    scripts/blood-slot.sh blood test engine/expr/pbt_types_geo_tests.blood --engine vm {{args}}
-    scripts/blood-slot.sh blood test engine/sql/pbt_metamorphic_tests.blood {{args}}
-
 # Fuzz pure Blood std.Tape property tests in the VM with automatic shrinking
 fuzz-pbt dur="15s" *args:
-    scripts/blood-slot.sh blood test engine/expr/pbt_types_geo_tests.blood --fuzz {{dur}} {{args}}
+    blood test engine/expr/pbt_types_geo_tests.blood --fuzz {{dur}} {{args}}
 
 # Fetch official DuckDB extension test suites & GDAL conformance fixtures
 fetch-upstreams *args: xtask-build
@@ -210,15 +250,15 @@ ext-sweep suites="extensions" *args: xtask-build
 
 # Run native Blood GDAL CLI, raster/vector & frozen EPSG conformance tests (zero-regression gate)
 test-gdal *args:
-    scripts/blood-slot.sh blood test app/gdal_conformance_support_tests.blood app/gdal_vector_conformance_tests.blood app/gdal_raster_conformance_tests.blood app/gdal_unified_crs_conformance_tests.blood --skip-tag gdal-oracle --skip-tag xfail {{args}}
+    blood test app/gdal_conformance_support_tests.blood app/gdal_vector_conformance_tests.blood app/gdal_raster_conformance_tests.blood app/gdal_unified_crs_conformance_tests.blood --skip-tag gdal-oracle --skip-tag xfail {{args}}
 
 # Run known-open GDAL conformance gaps (@tag("xfail")) to track swarm fixes
 test-gdal-xfail *args:
-    scripts/blood-slot.sh blood test app/gdal_vector_conformance_tests.blood app/gdal_raster_conformance_tests.blood app/gdal_unified_crs_conformance_tests.blood --tag xfail {{args}}
+    blood test app/gdal_vector_conformance_tests.blood app/gdal_raster_conformance_tests.blood app/gdal_unified_crs_conformance_tests.blood --tag xfail {{args}}
 
 # Run GDAL conformance side-by-side against containerized GDAL 3.14 (ghcr.io/osgeo/gdal)
 test-gdal-oracle *args:
-    scripts/blood-slot.sh blood test app/gdal_vector_conformance_tests.blood app/gdal_raster_conformance_tests.blood --tag gdal-oracle {{args}}
+    blood test app/gdal_vector_conformance_tests.blood app/gdal_raster_conformance_tests.blood --tag gdal-oracle {{args}}
 
 # Run paired OLAP microbenchmarks against baseline binary (optionally pinned via cores="0-3")
 perf-bench base=".tmp/duckblood-w23-base" cand=".tmp/duckblood-slt" filter="" cores="": xtask-build
@@ -231,6 +271,26 @@ perf-bench-thp base=".tmp/duckblood-w23-base" cand=".tmp/duckblood-slt" filter="
 # Run pinned-core A/B + DuckDB benchmark with exact result verification
 bench-versus bin=".tmp/duckblood" base="" cores="0-3" threads="4" rounds="3": xtask-build
     .tmp/xtask bench-versus --bin "{{bin}}" --base "{{base}}" --cores "{{cores}}" --threads "{{threads}}" --rounds "{{rounds}}" --thp
+
+# Compare candidate SLT JSON reports against tracked baselines
+verify-baselines *args: xtask-build
+    .tmp/xtask verify-baselines {{args}}
+
+# Validate bench-versus parity and regression table
+bench-parity *args: xtask-build
+    .tmp/xtask bench-parity {{args}}
+
+# Run rolling native verification gate for a revision
+verify-rolling *args: xtask-build
+    .tmp/xtask verify-rolling {{args}}
+
+# Run live ephemeral PostgreSQL parity & SLT verification
+verify-postgres *args: xtask-build
+    .tmp/xtask verify-postgres {{args}}
+
+# Cross-repo ecosystem maintenance (status / verify / bump-toolchain)
+ecosystem *args: xtask-build
+    .tmp/xtask ecosystem {{args}}
 
 # Run large-scale differential correctness suite against DuckDB (default 300k rows)
 diff-large rows="300000" bin=".tmp/duckblood" extra="": xtask-build
@@ -250,8 +310,8 @@ profile-callgrind file bin=".tmp/duckblood-slt" out=".tmp/callgrind.out":
     PATH="$PATH:/usr/bin:/usr/local/bin" valgrind --tool=callgrind --callgrind-out-file="{{out}}" "{{bin}}" "{{file}}"
     callgrind_annotate --auto=no "{{out}}" | head -n 45
 
-# Full local verification gate (check + lint + test + build + conformance + bench)
-verify: check lint test build conformance bench
+# Full local verification gate (check + lint + test + arch + build + conformance + bench)
+verify: check lint test-all arch build conformance bench
 
 # Install plain git hooks from .githooks/
 hooks:
