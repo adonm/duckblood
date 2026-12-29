@@ -1,0 +1,1089 @@
+namespace duckblood.engine
+
+priv fn eval_select_stmt_inner(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    mut stmt: sqlparser.SelectStmt,
+    outer_ctes: Map<str, TableData>,
+    outer_vals: Map<str, columnar.Value>,
+    limit0_mode: bool,
+    mut saved_macros: Vec<(str, Option<str>)>,
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    // Materialize referenced CTEs in declaration order (lazy binding skips unreferenced non-materialized CTEs).
+    let active_ctes = filter_referenced_ctes_for_select(arena, stmt)?
+    let rec_limits: Map<str, u64> = Map.new()
+    for ac in active_ctes {
+        if ac.recursive {
+            let ck = Engine.table_key(ac.name)
+            if w23_compute_rec_cte_early_limit(eng, arena, stmt, ac, ck) is .Some(el) {
+                rec_limits.insert(ck, el)
+            }
+        }
+    }
+    let ctes = materialize_ctes_ext_with_limits(mut eng, arena, active_ctes.view_of(), outer_ctes, outer_vals, mut saved_macros, rec_limits)?
+    propagate_cte_col_types(mut eng, arena, active_ctes.view_of(), ctes, mut saved_macros)
+    let wants_mark = engine_expr.select_refs_col_up(arena, stmt, "__MARK_JOIN_MARKER")
+
+    // High-ROI ungrouped aggregate fusions (avoid materializing 8M-35M intermediate unnest/cross/join rows!)
+    if !limit0_mode && !wants_mark {
+        if try_exec_unused_const_unnest_agg_fusion(mut eng, arena, stmt, ctes, outer_vals)? is .Some(fused_u) {
+            return fused_u
+        }
+        if try_exec_cross_join_agg_fusion(mut eng, arena, stmt, ctes, outer_vals)? is .Some(fused_c) {
+            return fused_c
+        }
+        if !is_log_type_active(eng, "PHYSICALOPERATOR")
+            && try_exec_equijoin_agg_fusion(mut eng, arena, stmt, ctes, outer_vals)? is .Some(fused_j)
+        {
+            return fused_j
+        }
+    }
+
+    // Analyze projection & predicate pushdown and scan FROM first so correlated subqueries, `*`, & COLUMNS(*) know schema!
+    // Fast-path: push LIMIT + OFFSET cap directly into simple `FROM range(...)` / `generate_series(...)`
+    // queries (e.g. `SELECT * FROM range(1000000000) LIMIT 3 OFFSET 17` AND `LIMIT 0`) so billion-row ranges take <0.1ms!
+    let (needs_all_cols, needed_cols) = analyze_select_projection(arena, stmt)
+    add_qualified_table_prefixes_to_needed_cols(arena, stmt, mut needed_cols)
+    let is_zero_limit = limit0_mode
+        || (stmt.limit is .Some(0) && !stmt.limit_percent && stmt.limit_expr.is_none())
+        || (stmt.limit_expr is .Some(le) && !stmt.limit_percent && engine_expr.expr_to_const_value(arena, le) is .Some(.Int64(0)))
+    let def_c_cf = sqlparser.to_upper_ascii((eng.settings.lookup("DEFAULT_COLLATION") ?? "").trim().replace("\"", "").replace("'", ""))
+    let has_non_bin_def_cf = !def_c_cf.is_empty() && def_c_cf != "C" && def_c_cf != "BINARY" && def_c_cf != "POSIX" && def_c_cf != "UCS_BASIC"
+    let is_const_false_where = if !has_non_bin_def_cf && stmt.where_expr is .Some(wid)
+        && expr_is_const_false(arena, wid)
+        && !expr_has_volatile_fn(arena, wid)
+        && !expr_has_seq_call_iter(arena, wid)
+    {
+        let w_all = false
+        let w_cols: Set<str> = Set.new()
+        collect_expr_cols(arena, wid, mut w_all, mut w_cols)
+        !w_all && w_cols.is_empty()
+    } else {
+        false
+    }
+    let has_win_early = for it in stmt.items {
+        if engine_expr.expr_has_window(arena, it.expr) { break true }
+    } else {
+        false
+    }
+    let scan_empty = is_zero_limit || is_const_false_where
+    let fast_src_empty = stmt.where_expr.is_none() && stmt.from is .Some(f_src_e)
+        && match arena.table_refs[f_src_e.raw.to_u64()] {
+            .Table { name: tn_e, .. } => eng.tables.get_view(resolve_table_key(eng, tn_e)) is .Some(te) && te.row_count() == 0,
+            _ => false,
+        }
+    let range_cap_opt = select_compute_range_cap_opt(
+        mut eng, arena, stmt, ctes, outer_vals, scan_empty, fast_src_empty, has_win_early,
+    )
+    if select_try_empty_cte_shortcircuit(arena, stmt, ctes) is .Some(empty_res) {
+        return empty_res
+    }
+
+    let scan_arena = arena.clone()
+    w32_patch_geography_crs_casts(eng, mut scan_arena)
+    let (opt_subq_ctx, _) = plan_pipeline_opt_ctx_status(eng)
+    if opt_subq_ctx.enable_optimizer && opt_subq_ctx.is_pass_enabled(.UnusedColumns) {
+        if w33_try_prune_subquery_output_items(eng, scan_arena, stmt) is .Some(pruned_a) {
+            scan_arena = move pruned_a
+        }
+        // Push safe `LIMIT K` from `SELECT ... FROM (subq) LEFT JOIN rhs ... LIMIT K` into `subq`:
+        // every left row yields >= 1 output row, so demand never needs more than K rows.
+        if stmt.limit is .Some(lim_k) && lim_k > 0
+            && !stmt.limit_percent && stmt.limit_expr.is_none()
+            && stmt.offset.is_none() && stmt.offset_expr.is_none()
+            && stmt.where_expr.is_none() && stmt.order_by.is_empty()
+            && stmt.group_by.is_empty() && !stmt.group_by_all && stmt.grouping_sets.is_empty()
+            && stmt.having.is_none() && stmt.qualify.is_none()
+            && !stmt.distinct && stmt.distinct_on.is_empty()
+            && !has_win_early
+            && w34_items_are_simple_proj(scan_arena, stmt.items.view_of())
+            && stmt.from is .Some(tr_lim_j)
+            && scan_arena.table_refs[tr_lim_j.raw.to_u64()] is .Join { kind: .Left, left: lj_id, .. }
+            && scan_arena.table_refs[lj_id.raw.to_u64()] is .Subquery { query: lq_id, .. }
+            && scan_arena.queries[lq_id.raw.to_u64()] is .Select(lst0)
+            && lst0.limit.is_none() && lst0.limit_expr.is_none()
+            && lst0.offset.is_none() && lst0.offset_expr.is_none()
+            && lst0.order_by.is_empty()
+            && lst0.group_by.is_empty() && !lst0.group_by_all && lst0.grouping_sets.is_empty()
+            && lst0.having.is_none() && lst0.qualify.is_none()
+            && !lst0.distinct && lst0.distinct_on.is_empty()
+            && w34_items_are_simple_proj(scan_arena, lst0.items.view_of())
+        {
+            let mut_lst = lst0.clone()
+            mut_lst.limit = .Some(lim_k)
+            scan_arena.queries[lq_id.raw.to_u64()] = .Select(move mut_lst)
+        }
+    }
+    let scan_tr_opt = stmt.from
+    if scan_tr_opt is .Some(tr_id0) && !wants_mark {
+        w23_optimize_select_from(eng, mut scan_arena, tr_id0, mut stmt, ctes, needed_cols)
+    }
+    if scan_tr_opt is .Some(tr_rid) && needed_cols.contains("ROWID")
+        && scan_arena.table_refs[tr_rid.raw.to_u64()] is .Join { .. }
+    {
+        let rowid_quals: Set<str> = Set.new()
+        for it in stmt.items { collect_rowid_qualifiers_in_expr(scan_arena, it.expr, mut rowid_quals, 0u32) }
+        if stmt.where_expr is .Some(wr) { collect_rowid_qualifiers_in_expr(scan_arena, wr, mut rowid_quals, 0u32) }
+        if stmt.having is .Some(hr) { collect_rowid_qualifiers_in_expr(scan_arena, hr, mut rowid_quals, 0u32) }
+        for gr in stmt.group_by { collect_rowid_qualifiers_in_expr(scan_arena, gr, mut rowid_quals, 0u32) }
+        for or_i in stmt.order_by { collect_rowid_qualifiers_in_expr(scan_arena, or_i.expr, mut rowid_quals, 0u32) }
+        if !rowid_quals.is_empty() {
+            rewrite_join_table_rowid_refs(eng, mut scan_arena, tr_rid, ctes, rowid_quals, 0u32)
+        }
+    }
+    let scan = if scan_tr_opt is .Some(tr_id) {
+        if range_cap_opt is .Some(rcap)
+            && scan_arena.table_refs[tr_id.raw.to_u64()] is .TableFunc {
+                name: rfn, args: rargs, named_args: rnamed, alias: ralias, col_aliases: rcol_aliases, with_ordinality: rwith_ord, ..
+            }
+            && !rwith_ord
+            && (rfn == "RANGE" || rfn == "GENERATE_SERIES")
+        {
+            validate_no_range_named_args(scan_arena, rfn, rnamed.view_of())?
+            let incl = rfn == "GENERATE_SERIES"
+            let cname = if incl { "generate_series" } else { "range" }
+            let (ra, margs) = materialize_tvf_arg_subqueries(mut eng, scan_arena, rargs.view_of(), ctes, outer_vals)?
+            let sout = scan_range_tvf_capped(mut eng, ra, margs.view_of(), ralias, incl, cname, outer_vals, .Some(rcap))?
+            if !ralias.is_empty() && rcol_aliases.is_empty() && sout.scope.schema.len() == 1 {
+                sout.scope.schema.columns[0].name = ralias.clone()
+            }
+            apply_col_aliases(mut sout, rcol_aliases.view_of())
+            sout
+        } else if scan_arena.table_refs[tr_id.raw.to_u64()].clone() is .Join {
+            left: j_left, right: j_right, kind: j_kind, on: j_on, using_cols: j_using,
+        } && ((j_using.len() >= 3 && j_using[0] == "__NEAREST__" && table_ref_has_any_lateral(scan_arena, j_right, 0u32))
+            || table_ref_is_wrapped_lateral(scan_arena, j_right))
+        {
+            let lscan_lat = eval_table_ref_mark(
+                mut eng, scan_arena, j_left, ctes, outer_vals, true, Set.new(), .None, false, false,
+            )?
+            if j_using.len() >= 3 && j_using[0] == "__NEAREST__" {
+                exec_lateral_nearest_join(
+                    mut eng, scan_arena, lscan_lat, j_right, j_kind, j_on, j_using.view_of(), ctes, outer_vals,
+                )?
+            } else {
+                exec_lateral_join(
+                    mut eng, scan_arena, lscan_lat, j_right, j_kind, j_on, ctes, outer_vals, stmt.where_expr,
+                )?
+            }
+        } else if !is_log_type_active(eng, "PHYSICALOPERATOR") && w23_try_exec_expr_equi_join(
+            mut eng,
+            scan_arena,
+            tr_id,
+            ctes,
+            outer_vals,
+            stmt.where_expr,
+            scan_empty,
+            wants_mark,
+        )? is .Some(ej_out) {
+            ej_out
+        } else if !is_log_type_active(eng, "PHYSICALOPERATOR")
+            && !(scan_arena.table_refs[tr_id.raw.to_u64()] is .Join { right: aj_r, .. }
+            && scan_arena.table_refs[aj_r.raw.to_u64()] is .TableFunc { .. })
+            && w24_try_exec_adaptive_join_select(
+            mut eng, scan_arena, tr_id, stmt, ctes, outer_vals, needed_cols, needs_all_cols, scan_empty, wants_mark,
+        )? is .Some(ad_out) {
+            ad_out
+        } else {
+            let sout = eval_table_ref_mark(
+                mut eng,
+                scan_arena,
+                tr_id,
+                ctes,
+                outer_vals,
+                needs_all_cols,
+                needed_cols,
+                stmt.where_expr,
+                scan_empty,
+                wants_mark,
+            )?
+            if scan_arena.table_refs[tr_id.raw.to_u64()] is .DescribeSubquery { stmt_sql, .. } {
+                patch_describe_unnest_coltypes(stmt_sql, mut sout)
+            }
+            sout
+        }
+    } else {
+        // SELECT without FROM evaluates over a 1-row dummy chunk.
+        let dummy = columnar.DataChunk { columns: [], row_count: 1 }
+        ScanOutput {
+            scope: engine_expr.EvalScope.from_schema(columnar.Schema.new([]), "")
+            chunks: [move dummy]
+            stats: QueryStats {}
+        }
+    }
+    let _ = w245_try_preproj_top_n_par(eng, scan_arena, stmt, mut scan, outer_vals)
+
+    // Expand `COLUMNS(*)` / `COLUMNS('regex')` / `COLUMNS(* EXCLUDE (...))` / `* LIKE|ILIKE|SIMILAR TO|GLOB` into concrete SelectItems!
+    let work_arena = scan_arena.clone()
+    let eff_stmt = stmt.clone()
+    // Validate `fn(tbl.*)` / `COUNT(DISTINCT tbl.*)` / `COUNT(tbl.* EXCLUDE/RENAME/REPLACE)` / ambiguous struct star
+    // and preserve `count(tbl.*)` display alias before star expansion!
+    for ii in 0..eff_stmt.items.len() {
+        validate_and_alias_star_func_expr(work_arena, eff_stmt.items[ii].expr, scan.scope, 0u32)?
+        if eff_stmt.items[ii].alias.is_empty() {
+            if work_arena.exprs[eff_stmt.items[ii].expr.raw.to_u64()] is .FuncCall { name: fnm, args: fargs, distinct: false, .. }
+                && fnm == "COUNT" && fargs.len() == 1
+            {
+                if work_arena.exprs[fargs[0].raw.to_u64()] is .Star { table: stbl, exclude, replace, rename }
+                    && !stbl.is_empty() && exclude.is_empty() && replace.is_empty() && rename.is_empty()
+                {
+                    eff_stmt.items[ii].alias = "count($stbl.*)"
+                }
+            }
+        }
+    }
+    if eff_stmt.having is .Some(hv_e) {
+        validate_and_alias_star_func_expr(work_arena, hv_e, scan.scope, 0u32)?
+    }
+    if eff_stmt.qualify is .Some(ql_e) {
+        validate_and_alias_star_func_expr(work_arena, ql_e, scan.scope, 0u32)?
+    }
+    for ob_e in eff_stmt.order_by {
+        validate_and_alias_star_func_expr(work_arena, ob_e.expr, scan.scope, 0u32)?
+    }
+    for do_e in eff_stmt.distinct_on {
+        validate_and_alias_star_func_expr(work_arena, do_e, scan.scope, 0u32)?
+    }
+    // Rewrite `COUNT(tbl.*)` -> `COUNT(tbl.__virt_present)` / `COUNT(*)` / `COUNT(struct_col)`
+    // across SELECT items, HAVING, QUALIFY, ORDER BY, DISTINCT ON, and named windows!
+    let pre_is_grouped = !eff_stmt.group_by.is_empty()
+        || eff_stmt.group_by_all
+        || !eff_stmt.grouping_sets.is_empty()
+        || eff_stmt.having.is_some()
+        || {
+            for it in eff_stmt.items {
+                if !engine_expr.expr_has_window(work_arena, it.expr) && engine_expr.exec_expr_has_aggregate(work_arena, it.expr) {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+    let has_explicit_gb = !eff_stmt.group_by.is_empty() || !eff_stmt.grouping_sets.is_empty()
+    let gb_rowid_quals: Set<str> = Set.new()
+    for ge in eff_stmt.group_by {
+        if work_arena.exprs[ge.raw.to_u64()] is .ColumnRef { table: gt, name: gn } {
+            let gnu = sqlparser.to_upper_ascii(gn)
+            if gnu == "ROWID" || gnu == "__VIRT_ROWID" {
+                if !gt.is_empty() {
+                    let _ = gb_rowid_quals.insert(sqlparser.to_upper_ascii(gt))
+                } else if scan.scope.resolve_column("", gn) is .Some(gci) && gci < scan.scope.qualifiers.len() {
+                    let gq = sqlparser.to_upper_ascii(scan.scope.qualifiers[gci])
+                    if !gq.is_empty() { let _ = gb_rowid_quals.insert(move gq) }
+                }
+            }
+        }
+    }
+    for gs in eff_stmt.grouping_sets {
+        for ge in gs {
+            if work_arena.exprs[ge.raw.to_u64()] is .ColumnRef { table: gt, name: gn } {
+                let gnu = sqlparser.to_upper_ascii(gn)
+                if gnu == "ROWID" || gnu == "__VIRT_ROWID" {
+                    if !gt.is_empty() {
+                        let _ = gb_rowid_quals.insert(sqlparser.to_upper_ascii(gt))
+                    } else if scan.scope.resolve_column("", gn) is .Some(gci) && gci < scan.scope.qualifiers.len() {
+                        let gq = sqlparser.to_upper_ascii(scan.scope.qualifiers[gci])
+                        if !gq.is_empty() { let _ = gb_rowid_quals.insert(move gq) }
+                    }
+                }
+            }
+        }
+    }
+    for it in mut eff_stmt.items {
+        it.expr = rewrite_count_qualified_star_expr(
+            mut work_arena, it.expr, scan.scope, eff_stmt.from, pre_is_grouped, has_explicit_gb, gb_rowid_quals, false, 0u32,
+        )
+    }
+    if eff_stmt.having is .Some(hv_e) {
+        eff_stmt.having = .Some(rewrite_count_qualified_star_expr(
+            mut work_arena, hv_e, scan.scope, eff_stmt.from, pre_is_grouped, has_explicit_gb, gb_rowid_quals, false, 0u32,
+        ))
+    }
+    if eff_stmt.qualify is .Some(ql_e) {
+        eff_stmt.qualify = .Some(rewrite_count_qualified_star_expr(
+            mut work_arena, ql_e, scan.scope, eff_stmt.from, pre_is_grouped, has_explicit_gb, gb_rowid_quals, true, 0u32,
+        ))
+    }
+    for ob in mut eff_stmt.order_by {
+        ob.expr = rewrite_count_qualified_star_expr(
+            mut work_arena, ob.expr, scan.scope, eff_stmt.from, pre_is_grouped, has_explicit_gb, gb_rowid_quals, false, 0u32,
+        )
+    }
+    for de in mut eff_stmt.distinct_on {
+        de = rewrite_count_qualified_star_expr(
+            mut work_arena, de, scan.scope, eff_stmt.from, pre_is_grouped, has_explicit_gb, gb_rowid_quals, false, 0u32,
+        )
+    }
+    // Rewrite `vector_type(col)` for hash-join nullable dictionary / SINGLE subquery / unnest constant references!
+    let has_vtype_call = {
+        let hit = for it in eff_stmt.items {
+            if expr_has_vector_type_call(work_arena, it.expr, 0u32) { break true }
+        } else {
+            false
+        }
+        if !hit && eff_stmt.having is .Some(hv) { expr_has_vector_type_call(work_arena, hv, 0u32) } else { hit }
+    }
+    if has_vtype_call {
+        let (vt_q, vt_c) = collect_vector_type_hints(eng, work_arena, eff_stmt.from, scan.scope)
+        if !vt_q.is_empty() || !vt_c.is_empty() {
+            for it in mut eff_stmt.items {
+                it.expr = rewrite_vector_type_expr(
+                    mut work_arena, it.expr, scan.scope, vt_q, vt_c, 0u32,
+                )
+            }
+            if eff_stmt.having is .Some(hv) {
+                eff_stmt.having = .Some(rewrite_vector_type_expr(
+                    mut work_arena, hv, scan.scope, vt_q, vt_c, 0u32,
+                ))
+            }
+        }
+    }
+    // Treat bare `GROUP BY *` as `GROUP BY ALL` (DuckDB syntax), and expand `GROUP BY tbl.*` into columns
+    if eff_stmt.group_by.len() == 1 {
+        if work_arena.exprs[eff_stmt.group_by[0].raw.to_u64()] is .Star { table: stbl, exclude, replace, rename }
+            && stbl.is_empty() && exclude.is_empty() && replace.is_empty() && rename.is_empty()
+        {
+            eff_stmt.group_by_all = true
+            eff_stmt.group_by = []
+        }
+    }
+    let has_star_gb = for ge in eff_stmt.group_by {
+        if work_arena.exprs[ge.raw.to_u64()] is .Star { .. } { break true }
+    } else {
+        false
+    }
+    if has_star_gb {
+        let new_gb: Vec<sqlparser.ExprId> = []
+        for ge in eff_stmt.group_by {
+            if work_arena.exprs[ge.raw.to_u64()].clone() is .Star { table: stbl, .. } {
+                let st_up = sqlparser.to_upper_ascii(stbl)
+                for ci in 0..scan.scope.schema.len() {
+                    let cname = scan.scope.schema.columns[ci].name
+                    if cname.starts_with("__virt_") || cname.starts_with("__in_sq_") { continue }
+                    if st_up.is_empty() || sqlparser.to_upper_ascii(scan.scope.qualifiers[ci]) == st_up {
+                        new_gb.push(work_arena.add_expr(.ColumnRef {
+                            table: scan.scope.qualifiers[ci].clone()
+                            name: cname.clone()
+                        }))
+                    }
+                }
+            } else {
+                new_gb.push(ge)
+            }
+        }
+        eff_stmt.group_by = move new_gb
+    }
+    eff_stmt.items = expand_w20_star_and_columns_items(eng, mut work_arena, eff_stmt.items.view_of(), scan, outer_vals)?
+    eff_stmt.items = expand_columns_items_with_outer(mut work_arena, eff_stmt.items.view_of(), scan.scope, outer_vals, eng.settings)?
+    if !stmt.items.is_empty() && eff_stmt.items.is_empty() {
+        fail .Bind { message: "Binder Error: Star expression resulted in empty column list" }
+    }
+    if eff_stmt.where_expr is .Some(wid_u) {
+        eff_stmt.where_expr = .Some(expand_unpack_columns_in_expr(mut work_arena, wid_u, scan.scope, eng.settings, 0u32)?)
+    }
+    if eff_stmt.having is .Some(hid_u) {
+        eff_stmt.having = .Some(expand_unpack_columns_in_expr(mut work_arena, hid_u, scan.scope, eng.settings, 0u32)?)
+    }
+    // Expand active query-scoped/overloaded WITH MACRO calls before aggregate detection!
+    if has_active_scoped_macro_ovls(eng.settings) {
+        expand_scoped_macros_in_select(eng.settings, mut work_arena, mut eff_stmt)?
+    }
+
+    // Expand volatile or untyped wide-decimal VIRTUAL generated columns in SELECT / GROUP BY
+    // so e.g. `v GENERATED ALWAYS AS (nextval('seq'))` and `c AS (a * b)` on DECIMAL(38,0)
+    // evaluate with exact volatility and DECIMAL(76,0) type inference!
+    expand_virtual_generated_cols_in_select(eng, mut work_arena, mut eff_stmt)
+    rewrite_srf_to_unnest_in_select(mut work_arena, mut eff_stmt)
+
+    // Resolve multi-part identifiers (`db.schema.tbl.col`, `schema.tbl.col`, `db.tbl.col`,
+    // whole-table struct packs `db.schema.tbl`/`db.tbl`, and ambiguous table/column refs)
+    // BEFORE `rewrite_struct_field_refs`!
+    let mp_sel_aliases: Set<str> = Set.new()
+    for it in eff_stmt.items {
+        if !it.alias.is_empty() { let _ = mp_sel_aliases.insert(sqlparser.to_upper_ascii(it.alias)) }
+    }
+    let mp_empty_bp: Set<str> = Set.new()
+    for it in mut eff_stmt.items {
+        it.expr = resolve_multipart_ident_expr(mut work_arena, it.expr, scan.scope, outer_vals, mp_sel_aliases, true, mp_empty_bp, 0u32)?
+    }
+    for de in mut eff_stmt.distinct_on {
+        de = resolve_multipart_ident_expr(mut work_arena, de, scan.scope, outer_vals, mp_sel_aliases, false, mp_empty_bp, 0u32)?
+    }
+    if eff_stmt.where_expr is .Some(w) {
+        eff_stmt.where_expr = .Some(resolve_multipart_ident_expr(mut work_arena, w, scan.scope, outer_vals, mp_sel_aliases, false, mp_empty_bp, 0u32)?)
+    }
+    for g in mut eff_stmt.group_by {
+        g = resolve_multipart_ident_expr(mut work_arena, g, scan.scope, outer_vals, mp_sel_aliases, false, mp_empty_bp, 0u32)?
+    }
+    for gs in mut eff_stmt.grouping_sets {
+        for ge in mut gs {
+            ge = resolve_multipart_ident_expr(mut work_arena, ge, scan.scope, outer_vals, mp_sel_aliases, false, mp_empty_bp, 0u32)?
+        }
+    }
+    if eff_stmt.having is .Some(h) {
+        eff_stmt.having = .Some(resolve_multipart_ident_expr(mut work_arena, h, scan.scope, outer_vals, mp_sel_aliases, false, mp_empty_bp, 0u32)?)
+    }
+    if eff_stmt.qualify is .Some(q) {
+        eff_stmt.qualify = .Some(resolve_multipart_ident_expr(mut work_arena, q, scan.scope, outer_vals, mp_sel_aliases, false, mp_empty_bp, 0u32)?)
+    }
+    for o in mut eff_stmt.order_by {
+        o.expr = resolve_multipart_ident_expr(mut work_arena, o.expr, scan.scope, outer_vals, mp_sel_aliases, false, mp_empty_bp, 0u32)?
+    }
+
+    // Validate no subqueries inside lambdas and validate/expand lateral SELECT aliases!
+    for it in eff_stmt.items { w28_check_no_subquery_in_lambda(work_arena, it.expr, 0u32)? }
+    if eff_stmt.where_expr is .Some(wl) { w28_check_no_subquery_in_lambda(work_arena, wl, 0u32)? }
+    if eff_stmt.having is .Some(hl) { w28_check_no_subquery_in_lambda(work_arena, hl, 0u32)? }
+    if eff_stmt.qualify is .Some(ql) { w28_check_no_subquery_in_lambda(work_arena, ql, 0u32)? }
+    for ol in eff_stmt.order_by { w28_check_no_subquery_in_lambda(work_arena, ol.expr, 0u32)? }
+    let w28_prior_aliases: Vec<(str, str, sqlparser.ExprId)> = []
+    for ii in 0..eff_stmt.items.len() {
+        if !w28_prior_aliases.is_empty() {
+            eff_stmt.items[ii].expr = w28_validate_and_expand_select_alias_expr(
+                mut work_arena,
+                eff_stmt.items[ii].expr,
+                w28_prior_aliases.view_of(),
+                scan.scope,
+                eff_stmt.group_by_all,
+                0u32,
+            )?
+        }
+        if !eff_stmt.items[ii].alias.is_empty() {
+            w28_prior_aliases.push((
+                sqlparser.to_upper_ascii(eff_stmt.items[ii].alias),
+                eff_stmt.items[ii].alias.clone(),
+                eff_stmt.items[ii].expr,
+            ))
+        }
+    }
+
+    // Expand qualified `tbl.*` over NATURAL / USING outer joins using preserved `__virt_using_<TBL>__<COL>` columns!
+    let has_qual_virt_star = for it in eff_stmt.items {
+        if work_arena.exprs[it.expr.raw.to_u64()] is .Star { table, exclude, replace, rename }
+            && !table.is_empty() && exclude.is_empty() && replace.is_empty() && rename.is_empty()
+        {
+            let vpfx = "__virt_using_${sqlparser.to_upper_ascii(table)}__"
+            let found_v = for c in scan.scope.schema.columns {
+                if c.name.starts_with(vpfx) { break true }
+            } else {
+                false
+            }
+            if found_v { break true }
+        }
+    } else {
+        false
+    }
+    if has_qual_virt_star {
+        let exp_items: Vec<sqlparser.SelectItem> = []
+        for it in eff_stmt.items {
+            if work_arena.exprs[it.expr.raw.to_u64()].clone() is .Star { table, exclude, replace, rename }
+                && !table.is_empty() && exclude.is_empty() && replace.is_empty() && rename.is_empty()
+            {
+                let up_t = sqlparser.to_upper_ascii(table)
+                let vpfx = "__virt_using_${up_t}__"
+                let virt_cols: Vec<(str, str)> = []
+                for c in scan.scope.schema.columns {
+                    if c.name.starts_with(vpfx) {
+                        let suf_v: view str = c.name[vpfx.len()..c.name.len()]
+                        virt_cols.push((suf_v.to_owned(), c.name.clone()))
+                    }
+                }
+                if !virt_cols.is_empty() {
+                    let qual_cols_up: Set<str> = Set.new()
+                    for ci in 0..scan.scope.schema.len() {
+                        let c = scan.scope.schema.columns[ci]
+                        if c.name.starts_with("__in_sq_") || c.name.starts_with("__virt_") { continue }
+                        if sqlparser.to_upper_ascii(scan.scope.qualifiers[ci]) == up_t {
+                            let _ = qual_cols_up.insert(sqlparser.to_upper_ascii(c.name))
+                        }
+                    }
+                    // Emit right-skipped USING/NATURAL columns first (in join key order)
+                    for vc in virt_cols {
+                        if !qual_cols_up.contains(vc.0) {
+                            let disp_nm = engine_expr.to_lower_ascii(vc.0)
+                            for c in scan.scope.schema.columns {
+                                if !c.name.starts_with("__") && sqlparser.to_upper_ascii(c.name) == vc.0 {
+                                    disp_nm = c.name.clone()
+                                    break
+                                }
+                            }
+                            let ve = work_arena.add_expr(.ColumnRef { table: "", name: vc.1.clone() })
+                            exp_items.push(sqlparser.SelectItem { expr: ve, alias: move disp_nm })
+                        }
+                    }
+                    // Emit table's remaining columns, substituting `__virt_using_<TBL>__<COL>` for coalesced join keys
+                    for ci in 0..scan.scope.schema.len() {
+                        let c = scan.scope.schema.columns[ci]
+                        if c.name.starts_with("__in_sq_") || c.name.starts_with("__virt_") { continue }
+                        if sqlparser.to_upper_ascii(scan.scope.qualifiers[ci]) != up_t { continue }
+                        let cu = sqlparser.to_upper_ascii(c.name)
+                        let vname = "${vpfx}$cu"
+                        if scan.scope.schema.find_column(vname).is_some() {
+                            let ve = work_arena.add_expr(.ColumnRef { table: "", name: move vname })
+                            exp_items.push(sqlparser.SelectItem { expr: ve, alias: c.name.clone() })
+                        } else {
+                            let ce = work_arena.add_expr(.ColumnRef { table: table.clone(), name: c.name.clone() })
+                            exp_items.push(sqlparser.SelectItem { expr: ce, alias: c.name.clone() })
+                        }
+                    }
+                    continue
+                }
+            }
+            exp_items.push(it.clone())
+        }
+        eff_stmt.items = move exp_items
+    }
+
+    // Rewrite `struct_col.field` and `lambda x: x.field` ColumnRefs into FieldAccess nodes!
+    for it in eff_stmt.items { rewrite_struct_field_refs(mut work_arena, it.expr, scan.scope) }
+    for de in eff_stmt.distinct_on { rewrite_struct_field_refs(mut work_arena, de, scan.scope) }
+    if eff_stmt.where_expr is .Some(w) { rewrite_struct_field_refs(mut work_arena, w, scan.scope) }
+    for g in eff_stmt.group_by { rewrite_struct_field_refs(mut work_arena, g, scan.scope) }
+    for gs in eff_stmt.grouping_sets {
+        for ge in gs { rewrite_struct_field_refs(mut work_arena, ge, scan.scope) }
+    }
+    if eff_stmt.having is .Some(h) { rewrite_struct_field_refs(mut work_arena, h, scan.scope) }
+    if eff_stmt.qualify is .Some(q) { rewrite_struct_field_refs(mut work_arena, q, scan.scope) }
+    for o in eff_stmt.order_by { rewrite_struct_field_refs(mut work_arena, o.expr, scan.scope) }
+
+    let outer_quals: Set<str> = Set.new()
+    for q in scan.scope.qualifiers {
+        if !q.is_empty() {
+            let qu = sqlparser.to_upper_ascii(q)
+            let _ = outer_quals.insert(qu.clone())
+            let sp = split_ident_dots_upper(q)
+            if sp.len() >= 2 {
+                let _ = outer_quals.insert(sp[sp.len() - 1].clone())
+            }
+        }
+    }
+    let outer_cols: Set<str> = Set.new()
+    for c in scan.scope.schema.columns {
+        let cu = sqlparser.to_upper_ascii(c.name)
+        let _ = outer_cols.insert(cu.clone())
+        // Struct columns (`a.x`) can appear as qualified `ColumnRef { table: "a", name: "x" }` in subqueries!
+        if c.ty is .Varchar {
+            let _ = outer_quals.insert(cu)
+        }
+    }
+    for it in eff_stmt.items {
+        if !it.alias.is_empty() {
+            let _ = outer_cols.insert(sqlparser.to_upper_ascii(it.alias))
+        }
+    }
+    let ov_keys = outer_vals.keys_view()
+    for ok in ov_keys {
+        let _ = outer_cols.insert(ok.clone())
+        if (try ok.find(".")).ok() is .Some(dot) && dot > 0 {
+            let _ = outer_quals.insert(ok[0..dot].clone())
+        }
+    }
+
+    // Lift outer-owned aggregates inside subqueries (e.g. `SELECT EXISTS(SELECT i FROM integers WHERE i > MIN(i1.i)) FROM integers i1`)
+    let lifted_outer_aggs: Vec<(str, sqlparser.ExprId)> = []
+    if eff_stmt.from.is_some() {
+        for it in eff_stmt.items {
+            lift_outer_aggs_from_outer_expr(eng, mut work_arena, it.expr, ctes, outer_quals, outer_cols, mut lifted_outer_aggs, 0u32)
+        }
+        if eff_stmt.having is .Some(h_l) {
+            lift_outer_aggs_from_outer_expr(eng, mut work_arena, h_l, ctes, outer_quals, outer_cols, mut lifted_outer_aggs, 0u32)
+        }
+        if eff_stmt.qualify is .Some(q_l) {
+            lift_outer_aggs_from_outer_expr(eng, mut work_arena, q_l, ctes, outer_quals, outer_cols, mut lifted_outer_aggs, 0u32)
+        }
+        for ob_l in eff_stmt.order_by {
+            lift_outer_aggs_from_outer_expr(eng, mut work_arena, ob_l.expr, ctes, outer_quals, outer_cols, mut lifted_outer_aggs, 0u32)
+        }
+        for la in lifted_outer_aggs {
+            let _ = outer_cols.insert(sqlparser.to_upper_ascii(la.0))
+        }
+    }
+
+    // Pre-evaluate uncorrelated subqueries & detect correlated scalar/IN/ANY/ALL/EXISTS subqueries!
+    let sq_cache = init_sq_cache(mut eng)
+    sq_cache.outer_vals = outer_vals.clone()
+    if w33_select_stats_non_additive(work_arena, eff_stmt) {
+        sq_cache.settings.insert("__STATS_NON_ADDITIVE__", "1")
+    }
+    if eff_stmt.from is .Some(ftr_ct) {
+        propagate_from_subquery_col_types(eng, work_arena, ftr_ct, mut sq_cache.settings, 0u32)
+    }
+    let has_virt_rowid = scan.scope.schema.find_column("__virt_rowid").is_some()
+    let has_virt_filename = scan.scope.schema.find_column("__virt_filename").is_some()
+    let setof_aliases: Vec<(str, str)> = []
+    if stmt.from is .Some(fr_id) {
+        collect_setof_aliases_from_table_ref(work_arena, fr_id, mut setof_aliases)
+    }
+    let setof_v = setof_aliases.view_of()
+    let rew_outer_vals = if eff_stmt.grouping_sets.is_empty() { outer_vals } else { Map.new() }
+    for ii in 0..eff_stmt.items.len() {
+        if eff_stmt.items[ii].alias.is_empty() {
+            if work_arena.exprs[eff_stmt.items[ii].expr.raw.to_u64()] is .ColumnRef { table: ct, name: cn } && !cn.is_empty() {
+                let eff_cn = if scan.scope.resolve_column(ct, cn) is .Some(ci)
+                    && !scan.scope.schema.columns[ci].name.starts_with("__")
+                {
+                    scan.scope.schema.columns[ci].name.clone()
+                } else {
+                    cn.clone()
+                }
+                eff_stmt.items[ii].alias = move eff_cn
+            }
+        }
+        rewrite_select_exec_specials_depth(mut work_arena, eff_stmt.items[ii].expr, scan.scope, rew_outer_vals, mut sq_cache, has_virt_rowid, has_virt_filename, setof_v, true, 0u32)
+    }
+    for de in eff_stmt.distinct_on {
+        rewrite_select_exec_specials_depth(mut work_arena, de, scan.scope, rew_outer_vals, mut sq_cache, has_virt_rowid, has_virt_filename, setof_v, true, 0u32)
+    }
+    if eff_stmt.where_expr is .Some(w) {
+        rewrite_select_exec_specials_depth(mut work_arena, w, scan.scope, rew_outer_vals, mut sq_cache, has_virt_rowid, has_virt_filename, setof_v, true, 0u32)
+    }
+    for g in eff_stmt.group_by {
+        rewrite_select_exec_specials_depth(mut work_arena, g, scan.scope, rew_outer_vals, mut sq_cache, has_virt_rowid, has_virt_filename, setof_v, false, 0u32)
+    }
+    if eff_stmt.having is .Some(h) {
+        rewrite_select_exec_specials_depth(mut work_arena, h, scan.scope, rew_outer_vals, mut sq_cache, has_virt_rowid, has_virt_filename, setof_v, true, 0u32)
+    }
+    if eff_stmt.qualify is .Some(q) {
+        rewrite_select_exec_specials_depth(mut work_arena, q, scan.scope, rew_outer_vals, mut sq_cache, has_virt_rowid, has_virt_filename, setof_v, true, 0u32)
+    }
+    for o in eff_stmt.order_by {
+        rewrite_select_exec_specials_depth(mut work_arena, o.expr, scan.scope, rew_outer_vals, mut sq_cache, has_virt_rowid, has_virt_filename, setof_v, false, 0u32)
+    }
+    if eff_stmt.limit_expr is .Some(le) {
+        rewrite_select_exec_specials_depth(mut work_arena, le, scan.scope, outer_vals, mut sq_cache, has_virt_rowid, has_virt_filename, setof_v, true, 0u32)
+    }
+    if eff_stmt.offset_expr is .Some(oe) {
+        rewrite_select_exec_specials_depth(mut work_arena, oe, scan.scope, outer_vals, mut sq_cache, has_virt_rowid, has_virt_filename, setof_v, true, 0u32)
+    }
+    if sq_cache.settings.lookup("__DEEP_TYPE_ERR__") is .Some(derr) {
+        fail .Bind { message: derr }
+    }
+    if sq_cache.settings.contains("__TRY_BAD_EXISTS__") {
+        fail .Bind { message: "Binder Error: TRY can not be used in combination with a scalar subquery" }
+    }
+    if sq_cache.settings.contains("__TRY_BAD_VOLATILE__") {
+        fail .Bind { message: "Binder Error: TRY can not be used in combination with a volatile function" }
+    }
+    if sq_cache.settings.contains("__TRY_BAD_MODIFIER__") {
+        fail .Bind { message: "Binder Error: TRY over a subquery with result modifiers is only supported when the subquery is the direct argument of TRY" }
+    }
+    let corr_queries: Set<sqlparser.QueryId> = Set.new()
+    let in_results: Map<sqlparser.QueryId, QueryResult> = Map.new()
+    if eff_stmt.group_by_all {
+        for it_a in eff_stmt.items {
+            if !it_a.alias.is_empty() && !engine_expr.exec_expr_has_aggregate(work_arena, it_a.expr) {
+                let _ = outer_cols.insert(sqlparser.to_upper_ascii(it_a.alias))
+            }
+        }
+    }
+    for it in eff_stmt.items {
+        materialize_expr_subqueries_full(mut eng, work_arena, it.expr, ctes, outer_quals, outer_cols, mut sq_cache, mut corr_queries, mut in_results)?
+        simplify_const_in_subqueries(mut work_arena, it.expr, sq_cache, corr_queries, in_results)
+        precompute_uncorr_in_subqueries(mut eng, mut work_arena, it.expr, mut scan, sq_cache, corr_queries, in_results)?
+    }
+    for de in eff_stmt.distinct_on {
+        materialize_expr_subqueries_full(mut eng, work_arena, de, ctes, outer_quals, outer_cols, mut sq_cache, mut corr_queries, mut in_results)?
+        simplify_const_in_subqueries(mut work_arena, de, sq_cache, corr_queries, in_results)
+    }
+    for ge in eff_stmt.group_by {
+        materialize_expr_subqueries_full(mut eng, work_arena, ge, ctes, outer_quals, outer_cols, mut sq_cache, mut corr_queries, mut in_results)?
+        simplify_const_in_subqueries(mut work_arena, ge, sq_cache, corr_queries, in_results)
+    }
+    for gs_set in eff_stmt.grouping_sets {
+        for ge in gs_set {
+            materialize_expr_subqueries_full(mut eng, work_arena, ge, ctes, outer_quals, outer_cols, mut sq_cache, mut corr_queries, mut in_results)?
+            simplify_const_in_subqueries(mut work_arena, ge, sq_cache, corr_queries, in_results)
+        }
+    }
+    if eff_stmt.where_expr is .Some(w) {
+        let w = expand_columns_in_where(mut work_arena, w, scan.scope, sq_cache.settings, 0u32)?
+        eff_stmt.where_expr = .Some(w)
+        materialize_expr_subqueries_full(mut eng, work_arena, w, ctes, outer_quals, outer_cols, mut sq_cache, mut corr_queries, mut in_results)?
+        simplify_const_in_subqueries(mut work_arena, w, sq_cache, corr_queries, in_results)
+        precompute_uncorr_in_subqueries(mut eng, mut work_arena, w, mut scan, sq_cache, corr_queries, in_results)?
+    }
+    if eff_stmt.having is .Some(h) {
+        materialize_expr_subqueries_full(mut eng, work_arena, h, ctes, outer_quals, outer_cols, mut sq_cache, mut corr_queries, mut in_results)?
+        simplify_const_in_subqueries(mut work_arena, h, sq_cache, corr_queries, in_results)
+    }
+    if eff_stmt.qualify is .Some(q) {
+        materialize_expr_subqueries_full(mut eng, work_arena, q, ctes, outer_quals, outer_cols, mut sq_cache, mut corr_queries, mut in_results)?
+        simplify_const_in_subqueries(mut work_arena, q, sq_cache, corr_queries, in_results)
+    }
+    for o in eff_stmt.order_by {
+        materialize_expr_subqueries_full(mut eng, work_arena, o.expr, ctes, outer_quals, outer_cols, mut sq_cache, mut corr_queries, mut in_results)?
+        simplify_const_in_subqueries(mut work_arena, o.expr, sq_cache, corr_queries, in_results)
+    }
+    if eff_stmt.limit_expr is .Some(le) {
+        materialize_expr_subqueries_full(mut eng, work_arena, le, ctes, outer_quals, outer_cols, mut sq_cache, mut corr_queries, mut in_results)?
+        simplify_const_in_subqueries(mut work_arena, le, sq_cache, corr_queries, in_results)
+    }
+    if eff_stmt.offset_expr is .Some(oe) {
+        materialize_expr_subqueries_full(mut eng, work_arena, oe, ctes, outer_quals, outer_cols, mut sq_cache, mut corr_queries, mut in_results)?
+        simplify_const_in_subqueries(mut work_arena, oe, sq_cache, corr_queries, in_results)
+    }
+    if sq_cache.settings.lookup("__DEEP_TYPE_ERR__") is .Some(derr) {
+        fail .Bind { message: derr }
+    }
+    if sq_cache.settings.contains("__TRY_BAD_EXISTS__") {
+        fail .Bind { message: "Binder Error: TRY can not be used in combination with a scalar subquery" }
+    }
+    if sq_cache.settings.contains("__TRY_BAD_VOLATILE__") {
+        fail .Bind { message: "Binder Error: TRY can not be used in combination with a volatile function" }
+    }
+    if sq_cache.settings.contains("__TRY_BAD_MODIFIER__") {
+        fail .Bind { message: "Binder Error: TRY over a subquery with result modifiers is only supported when the subquery is the direct argument of TRY" }
+    }
+
+    // Collect simple lateral SELECT aliases (e.g. `SELECT #2 AS x FROM t WHERE (SELECT x) IS NULL`)
+    let where_lateral_aliases: Vec<(str, sqlparser.ExprId)> = []
+    if eff_stmt.where_expr.is_some() && !corr_queries.is_empty() {
+        for it in eff_stmt.items {
+            if !it.alias.is_empty()
+                && !engine_expr.exec_expr_has_aggregate(work_arena, it.expr)
+                && !engine_expr.expr_has_window(work_arena, it.expr)
+                && !(work_arena.exprs[it.expr.raw.to_u64()] is .Star { .. })
+            {
+                let irefs = collect_expr_subquery_refs(work_arena, it.expr)
+                if !has_any_corr(irefs, corr_queries) {
+                    where_lateral_aliases.push((sqlparser.to_upper_ascii(it.alias), it.expr))
+                }
+            }
+        }
+    }
+
+    // Collect alias->collation map from FROM clause (handles aliased tables like `FROM candidates c` and subqueries!)
+    let from_alias_colls: Map<str, str> = Map.new()
+    let from_unnest_types: Map<str, str> = Map.new()
+    if eff_stmt.from is .Some(ftr) {
+        collect_from_alias_colls(eng, work_arena, ftr, mut from_alias_colls, 0u32)
+        propagate_unnest_from_colls(work_arena, ftr, mut from_alias_colls, 0u32)
+        collect_from_unnest_col_types(work_arena, ftr, mut from_unnest_types, 0u32)
+    }
+
+    // Rewrite TYPEOF(collated) -> VARCHAR('<coll>'), CAST(variant_expr AS JSON) -> JSON-safe encoding,
+    // ALIAS(expr) -> compile-time alias, DATEPART(...) -> DATE_PART(...), negation limits,
+    // and inject collations into SELECT comparisons, DISTINCT ON, ORDER BY, and WINDOW specs!
+    let gb_pos_set: Set<u64> = Set.new()
+    for ge in eff_stmt.group_by {
+        if work_arena.exprs[ge.raw.to_u64()] is .LiteralInt(gi) && gi >= 1 {
+            let _ = gb_pos_set.insert((gi - 1).to_u64())
+        }
+    }
+    let def_coll_sel = sqlparser.to_upper_ascii((eng.settings.lookup("DEFAULT_COLLATION") ?? "").trim())
+    let select_item_colls: Vec<str> = Vec.with_capacity(eff_stmt.items.len())
+    for ii in 0..eff_stmt.items.len() {
+        let orig_it_alias = eff_stmt.items[ii].alias.clone()
+        let cur_e = eff_stmt.items[ii].expr
+        if work_arena.exprs[cur_e.raw.to_u64()] is .FuncCall { name: "ALIAS", args: aargs, .. } && aargs.len() == 1 {
+            let a_str = if !orig_it_alias.is_empty() { orig_it_alias.clone() } else { engine_expr.expr_alias_label(work_arena, aargs[0], scan.scope) }
+            let cond = work_arena.add_expr(.Unary { op: .IsNull, expr: aargs[0] })
+            let l1 = work_arena.add_expr(.LiteralStr(a_str.clone()))
+            let l2 = work_arena.add_expr(.LiteralStr(a_str))
+            eff_stmt.items[ii].expr = work_arena.add_expr(.Case { operand: .None, whens: [(cond, l1)], else_expr: .Some(l2) })
+            select_item_colls.push("")
+            continue
+        }
+        if work_arena.exprs[eff_stmt.items[ii].expr.raw.to_u64()] is .FuncCall { name: tf_n, args: tf_args, .. }
+            && (tf_n == "TYPEOF" || tf_n == "PG_TYPEOF")
+            && tf_args.len() == 1
+        {
+            if work_arena.exprs[tf_args[0].raw.to_u64()] is .ColumnRef { table: ct_t, name: ct_c } {
+                if scan.scope.resolve_column(ct_t, ct_c) is .Some(ct_ci) {
+                    let q_raw = scan.scope.qualifiers[ct_ci]
+                    let cu = sqlparser.to_upper_ascii(scan.scope.schema.columns[ct_ci].name)
+                    if !q_raw.is_empty() {
+                        let qk = Engine.table_key(q_raw)
+                        if eng.settings.lookup("__PG_COLTYPE__${qk}__$cu") is .Some(pg_ct) {
+                            eff_stmt.items[ii].expr = work_arena.add_expr(.LiteralStr(move pg_ct))
+                        } else if eng.settings.lookup("__COLTYPE__${qk}__$cu") is .Some(raw_ct) {
+                            let rtu = sqlparser.to_upper_ascii(raw_ct.trim())
+                            if rtu.starts_with("GEOMETRY('{") || rtu.starts_with("GEOGRAPHY('{") {
+                                eff_stmt.items[ii].expr = work_arena.add_expr(.LiteralStr(move raw_ct))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        rewrite_datepart_and_neg_limits(mut work_arena, eff_stmt.items[ii].expr, 0u32)
+        w29_rewrite_list_agg_alias(mut work_arena, eff_stmt.items[ii].expr, 0u32)
+        rewrite_collated_typeof_and_variant_json(eng, mut work_arena, eff_stmt.items[ii].expr, scan.scope, from_alias_colls, 0u32)
+        if work_arena.exprs[eff_stmt.items[ii].expr.raw.to_u64()] is .FuncCall { name: tf_n, args: tf_args, .. }
+            && (tf_n == "TYPEOF" || tf_n == "PG_TYPEOF")
+            && tf_args.len() == 1
+        {
+            if work_arena.exprs[tf_args[0].raw.to_u64()] is .FuncCall { name: inner_fn, .. } {
+                let ifu = sqlparser.to_upper_ascii(inner_fn)
+                if ifu == "TXID_CURRENT" || ifu == "CURRENT_TRANSACTION_ID" {
+                    eff_stmt.items[ii].expr = work_arena.add_expr(.LiteralStr("UBIGINT"))
+                }
+            }
+        }
+        if !from_unnest_types.is_empty() {
+            rewrite_unnest_typeof_expr(mut work_arena, eff_stmt.items[ii].expr, from_unnest_types, 0u32)
+        }
+        if eff_stmt.items[ii].alias.is_empty() {
+            match work_arena.exprs[eff_stmt.items[ii].expr.raw.to_u64()] {
+                .Subscript { .. } | .Slice { .. } | .Collate { .. } => {
+                    eff_stmt.items[ii].alias = expr_default_name(work_arena, eff_stmt.items[ii].expr, ii)
+                }
+                _ => {}
+            }
+        }
+        eff_stmt.items[ii].expr = inject_table_col_collations(eng, mut work_arena, eff_stmt.items[ii].expr, scan.scope, from_alias_colls, 0u32)
+        eff_stmt.items[ii].expr = inject_window_spec_collations(eng, mut work_arena, eff_stmt.items[ii].expr, scan.scope, from_alias_colls, 0u32)
+        select_item_colls.push(extract_propagated_select_collation(eng, scan.scope, eff_stmt.items[ii].expr, work_arena, from_alias_colls, 0u32))
+        let item_in_gb = for ge in eff_stmt.group_by {
+            if engine_expr.expr_structurally_eq(work_arena, ge, eff_stmt.items[ii].expr, 0u32) {
+                break true
+            }
+        } else {
+            false
+        }
+        validate_expr_collations_rec(work_arena, eff_stmt.items[ii].expr, 0u32)?
+        if !gb_pos_set.contains(ii) && !item_in_gb && !eff_stmt.group_by_all && eff_stmt.grouping_sets.is_empty() {
+            eff_stmt.items[ii].expr = strip_value_collates(mut work_arena, eff_stmt.items[ii].expr, false, 0u32)
+        }
+    }
+    if eff_stmt.where_expr is .Some(wid_vj) {
+        rewrite_datepart_and_neg_limits(mut work_arena, wid_vj, 0u32)
+        rewrite_collated_typeof_and_variant_json(eng, mut work_arena, wid_vj, scan.scope, from_alias_colls, 0u32)
+    }
+    if eff_stmt.having is .Some(hid_vj) {
+        rewrite_datepart_and_neg_limits(mut work_arena, hid_vj, 0u32)
+        rewrite_collated_typeof_and_variant_json(eng, mut work_arena, hid_vj, scan.scope, from_alias_colls, 0u32)
+    }
+    for di in 0..eff_stmt.distinct_on.len() {
+        let dc = lookup_col_collation_with_aliases(eng, scan.scope, eff_stmt.distinct_on[di], work_arena, from_alias_colls)
+        if dc.is_empty() && !def_coll_sel.is_empty() && expr_is_string_typed_hint(work_arena, eff_stmt.distinct_on[di], scan.scope) {
+            dc = def_coll_sel.clone()
+        }
+        if !dc.is_empty() && dc != "C" && dc != "BINARY" && dc != "POSIX" {
+            eff_stmt.distinct_on[di] = work_arena.add_expr(.Collate { expr: eff_stmt.distinct_on[di], collation: dc })
+        }
+    }
+    if !from_alias_colls.is_empty() || !def_coll_sel.is_empty() {
+        for oi in 0..eff_stmt.order_by.len() {
+            let oe = eff_stmt.order_by[oi].expr
+            let oc = lookup_col_collation_with_aliases(eng, scan.scope, oe, work_arena, from_alias_colls)
+            if !oc.is_empty() && oc != "C" && oc != "BINARY" && oc != "POSIX" {
+                eff_stmt.order_by[oi].expr = work_arena.add_expr(.Collate { expr: oe, collation: oc })
+            }
+        }
+    }
+
+    // Reject outer-owned aggregates inside scalar subqueries in WHERE/GROUP BY, and unwrap
+    // outer-owned aggregates inside SELECT items (e.g. `SELECT (SELECT SUM(i1.i)) FROM integers i1`)!
+    if eff_stmt.where_expr is .Some(w_agg) {
+        if where_has_outer_col_agg_subquery(work_arena, w_agg, scan.scope, 0u32) {
+            fail .Bind { message: "Binder Error: WHERE clause cannot contain aggregates!" }
+        }
+    }
+    for ge in eff_stmt.group_by {
+        if where_has_outer_col_agg_subquery(work_arena, ge, scan.scope, 0u32) {
+            fail .Bind { message: "Binder Error: GROUP BY clause cannot contain aggregates!" }
+        }
+    }
+    for ii in 0..eff_stmt.items.len() {
+        if try_unwrap_outer_owned_agg_subquery(mut work_arena, eff_stmt.items[ii].expr, scan.scope, 0u32) is .Some(unw) {
+            eff_stmt.items[ii].expr = unw
+        }
+    }
+    if eff_stmt.qualify is .Some(q_agg) {
+        if try_unwrap_outer_owned_agg_subquery(mut work_arena, q_agg, scan.scope, 0u32) is .Some(unw_q) {
+            eff_stmt.qualify = .Some(unw_q)
+        }
+    }
+
+    select_try_hnsw_postfilter(
+        mut eng, work_arena, eff_stmt, mut scan, sq_cache, ctes, outer_vals, corr_queries,
+    )?
+    if eff_stmt.having is .Some(hid) {
+        eff_stmt.having = .Some(inject_table_col_collations(eng, mut work_arena, hid, scan.scope, from_alias_colls, 0u32))
+    }
+    let filtered_chunks = select_eval_where_chunks(
+        mut eng, mut work_arena, eff_stmt, mut scan, from_alias_colls, where_lateral_aliases.view_of(),
+        sq_cache, ctes, outer_vals, corr_queries,
+    )?
+    let filt_total_rows: u64 = 0
+    for ch in filtered_chunks { filt_total_rows += ch.row_count }
+    select_truncate_safe_limit(work_arena, eff_stmt, mut filtered_chunks, mut filt_total_rows)
+    if filtered_chunks.len() > 1 && filt_total_rows > 0 {
+        let has_stats_call = for it in eff_stmt.items {
+            if expr_has_named_call_up(work_arena, it.expr, "STATS", 0u32) { break true }
+        } else {
+            false
+        }
+        if has_stats_call {
+            filtered_chunks = [fast_flatten_chunks(scan.scope.schema, filtered_chunks.view_of())]
+        }
+    }
+    if filt_total_rows > 0 {
+        check_select_negation_overflow(eng, work_arena, eff_stmt, scan.scope, filtered_chunks.view_of())?
+    }
+    if filt_total_rows == 0 {
+        select_validate_empty_filtered(
+            mut eng, work_arena, stmt, eff_stmt, scan.scope, lifted_outer_aggs.view_of(),
+            sq_cache, ctes, outer_vals, corr_queries,
+        )?
+    }
+
+    if eff_stmt.where_expr is .Some(wid) && expr_has_grouping_fn(work_arena, wid) {
+        fail .Bind { message: "Binder Error: GROUPING is not supported in WHERE clause" }
+    }
+    for ii in 0..eff_stmt.items.len() {
+        rewrite_stats_expr_in_select(
+            eng,
+            mut work_arena,
+            eff_stmt.items[ii].expr,
+            eff_stmt.from,
+            eff_stmt.where_expr,
+            scan.scope,
+            filtered_chunks.view_of(),
+            0u32,
+        )
+    }
+    for it in eff_stmt.items {
+        if expr_has_non_win_ignore_nulls(work_arena, it.expr) {
+            fail .Bind { message: "Parser Error: RESPECT/IGNORE NULLS is not supported for non-window functions" }
+        }
+    }
+    if !eff_stmt.named_windows.is_empty() {
+        validate_window_ref_frame_clauses_in_stmt(work_arena, eff_stmt)?
+    }
+    let zero_rows_w32 = filtered_chunks.is_empty() || filtered_chunks[0].row_count == 0
+    w32_validate_ambiguous_col_ref_in_gb_ob(work_arena, stmt, scan.scope)?
+    w32_validate_select_pre_exec(eng, work_arena, eff_stmt, scan.scope, zero_rows_w32)?
+
+    let eff_outer_vals = outer_vals.clone()
+    let has_explicit_groups = !eff_stmt.group_by.is_empty() || eff_stmt.group_by_all || !eff_stmt.grouping_sets.is_empty()
+    if !lifted_outer_aggs.is_empty() && !has_explicit_groups {
+        select_eval_ungrouped_lifted_outer_aggs(
+            mut eng, work_arena, eff_stmt, lifted_outer_aggs.view_of(), scan.scope,
+            filtered_chunks.view_of(), ctes, mut eff_outer_vals, mut sq_cache,
+        )?
+    }
+    let is_agg = select_detect_is_agg_and_validate(work_arena, eff_stmt, !lifted_outer_aggs.is_empty())?
+    if is_agg && eff_stmt.sample is .Some(sp) {
+        filtered_chunks = apply_sample(scan.scope.schema, filtered_chunks.view_of(), sp.0, sp.1, sp.2, sp.3)?
+    }
+    select_expand_empty_star_items(mut work_arena, scan.scope, filtered_chunks.view_of(), mut eff_stmt)?
+    if is_agg {
+        eff_stmt.items = expand_star_items(mut work_arena, eff_stmt.items.view_of(), scan.scope)?
+    }
+    if filt_total_rows > 0 && !corr_queries.is_empty() && lifted_outer_aggs.is_empty() {
+        select_decorrelate_post_where(
+            mut eng, mut work_arena, eff_stmt, is_agg, has_explicit_groups, mut scan.scope,
+            mut filtered_chunks, ctes, eff_outer_vals, sq_cache, corr_queries,
+        )?
+    }
+    if filt_total_rows > 0 {
+        let rand_slot: u64 = 0
+        for ii in 0..eff_stmt.items.len() {
+            let new_e = w29_precompute_setseed_and_random(
+                mut eng, mut work_arena, eff_stmt.items[ii].expr, mut scan.scope, mut filtered_chunks, sq_cache, mut rand_slot, 0u32,
+            )?
+            eff_stmt.items[ii].expr = new_e
+        }
+    }
+    select_expand_group_by_unnest(mut eng, mut work_arena, mut eff_stmt, mut scan.scope, mut filtered_chunks, sq_cache)?
+    let flags = select_analyze_exec_flags(work_arena, eff_stmt, is_agg)?
+    let has_select_unnest = flags.has_select_unnest
+    let all_bare_unnests = flags.all_bare_unnests
+    let agg_has_win = flags.agg_has_win
+    let lift_win_ob = flags.lift_win_ob
+
+    let (res_schema, res_chunks) = if is_agg {
+        if agg_has_win {
+            select_exec_agg_with_window(
+                mut eng, mut work_arena, mut eff_stmt, lift_win_ob, scan.scope,
+                filtered_chunks.view_of(), sq_cache, ctes, outer_vals, corr_queries,
+            )?
+        } else if has_select_unnest {
+            select_exec_agg_with_unnest(
+                mut eng, mut work_arena, eff_stmt, all_bare_unnests, scan.scope,
+                filtered_chunks.view_of(), sq_cache, ctes, outer_vals, corr_queries,
+            )?
+        } else if !lifted_outer_aggs.is_empty() && has_explicit_groups {
+            select_exec_agg_with_lifted_outer(
+                mut eng, mut work_arena, eff_stmt, lifted_outer_aggs.view_of(), scan.scope,
+                filtered_chunks.view_of(), sq_cache, ctes, eff_outer_vals, corr_queries,
+            )?
+        } else {
+            exec_hash_aggregate(
+                mut eng, work_arena, eff_stmt, scan.scope, filtered_chunks.view_of(),
+                sq_cache, ctes, eff_outer_vals, corr_queries,
+            )?
+        }
+    } else if !has_select_unnest && (has_window_item(work_arena, eff_stmt.items.view_of()) || eff_stmt.qualify.is_some()) {
+        select_exec_window_and_qualify(
+            mut eng, work_arena, eff_stmt, scan.scope, mut filtered_chunks,
+            sq_cache, ctes, outer_vals, corr_queries,
+        )?
+    } else if has_select_unnest {
+        select_exec_unnest_projection(
+            mut eng, mut work_arena, eff_stmt, all_bare_unnests, scan.scope, filtered_chunks.view_of(), sq_cache,
+        )?
+    } else {
+        select_exec_streaming_projection(
+            mut eng, work_arena, eff_stmt, scan.scope, filtered_chunks.view_of(), sq_cache, ctes, outer_vals, corr_queries,
+        )?
+    }
+    if !stmt.items.is_empty() && res_schema.len() == 0 {
+        fail .Bind { message: "Binder Error: Star expression resulted in empty column list" }
+    }
+
+    // Optional `USING SAMPLE` on SELECT
+    let after_sample = if !is_agg && eff_stmt.sample is .Some(sp) {
+        apply_sample(res_schema, res_chunks.view_of(), sp.0, sp.1, sp.2, sp.3)?
+    } else {
+        res_chunks
+    }
+
+    // DISTINCT / DISTINCT ON + ORDER BY / ORDER BY ALL
+    let (after_order, top_n_applied) = select_apply_distinct_and_order(
+        mut eng, mut work_arena, eff_stmt, is_agg, has_select_unnest, agg_has_win, is_zero_limit,
+        scan.scope, outer_quals, from_alias_colls, select_item_colls.view_of(), res_schema,
+        after_sample.view_of(), filtered_chunks.view_of(), sq_cache, ctes, outer_vals, corr_queries,
+    )?
+    if top_n_applied {
+        let row_cnt_tn: u64 = 0
+        for ch in after_order { row_cnt_tn += ch.row_count }
+        let st_tn = scan.stats
+        st_tn.rows_returned = row_cnt_tn
+        return QueryResult { schema: res_schema, chunks: after_order, stats: st_tn }
+    }
+    let final_chunks: Vec<columnar.DataChunk> = if is_zero_limit {
+        []
+    } else {
+        let total_before_limit: u64 = 0
+        for ch in after_order { total_before_limit += ch.row_count }
+        let (eff_lim, eff_off) = resolve_limit_offset(
+            mut eng,
+            work_arena,
+            total_before_limit,
+            eff_stmt.limit,
+            eff_stmt.limit_expr,
+            eff_stmt.limit_percent,
+            eff_stmt.offset,
+            eff_stmt.offset_expr,
+            sq_cache,
+        )?
+        apply_limit_offset(after_order.view_of(), eff_lim, eff_off)
+    }
+    let cur_q_up_mem = sqlparser.to_upper_ascii((eng.settings.lookup("__CURRENT_QUERY__") ?? "").trim())
+    if !(cur_q_up_mem.starts_with("COPY ") && w33_chunks_single_constant_varchar(final_chunks.view_of())) {
+        engine_core.check_memory_limit(eng.settings, engine_core.estimate_chunks_bytes(final_chunks.view_of()))?
+    }
+    let row_cnt: u64 = 0
+    for ch in final_chunks { row_cnt += ch.row_count }
+    let st = scan.stats
+    st.rows_returned = row_cnt
+    QueryResult { schema: res_schema, chunks: final_chunks, stats: st }
+}

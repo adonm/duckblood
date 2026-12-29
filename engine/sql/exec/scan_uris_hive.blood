@@ -1,0 +1,1051 @@
+namespace duckblood.engine
+
+priv struct ScanOutput {
+    scope: engine_expr.EvalScope
+    chunks: Vec<columnar.DataChunk>
+    stats: QueryStats
+}
+
+priv fn eval_const_expr_value(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+) -> columnar.Value fails { engine_core.Error } {
+    let dummy_scope = engine_expr.EvalScope.from_schema(columnar.Schema.new([]), "")
+    let dummy_chunk = columnar.DataChunk { columns: [], row_count: 1 }
+    let vc = engine_expr.eval_expr_chunk_full(arena, eid, dummy_scope, dummy_chunk, Map.new(), engine_expr.SubqueryCache {})?
+    vc.get_value(0)
+}
+
+priv fn eval_const_arg_str(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+) -> str fails { engine_core.Error } {
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralStr(s) => s.clone()
+        .LiteralNull => ""
+        .ColumnRef { table, name } if table.is_empty() => name.clone()
+        _ => {
+            let v = eval_const_expr_value(arena, eid)?
+            match v {
+                .Null => ""
+                .Varchar(s) => s.clone()
+                .Int64(x) => "$x"
+                .Float64(f) => columnar.format_f64_clean(f)
+                .Bool(b) => if b { "true" } else { "false" }
+                .Date(d) => columnar.format_date_days(d)
+                .Timestamp(us) => columnar.format_timestamp_us(us)
+                _ => v.to_display_str()
+            }
+        }
+    }
+}
+
+priv fn eval_const_arg_i64(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+) -> i64 fails { engine_core.Error } {
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralInt(i) => i
+        .Unary { op: .Neg, expr } => -eval_const_arg_i64(arena, expr)?
+        _ => {
+            let v = eval_const_expr_value(arena, eid)?
+            match v {
+                .Int64(x) => x
+                .Float64(f) => f.to_i64()
+                .Bool(b) => if b { 1i64 } else { 0i64 }
+                .Varchar(s) => match (try std.num.parse_i64(s.trim())).ok() {
+                    .Some(x) => x
+                    .None => fail .Bind { message: "expected integer literal argument" }
+                }
+                _ => fail .Bind { message: "expected integer literal argument" }
+            }
+        }
+    }
+}
+
+priv fn eval_const_arg_bool(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+) -> bool fails { engine_core.Error } {
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralBool(b) => b
+        .LiteralInt(i) => i != 0
+        _ => {
+            let v = eval_const_expr_value(arena, eid)?
+            match v {
+                .Bool(b) => b
+                .Int64(i) => i != 0
+                .Float64(f) => f != 0.0
+                .Varchar(s) => {
+                    let up = sqlparser.to_upper_ascii(s.trim())
+                    if up == "TRUE" || up == "T" || up == "1" || up == "YES" || up == "ON" {
+                        true
+                    } else if up == "FALSE" || up == "F" || up == "0" || up == "NO" || up == "OFF" {
+                        false
+                    } else {
+                        fail .Bind { message: "expected boolean literal argument" }
+                    }
+                }
+                _ => fail .Bind { message: "expected boolean literal argument" }
+            }
+        }
+    }
+}
+
+priv fn init_sq_cache(mut eng: Engine) -> engine_expr.SubqueryCache needs { std.sys.Clock } {
+    let settings = eng.settings.clone()
+    settings.insert("__SCHEMA__", eng.current_schema.clone())
+    if !settings.contains("PARQUET_CAN_HAVE_NAN") {
+        settings.insert("PARQUET_CAN_HAVE_NAN", "false")
+    }
+    let params: Map<str, columnar.Value> = Map.new()
+    let skeys = eng.settings.keys_view()
+    for i in 0..skeys.len() {
+        let k = skeys[i]
+        if k.starts_with("__PARAM__") {
+            let p_view: view str = k[9..k.len()]
+            if eng.settings.get_view(k) is .Some(raw) {
+                params.insert(p_view.to_owned(), engine_expr.decode_session_value(raw.to_owned()))
+            }
+        }
+    }
+    eng.rand_counter = eng.rand_counter.wrapping_add(1)
+    let seed = columnar.hash_u64_mix(eng.rand_counter)
+    let seq_vals: Map<str, i64> = Map.new()
+    let qkeys = eng.sequences.keys_view()
+    for qi in 0..qkeys.len() {
+        let qk = qkeys[qi]
+        if eng.sequences.get_view(qk) is .Some(st) {
+            if st.called {
+                seq_vals.insert(qk.clone(), st.current)
+            }
+        }
+    }
+    let clean_tz: Map<str, Vec<u8>> = Map.new()
+    let tz_keys = eng.tz_cache.keys_view()
+    for tzi in 0..tz_keys.len() {
+        let tk = tz_keys[tzi]
+        if tk.starts_with("__CORR_EXISTS__") || tk.starts_with("__RD_COL__") { continue }
+        if eng.tz_cache.get_view(tk) is .Some(tv) {
+            clean_tz.insert(tk.clone(), tv.to_owned())
+        }
+    }
+    engine_expr.SubqueryCache {
+        settings: move settings
+        params: move params
+        seq_vals: move seq_vals
+        tz_cache: move clean_tz
+        enum_types: eng.enum_types.clone()
+        now_us: delta_tx_now_us(mut eng)
+        rand_seed: seed
+    }
+}
+
+// ============================================================================
+// Multi-File Glob, List, Hive Partitioning & Schema Reconciliation
+// ============================================================================
+
+priv fn glob_prefix(pat: str) -> str {
+    let np = normalize_glob_path(pat)
+    let b: [u8] = np
+    let first_wc: u64 = b.len()
+    for i in 0..b.len() {
+        if b[i] == '*' || b[i] == '?' || b[i] == '[' {
+            first_wc = i
+            break
+        }
+    }
+    let last_slash: u64 = 0
+    let saw_slash = false
+    for i in 0..first_wc {
+        if b[i] == '/' {
+            last_slash = i + 1
+            saw_slash = true
+        }
+    }
+    // Character-class globs (`[12]`) still need directory prefix; wildcard was found above.
+    let cut = if !np.contains("://") {
+        if saw_slash { last_slash } else { 0 }
+    } else {
+        first_wc
+    }
+    if np.contains("://") {
+        if (try np.find("://")).ok() is .Some(sp) {
+            if first_wc <= sp + 3 {
+                cut = if saw_slash { last_slash } else { first_wc }
+            }
+        }
+    }
+    let v: view str = np[0..cut]
+    v.to_owned()
+}
+
+priv fn glob_match_bytes(p: [u8], pi: u64, t: [u8], ti: u64) -> bool {
+    if pi == p.len() { return ti == t.len() }
+    // `**` matches 0 or more of ANY byte (including `/`)
+    if pi + 1 < p.len() && p[pi] == '*' && p[pi + 1] == '*' {
+        let next_pi = pi + 2
+        while next_pi < p.len() && p[next_pi] == '*' { next_pi += 1 }
+        // Optional trailing `/` after `**` (so `a/**/b` also matches `a/b`)
+        if next_pi < p.len() && p[next_pi] == '/' {
+            if glob_match_bytes(p, next_pi + 1, t, ti) { return true }
+        }
+        let k = ti
+        while k <= t.len() {
+            if glob_match_bytes(p, next_pi, t, k) { return true }
+            k += 1
+        }
+        return false
+    }
+    // Single `*` matches 0 or more non-`/` bytes
+    if p[pi] == '*' {
+        let k = ti
+        while k <= t.len() {
+            if glob_match_bytes(p, pi + 1, t, k) { return true }
+            if k < t.len() && t[k] == '/' { break }
+            k += 1
+        }
+        return false
+    }
+    if p[pi] == '[' {
+        let close: u64 = pi + 1
+        while close < p.len() && p[close] != ']' { close += 1 }
+        if close < p.len() && close > pi + 1 {
+            if ti == t.len() || t[ti] == '/' { return false }
+            if w33_glob_class_match(p, pi, close, t[ti]) {
+                return glob_match_bytes(p, close + 1, t, ti + 1)
+            }
+            return false
+        }
+    }
+    if ti == t.len() { return false }
+    if p[pi] == '?' {
+        if t[ti] == '/' { return false }
+        return glob_match_bytes(p, pi + 1, t, ti + 1)
+    }
+    if p[pi] == t[ti] {
+        return glob_match_bytes(p, pi + 1, t, ti + 1)
+    }
+    false
+}
+
+/// Pure-Blood glob matcher supporting `**` (recursive), `*` (single segment), and `?`.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let np = normalize_glob_path(pattern)
+    let nt = normalize_glob_path(text)
+    let pb: [u8] = np
+    let tb: [u8] = nt
+    glob_match_bytes(pb, 0, tb, 0)
+}
+
+priv fn expand_glob_home_opt(eng: Engine, raw_pat: str) -> Option<str> {
+    if raw_pat == "~" || raw_pat.starts_with("~/") {
+        let hd_opt: Option<str> = match eng.settings.get_view("HOME_DIRECTORY") {
+            .Some(h) if !h.trim().is_empty() => .Some(h.trim())
+            _ => match eng.settings.get_view("home_directory") {
+                .Some(h) if !h.trim().is_empty() => .Some(h.trim())
+                _ => .None
+            }
+        }
+        let .Some(home) = hd_opt else { return .None }
+        if raw_pat == "~" { return .Some(home) }
+        let rest_v: view str = raw_pat[1..raw_pat.len()]
+        return .Some("$home${rest_v.to_owned()}")
+    }
+    .Some(raw_pat.clone())
+}
+
+priv fn glob_list_single_pattern(
+    eng: Engine,
+    raw_pat: str,
+) -> Vec<s3fifo.ObjectEntry> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let .Some(eff_pat) = expand_glob_home_opt(eng, raw_pat) else {
+        return []
+    }
+    let norm = normalize_glob_path(eff_pat)
+    if norm.is_empty() { return [] }
+    let is_wc = has_glob_chars(norm)
+    let is_remote = norm.contains("://")
+    let prefix = if is_wc { glob_prefix(norm) } else { norm.clone() }
+    // Guard against recursive traversal of broad OS roots when pattern has no `**`
+    // (root `/` itself is handled non-recursively & pruned by `walk_local_prefix`).
+    if !is_remote && is_wc && !norm.contains("**")
+        && (prefix == "/home/" || prefix == "/var/" || prefix == "/usr/")
+    {
+        return []
+    }
+    let entries = try { eng.cache.list_prefix(prefix)? } catch { e => fail .Vfs(e) }
+    let matched: Vec<s3fifo.ObjectEntry> = []
+    let lit_match: Option<s3fifo.ObjectEntry> = .None
+    for e in entries {
+        let is_lit = normalize_glob_path(e.uri) == norm
+        if is_wc {
+            if !glob_match(norm, e.uri) { if is_lit { lit_match = .Some(e.clone()) }; continue }
+        } else if norm.ends_with("/") {
+            if !e.uri.starts_with(norm) { continue }
+        } else if !is_lit {
+            continue
+        }
+        matched.push(e.clone())
+    }
+    if is_wc && matched.is_empty() {
+        if lit_match is .Some(lm) { matched.push(lm) }
+    }
+    matched
+}
+
+priv fn glob_list_with_search_path(
+    eng: Engine,
+    raw_pat: str,
+) -> Vec<s3fifo.ObjectEntry> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let norm_raw = normalize_glob_path(raw_pat)
+    if !norm_raw.starts_with("/") && !norm_raw.starts_with("~") && !norm_raw.contains("://") {
+        let fsp = match eng.settings.get_view("FILE_SEARCH_PATH") {
+            .Some(v) => v.trim()
+            .None => match eng.settings.get_view("file_search_path") {
+                .Some(v) => v.trim()
+                .None => ""
+            }
+        }
+        if !fsp.is_empty() {
+            let out: Vec<s3fifo.ObjectEntry> = []
+            let dirs = fsp.split(",")
+            for raw_d in dirs {
+                let d = raw_d.trim()
+                if d.is_empty() { continue }
+                let joined = if d.ends_with("/") { "$d$norm_raw" } else { "$d/$norm_raw" }
+                let sub = glob_list_single_pattern(eng, joined)?
+                for s in sub { out.push(s.clone()) }
+            }
+            out.sort_by { a, b => a.uri.cmp(b.uri) }
+            return out
+        }
+    }
+    let out = glob_list_single_pattern(eng, raw_pat)?
+    out.sort_by { a, b => a.uri.cmp(b.uri) }
+    out
+}
+
+priv struct ExtractedUriPattern {
+    uri: str
+    is_literal_struct: bool = false
+    filter_query: Option<str> = .None
+    options_json: str = "{}"
+    footer_size: Option<i64> = .None
+    has_encryption_key: bool = false
+}
+
+priv fn extract_file_spec_from_val(v: columnar.Value) -> ExtractedUriPattern fails { engine_core.Error } {
+    match v {
+        .Null => fail .Bind { message: "Parser Error: File path cannot be NULL" }
+        .Varchar(s) => {
+            let tr = s.trim()
+            if tr.starts_with("{") && engine_expr.parse_json_object(tr) is .Some(entries) {
+                let found_fn: Option<columnar.Value> = .None
+                let fq_opt: Option<str> = .None
+                let footer_sz: Option<i64> = .None
+                let has_enc_key = false
+                let extra_opts: Vec<str> = []
+                for ent in entries {
+                    let ek = ent.0
+                    let ev = ent.1
+                    if ek == "filename" {
+                        found_fn = .Some(ev.clone())
+                    } else if ek == "filter_query" {
+                        match ev {
+                            .Null => {}
+                            .Varchar(fqs) => { fq_opt = .Some(fqs.clone()) }
+                            _ => fail .Bind {
+                                message: "Invalid Input Error: The filter_query option of file must be VARCHAR"
+                            }
+                        }
+                    } else {
+                        if ek == "footer_size" {
+                            match ev {
+                                .Null => {}
+                                .Int64(fsz) => {
+                                    if fsz < 0 {
+                                        fail .Bind {
+                                            message: "Invalid Input Error: Invalid footer_size option: cannot be negative"
+                                        }
+                                    }
+                                    footer_sz = .Some(fsz)
+                                }
+                                _ => fail .Bind {
+                                    message: "Invalid Input Error: Invalid footer_size option: expected integer"
+                                }
+                            }
+                        } else if ek == "validate_external_file_cache" {
+                            if !(ev is .Null || ev is .Bool(_)) {
+                                fail .Bind {
+                                    message: "Invalid Input Error: Invalid validate_external_file_cache option: expected BOOLEAN"
+                                }
+                            }
+                        } else if ek == "encryption_key" {
+                            if !(ev is .Null) {
+                                has_enc_key = true
+                            }
+                        }
+                        if !(ev is .Null) {
+                            extra_opts.push("${std.json.encode(ek)}:${rd_format_json_val(ev)}")
+                        }
+                    }
+                }
+                let .Some(fn_val) = found_fn else {
+                    fail .Bind {
+                        message: "Parser Error: requires a file struct to have a \"filename\" field"
+                    }
+                }
+                let .Varchar(path) = fn_val else {
+                    fail .Bind {
+                        message: "Parser Error: requires the \"filename\" field of a file struct to be a non-NULL VARCHAR"
+                    }
+                }
+                let opts_json = "{${std.text.join(extra_opts, ",")}}"
+                return ExtractedUriPattern {
+                    uri: path.clone()
+                    is_literal_struct: true
+                    filter_query: fq_opt
+                    options_json: move opts_json
+                    footer_size: footer_sz
+                    has_encryption_key: has_enc_key
+                }
+            }
+            ExtractedUriPattern { uri: s.clone() }
+        }
+        _ => fail .Bind {
+            message: "Parser Error: function can only take a list of strings or file structs"
+        }
+    }
+}
+
+priv fn extract_uri_specs_eng(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    outer_vals: Map<str, columnar.Value>,
+) -> Vec<ExtractedUriPattern> needs { std.sys.Clock } fails { engine_core.Error } {
+    match arena.exprs[eid.raw.to_u64()] {
+        .ListLit(elems) => {
+            let out: Vec<ExtractedUriPattern> = Vec.with_capacity(elems.len())
+            for el in elems {
+                let v = eval_arg_val_outer(mut eng, arena, el, outer_vals)?
+                out.push(extract_file_spec_from_val(v)?)
+            }
+            out
+        }
+        .LiteralStr(s) => {
+            if s.trim().starts_with("[") {
+                if engine_expr.parse_json_list(s) is .Some(vals) {
+                    let out: Vec<ExtractedUriPattern> = Vec.with_capacity(vals.len())
+                    for v in vals { out.push(extract_file_spec_from_val(v)?) }
+                    return out
+                }
+            }
+            [extract_file_spec_from_val(.Varchar(s.clone()))?]
+        }
+        _ => {
+            let v = eval_arg_val_outer(mut eng, arena, eid, outer_vals)?
+            if v is .Varchar(s) && s.trim().starts_with("[") {
+                if engine_expr.parse_json_list(s) is .Some(vals) {
+                    let out: Vec<ExtractedUriPattern> = Vec.with_capacity(vals.len())
+                    for el in vals { out.push(extract_file_spec_from_val(el)?) }
+                    return out
+                }
+            }
+            [extract_file_spec_from_val(v)?]
+        }
+    }
+}
+
+priv fn extract_single_uri_spec_eng(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    outer_vals: Map<str, columnar.Value>,
+    fn_name: str,
+) -> ExtractedUriPattern needs { std.sys.Clock } fails { engine_core.Error } {
+    if arena.exprs[eid.raw.to_u64()] is .ListLit(_) {
+        fail .Bind {
+            message: "Binder Error: $fn_name reads a single file - given as a VARCHAR path or as a file struct, not as VARCHAR[]"
+        }
+    }
+    let v = eval_arg_val_outer(mut eng, arena, eid, outer_vals)?
+    if v is .Varchar(s) && s.trim().starts_with("[") && engine_expr.parse_json_list(s).is_some() {
+        fail .Bind {
+            message: "Binder Error: $fn_name reads a single file - given as a VARCHAR path or as a file struct, not as VARCHAR[]"
+        }
+    }
+    let spec = extract_file_spec_from_val(v)?
+    ExtractedUriPattern {
+        uri: spec.uri
+        is_literal_struct: true
+        filter_query: spec.filter_query
+        options_json: spec.options_json
+        footer_size: spec.footer_size
+        has_encryption_key: spec.has_encryption_key
+    }
+}
+
+priv fn extract_uri_patterns_eng(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    outer_vals: Map<str, columnar.Value>,
+) -> Vec<str> needs { std.sys.Clock } fails { engine_core.Error } {
+    let specs = extract_uri_specs_eng(mut eng, arena, eid, outer_vals)?
+    let out: Vec<str> = Vec.with_capacity(specs.len())
+    for sp in move specs { out.push(sp.uri) }
+    out
+}
+
+priv fn resolve_scan_uri_specs_ext(
+    eng: Engine,
+    specs: [ExtractedUriPattern],
+    allow_empty: bool,
+    allow_dir_fallback: bool,
+) -> Vec<(str, Option<str>)> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let out: Vec<(str, Option<str>)> = []
+    for sp in specs {
+        check_file_path_allowed(eng, sp.uri)?
+        if sp.is_literal_struct {
+            out.push((sp.uri.clone(), sp.filter_query.clone()))
+        } else if has_glob_chars(sp.uri) {
+            let matched: Vec<str> = []
+            let entries = glob_list_with_search_path(eng, sp.uri)?
+            if entries.is_empty() && !allow_empty {
+                fail .Bind { message: "IO Error: No files found that match the pattern '${sp.uri}'" }
+            }
+            for ent in entries { matched.push(ent.uri.clone()) }
+            matched.sort()
+            for m in move matched { out.push((move m, .None)) }
+        } else if allow_dir_fallback || allow_empty {
+            if w32_resolve_file_with_search_path(eng, sp.uri) is .Some(res_u) {
+                out.push((move res_u, sp.filter_query.clone()))
+            } else {
+                let expanded_dir = false
+                if allow_dir_fallback {
+                    let base_d = if sp.uri.ends_with("/") && sp.uri.len() > 1 {
+                        let v: view str = sp.uri[0..(sp.uri.len() - 1)]
+                        v.to_owned()
+                    } else {
+                        sp.uri.clone()
+                    }
+                    if (try glob_list_with_search_path(eng, "$base_d/*")).ok() is .Some(d_entries) && !d_entries.is_empty() {
+                        let d_matched: Vec<str> = []
+                        for ent in d_entries { d_matched.push(ent.uri.clone()) }
+                        d_matched.sort()
+                        for m in move d_matched { out.push((move m, .None)) }
+                        expanded_dir = true
+                    } else if (try glob_list_with_search_path(eng, "$base_d/**/*")).ok() is .Some(d_entries2) && !d_entries2.is_empty() {
+                        let d_matched2: Vec<str> = []
+                        for ent in d_entries2 { d_matched2.push(ent.uri.clone()) }
+                        d_matched2.sort()
+                        for m in move d_matched2 { out.push((move m, .None)) }
+                        expanded_dir = true
+                    }
+                }
+                if !expanded_dir && !allow_empty {
+                    out.push((sp.uri.clone(), sp.filter_query.clone()))
+                }
+            }
+        } else {
+            out.push((sp.uri.clone(), sp.filter_query.clone()))
+        }
+    }
+    if out.is_empty() && !allow_empty {
+        let label = if !specs.is_empty() { specs[0].uri.clone() } else { "" }
+        fail .Bind { message: "No files found that match the pattern '$label'" }
+    }
+    out
+}
+
+priv fn resolve_scan_uri_specs(
+    eng: Engine,
+    specs: [ExtractedUriPattern],
+    allow_empty: bool,
+) -> Vec<(str, Option<str>)> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    resolve_scan_uri_specs_ext(eng, specs, allow_empty, true)?
+}
+
+priv fn apply_filter_query_to_scan(
+    mut eng: Engine,
+    scan: ScanOutput,
+    fq_sql: str,
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    if eng.settings.lookup("MAX_EXECUTION_TIME") is .Some(ms_s) {
+        if (try std.num.parse_i64(ms_s.trim())).ok() is .Some(ms_v) && ms_v > 0 {
+            fail .Exec { message: "INTERRUPT Error: Interrupted!" }
+        }
+    }
+    // Validate that filter_query is a single read-only SELECT statement
+    let parsed_fq = try { sqlparser.parse_script(fq_sql)? } catch {
+        e => fail .Sql(e)
+    }
+    if parsed_fq.len() != 1 || !(parsed_fq[0].stmt is .Query(_)) {
+        fail .Bind { message: "Binder Error: filter_query must be a single SELECT statement" }
+    }
+    // Check explicit non-BIGINT integer cast on col 0 or col 1 in simple SELECT queries
+    if parsed_fq[0].stmt is .Query(fq_qid) {
+        if parsed_fq[0].arena.queries[fq_qid.raw.to_u64()] is .Select(fq_sel) {
+            if fq_sel.items.len() == 3 {
+                for pi in 0u64..2u64 {
+                    if parsed_fq[0].arena.exprs[fq_sel.items[pi].expr.raw.to_u64()] is .Cast { target_type, .. } {
+                        let tu = sqlparser.to_upper_ascii(target_type.trim())
+                        if tu == "INTEGER" || tu == "INT" || tu == "INT4" || tu == "INT32"
+                            || tu == "SMALLINT" || tu == "TINYINT" || tu == "INT2" || tu == "INT1"
+                        {
+                            fail .Bind {
+                                message: "Binder Error: filter_query must return (row_start BIGINT, row_end BIGINT, bits BIT)"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Guard against recursive filter queries
+    let prev_depth: i64 = match eng.settings.lookup("__FILTER_QUERY_DEPTH__") {
+        .Some(ds) => (try std.num.parse_i64(ds.trim())).ok() ?? 0
+        .None => 0
+    }
+    if prev_depth >= 4 {
+        fail .Bind { message: "Binder Error: Filter queries are nested too deeply" }
+    }
+    eng.settings.insert("__FILTER_QUERY_DEPTH__", "${prev_depth + 1}")
+    let fqr_res = try eng.execute_sql(fq_sql)
+    if prev_depth == 0 {
+        let _ = eng.settings.remove("__FILTER_QUERY_DEPTH__")
+    } else {
+        eng.settings.insert("__FILTER_QUERY_DEPTH__", "$prev_depth")
+    }
+    let fqr = match move fqr_res {
+        .Ok(r) => move r
+        .Err(e) => {
+            let em = e.message()
+            if em.contains("nested too deeply") {
+                fail .Bind { message: move em }
+            }
+            fail .Exec { message: "IO Error: Failed to read the filter query of file: $em" }
+        }
+    }
+    let flat = flatten_chunks(scan.scope.schema, scan.chunks.view_of())
+    let n = flat.row_count
+    let fflat = flatten_chunks(fqr.schema, fqr.chunks.view_of())
+    if fflat.columns.len() != 3 {
+        fail .Bind { message: "Binder Error: filter_query must return (row_start BIGINT, row_end BIGINT, bits BIT)" }
+    }
+    let c0_ty = fqr.schema.columns[0].ty
+    let c1_ty = fqr.schema.columns[1].ty
+    if !(c0_ty is .Int64 || c0_ty is .Null) || !(c1_ty is .Int64 || c1_ty is .Null) {
+        fail .Bind { message: "Binder Error: filter_query must return (row_start BIGINT, row_end BIGINT, bits BIT)" }
+    }
+    let keep: Vec<bool> = Vec.with_capacity(n)
+    for _i in 0..n { keep.push(false) }
+    for r in 0..fflat.row_count {
+        let sv = fflat.columns[0].get_value(r)
+        let ev = fflat.columns[1].get_value(r)
+        let bv = fflat.columns[2].get_value(r)
+        let st_i64: i64 = match sv {
+            .Null => 0
+            .Int64(x) => x
+            .Float64(f) => f.to_i64()
+            .Varchar(s) => (try std.num.parse_i64(s.trim())).ok() ?? 0
+            _ => 0
+        }
+        let en_i64: i64 = match ev {
+            .Null => n.to_i64()
+            .Int64(x) => x
+            .Float64(f) => f.to_i64()
+            .Varchar(s) => (try std.num.parse_i64(s.trim())).ok() ?? n.to_i64()
+            _ => n.to_i64()
+        }
+        if !(bv is .Null) && st_i64 < 0 {
+            fail .Bind { message: "Binder Error: filter_query bitmap starts before the file" }
+        }
+        let lo = if st_i64 < 0 { 0 } else if st_i64.to_u64() > n { n } else { st_i64.to_u64() }
+        let hi = if en_i64 < 0 { 0 } else if en_i64.to_u64() > n { n } else { en_i64.to_u64() }
+        if lo >= hi { continue }
+        match bv {
+            .Null => {
+                for row_i in lo..hi { keep[row_i] = true }
+            }
+            .Varchar(bits_s) => {
+                let bb: [u8] = bits_s
+                let base_off: i64 = if st_i64 < 0 { -st_i64 } else { 0 }
+                for row_i in lo..hi {
+                    let bit_idx = (row_i - lo) + base_off.to_u64()
+                    if bit_idx < bb.len() && bb[bit_idx] == '1' {
+                        keep[row_i] = true
+                    }
+                }
+            }
+            _ => {
+                for row_i in lo..hi { keep[row_i] = true }
+            }
+        }
+    }
+    let sel = columnar.SelectionVector.with_capacity(n)
+    for r in 0..n {
+        if keep[r] { sel.indices.push(r.to_u32()) }
+    }
+    ScanOutput {
+        scope: scan.scope.clone()
+        chunks: chunkify(flat.apply_selection(sel))
+        stats: scan.stats
+    }
+}
+
+priv fn resolve_scan_uris(
+    eng: Engine,
+    patterns: [str],
+) -> Vec<str> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let out: Vec<str> = []
+    for pat in patterns {
+        check_file_path_allowed(eng, pat)?
+        if has_glob_chars(pat) {
+            let matched: Vec<str> = []
+            let entries = glob_list_with_search_path(eng, pat)?
+            for ent in entries { matched.push(ent.uri.clone()) }
+            matched.sort()
+            for m in move matched { out.push(move m) }
+        } else {
+            out.push(pat.clone())
+        }
+    }
+    if out.is_empty() {
+        let label = if !patterns.is_empty() { patterns[0].clone() } else { "" }
+        fail .Bind { message: "No files found that match the pattern '$label'" }
+    }
+    out
+}
+
+priv fn hive_url_decode(s: str) -> str {
+    let raw: [u8] = s
+    let has_pct = for b in raw {
+        if b == '%' { break true }
+    } else {
+        false
+    }
+    if !has_pct { return s.clone() }
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '%' && i + 2 < raw.len() {
+            if engine_expr.hex_nibble(raw[i + 1]) is .Some(hi) && engine_expr.hex_nibble(raw[i + 2]) is .Some(lo) {
+                buf.push_byte((hi * 16u8) + lo)
+                i += 3
+                continue
+            }
+        }
+        buf.push_byte(raw[i])
+        i += 1
+    }
+    (try buf.to_str()).ok() ?? std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn extract_hive_partitions(uri: str) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = []
+    let segs = uri.split("/")
+    if segs.len() < 2 { return out }
+    // Skip scheme/host segments and skip the final filename segment
+    let start_i: u64 = if uri.contains("://") { 3 } else { 0 }
+    let end_i = segs.len() - 1
+    if start_i >= end_i { return out }
+    for i in start_i..end_i {
+        let seg = segs[i]
+        if (try seg.find("=")).ok() is .Some(eq_pos) {
+            if eq_pos > 0 && eq_pos + 1 <= seg.len() {
+                let kv: view str = seg[0..eq_pos]
+                let vv: view str = seg[(eq_pos + 1)..seg.len()]
+                let k = kv.to_owned()
+                if !k.contains(" ") && !k.starts_with("?") && !k.starts_with("#") {
+                    let raw_v = vv.to_owned()
+                    // Unescaped `__HIVE_DEFAULT_PARTITION__` denotes SQL NULL; percent-escaped literal stays non-NULL
+                    let v_opt: Option<str> = if sqlparser.to_upper_ascii(raw_v.trim()) == "__HIVE_DEFAULT_PARTITION__" {
+                        .None
+                    } else {
+                        .Some(hive_url_decode(raw_v))
+                    }
+                    out.push((move k, move v_opt))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn infer_hive_col_type(vals: [Option<str>]) -> columnar.LogicalType {
+    if vals.is_empty() { return .Varchar }
+    let saw_non_null = false
+    let all_int = true
+    let all_float = true
+    let all_bool = true
+    let all_date = true
+    let all_ts = true
+    for v_opt in vals {
+        let .Some(v) = v_opt else { continue }
+        saw_non_null = true
+        if v.is_empty() { return .Varchar }
+        let t = v.trim()
+        if t.is_empty() { return .Varchar }
+        let i_ok: Option<i64> = try std.num.parse_i64(t)
+        if i_ok.is_none() { all_int = false }
+        let f_ok: Option<f64> = try std.num.parse_f64(t)
+        if f_ok.is_none() { all_float = false }
+        let up = sqlparser.to_upper_ascii(t)
+        if up != "TRUE" && up != "FALSE" { all_bool = false }
+        let has_time_sep = t.contains(" ") || t.contains("T") || t.contains(":")
+        if has_time_sep || columnar.parse_date_days(t).is_none() { all_date = false }
+        if !has_time_sep || engine_expr.parse_timestamp_us_str(t).is_none() { all_ts = false }
+    }
+    if !saw_non_null { return .Varchar }
+    if all_int { return .Int64 }
+    if all_float { return .Float64 }
+    if all_bool { return .Bool }
+    if all_date { return .Date }
+    if all_ts { return .Timestamp }
+    .Varchar
+}
+
+priv fn parse_hive_val(raw_opt: Option<str>, ty: columnar.LogicalType) -> columnar.Value {
+    let .Some(raw) = raw_opt else { return .Null }
+    if ty is .Varchar {
+        return .Varchar(raw.clone())
+    }
+    let t = raw.trim()
+    if t.is_empty() { return .Null }
+    match ty {
+        .Int64 => match (try std.num.parse_i64(t)).ok() {
+            .Some(x) => .Int64(x)
+            .None => .Null
+        }
+        .Float64 => match (try std.num.parse_f64(t)).ok() {
+            .Some(x) => .Float64(x)
+            .None => .Null
+        }
+        .Bool => .Bool(sqlparser.to_upper_ascii(t) == "TRUE")
+        .Date => match columnar.parse_date_days(t) {
+            .Some(d) => .Date(d)
+            .None => .Null
+        }
+        .Timestamp => match engine_expr.parse_timestamp_us_str(t) {
+            .Some((us, _)) => .Timestamp(us)
+            .None => .Null
+        }
+        _ => .Varchar(raw.clone())
+    }
+}
+
+priv fn promote_logical_type(
+    a: columnar.LogicalType,
+    b: columnar.LogicalType,
+) -> columnar.LogicalType {
+    if a == b { return a }
+    if a is .Null { return b }
+    if b is .Null { return a }
+    if (a is .Int64 && b is .Float64) || (a is .Float64 && b is .Int64) { return .Float64 }
+    if (a is .Date && b is .Timestamp) || (a is .Timestamp && b is .Date) { return .Timestamp }
+    .Varchar
+}
+
+priv fn merge_schemas_by_name(schemas: [columnar.Schema]) -> columnar.Schema {
+    let defs: Vec<columnar.ColumnDef> = []
+    for s in schemas {
+        for c in s.columns {
+            let target = sqlparser.to_upper_ascii(c.name)
+            let found_idx: Option<u64> = .None
+            for i in 0..defs.len() {
+                if sqlparser.to_upper_ascii(defs[i].name) == target {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            if found_idx is .Some(idx) {
+                defs[idx].ty = promote_logical_type(defs[idx].ty, c.ty)
+            } else {
+                defs.push(c.clone())
+            }
+        }
+    }
+    columnar.Schema.new(move defs)
+}
+
+priv fn make_typed_const_col(
+    ty: columnar.LogicalType,
+    val: columnar.Value,
+    count: u64,
+) -> columnar.ColumnVector {
+    let col = columnar.ColumnVector.with_capacity(ty, count)
+    for _i in 0..count { col.push_value(val) }
+    col
+}
+
+priv fn hive_coerce_filter_pair(
+    hv: columnar.Value,
+    fv: columnar.Value,
+) -> Option<(columnar.Value, columnar.Value)> {
+    if hv.ty() == fv.ty() { return .Some((hv.clone(), fv.clone())) }
+    match hv {
+        .Date(_) => {
+            if fv is .Varchar(s) {
+                if columnar.parse_date_days(s) is .Some(d) {
+                    return .Some((hv.clone(), .Date(d)))
+                }
+            }
+            .None
+        }
+        .Timestamp(_) => {
+            if fv is .Varchar(s) {
+                if engine_expr.parse_timestamp_us_str(s) is .Some((us, _)) {
+                    return .Some((hv.clone(), .Timestamp(us)))
+                }
+            } else if fv is .Date(d) {
+                return .Some((hv.clone(), .Timestamp(d * 86_400_000_000)))
+            }
+            .None
+        }
+        .Int64(hx) => {
+            if fv is .Float64(fy) {
+                return .Some((.Float64(hx.to_f64()), .Float64(fy)))
+            } else if fv is .Varchar(s) {
+                if (try std.num.parse_i64(s.trim())).ok() is .Some(fx) {
+                    return .Some((hv.clone(), .Int64(fx)))
+                }
+            }
+            .None
+        }
+        .Float64(_) => {
+            if fv is .Int64(fx) {
+                return .Some((hv.clone(), .Float64(fx.to_f64())))
+            } else if fv is .Varchar(s) {
+                if (try std.num.parse_f64(s.trim())).ok() is .Some(fy) {
+                    return .Some((hv.clone(), .Float64(fy)))
+                }
+            }
+            .None
+        }
+        .Bool(_) => {
+            if fv is .Varchar(s) {
+                let su = sqlparser.to_upper_ascii(s.trim())
+                if su == "TRUE" { return .Some((hv.clone(), .Bool(true))) }
+                if su == "FALSE" { return .Some((hv.clone(), .Bool(false))) }
+            }
+            .None
+        }
+        .Varchar(_) => .Some((hv.clone(), .Varchar(fv.to_display_str())))
+        _ => .None
+    }
+}
+
+priv fn hive_file_matches_filters(
+    arena: sqlparser.AstArena,
+    where_opt: Option<sqlparser.ExprId>,
+    hive_names: [str],
+    hive_vals: [columnar.Value],
+) -> bool {
+    if hive_names.is_empty() || where_opt.is_none() { return true }
+    let filters = extract_filters_for_names(arena, where_opt, hive_names)
+    for f in filters {
+        let hv = hive_vals[f.col_idx]
+        if hv is .Null || f.value is .Null { continue }
+        let .Some((lhs, rhs)) = hive_coerce_filter_pair(hv, f.value) else { continue }
+        let ok = match f.op {
+            .Eq => lhs.key_eq(rhs)
+            .Ne => !lhs.key_eq(rhs)
+            .Lt => lhs.cmp_sql(rhs) is .Less
+            .Le => !(lhs.cmp_sql(rhs) is .Greater)
+            .Gt => lhs.cmp_sql(rhs) is .Greater
+            .Ge => !(lhs.cmp_sql(rhs) is .Less)
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn infer_uri_format(uri_str: str) -> str {
+    let gfmt = infer_geo_format(uri_str)
+    if !gfmt.is_empty() { return gfmt }
+    if (try s3fifo.Uri.parse(uri_str)).ok() is .Some(u) {
+        let ext = u.extension()
+        if ext == "parquet" || ext == "pq" { return "PARQUET" }
+        if ext == "csv" { return "CSV" }
+        if ext == "tsv" { return "TSV" }
+        if ext == "json" || ext == "ndjson" || ext == "jsonl" { return "JSON" }
+        if ext == "arrow" || ext == "ipc" || ext == "feather" { return "ARROW" }
+        if ext == "xlsx" { return "XLSX" }
+    }
+    if uri_lower(uri_str).ends_with(".xlsx") { return "XLSX" }
+    "PARQUET"
+}
+
+priv fn has_glob_chars(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] == '*' || b[i] == '?' || b[i] == '[' { return true }
+    }
+    false
+}
+
+priv fn normalize_glob_path(pat: str) -> str {
+    if (try pat.find("://")).ok() is .Some(sc_pos) {
+        let head_v: view str = pat[0..(sc_pos + 3)]
+        let rest_v: view str = pat[(sc_pos + 3)..pat.len()]
+        let rb: [u8] = rest_v
+        let buf = std.bytes.Bytes.with_capacity(pat.len())
+        buf.push_str(head_v)
+        let prev_slash = false
+        for i in 0..rb.len() {
+            let c = if rb[i] == '\\' { '/' } else { rb[i] }
+            if c == '/' {
+                if !prev_slash { buf.push_byte('/') }
+                prev_slash = true
+            } else {
+                buf.push_byte(c)
+                prev_slash = false
+            }
+        }
+        return (try buf.to_str()).ok() ?? pat.clone()
+    }
+    let pb: [u8] = pat
+    let buf = std.bytes.Bytes.with_capacity(pb.len())
+    let prev_slash = false
+    for i in 0..pb.len() {
+        let c = if pb[i] == '\\' { '/' } else { pb[i] }
+        if c == '/' {
+            if !prev_slash { buf.push_byte('/') }
+            prev_slash = true
+        } else {
+            buf.push_byte(c)
+            prev_slash = false
+        }
+    }
+    (try buf.to_str()).ok() ?? pat.clone()
+}
+
+
+// Wave 33 extraction from engine/sql/exec.blood to satisfy LOC ratchet.

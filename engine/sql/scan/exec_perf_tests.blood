@@ -1,0 +1,309 @@
+namespace duckblood.engine
+
+priv fn w23_exec_ok(
+    mut eng: Engine,
+    sql: str,
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    eng.execute_sql(sql)?
+}
+
+priv fn w23_cell(res: QueryResult, col: u64, row: u64) -> columnar.Value {
+    let off = row
+    for ch in res.chunks {
+        if off < ch.row_count {
+            return ch.columns[col].get_value(off)
+        }
+        off -= ch.row_count
+    }
+    .Null
+}
+
+test "w23 int128 domain parsing and boundary diffs" {
+    let .Some(neg1) = w23_int128_parse("-1") else { assert false }
+    let .Some(zero) = w23_int128_parse("0") else { assert false }
+    let .Some(pos1) = w23_int128_parse("1") else { assert false }
+    assert w23_int128_cmp(neg1, zero) is .Less
+    assert w23_int128_cmp(zero, pos1) is .Less
+    assert w23_int128_diff_u64(pos1, neg1) == .Some(2u64)
+
+    // Cross u64::MAX boundary cleanly
+    let .Some(u64_max) = w23_int128_parse("18446744073709551615") else { assert false }
+    let .Some(u64_hi) = w23_int128_parse("18446744073709551617") else { assert false }
+    assert w23_int128_diff_u64(u64_hi, u64_max) == .Some(2u64)
+
+    // Full i128 range overflows u64 diff -> None (falls back to hash)
+    let .Some(min128) = w23_int128_parse("-170141183460469231731687303715884105728") else { assert false }
+    let .Some(max128) = w23_int128_parse("170141183460469231731687303715884105727") else { assert false }
+    assert w23_int128_diff_u64(max128, min128).is_none()
+    assert w23_int128_parse("not_a_number").is_none()
+}
+
+test "w23 perfect bitmap index membership and null semantics" {
+    let col = columnar.ColumnVector.with_capacity(.Int64, 5)
+    col.push_i64(-10)
+    col.push_i64(0)
+    col.push_i64(25)
+    col.push_null()
+    col.push_i64(25)
+    let .Some(bm) = w23_bitmap_build_i64(col, W23_BITMAP_MAX_SPAN) else { assert false }
+    assert bm.min_key == -10i64
+    assert bm.max_key == 25i64
+    assert bm.non_null_count == 4u64
+    assert bm.has_null
+    assert !bm.unique_non_null
+    assert w23_bitmap_contains(bm, -10)
+    assert w23_bitmap_contains(bm, 0)
+    assert w23_bitmap_contains(bm, 25)
+    assert !w23_bitmap_contains(bm, -11)
+    assert !w23_bitmap_contains(bm, 1)
+    assert !w23_bitmap_contains(bm, 26)
+
+    // Probe SEMI and ANTI with and without NULL-safety
+    let pcol = columnar.ColumnVector.with_capacity(.Int64, 4)
+    pcol.push_i64(-10)
+    pcol.push_i64(5)
+    pcol.push_null()
+    pcol.push_i64(25)
+    let out_rows: Vec<u32> = []
+    w23_probe_bitmap_semi_anti_chunk(pcol, bm, false, true, mut out_rows)
+    assert out_rows.len() == 2 && out_rows[0] == 0u32 && out_rows[1] == 3u32
+    w23_probe_bitmap_semi_anti_chunk(pcol, bm, true, true, mut out_rows)
+    assert out_rows.len() == 3 && out_rows[2] == 3u32
+    w23_probe_bitmap_semi_anti_chunk(pcol, bm, false, false, mut out_rows)
+    assert out_rows.len() == 2 && out_rows[0] == 1u32 && out_rows[1] == 2u32
+}
+
+test "w23 physical hash join logging and backend selection" {
+    let mem = s3fifo.MemoryStoreHandle.new()
+    defer s3fifo.MemoryStoreHandle.release(move mem)
+    let eng = Engine.new(s3fifo.CacheConfig { max_bytes: 32 * 1024 * 1024, chunk_size: 4096 })
+    defer Engine.release(move eng)
+    provide {
+        s3fifo.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let _ = w23_exec_ok(mut eng, "SET disabled_optimizers='join_order,build_side_probe_side,join_filter_pushdown'")?
+        let _ = w23_exec_ok(mut eng, "CREATE TABLE p AS SELECT i::BIGINT k, i::INTEGER v FROM range(8) t(i)")?
+        let _ = w23_exec_ok(mut eng, "CREATE TABLE b AS SELECT (i % 3)::BIGINT k, i::INTEGER v FROM range(6) t(i)")?
+        let _ = w23_exec_ok(mut eng, "CALL enable_logging('PhysicalOperator')")?
+        let r1 = w23_exec_ok(mut eng, "SELECT count(*) FROM p SEMI JOIN b USING(k)")?
+        assert w23_cell(r1, 0, 0) is .Int64(3)
+        let r2 = w23_exec_ok(mut eng, "SELECT count(*) FROM p LEFT JOIN b ON p.k=b.k AND p.v+b.v>2")?
+        assert w23_cell(r2, 0, 0) is .Int64(9)
+        let r3 = w23_exec_ok(mut eng, "SELECT count(*) FROM p JOIN b ON p.k=b.k AND p.v=b.v")?
+        assert w23_cell(r3, 0, 0) is .Int64(3)
+        let _ = w23_exec_ok(mut eng, "CALL disable_logging()")?
+        let logs = w23_exec_ok(mut eng, "SELECT list_sort(list(info['backend'])) FROM duckdb_logs_parsed('PhysicalOperator') WHERE class='PhysicalHashJoin' AND event='Lookup'")?
+        assert w23_cell(logs, 0, 0).to_display_str() == "[\"bitmap\",\"direct\",\"hash\"]"
+    }
+}
+
+test "w23 dense i64 grouped agg and parallel filtered global agg" {
+    let mem = s3fifo.MemoryStoreHandle.new()
+    defer s3fifo.MemoryStoreHandle.release(move mem)
+    let eng = Engine.new(s3fifo.CacheConfig { max_bytes: 32 * 1024 * 1024, chunk_size: 4096 })
+    defer Engine.release(move eng)
+    provide {
+        s3fifo.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        let _ = w23_exec_ok(mut eng, "CREATE TABLE t AS SELECT CASE WHEN i % 100 = 0 THEN NULL ELSE (i % 50) END AS k, i AS v, (i * 0.5)::DOUBLE AS d FROM range(10000) r(i)")?
+        let r1 = w23_exec_ok(mut eng, "SELECT count(*), sum(c), sum(s) FROM (SELECT k, count(*) AS c, sum(v) AS s, avg(d), min(v), max(v) FROM t GROUP BY k)")?
+        assert w23_cell(r1, 0, 0) is .Int64(51)
+        assert w23_cell(r1, 1, 0) is .Int64(10000)
+        assert w23_cell(r1, 2, 0) is .Int64(49995000)
+
+        let r2 = w23_exec_ok(mut eng, "SELECT count(*), count(k), count(*) FILTER (WHERE v % 2 = 0), sum(v) FILTER (WHERE v < 10) FROM t")?
+        assert w23_cell(r2, 0, 0) is .Int64(10000)
+        assert w23_cell(r2, 1, 0) is .Int64(9900)
+        assert w23_cell(r2, 2, 0) is .Int64(5000)
+        assert w23_cell(r2, 3, 0) is .Int64(45)
+    }
+}
+
+test "w23 window csr monotonic sort elision and fused rn running sum" {
+    let n: u64 = 1000
+    let pcol = columnar.ColumnVector.with_capacity(.Int64, n)
+    let ocol = columnar.ColumnVector.with_capacity(.Int64, n)
+    let vcol = columnar.ColumnVector.with_capacity(.Int64, n)
+    for i in 0..n {
+        pcol.push_i64((i % 10).to_i64())
+        ocol.push_i64(i.to_i64())
+        vcol.push_i64(((i / 10) + 1).to_i64())
+    }
+    let ord_items: Vec<sqlparser.OrderItem> = [
+        sqlparser.OrderItem { expr: sqlparser.ExprId { raw: 0u32 }, desc: false, nulls_first: false, nulls_specified: false },
+    ]
+    let .Some((rn_col, sum_col)) = engine_expr.w23_eval_fused_rn_and_running_sum_i64(
+        [pcol], [ocol], ord_items.view_of(), vcol,
+    ) else {
+        assert false
+        return
+    }
+    assert rn_col.len == n
+    assert sum_col.len == n
+    // Row 0 is first in partition 0: rn=1, sum=1
+    assert rn_col.ints[0] == 1i64
+    assert sum_col.ints[0] == 1i64
+    // Row 990 is 100th in partition 0: rn=100, sum=1+2+...+100=5050
+    assert rn_col.ints[990] == 100i64
+    assert sum_col.ints[990] == 5050i64
+}
+
+test "w245 parallel projection, lateral alias, fused sibling windows, parallel topn, varchar hashagg, and cte join-agg fusion" {
+    let mem = s3fifo.MemoryStoreHandle.new()
+    defer s3fifo.MemoryStoreHandle.release(move mem)
+    let eng = Engine.new(s3fifo.CacheConfig { max_bytes: 32 * 1024 * 1024, chunk_size: 4096 })
+    defer Engine.release(move eng)
+    provide {
+        s3fifo.ObjectStore.Memory(move mem.inner.share()),
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks.Deterministic,
+    } {
+        // 1. Multi-chunk pure SELECT projection (>4 chunks = 10,000 rows) + lateral alias correctness
+        let p1 = w23_exec_ok(
+            mut eng,
+            "SELECT count(*), sum(k), sum(v), min(k), max(k) FROM (SELECT (i % 100) AS k, (i * 2) AS v FROM range(10000) r(i))",
+        )?
+        assert w23_cell(p1, 0, 0) is .Int64(10000)
+        assert w23_cell(p1, 1, 0) is .Int64(495000)
+        assert w23_cell(p1, 2, 0) is .Int64(99990000)
+        let lat = w23_exec_ok(
+            mut eng,
+            "SELECT sum(y) FROM (SELECT i + 1 AS x, x * 2 AS y FROM range(10000) r(i))",
+        )?
+        assert w23_cell(lat, 0, 0) is .Int64(100010000)
+
+        // 2. Shared CSR sibling windows (monotonic AND unsorted partitions) + differential check vs --without shared_window_sort
+        let w_mono = w23_exec_ok(
+            mut eng,
+            """
+            WITH t AS (SELECT (i % 20) AS p, i AS o, (i % 100) AS v FROM range(10000) r(i))
+            SELECT count(*), sum(rn), sum(rs), sum(cnt) FROM (
+                SELECT row_number() OVER (PARTITION BY p ORDER BY o) AS rn,
+                       sum(v) OVER (PARTITION BY p ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rs,
+                       count(*) OVER (PARTITION BY p ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cnt
+                FROM t
+            ) WHERE rn = 500
+            """,
+        )?
+        let w_unsort = w23_exec_ok(
+            mut eng,
+            """
+            WITH t AS (SELECT (i % 25) AS p, ((i * 2654435761) % 10000) AS o, (i % 50) AS v FROM range(10000) r(i))
+            SELECT count(*), sum(rs) FROM (
+                SELECT row_number() OVER (PARTITION BY p ORDER BY o) AS rn,
+                       sum(v) OVER (PARTITION BY p ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rs
+                FROM t
+            ) WHERE rn = 400
+            """,
+        )?
+        let _ = w23_exec_ok(mut eng, "SET duckblood_without = 'shared_window_sort,parallel_scan'")?
+        let w_mono_off = w23_exec_ok(
+            mut eng,
+            """
+            WITH t AS (SELECT (i % 20) AS p, i AS o, (i % 100) AS v FROM range(10000) r(i))
+            SELECT count(*), sum(rn), sum(rs), sum(cnt) FROM (
+                SELECT row_number() OVER (PARTITION BY p ORDER BY o) AS rn,
+                       sum(v) OVER (PARTITION BY p ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rs,
+                       count(*) OVER (PARTITION BY p ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cnt
+                FROM t
+            ) WHERE rn = 500
+            """,
+        )?
+        let w_unsort_off = w23_exec_ok(
+            mut eng,
+            """
+            WITH t AS (SELECT (i % 25) AS p, ((i * 2654435761) % 10000) AS o, (i % 50) AS v FROM range(10000) r(i))
+            SELECT count(*), sum(rs) FROM (
+                SELECT row_number() OVER (PARTITION BY p ORDER BY o) AS rn,
+                       sum(v) OVER (PARTITION BY p ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rs
+                FROM t
+            ) WHERE rn = 400
+            """,
+        )?
+        let _ = w23_exec_ok(mut eng, "RESET duckblood_without")?
+        assert w23_cell(w_mono, 0, 0).key_eq(w23_cell(w_mono_off, 0, 0))
+        assert w23_cell(w_mono, 1, 0).key_eq(w23_cell(w_mono_off, 1, 0))
+        assert w23_cell(w_mono, 2, 0).key_eq(w23_cell(w_mono_off, 2, 0))
+        assert w23_cell(w_mono, 3, 0).key_eq(w23_cell(w_mono_off, 3, 0))
+        assert w23_cell(w_unsort, 0, 0).key_eq(w23_cell(w_unsort_off, 0, 0))
+        assert w23_cell(w_unsort, 1, 0).key_eq(w23_cell(w_unsort_off, 1, 0))
+
+        // 3. Parallel Top-N streaming with ties, OFFSET, NULLS FIRST and NULLS LAST
+        let _ = w23_exec_ok(
+            mut eng,
+            "CREATE TABLE t_topn AS SELECT CASE WHEN i % 1000 = 0 THEN NULL ELSE ((i * 2654435761) % 2000) END AS k, i AS id FROM range(12000) r(i)",
+        )?
+        let tn_nf = w23_exec_ok(mut eng, "SELECT k, id FROM t_topn ORDER BY k DESC NULLS FIRST LIMIT 15 OFFSET 5")?
+        let tn_nl = w23_exec_ok(mut eng, "SELECT k, id FROM t_topn ORDER BY k ASC NULLS LAST LIMIT 15 OFFSET 3")?
+        let _ = w23_exec_ok(mut eng, "SET duckblood_without = 'topn_stream,parallel_scan'")?
+        let tn_nf_off = w23_exec_ok(mut eng, "SELECT k, id FROM t_topn ORDER BY k DESC NULLS FIRST LIMIT 15 OFFSET 5")?
+        let tn_nl_off = w23_exec_ok(mut eng, "SELECT k, id FROM t_topn ORDER BY k ASC NULLS LAST LIMIT 15 OFFSET 3")?
+        let _ = w23_exec_ok(mut eng, "RESET duckblood_without")?
+        for r in 0..15u64 {
+            assert w23_cell(tn_nf, 0, r).key_eq(w23_cell(tn_nf_off, 0, r))
+            assert w23_cell(tn_nl, 0, r).key_eq(w23_cell(tn_nl_off, 0, r))
+        }
+
+        // 4. Fused 5-agg dense i64 + Varchar HashAgg (short <=7B & long >=8B keys, incl. weak_hash_tags)
+        let d5 = w23_exec_ok(
+            mut eng,
+            """
+            WITH t AS (SELECT (i % 128) AS k, i AS v, (i * 0.5)::DOUBLE AS d FROM range(12000) r(i))
+            SELECT count(*), sum(c), sum(sv), min(mn), max(mx) FROM (
+                SELECT k, count(*) AS c, sum(v) AS sv, avg(d) AS ad, min(v) AS mn, max(v) AS mx FROM t GROUP BY k
+            )
+            """,
+        )?
+        assert w23_cell(d5, 0, 0) is .Int64(128)
+        assert w23_cell(d5, 1, 0) is .Int64(12000)
+        assert w23_cell(d5, 2, 0) is .Int64(71994000)
+        assert w23_cell(d5, 3, 0) is .Int64(0)
+        assert w23_cell(d5, 4, 0) is .Int64(11999)
+
+        let _ = w23_exec_ok(
+            mut eng,
+            "CREATE TABLE t_vstr AS SELECT CASE WHEN i % 2 = 0 THEN 's_' || CAST(i % 60 AS VARCHAR) ELSE 'long_group_key_' || CAST(i % 60 AS VARCHAR) END AS ks, i AS v FROM range(10000) r(i)",
+        )?
+        let vs_fast = w23_exec_ok(mut eng, "SELECT count(*), sum(c), sum(s) FROM (SELECT ks, count(*) AS c, sum(v) AS s FROM t_vstr GROUP BY ks)")?
+        let _ = w23_exec_ok(mut eng, "SET duckblood_weak_hash_tags = true")?
+        let vs_weak = w23_exec_ok(mut eng, "SELECT count(*), sum(c), sum(s) FROM (SELECT ks, count(*) AS c, sum(v) AS s FROM t_vstr GROUP BY ks)")?
+        let _ = w23_exec_ok(mut eng, "RESET duckblood_weak_hash_tags")?
+        assert w23_cell(vs_fast, 0, 0) is .Int64(60)
+        assert w23_cell(vs_fast, 1, 0) is .Int64(10000)
+        assert w23_cell(vs_fast, 2, 0) is .Int64(49995000)
+        assert w23_cell(vs_weak, 0, 0).key_eq(w23_cell(vs_fast, 0, 0))
+        assert w23_cell(vs_weak, 1, 0).key_eq(w23_cell(vs_fast, 1, 0))
+        assert w23_cell(vs_weak, 2, 0).key_eq(w23_cell(vs_fast, 2, 0))
+
+        // 5. CTE Equijoin-Agg Fusion (`COUNT(*)` and `SUM(l.lv + r.rv)`) vs disabled shortcut
+        let jc_fast = w23_exec_ok(
+            mut eng,
+            "WITH r AS (SELECT (i * 10) AS k, i AS rv FROM range(500) t(i)), l AS (SELECT i AS k, i AS lv FROM range(10000) t(i)) SELECT count(*) FROM l JOIN r ON l.k = r.k",
+        )?
+        let js_fast = w23_exec_ok(
+            mut eng,
+            "WITH r AS (SELECT i AS k, (i * 2) AS rv FROM range(500) t(i)), l AS (SELECT (i % 500) AS k, i AS lv FROM range(10000) t(i)) SELECT sum(l.lv + r.rv) FROM l JOIN r ON l.k = r.k",
+        )?
+        let _ = w23_exec_ok(mut eng, "SET duckblood_without = 'perfect_hash_join,parallel_scan'")?
+        let jc_off = w23_exec_ok(
+            mut eng,
+            "WITH r AS (SELECT (i * 10) AS k, i AS rv FROM range(500) t(i)), l AS (SELECT i AS k, i AS lv FROM range(10000) t(i)) SELECT count(*) FROM l JOIN r ON l.k = r.k",
+        )?
+        let js_off = w23_exec_ok(
+            mut eng,
+            "WITH r AS (SELECT i AS k, (i * 2) AS rv FROM range(500) t(i)), l AS (SELECT (i % 500) AS k, i AS lv FROM range(10000) t(i)) SELECT sum(l.lv + r.rv) FROM l JOIN r ON l.k = r.k",
+        )?
+        let _ = w23_exec_ok(mut eng, "RESET duckblood_without")?
+        assert w23_cell(jc_fast, 0, 0) is .Int64(500)
+        assert w23_cell(jc_fast, 0, 0).key_eq(w23_cell(jc_off, 0, 0))
+        assert w23_cell(js_fast, 0, 0).key_eq(w23_cell(js_off, 0, 0))
+    }
+}

@@ -1,0 +1,529 @@
+namespace duckblood.engine
+
+@derive(Copy)
+priv struct SelectExecFlags {
+    has_select_unnest: bool
+    all_bare_unnests: bool
+    agg_has_win: bool
+    lift_win_ob: bool
+}
+
+priv fn select_eval_const_bound_expr(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    expr_id: sqlparser.ExprId,
+    ctes: Map<str, TableData>,
+    outer_vals: Map<str, columnar.Value>,
+    allow_float: bool,
+) -> Option<u64> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} {
+    let sq = init_sq_cache(mut eng)
+    sq.outer_vals = outer_vals.clone()
+    let dummy_s = engine_expr.EvalScope.from_schema(columnar.Schema.new([]), "")
+    let dummy_c = columnar.DataChunk { columns: [], row_count: 1 }
+    let l_corr: Set<sqlparser.QueryId> = Set.new()
+    let body: Result<Option<u64>, engine_core.Error> = try {
+        materialize_expr_subqueries(mut eng, arena, expr_id, ctes, Set.new(), mut sq, mut l_corr)?
+        let lc = engine_expr.eval_expr_chunk_full(arena, expr_id, dummy_s, dummy_c, eng.fts_indexes, sq)?
+        match lc.get_value(0) {
+            .Int64(x) if x >= 0 => .Some(x.to_u64())
+            .Float64(f) if allow_float && std.f64.is_finite(f) && f >= 0.0 && f < 9_223_372_036_854_775_808.0 => .Some(f.to_u64())
+            _ => .None
+        }
+    }
+    match body { .Ok(v) => v, .Err(_) => .None }
+}
+
+priv fn select_compute_range_cap_opt(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    stmt: sqlparser.SelectStmt,
+    ctes: Map<str, TableData>,
+    outer_vals: Map<str, columnar.Value>,
+    scan_empty: bool,
+    fast_src_empty: bool,
+    has_win_early: bool,
+) -> Option<u64> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} {
+    if scan_empty { return .Some(0u64) }
+    if fast_src_empty && (stmt.limit_expr.is_some() || stmt.offset_expr.is_some()) { return .None }
+    let eligible = stmt.where_expr.is_none()
+        && !has_win_early
+        && stmt.order_by.is_empty() && !stmt.order_by_all
+        && stmt.group_by.is_empty() && !stmt.group_by_all && stmt.grouping_sets.is_empty()
+        && stmt.having.is_none()
+        && !stmt.distinct && stmt.distinct_on.is_empty()
+        && !stmt.limit_percent && stmt.sample.is_none()
+        && (stmt.limit.is_some() || stmt.limit_expr.is_some())
+    if !eligible { return .None }
+    let lim_val: Option<u64> = if stmt.limit_expr is .Some(le) {
+        select_eval_const_bound_expr(mut eng, arena, le, ctes, outer_vals, true)
+    } else {
+        stmt.limit
+    }
+    let off_val: u64 = if stmt.offset_expr is .Some(oe) {
+        select_eval_const_bound_expr(mut eng, arena, oe, ctes, outer_vals, false) ?? 0u64
+    } else {
+        stmt.offset ?? 0
+    }
+    if lim_val is .Some(lv) { .Some(lv.saturating_add(off_val)) } else { .None }
+}
+
+priv fn select_try_empty_cte_shortcircuit(
+    arena: sqlparser.AstArena,
+    stmt: sqlparser.SelectStmt,
+    ctes: Map<str, TableData>,
+) -> Option<QueryResult> {
+    if !stmt.ctes.is_empty() || !stmt.group_by.is_empty() || stmt.group_by_all
+        || !stmt.grouping_sets.is_empty() || stmt.having.is_some()
+        || stmt.where_expr.is_some() || stmt.qualify.is_some() || stmt.items.is_empty()
+    {
+        return .None
+    }
+    let .Some(tr_fast) = stmt.from else { return .None }
+    let .Table { name: fnm, .. } = arena.table_refs[tr_fast.raw.to_u64()] else { return .None }
+    let fkey = Engine.table_key(fnm)
+    let .Some(cte_t) = ctes.get_view(fkey) else { return .None }
+    if !cte_t.chunks.is_empty() { return .None }
+    for it in stmt.items {
+        if arena.exprs[it.expr.raw.to_u64()] is .Star { .. }
+            || arena.exprs[it.expr.raw.to_u64()] is .Columns { .. }
+            || engine_expr.exec_expr_has_aggregate(arena, it.expr)
+        {
+            return .None
+        }
+    }
+    let fdefs: Vec<columnar.ColumnDef> = Vec.with_capacity(stmt.items.len())
+    for fi in 0..stmt.items.len() {
+        let fit = stmt.items[fi]
+        let nm = if !fit.alias.is_empty() { fit.alias.clone() } else { expr_default_name(arena, fit.expr, fi) }
+        fdefs.push(columnar.ColumnDef { name: move nm, ty: .Int64 })
+    }
+    .Some(QueryResult {
+        schema: columnar.Schema.new(move fdefs)
+        chunks: []
+        stats: QueryStats {}
+    })
+}
+
+priv fn select_eval_ungrouped_lifted_outer_aggs(
+    mut eng: Engine,
+    work_arena: sqlparser.AstArena,
+    eff_stmt: sqlparser.SelectStmt,
+    lifted_outer_aggs: [(str, sqlparser.ExprId)],
+    scope: engine_expr.EvalScope,
+    filtered_chunks: [columnar.DataChunk],
+    ctes: Map<str, TableData>,
+    mut eff_outer_vals: Map<str, columnar.Value>,
+    mut sq_cache: engine_expr.SubqueryCache,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let lift_stmt = eff_stmt.clone()
+    lift_stmt.having = .None
+    lift_stmt.order_by = []
+    lift_stmt.order_by_all = false
+    lift_stmt.distinct = false
+    lift_stmt.distinct_on = []
+    lift_stmt.qualify = .None
+    lift_stmt.limit = .None
+    lift_stmt.limit_expr = .None
+    lift_stmt.offset = .None
+    lift_stmt.offset_expr = .None
+    let lift_items: Vec<sqlparser.SelectItem> = Vec.with_capacity(lifted_outer_aggs.len())
+    for la in lifted_outer_aggs {
+        lift_items.push(sqlparser.SelectItem { expr: la.1, alias: la.0.clone() })
+    }
+    lift_stmt.items = move lift_items
+    let (_, lift_chunks) = exec_hash_aggregate(
+        mut eng, work_arena, lift_stmt, scope, filtered_chunks, sq_cache, ctes, eff_outer_vals, Set.new(),
+    )?
+    for li in 0..lifted_outer_aggs.len() {
+        let lv: columnar.Value = if !lift_chunks.is_empty() && lift_chunks[0].row_count > 0 && li < lift_chunks[0].columns.len() {
+            lift_chunks[0].columns[li].get_value(0)
+        } else {
+            .Null
+        }
+        let uk = sqlparser.to_upper_ascii(lifted_outer_aggs[li].0)
+        eff_outer_vals.insert(uk.clone(), lv.clone())
+        sq_cache.outer_vals.insert(move uk, move lv)
+    }
+}
+
+priv fn select_stmt_has_implicit_agg(
+    work_arena: sqlparser.AstArena,
+    eff_stmt: sqlparser.SelectStmt,
+) -> bool {
+    for it in eff_stmt.items {
+        if engine_expr.exec_expr_has_aggregate(work_arena, it.expr)
+            || expr_has_agg_inside_window(work_arena, it.expr, eff_stmt.named_windows.view_of(), 0u32)
+        {
+            return true
+        }
+        let tmp_aggs: Vec<engine_expr.AggSpec> = []
+        collect_agg_specs(work_arena, it.expr, mut tmp_aggs)
+        if !tmp_aggs.is_empty() { return true }
+    }
+    if eff_stmt.qualify is .Some(qid_chk)
+        && (engine_expr.exec_expr_has_aggregate(work_arena, qid_chk)
+            || expr_has_agg_inside_window(work_arena, qid_chk, eff_stmt.named_windows.view_of(), 0u32))
+    {
+        return true
+    }
+    for ob_chk in eff_stmt.order_by {
+        if expr_has_agg_inside_window(work_arena, ob_chk.expr, eff_stmt.named_windows.view_of(), 0u32) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn select_detect_is_agg_and_validate(
+    work_arena: sqlparser.AstArena,
+    eff_stmt: sqlparser.SelectStmt,
+    has_lifted_outer_aggs: bool,
+) -> bool fails { engine_core.Error } {
+    let is_agg = !eff_stmt.group_by.is_empty()
+        || eff_stmt.group_by_all
+        || !eff_stmt.grouping_sets.is_empty()
+        || eff_stmt.having.is_some()
+        || has_lifted_outer_aggs
+        || select_stmt_has_implicit_agg(work_arena, eff_stmt)
+    if is_agg { return true }
+    for it in eff_stmt.items {
+        if expr_has_grouping_fn(work_arena, it.expr) {
+            fail .Bind { message: "Binder Error: GROUPING statement cannot be used without groups" }
+        }
+    }
+    for o in eff_stmt.order_by {
+        if expr_has_grouping_fn(work_arena, o.expr) {
+            fail .Bind { message: "Binder Error: GROUPING statement cannot be used without groups" }
+        }
+    }
+    false
+}
+
+priv fn select_find_empty_struct_keys(
+    filtered_chunks: [columnar.DataChunk],
+    eci: u64,
+) -> Vec<str> {
+    let skeys: Vec<str> = []
+    for ch in filtered_chunks {
+        for r in 0..ch.row_count {
+            let .Varchar(s) = ch.columns[eci].get_value(r) else { continue }
+            if !s.trim().starts_with("{") { continue }
+            if engine_expr.parse_json_object(s.trim()) is .Some(entries) {
+                for e in entries { skeys.push(e.0.clone()) }
+                return skeys
+            }
+        }
+    }
+    skeys
+}
+
+priv fn select_expand_empty_star_items(
+    mut work_arena: sqlparser.AstArena,
+    scope: engine_expr.EvalScope,
+    filtered_chunks: [columnar.DataChunk],
+    mut eff_stmt: sqlparser.SelectStmt,
+) fails { engine_core.Error } {
+    let has_empty_star = for it in eff_stmt.items {
+        if work_arena.exprs[it.expr.raw.to_u64()] is .Star { table: "\x01EMPTY", .. } { break true }
+    } else {
+        false
+    }
+    if !has_empty_star { return }
+    let empty_ci: Option<u64> = for ci in 0..scope.schema.len() {
+        if scope.schema.columns[ci].name.is_empty() { break .Some(ci) }
+    } else {
+        .None
+    }
+    let new_items: Vec<sqlparser.SelectItem> = []
+    for it in eff_stmt.items {
+        if !(work_arena.exprs[it.expr.raw.to_u64()] is .Star { table: "\x01EMPTY", .. }) {
+            new_items.push(it.clone())
+            continue
+        }
+        let .Some(eci) = empty_ci else {
+            fail .Bind { message: "Binder Error: Referenced table \"\" not found!" }
+        }
+        let skeys = select_find_empty_struct_keys(filtered_chunks, eci)
+        let base_cref = work_arena.add_expr(.ColumnRef { table: scope.qualifiers[eci].clone(), name: "" })
+        for sk in skeys {
+            let fa = work_arena.add_expr(.FieldAccess { expr: base_cref, field: sk.clone() })
+            new_items.push(sqlparser.SelectItem { expr: fa, alias: sk.clone() })
+        }
+    }
+    eff_stmt.items = move new_items
+}
+
+priv fn select_decorrelate_post_where(
+    mut eng: Engine,
+    mut work_arena: sqlparser.AstArena,
+    eff_stmt: sqlparser.SelectStmt,
+    is_agg: bool,
+    has_explicit_groups: bool,
+    mut scope: engine_expr.EvalScope,
+    mut filtered_chunks: Vec<columnar.DataChunk>,
+    ctes: Map<str, TableData>,
+    eff_outer_vals: Map<str, columnar.Value>,
+    sq_cache: engine_expr.SubqueryCache,
+    corr_queries: Set<sqlparser.QueryId>,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    if !is_agg {
+        for it in eff_stmt.items {
+            let irefs = collect_expr_subquery_refs(work_arena, it.expr)
+            if has_any_corr(irefs, corr_queries) {
+                precompute_corr_subqueries(
+                    mut eng, mut work_arena, it.expr, mut scope, mut filtered_chunks,
+                    ctes, eff_outer_vals, sq_cache, corr_queries, false,
+                )?
+            }
+        }
+        return
+    }
+    let gb_alias_names: Set<str> = Set.new()
+    for ge in eff_stmt.group_by {
+        let grefs = collect_expr_subquery_refs(work_arena, ge)
+        if has_any_corr(grefs, corr_queries) {
+            precompute_corr_subqueries(
+                mut eng, mut work_arena, ge, mut scope, mut filtered_chunks,
+                ctes, eff_outer_vals, sq_cache, corr_queries, true,
+            )?
+        }
+        if work_arena.exprs[ge.raw.to_u64()] is .ColumnRef { table: "", name: gn } {
+            let _ = gb_alias_names.insert(sqlparser.to_upper_ascii(gn))
+        }
+    }
+    for it in eff_stmt.items {
+        let irefs = collect_expr_subquery_refs(work_arena, it.expr)
+        if !has_any_corr(irefs, corr_queries) { continue }
+        let is_gb_alias = !it.alias.is_empty() && gb_alias_names.contains(sqlparser.to_upper_ascii(it.alias))
+        let is_agg_arg = engine_expr.exec_expr_has_aggregate(work_arena, it.expr)
+        if !has_explicit_groups || is_gb_alias || is_agg_arg {
+            precompute_corr_subqueries(
+                mut eng, mut work_arena, it.expr, mut scope, mut filtered_chunks,
+                ctes, eff_outer_vals, sq_cache, corr_queries, true,
+            )?
+        }
+    }
+}
+
+priv fn select_validate_gb_unnest_specs(
+    work_arena: sqlparser.AstArena,
+    gb_u_specs: [LiftedUnnestSpec],
+) fails { engine_core.Error } {
+    for sp in gb_u_specs {
+        match work_arena.exprs[sp.arg_expr.raw.to_u64()] {
+            .StructLit(_) => fail .Bind { message: "Binder Error: UNNEST of struct cannot be used in GROUP BY clause" }
+            .FuncCall { name: sfn, .. } if sfn == "STRUCT_PACK" || sfn == "ROW" =>
+                fail .Bind { message: "Binder Error: UNNEST of struct cannot be used in GROUP BY clause" }
+            _ => {}
+        }
+    }
+}
+
+priv fn select_rewrite_stmt_gb_unnests(
+    mut work_arena: sqlparser.AstArena,
+    gb_u_specs: [LiftedUnnestSpec],
+    mut eff_stmt: sqlparser.SelectStmt,
+) {
+    for ii in 0..eff_stmt.items.len() {
+        if eff_stmt.items[ii].alias.is_empty() && expr_has_unnest_call(work_arena, eff_stmt.items[ii].expr, 0u32) {
+            eff_stmt.items[ii].alias = expr_default_name(work_arena, eff_stmt.items[ii].expr, ii)
+        }
+        eff_stmt.items[ii].expr = replace_matching_unnests_in_expr(mut work_arena, eff_stmt.items[ii].expr, gb_u_specs, 0u32)
+    }
+    if eff_stmt.having is .Some(hv) {
+        eff_stmt.having = .Some(replace_matching_unnests_in_expr(mut work_arena, hv, gb_u_specs, 0u32))
+    }
+    for ob in mut eff_stmt.order_by {
+        ob.expr = replace_matching_unnests_in_expr(mut work_arena, ob.expr, gb_u_specs, 0u32)
+    }
+}
+
+priv fn select_expand_group_by_unnest(
+    mut eng: Engine,
+    mut work_arena: sqlparser.AstArena,
+    mut eff_stmt: sqlparser.SelectStmt,
+    mut scope: engine_expr.EvalScope,
+    mut filtered_chunks: Vec<columnar.DataChunk>,
+    sq_cache: engine_expr.SubqueryCache,
+) fails { engine_core.Error } {
+    if eff_stmt.group_by_all {
+        for it in eff_stmt.items {
+            if !engine_expr.exec_expr_has_aggregate(work_arena, it.expr)
+                && !engine_expr.expr_has_window(work_arena, it.expr)
+                && expr_has_unnest_call(work_arena, it.expr, 0u32)
+            {
+                fail .Bind { message: "Binder Error: Cannot group on an UNNEST or UNLIST clause" }
+            }
+        }
+    }
+    if eff_stmt.group_by.is_empty() { return }
+    let resolved_gb_for_u: Vec<sqlparser.ExprId> = Vec.with_capacity(eff_stmt.group_by.len())
+    let any_gb_unnest = false
+    for ge in eff_stmt.group_by {
+        let rge = resolve_group_expr(work_arena, ge, eff_stmt.items.view_of(), scope)
+        if expr_has_unnest_call(work_arena, rge, 0u32) {
+            any_gb_unnest = true
+            if engine_expr.exec_expr_has_aggregate(work_arena, rge) {
+                fail .Bind { message: "Binder Error: GROUP BY clause cannot contain aggregates!" }
+            }
+            if engine_expr.expr_has_window(work_arena, rge) {
+                fail .Bind { message: "Binder Error: GROUP BY clause cannot contain window functions!" }
+            }
+        }
+        resolved_gb_for_u.push(rge)
+    }
+    if !any_gb_unnest { return }
+    let gb_u_specs: Vec<LiftedUnnestSpec> = []
+    let new_gb_exprs: Vec<sqlparser.ExprId> = Vec.with_capacity(resolved_gb_for_u.len())
+    for rge in resolved_gb_for_u {
+        new_gb_exprs.push(lift_unnests_in_expr(mut work_arena, rge, "__unnest_gb", true, mut gb_u_specs, 0u32))
+    }
+    if gb_u_specs.is_empty() { return }
+    select_validate_gb_unnest_specs(work_arena, gb_u_specs.view_of())?
+    let flat_gb_in = flatten_chunks(scope.schema, filtered_chunks.view_of())
+    let nr_gb_in = flat_gb_in.row_count
+    let pre = select_init_unnest_pre_cols(flat_gb_in, scope, gb_u_specs.len())
+    let pre_cols = move pre.cols
+    let pre_is_u = move pre.is_u
+    let pre_rec = move pre.rec
+    let pre_names = move pre.names
+    let pre_quals = move pre.quals
+    for sp in gb_u_specs {
+        let ucol = eval_expr_chunk_seq_safe(mut eng, work_arena, sp.arg_expr, scope, flat_gb_in, sq_cache)?
+        if select_col_has_struct_str(ucol, nr_gb_in) {
+            fail .Bind { message: "Binder Error: UNNEST of struct cannot be used in GROUP BY clause" }
+        }
+        pre_cols.push(move ucol)
+        pre_is_u.push(true)
+        pre_rec.push(sp.is_recursive)
+        pre_names.push(sp.col_name.clone())
+        pre_quals.push("")
+    }
+    let (exp_schema, exp_chunks) = expand_unnest_columns(
+        pre_cols.view_of(), nr_gb_in, pre_is_u.view_of(), pre_rec.view_of(), pre_names.view_of(),
+    )
+    while pre_quals.len() < exp_schema.len() { pre_quals.push("") }
+    scope = engine_expr.EvalScope { schema: exp_schema, qualifiers: move pre_quals }
+    filtered_chunks = exp_chunks
+    eff_stmt.group_by = move new_gb_exprs
+    select_rewrite_stmt_gb_unnests(mut work_arena, gb_u_specs.view_of(), mut eff_stmt)
+}
+
+priv fn select_items_all_bare_unnests(
+    work_arena: sqlparser.AstArena,
+    items: [sqlparser.SelectItem],
+) -> bool {
+    for it in items {
+        if !expr_has_unnest_call(work_arena, it.expr, 0u32) { continue }
+        let is_bare = match work_arena.exprs[it.expr.raw.to_u64()] {
+            .FuncCall { name: ufn, args: uargs, .. } if ufn == "UNNEST" && uargs.len() == 1 =>
+                !expr_has_unnest_call(work_arena, uargs[0], 0u32)
+            _ => false
+        }
+        if !is_bare { return false }
+    }
+    true
+}
+
+priv fn select_agg_has_non_proj_order_by(
+    work_arena: sqlparser.AstArena,
+    eff_stmt: sqlparser.SelectStmt,
+) -> bool {
+    if eff_stmt.order_by.is_empty() || eff_stmt.order_by_all || eff_stmt.distinct || !eff_stmt.distinct_on.is_empty() {
+        return false
+    }
+    let item_names_up: Set<str> = Set.new()
+    for it in eff_stmt.items {
+        if !it.alias.is_empty() {
+            let _ = item_names_up.insert(sqlparser.to_upper_ascii(it.alias))
+        } else if work_arena.exprs[it.expr.raw.to_u64()] is .ColumnRef { name: cn, .. } {
+            let _ = item_names_up.insert(sqlparser.to_upper_ascii(cn))
+        }
+    }
+    for ob in eff_stmt.order_by {
+        match work_arena.exprs[ob.expr.raw.to_u64()] {
+            .LiteralInt(_) | .PositionalCol(_) => {}
+            .ColumnRef { table: obt, name: obn } => {
+                if !obt.is_empty() || !item_names_up.contains(sqlparser.to_upper_ascii(obn)) { return true }
+            }
+            _ => return true
+        }
+    }
+    false
+}
+
+priv fn select_validate_gba_aliased_rowid_ob(
+    work_arena: sqlparser.AstArena,
+    eff_stmt: sqlparser.SelectStmt,
+) fails { engine_core.Error } {
+    if !eff_stmt.group_by_all || eff_stmt.order_by.is_empty() { return }
+    let aliased_rowid_only = for it in eff_stmt.items {
+        if !it.alias.is_empty() && sqlparser.to_upper_ascii(it.alias) != "ROWID" {
+            if work_arena.exprs[it.expr.raw.to_u64()] is .ColumnRef { table: rt, name: rn }
+                && rt.is_empty() && sqlparser.to_upper_ascii(rn) == "ROWID"
+            {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if !aliased_rowid_only { return }
+    for ob in eff_stmt.order_by {
+        if w28_expr_has_qualified_rowid(work_arena, ob.expr, 0u32) {
+            fail .Bind { message: "Binder Error: GROUP BY ALL will only group entries in the SELECT list" }
+        }
+    }
+}
+
+priv fn select_analyze_exec_flags(
+    work_arena: sqlparser.AstArena,
+    eff_stmt: sqlparser.SelectStmt,
+    is_agg: bool,
+) -> SelectExecFlags fails { engine_core.Error } {
+    let has_select_unnest = for it in eff_stmt.items {
+        if expr_has_unnest_call(work_arena, it.expr, 0u32) { break true }
+    } else {
+        false
+    }
+    let all_bare_unnests = has_select_unnest
+        && !has_window_item(work_arena, eff_stmt.items.view_of())
+        && eff_stmt.qualify.is_none()
+        && select_items_all_bare_unnests(work_arena, eff_stmt.items.view_of())
+    let has_win_ob = for ob in eff_stmt.order_by {
+        if engine_expr.expr_has_window(work_arena, ob.expr) { break true }
+    } else {
+        false
+    }
+    let has_grp_ob = for ob in eff_stmt.order_by {
+        if expr_has_grouping_fn(work_arena, ob.expr) { break true }
+    } else {
+        false
+    }
+    let agg_has_win = is_agg && !has_select_unnest
+        && (has_window_item(work_arena, eff_stmt.items.view_of()) || eff_stmt.qualify.is_some() || has_win_ob)
+    let has_non_proj_ob = agg_has_win && select_agg_has_non_proj_order_by(work_arena, eff_stmt)
+    select_validate_gba_aliased_rowid_ob(work_arena, eff_stmt)?
+    let lift_win_ob = has_win_ob || (agg_has_win && (has_grp_ob || has_non_proj_ob))
+    SelectExecFlags { has_select_unnest, all_bare_unnests, agg_has_win, lift_win_ob }
+}
