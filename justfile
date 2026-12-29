@@ -45,10 +45,30 @@ audit base="origin/main" *args: xtask-build
     bandage audit --base "{{base}}"
     .tmp/xtask arch-check {{args}}
 
-# Build pure-Blood developer tooling CLI into .tmp/xtask
+# Build pure-Blood developer tooling CLI into .tmp/xtask (cached via mtime staleness guard)
 xtask-build:
-    mkdir -p .tmp
-    blood build duckblood_xtask.main -o .tmp/xtask
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p .tmp/build/dev
+    output=".tmp/build/dev/xtask"
+    stale=0
+    if [[ ! -x .tmp/xtask ]]; then
+        stale=1
+    elif [[ -f workspace.blood && workspace.blood -nt .tmp/xtask ]]; then
+        stale=1
+    elif [[ -f package.blood && package.blood -nt .tmp/xtask ]]; then
+        stale=1
+    elif [[ -n "$(find tools/xtask -type f -newer .tmp/xtask -print -quit)" ]]; then
+        stale=1
+    fi
+    if [[ "$stale" -eq 1 ]]; then
+        scripts/blood-slot.sh blood build --dev duckblood_xtask.main -o "$output"
+        staged=$(mktemp .tmp/.xtask.XXXXXX)
+        trap 'rm -f "$staged"' EXIT
+        cp -p "$output" "$staged"
+        touch "$staged"
+        mv -f "$staged" .tmp/xtask
+    fi
 
 # Run all Blood unit, object-cache, Parquet, SQL, and HTTP Range tests (file-targeted via xtask)
 alias t := test
