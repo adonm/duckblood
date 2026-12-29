@@ -1,0 +1,1092 @@
+namespace engine_expr
+
+priv fn eval_expr_chunk_depth(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: EvalScope,
+    chunk: columnar.DataChunk,
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: SubqueryCache,
+    depth: u32,
+    max_depth: u32,
+) -> columnar.ColumnVector fails { engine_core.Error } {
+    if depth > max_depth {
+        fail .Exec { message: "Binder Error: Max expression depth limit exceeded" }
+    }
+    let next_d = depth + 1u32
+    let n = chunk.row_count
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralNull | .DefaultVal => columnar.ColumnVector.constant(.Null, n)
+        .LiteralBool(b) => columnar.ColumnVector.constant(.Bool(b), n)
+        .LiteralInt(i) => columnar.ColumnVector.constant(.Int64(i), n)
+        .LiteralFloat(s) => {
+            // Preserve exact >64-bit integer strings and wide decimal literals without losing precision through f64
+            let t = trim_sql_ws(s)
+            if is_pure_integer_str(t) {
+                if (try std.num.parse_i64(t)).ok() is .Some(iv) {
+                    return columnar.ColumnVector.constant(.Int64(iv), n)
+                }
+                return columnar.ColumnVector.constant(.Varchar(move t), n)
+            }
+            if !t.contains("e") && !t.contains("E") && t.contains(".") {
+                let tb: [u8] = t
+                let dot_p = tb.len()
+                let sig_int: u64 = 0
+                let frac_d: u64 = 0
+                let seen_nz = false
+                for ci in 0..tb.len() {
+                    let c = tb[ci]
+                    if c == '.' {
+                        dot_p = ci
+                    } else if c >= '0' && c <= '9' {
+                        if ci < dot_p {
+                            if seen_nz || c != '0' {
+                                seen_nz = true
+                                sig_int += 1
+                            }
+                        } else {
+                            frac_d += 1
+                        }
+                    }
+                }
+                let lit_w = std.num.max(sig_int + frac_d, frac_d + 1u64)
+                let eff_max = effective_max_decimal_width(sq_cache)
+                if lit_w > eff_max {
+                    fail .Bind {
+                        message: "Binder Error: Decimal literal of $lit_w digits exceeds the maximum DECIMAL width of $eff_max (SET max_decimal_width to allow wider decimals)"
+                    }
+                }
+                if lit_w > 15u64 {
+                    return columnar.ColumnVector.constant(.Varchar(move t), n)
+                }
+            }
+            let tu = sqlparser.to_upper_ascii(t)
+            if tu == "-NAN" {
+                return columnar.ColumnVector.constant(.Float64(std.f64.from_bits(std.f64.to_bits(std.f64.NAN) | 0x8000_0000_0000_0000u64)), n)
+            }
+            if tu == "NAN" || tu == "+NAN" {
+                return columnar.ColumnVector.constant(.Float64(std.f64.NAN), n)
+            }
+            let f = (try std.num.parse_f64(t)).ok() ?? 0.0
+            columnar.ColumnVector.constant(.Float64(f), n)
+        }
+        .LiteralStr(s) => columnar.ColumnVector.constant(.Varchar(s.clone()), n)
+        .LiteralDate(s) => {
+            if cast_value_to_date_or_ts_special(.Varchar(s.clone()), true) is .Some(dv) {
+                return columnar.ColumnVector.constant(dv, n)
+            }
+            let d: i64 = match parse_strict_calendar_date_detailed(s) {
+                .Ok(days) => days
+                .Err(_) => match parse_date_days_ext(s) {
+                    .Some(days) => {
+                        let u = sqlparser.to_upper_ascii(s.trim())
+                        if u.ends_with("(BC)") || u.ends_with(" BC") {
+                            fail .Exec { message: "Conversion Error: date field value out of range: \"$s\"" }
+                        }
+                        days
+                    }
+                    .None => fail .Exec { message: "Conversion Error: date field value out of range: \"$s\"" }
+                }
+            }
+            columnar.ColumnVector.constant(.Date(d), n)
+        }
+        .LiteralTimestamp(s) => {
+            if cast_value_to_date_or_ts_special(.Varchar(s.clone()), false) is .Some(tv) {
+                return columnar.ColumnVector.constant(tv, n)
+            }
+            if strip_trailing_alpha_tz_suffix(s) is .Some(naive_s) {
+                let us = match parse_literal_timestamp_us(naive_s, sq_cache) {
+                    .Some(u) => u
+                    .None => match parse_timestamp_us_str(naive_s) {
+                        .Some((u, _)) => u
+                        .None => fail .Exec { message: "Conversion Error: timestamp field value out of range: \"$s\"" }
+                    }
+                }
+                return columnar.ColumnVector.constant(.Timestamp(us), n)
+            }
+            let has_tz = string_has_explicit_tz_suffix(s)
+            let is_ns = string_has_gt6_frac_digits(s)
+            if has_tz {
+                match parse_timestamp_with_tz_ns(s, is_ns, false, false, true, false, sq_cache) {
+                    .Ok((us, rem_ns)) => {
+                        let fv = format_timestamptz_literal_session(us, if is_ns { rem_ns } else { 0 }, sq_cache)?
+                        return columnar.ColumnVector.constant(fv, n)
+                    }
+                    .Err(msg) => fail .Exec { message: msg }
+                }
+            }
+            let us = match parse_literal_timestamp_us(s, sq_cache) {
+                .Some(u) => u
+                .None => match parse_timestamp_us_str(s) {
+                    .Some((u, _)) => u
+                    .None => fail .Exec { message: "Conversion Error: timestamp field value out of range: \"$s\"" }
+                }
+            }
+            columnar.ColumnVector.constant(.Timestamp(us), n)
+        }
+        .LiteralInterval { months, days, micros } => {
+            columnar.ColumnVector.constant(.Varchar(format_interval(months, days, micros)), n)
+        }
+        .DynamicInterval { amount, unit } => {
+            let amt_col = eval_expr_chunk_depth(arena, amount, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+            let out = columnar.ColumnVector.with_capacity(.Varchar, n)
+            for r in 0..n {
+                let av = amt_col.get_value(r)
+                if av is .Null {
+                    out.push_null()
+                } else if interval_from_value_unit(av, unit) is .Some((mo, dy, us)) {
+                    out.push_str(format_interval(mo, dy, us))
+                } else if interval_from_amount_unit(0, unit).is_none() {
+                    fail .Exec { message: "unknown INTERVAL unit '$unit'" }
+                } else {
+                    fail .Exec { message: "Out of Range Error: Interval value out of range" }
+                }
+            }
+            out
+        }
+        .ListLit(elems) => {
+            let geom_gj = session_geom_is_geojson(sq_cache)
+            let elem_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(elems.len())
+            let elem_eids: Vec<Option<sqlparser.ExprId>> = Vec.with_capacity(elems.len())
+            let elem_sql_tys: Vec<str> = Vec.with_capacity(elems.len())
+            for el in elems {
+                match arena.exprs[el.raw.to_u64()] {
+                    .Columns { .. } => {
+                        let matched = match_columns_expr_with_settings(arena, el, scope, sq_cache.settings)?
+                        for cn in matched {
+                            if scope.resolve_column("", cn) is .Some(ci) {
+                                elem_cols.push(chunk_col_or_null(chunk, scope, ci))
+                                elem_eids.push(.None)
+                                elem_sql_tys.push(lookup_col_sql_type_borrow(sq_cache.settings, scope.qualifiers[ci], scope.schema.columns[ci].name, scope))
+                            }
+                        }
+                    }
+                    .Star { table, exclude, .. } => {
+                        let excl_idx = resolve_star_excluded_indices(scope, table, exclude.view_of())?
+                        let up_tbl = sqlparser.to_upper_ascii(table)
+                        for ci in 0..scope.schema.len() {
+                            if excl_idx.contains(ci) { continue }
+                            if !up_tbl.is_empty() && sqlparser.to_upper_ascii(scope.qualifiers[ci]) != up_tbl {
+                                continue
+                            }
+                            elem_cols.push(chunk_col_or_null(chunk, scope, ci))
+                            elem_eids.push(.None)
+                            elem_sql_tys.push(lookup_col_sql_type_borrow(sq_cache.settings, scope.qualifiers[ci], scope.schema.columns[ci].name, scope))
+                        }
+                    }
+                    _ => {
+                        elem_cols.push(eval_expr_chunk_depth(arena, el, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?)
+                        elem_eids.push(.Some(el))
+                        elem_sql_tys.push("")
+                    }
+                }
+            }
+            let has_inet_el = for ee in elem_eids {
+                if ee is .Some(eid_el) && resolve_expr_sql_type(arena, eid_el, scope, sq_cache) == "INET" {
+                    break true
+                }
+            } else {
+                false
+            }
+            if has_inet_el {
+                for ei in 0..elem_cols.len() {
+                    if !(elem_cols[ei].ty is .Varchar || elem_cols[ei].ty is .Null) {
+                        fail .Bind {
+                            message: "Conversion Error: Unimplemented type for cast (${elem_cols[ei].ty.label()} -> INET)",
+                        }
+                    }
+                }
+            }
+            let has_named_struct_el = for ee in elem_eids {
+                if ee is .Some(eid_el) && (
+                    arena.exprs[eid_el.raw.to_u64()] is .StructLit(_)
+                        || resolve_expr_sql_type(arena, eid_el, scope, sq_cache).starts_with("STRUCT(")
+                ) {
+                    break true
+                }
+            } else {
+                false
+            }
+            let has_tuple_el = for ee in elem_eids {
+                if ee is .Some(eid_el) && (
+                    arena.exprs[eid_el.raw.to_u64()] is .TupleLit(_)
+                        || (arena.exprs[eid_el.raw.to_u64()] is .FuncCall { name: rfn, .. } && rfn == "ROW")
+                ) {
+                    break true
+                }
+            } else {
+                false
+            }
+            let out = columnar.ColumnVector.with_capacity(.Varchar, n)
+            for r in 0..n {
+                let sample_struct_v: columnar.Value = if has_named_struct_el && has_tuple_el {
+                    let found_s: columnar.Value = .Null
+                    for ei in 0..elem_cols.len() {
+                        if elem_eids[ei] is .Some(eid_el) && (
+                            arena.exprs[eid_el.raw.to_u64()] is .StructLit(_)
+                                || resolve_expr_sql_type(arena, eid_el, scope, sq_cache).starts_with("STRUCT(")
+                        ) {
+                            let sv = elem_cols[ei].get_value(r)
+                            if !(sv is .Null) {
+                                found_s = move sv
+                                break
+                            }
+                        }
+                    }
+                    move found_s
+                } else {
+                    .Null
+                }
+                let parts: Vec<str> = Vec.with_capacity(elem_cols.len())
+                for ei in 0..elem_cols.len() {
+                    let ev0 = elem_cols[ei].get_value(r)
+                    let ev = if has_inet_el && ev0 is .Varchar(_) {
+                        cast_value_to_inet(ev0, false)? ?? .Null
+                    } else if !(sample_struct_v is .Null) && elem_eids[ei] is .Some(eid_el) && (
+                        arena.exprs[eid_el.raw.to_u64()] is .TupleLit(_)
+                            || (arena.exprs[eid_el.raw.to_u64()] is .FuncCall { name: rfn, .. } && rfn == "ROW")
+                    ) {
+                        types_w23_coerce_row_to_sample_struct(ev0, sample_struct_v, "")
+                    } else {
+                        move ev0
+                    }
+                    let ps = match ev {
+                        .Float64(fx) => if !std.f64.is_finite(fx) {
+                            if std.f64.is_nan(fx) {
+                                if (std.f64.to_bits(fx) >> 63u64) == 1u64 { "-nan" } else { "nan" }
+                            } else if fx < 0.0 {
+                                "-inf"
+                            } else {
+                                "inf"
+                            }
+                        } else if fx == 0.0 && (std.f64.to_bits(fx) >> 63u64) == 1u64 {
+                            "-0.0"
+                        } else {
+                            match elem_eids[ei] {
+                                .Some(el_id) => val_to_json_for_expr(arena, el_id, ev, geom_gj, scope, sq_cache)
+                                .None => value_to_nested_json_str(ev)
+                            }
+                        }
+                        .Varchar(vs) if vs.trim().starts_with("[") && vs.trim().ends_with("]")
+                            && (vs.contains("nan") || vs.contains("inf"))
+                            && parse_json_list(vs.trim()).is_some() => vs.trim()
+                        .Varchar(vs) if vs.trim().starts_with("{") && vs.trim().ends_with("}")
+                            && (vs.contains("nan") || vs.contains("inf"))
+                            && parse_json_object(vs.trim()).is_some() => vs.trim()
+                        _ => match elem_eids[ei] {
+                            .Some(el_id) => val_to_json_for_expr(arena, el_id, ev, geom_gj, scope, sq_cache)
+                            .None => {
+                                let est_up = sqlparser.to_upper_ascii(elem_sql_tys[ei].trim())
+                                if ev is .Varchar(vs)
+                                    && (est_up.starts_with("DECIMAL") || est_up.starts_with("NUMERIC")
+                                        || est_up == "HUGEINT" || est_up == "UHUGEINT" || est_up == "UBIGINT")
+                                    && validate_strict_numeric_str(vs.trim()).is_some()
+                                {
+                                    vs.trim()
+                                } else {
+                                    value_to_nested_json_str(ev)
+                                }
+                            }
+                        }
+                    }
+                    parts.push(move ps)
+                }
+                out.push_str("[${std.text.join(parts, ",")}]")
+            }
+            out
+        }
+        .TupleLit(elems) => {
+            let elem_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(elems.len())
+            for el in elems {
+                elem_cols.push(eval_expr_chunk_depth(arena, el, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?)
+            }
+            let out = columnar.ColumnVector.with_capacity(.Varchar, n)
+            for r in 0..n {
+                let parts: Vec<str> = Vec.with_capacity(elem_cols.len())
+                for ec in elem_cols { parts.push(value_to_nested_json_str(ec.get_value(r))) }
+                out.push_str("[${std.text.join(parts, ",")}]")
+            }
+            out
+        }
+        .StructLit(fields) => {
+            let seen_sf: Set<str> = Set.new()
+            for f in fields {
+                let flo = to_lower_ascii(f.0)
+                if seen_sf.contains(flo) {
+                    fail .Bind { message: "Binder Error: Duplicate struct entry name \"${f.0}\"" }
+                }
+                let _ = seen_sf.insert(move flo)
+            }
+            let geom_gj = session_geom_is_geojson(sq_cache)
+            let val_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(fields.len())
+            let fld_is_json: Vec<bool> = Vec.with_capacity(fields.len())
+            let fld_is_json_list: Vec<bool> = Vec.with_capacity(fields.len())
+            for f in fields {
+                val_cols.push(eval_expr_chunk_depth(arena, f.1, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?)
+                fld_is_json.push(expr_is_json_in_scope(arena, f.1, scope, sq_cache))
+                fld_is_json_list.push(expr_is_json_list_in_scope(arena, f.1, scope, sq_cache))
+            }
+            let out = columnar.ColumnVector.with_capacity(.Varchar, n)
+            for r in 0..n {
+                let ob = std.bytes.Bytes.new()
+                ob.push_byte('{')
+                for i in 0..fields.len() {
+                    if i > 0 { ob.push_byte(',') }
+                    std.json.push_str(mut ob, fields[i].0)
+                    ob.push_byte(':')
+                    let fv = val_cols[i].get_value(r)
+                    if fld_is_json[i] && fv is .Varchar(js) {
+                        std.json.push_str(mut ob, js)
+                    } else if fld_is_json_list[i] && fv is .Varchar(ls) && json_parse_arr_raw(ls.trim()) is .Some(raws) {
+                        let enc_parts: Vec<str> = Vec.with_capacity(raws.len())
+                        for raw_el in raws {
+                            let rt = raw_el.trim()
+                            if rt == "null" {
+                                enc_parts.push("null")
+                            } else if rt.starts_with("\"") && rt.ends_with("\"") && rt.len() >= 2 {
+                                enc_parts.push(std.json.encode(rt))
+                            } else {
+                                enc_parts.push(move rt)
+                            }
+                        }
+                        ob.push_str("[${std.text.join(enc_parts, ",")}]")
+                    } else if fv is .Float64(fx) && !std.f64.is_finite(fx) {
+                        if std.f64.is_nan(fx) {
+                            ob.push_str(if (std.f64.to_bits(fx) >> 63u64) == 1u64 { "-nan" } else { "nan" })
+                        } else if fx < 0.0 {
+                            ob.push_str("-inf")
+                        } else {
+                            ob.push_str("inf")
+                        }
+                    } else if fv is .Float64(fx) && fx == 0.0 && (std.f64.to_bits(fx) >> 63u64) == 1u64 {
+                        ob.push_str("-0.0")
+                    } else {
+                        ob.push_str(val_to_json_for_expr(arena, fields[i].1, fv, geom_gj, scope, sq_cache))
+                    }
+                }
+                ob.push_byte('}')
+                out.push_str(ob.to_str() ?? "{}")
+            }
+            out
+        }
+        .MapLit(pairs) => {
+            let geom_gj = session_geom_is_geojson(sq_cache)
+            let k_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(pairs.len())
+            let v_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(pairs.len())
+            for p in pairs {
+                k_cols.push(eval_expr_chunk_depth(arena, p.0, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?)
+                v_cols.push(eval_expr_chunk_depth(arena, p.1, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?)
+            }
+            let out = columnar.ColumnVector.with_capacity(.Varchar, n)
+            for r in 0..n {
+                let ob = std.bytes.Bytes.new()
+                ob.push_byte('{')
+                let first = true
+                for i in 0..pairs.len() {
+                    let kv = k_cols[i].get_value(r)
+                    if kv is .Null { continue }
+                    if !first { ob.push_byte(',') }
+                    first = false
+                    std.json.push_str(mut ob, kv.to_display_str())
+                    ob.push_byte(':')
+                    ob.push_str(val_to_json_for_expr(arena, pairs[i].1, v_cols[i].get_value(r), geom_gj, scope, sq_cache))
+                }
+                ob.push_byte('}')
+                out.push_str(ob.to_str() ?? "{}")
+            }
+            out
+        }
+        .ColumnRef { table, name } => {
+            let up_col = sqlparser.to_upper_ascii(name)
+            let up_tbl = sqlparser.to_upper_ascii(table)
+            if !up_tbl.is_empty() {
+                for i in 0..scope.schema.len() {
+                    if sqlparser.to_upper_ascii(scope.qualifiers[i]) == up_tbl
+                        && sqlparser.to_upper_ascii(scope.schema.columns[i].name) == up_col
+                    {
+                        if i >= chunk.columns.len() {
+                            return chunk_col_or_null(chunk, scope, i)
+                        }
+                        let ct = lookup_col_sql_type_borrow(sq_cache.settings, table, name, scope)
+                        if ct == "TIME_NS" && chunk.columns[i].ty is .Varchar {
+                            return canonicalize_time_ns_col(chunk.columns[i], n)?
+                        }
+                        if ct == "INET" && chunk.columns[i].ty is .Varchar {
+                            return canonicalize_inet_col(chunk.columns[i], n)
+                        }
+                        if (ct == "TIMESTAMPTZ" || ct == "TIMESTAMP WITH TIME ZONE" || ct == "TIMESTAMPTZ_NS")
+                            && chunk.columns[i].ty is .Varchar
+                        {
+                            if try_reformat_timestamptz_col_for_calendar(chunk.columns[i], table, name, scope, sq_cache)? is .Some(rf) {
+                                return rf
+                            }
+                        }
+                        return chunk.columns[i].clone()
+                    }
+                }
+                if sq_cache.outer_vals.get_view("$up_tbl.$up_col") is .Some(ov) {
+                    return columnar.ColumnVector.constant(ov.clone(), n)
+                }
+            }
+            if scope.resolve_column(table, name) is .Some(idx) {
+                if idx >= chunk.columns.len() {
+                    return chunk_col_or_null(chunk, scope, idx)
+                }
+                let ct = lookup_col_sql_type_borrow(sq_cache.settings, table, name, scope)
+                if ct == "TIME_NS" && chunk.columns[idx].ty is .Varchar {
+                    return canonicalize_time_ns_col(chunk.columns[idx], n)?
+                }
+                if ct == "INET" && chunk.columns[idx].ty is .Varchar {
+                    return canonicalize_inet_col(chunk.columns[idx], n)
+                }
+                if (ct == "TIMESTAMPTZ" || ct == "TIMESTAMP WITH TIME ZONE" || ct == "TIMESTAMPTZ_NS")
+                    && chunk.columns[idx].ty is .Varchar
+                {
+                    if try_reformat_timestamptz_col_for_calendar(chunk.columns[idx], table, name, scope, sq_cache)? is .Some(rf) {
+                        return rf
+                    }
+                }
+                return chunk.columns[idx].clone()
+            }
+            if up_tbl.is_empty() {
+                if sq_cache.outer_vals.get_view(up_col) is .Some(ov) {
+                    return columnar.ColumnVector.constant(ov.clone(), n)
+                }
+                if up_col == "ROWID" {
+                    let out = columnar.ColumnVector.with_capacity(.Int64, n)
+                    for r in 0..n { out.push_i64(r.to_i64()) }
+                    return out
+                }
+                if up_col == "LOCALTIMESTAMP" {
+                    let tz = resolve_session_tz(sq_cache)
+                    let local_us = tz_utc_to_local_us(tz, sq_cache.now_us)
+                    return columnar.ColumnVector.constant(.Timestamp(local_us), n)
+                }
+                if up_col == "LOCALTIME" {
+                    let tz = resolve_session_tz(sq_cache)
+                    let local_us = tz_utc_to_local_us(tz, sq_cache.now_us)
+                    let (_, _, _, _, hh, mm, ss) = split_epoch_us(local_us)
+                    let sub_us = ((local_us % 1_000_000) + 1_000_000) % 1_000_000
+                    return columnar.ColumnVector.constant(
+                        .Varchar(format_time_canonical(hh, mm, ss, sub_us * 1000, "")),
+                        n,
+                    )
+                }
+            } else if up_col == "ROWID" {
+                let qual_ok = for q in scope.qualifiers {
+                    if sqlparser.to_upper_ascii(q) == up_tbl { break true }
+                } else {
+                    false
+                }
+                if qual_ok {
+                    let out = columnar.ColumnVector.with_capacity(.Int64, n)
+                    for r in 0..n { out.push_i64(r.to_i64()) }
+                    return out
+                }
+            }
+            // Struct/UNION/GEOMETRY field access written as `col.field` (parsed as ColumnRef { table: col, name: field })
+            if !up_tbl.is_empty() {
+                if (up_col == "X" || up_col == "Y" || up_col == "Z" || up_col == "M")
+                    && scope.resolve_column("", table) is .Some(col_idx)
+                    && col_idx < chunk.columns.len()
+                    && chunk.columns[col_idx].ty is .Blob
+                {
+                    return eval_geo_col_vertex_ord(chunk.columns[col_idx], up_col, n)?
+                }
+                if scope.resolve_column("", table) is .Some(col_idx)
+                    && col_idx < chunk.columns.len()
+                    && (chunk.columns[col_idx].ty is .Varchar || chunk.columns[col_idx].ty is .Null)
+                {
+                    let col = chunk.columns[col_idx]
+                    let col_sql_ty = sqlparser.to_upper_ascii(lookup_col_sql_type_borrow(sq_cache.settings, "", table, scope).trim())
+                    if col_sql_ty == "JSON" {
+                        let out = columnar.ColumnVector.with_capacity(.Varchar, n)
+                        for r in 0..n {
+                            let bv = col.get_value(r)
+                            if bv is .Null {
+                                out.push_null()
+                            } else {
+                                match json_extract_object_key_raw(bv.to_display_str(), name, false)? {
+                                    .Some(res) => out.push_str(res)
+                                    .None => out.push_null()
+                                }
+                            }
+                        }
+                        return out
+                    }
+                    let looks_struct = true
+                    for r in 0..n {
+                        if col.get_value(r) is .Varchar(sv) {
+                            let tr = sv.trim()
+                            if !(tr.starts_with("{") && tr.ends_with("}")) {
+                                looks_struct = false
+                            }
+                            break
+                        }
+                    }
+                    if looks_struct {
+                        let vals: Vec<columnar.Value> = Vec.with_capacity(n)
+                        for r in 0..n {
+                            vals.push(eval_field_access_scalar(col.get_value(r), name))
+                        }
+                        return values_to_column(vals.view_of(), .Varchar)
+                    }
+                }
+                if sq_cache.outer_vals.get_view(up_tbl) is .Some(ov) {
+                    let is_struct_outer = match ov {
+                        .Null => true
+                        .Varchar(sv) => {
+                            let tr = sv.trim()
+                            tr.starts_with("{") && tr.ends_with("}")
+                        }
+                        _ => false
+                    }
+                    if is_struct_outer {
+                        return columnar.ColumnVector.constant(eval_field_access_scalar(ov.clone(), name), n)
+                    }
+                }
+            }
+            // Whole-row table struct reference (e.g. `SELECT expected_result FROM expected_result` or `SELECT s.t FROM s.t`)
+            let target_qual = if up_tbl.is_empty() { up_col.clone() } else { "$up_tbl.$up_col" }
+            let tbl_cols: Vec<u64> = []
+            for ci in 0..scope.schema.len() {
+                let q = sqlparser.to_upper_ascii(scope.qualifiers[ci])
+                if q == target_qual || (up_tbl.is_empty() && q.ends_with(".$up_col")) {
+                    tbl_cols.push(ci)
+                }
+            }
+            if !tbl_cols.is_empty() {
+                let out = columnar.ColumnVector.with_capacity(.Varchar, n)
+                for r in 0..n {
+                    let pairs: Vec<(str, columnar.Value)> = Vec.with_capacity(tbl_cols.len())
+                    for ci in tbl_cols {
+                        let cv: columnar.Value = if ci < chunk.columns.len() {
+                            chunk.columns[ci].get_value(r)
+                        } else {
+                            .Null
+                        }
+                        pairs.push((scope.schema.columns[ci].name.clone(), move cv))
+                    }
+                    out.push_str(format_json_object_nested(pairs.view_of()))
+                }
+                return out
+            }
+            fail .Bind { message: "column '${if table.is_empty() { name.clone() } else { "$table.$name" }}' not found" }
+        }
+        .PositionalCol(idx) => {
+            if idx == 0 || idx > chunk.columns.len() {
+                fail .Bind { message: "positional column #$idx out of range (schema has ${chunk.columns.len()} columns)" }
+            }
+            chunk.columns[idx - 1].clone()
+        }
+        .Param { name, pos } => {
+            let found: Option<columnar.Value> = .None
+            if !name.is_empty() {
+                let dollar_name = std.bytes.Bytes.with_capacity(name.len() + 1)
+                dollar_name.push_byte('$')
+                dollar_name.push_str(name)
+                let dn_str = dollar_name.to_str() ?? ""
+                if sq_cache.params.lookup(name) is .Some(v) {
+                    found = .Some(move v)
+                } else if sq_cache.params.lookup(sqlparser.to_upper_ascii(name)) is .Some(v) {
+                    found = .Some(move v)
+                } else if sq_cache.params.lookup(dn_str) is .Some(v) {
+                    found = .Some(move v)
+                }
+            }
+            if found.is_none() && pos > 0 {
+                let dollar_pos = std.bytes.Bytes.with_capacity(16)
+                dollar_pos.push_byte('$')
+                dollar_pos.push_u64(pos)
+                let dp_str = dollar_pos.to_str() ?? ""
+                if sq_cache.params.lookup(dp_str) is .Some(v) {
+                    found = .Some(move v)
+                } else if sq_cache.params.lookup("$pos") is .Some(v) {
+                    found = .Some(move v)
+                }
+            }
+            columnar.ColumnVector.constant(found ?? .Null, n)
+        }
+        .Subscript { expr, index } => {
+            eval_subscript_chunk_depth(arena, expr, index, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        }
+        .Slice { expr, start, stop, step } => {
+            eval_slice_chunk_depth(arena, expr, start, stop, step, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        }
+        .FieldAccess { expr, field } => {
+            eval_field_access_chunk_depth(arena, expr, field, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        }
+        .ListComprehension { body, var_name, list_expr, cond } => {
+            eval_list_comp_depth(arena, body, var_name, list_expr, cond, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        }
+        .Lambda { params, body } => {
+            eval_lambda_json_arrow_depth(arena, params.view_of(), body, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        }
+        .QuantifiedCmp { op, is_all, left, right_expr, right_query } => {
+            eval_quantified_cmp_depth(arena, op, is_all, left, right_expr, right_query, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        }
+        .Unary { op, expr } => {
+            eval_unary_chunk_depth(arena, eid, op, expr, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        }
+        .Binary { op, left, right } => {
+            if op is .Concat && arena.exprs[right.raw.to_u64()] is .LiteralStr(_)
+                && arena.exprs[left.raw.to_u64()] is .Binary { op: .Concat, .. }
+            {
+                let rev_parts: Vec<str> = []
+                let cur = eid
+                let all_lit = true
+                while arena.exprs[cur.raw.to_u64()] is .Binary { op: .Concat, left: cl, right: cr } {
+                    if arena.exprs[cr.raw.to_u64()] is .LiteralStr(rs) {
+                        rev_parts.push(rs.clone())
+                        cur = cl
+                    } else {
+                        all_lit = false
+                        break
+                    }
+                }
+                if all_lit && arena.exprs[cur.raw.to_u64()] is .LiteralStr(ls) {
+                    let buf = std.bytes.Bytes.new()
+                    buf.push_str(ls)
+                    let k = rev_parts.len()
+                    while k > 0 {
+                        k -= 1
+                        buf.push_str(rev_parts[k])
+                    }
+                    return columnar.ColumnVector.constant(.Varchar(buf.to_str() ?? ""), n)
+                }
+            }
+            if op is .Add && arena.exprs[right.raw.to_u64()] is .LiteralInt(_)
+                && arena.exprs[left.raw.to_u64()] is .Binary { op: .Add, .. }
+            {
+                let acc: i64 = 0
+                let cur = eid
+                let all_ok = true
+                while arena.exprs[cur.raw.to_u64()] is .Binary { op: .Add, left: cl, right: cr } {
+                    if arena.exprs[cr.raw.to_u64()] is .LiteralInt(ri) {
+                        match (try std.i64.checked_add(acc, ri)).ok() {
+                            .Some(na) => {
+                                acc = na
+                                cur = cl
+                            }
+                            .None => {
+                                all_ok = false
+                                break
+                            }
+                        }
+                    } else {
+                        all_ok = false
+                        break
+                    }
+                }
+                if all_ok && arena.exprs[cur.raw.to_u64()] is .LiteralInt(li) {
+                    if (try std.i64.checked_add(acc, li)).ok() is .Some(tot) {
+                        return columnar.ColumnVector.constant(.Int64(tot), n)
+                    }
+                }
+            }
+            eval_binary_chunk_depth(arena, eid, op, left, right, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        }
+        .Cast { expr, target_type, try_cast } => {
+            eval_cast_chunk_depth(arena, expr, target_type, try_cast, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        }
+        .Collate { expr, collation } => {
+            eval_collate_chunk_depth(arena, expr, collation, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        }
+        .Try(inner) => {
+            let whole = try eval_expr_chunk_depth(arena, inner, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)
+            match move whole {
+                .Ok(col) => return col
+                .Err(e) => if e is .Bind { .. } { fail e }
+            }
+            let out_ty = infer_expr_type(arena, inner, scope)
+            let out = columnar.ColumnVector.with_capacity(out_ty, n)
+            for r in 0..n {
+                let row_ch = chunk.slice_rows(r, 1)
+                let one = try eval_expr_chunk_depth(arena, inner, scope, row_ch, fts_indexes, sq_cache, next_d, max_depth)
+                match move one {
+                    .Ok(c) => {
+                        let v = c.get_value(0)
+                        if out.len == 0 && !(v is .Null) && v.ty() != out.ty {
+                            out = columnar.ColumnVector.with_capacity(v.ty(), n)
+                        }
+                        out.push_value(v)
+                    }
+                    .Err(e) => if e is .Bind { .. } { fail e } else { out.push_null() }
+                }
+            }
+            out
+        }
+        .Exists { query, negated } => {
+            let found = sq_cache.exists.lookup(query) ?? false
+            columnar.ColumnVector.constant(.Bool(if negated { !found } else { found }), n)
+        }
+        .Between { expr, lo, hi, negated } => {
+            eval_between_chunk_depth(arena, expr, lo, hi, negated, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        }
+        .InList { expr, items, negated } => {
+            eval_in_list_depth(arena, expr, items.view_of(), negated, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        }
+        .InSubquery { expr, query, negated } => {
+            eval_in_subquery_chunk_depth(arena, expr, query, negated, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        }
+        .Subquery(qid) => {
+            if sq_cache.settings.contains("__TRY_THROW__${qid.raw}") {
+                fail .Exec { message: "An error was raised in a nested subquery under TRY" }
+            }
+            let sv = sq_cache.scalars.lookup(qid) ?? .Null
+            columnar.ColumnVector.constant(sv, n)
+        }
+        .Case { operand, whens, else_expr } => {
+            eval_case_chunk_depth(arena, eid, operand, whens.view_of(), else_expr, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        }
+        .FuncCall { name, args, named_args, distinct, filter, order_by, .. } => {
+            if name == "HAS_ERROR" {
+                return eval_has_error_chunk_depth(
+                    arena,
+                    args.view_of(),
+                    named_args.view_of(),
+                    distinct,
+                    filter,
+                    order_by.view_of(),
+                    scope,
+                    chunk,
+                    fts_indexes,
+                    sq_cache,
+                    next_d,
+                    max_depth,
+                )?
+            }
+            eval_funccall_chunk_depth(arena, eid, name, args.view_of(), named_args.view_of(), scope, chunk, fts_indexes, sq_cache, depth, max_depth)?
+        }
+        .Star { table, exclude, replace, .. } => {
+            eval_star_chunk_depth(arena, table, exclude.view_of(), replace.view_of(), scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        }
+        .Columns { inner, .. } => {
+            eval_columns_chunk_depth(arena, eid, inner, scope, chunk, fts_indexes, sq_cache, next_d, max_depth)?
+        }
+        .Window { func, spec } => {
+            eval_window_expr_depth(arena, func, spec, scope, chunk, fts_indexes, sq_cache)?
+        }
+    }
+}
+
+priv fn chunk_col_or_null(
+    chunk: columnar.DataChunk,
+    scope: EvalScope,
+    idx: u64,
+) -> columnar.ColumnVector {
+    if idx < chunk.columns.len() {
+        return chunk.columns[idx].clone()
+    }
+    let ty: columnar.LogicalType = if idx < scope.schema.len() {
+        scope.schema.columns[idx].ty
+    } else {
+        .Null
+    }
+    let out = columnar.ColumnVector.with_capacity(ty, chunk.row_count)
+    for _ in 0..chunk.row_count { out.push_null() }
+    out
+}
+
+priv fn lookup_col_calendar_in_scope(
+    settings: Map<str, str>,
+    table: str,
+    name: str,
+    scope: EvalScope,
+) -> Option<str> {
+    let col_up = sqlparser.to_upper_ascii(name)
+    let cur_cat = sqlparser.to_upper_ascii((settings.lookup("__CURRENT_CATALOG__") ?? settings.lookup("__DATABASE__") ?? "").trim())
+    if !table.is_empty() {
+        let tk = engine_core.table_key(table)
+        if settings.get_view("__COLCAL__${tk}__$col_up") is .Some(c) { return .Some(c.to_owned()) }
+        if !tk.contains(".") {
+            if settings.get_view("__COLCAL__MAIN.${tk}__$col_up") is .Some(c) { return .Some(c.to_owned()) }
+            if !cur_cat.is_empty() {
+                if settings.get_view("__COLCAL__${cur_cat}.${tk}__$col_up") is .Some(c) { return .Some(c.to_owned()) }
+                if settings.get_view("__COLCAL__${cur_cat}.MAIN.${tk}__$col_up") is .Some(c) { return .Some(c.to_owned()) }
+            }
+        }
+    }
+    if scope.resolve_column(table, name) is .Some(ci) {
+        let q = scope.qualifiers[ci]
+        if !q.is_empty() {
+            let qk = engine_core.table_key(q)
+            if settings.get_view("__COLCAL__${qk}__$col_up") is .Some(c) { return .Some(c.to_owned()) }
+            if !qk.contains(".") {
+                if settings.get_view("__COLCAL__MAIN.${qk}__$col_up") is .Some(c) { return .Some(c.to_owned()) }
+                if !cur_cat.is_empty() {
+                    if settings.get_view("__COLCAL__${cur_cat}.${qk}__$col_up") is .Some(c) { return .Some(c.to_owned()) }
+                    if settings.get_view("__COLCAL__${cur_cat}.MAIN.${qk}__$col_up") is .Some(c) { return .Some(c.to_owned()) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn try_reformat_timestamptz_col_for_calendar(
+    col: columnar.ColumnVector,
+    table: str,
+    name: str,
+    scope: EvalScope,
+    sq_cache: SubqueryCache,
+) -> Option<columnar.ColumnVector> fails { engine_core.Error } {
+    let cur_cal = tz_session_calendar(sq_cache)
+    let .Some(stored_cal) = lookup_col_calendar_in_scope(sq_cache.settings, table, name, scope) else {
+        return .None
+    }
+    if cur_cal == stored_cal || (stored_cal == "gregorian" && (cur_cal == "gregorian" || cur_cal == "iso8601")) {
+        return .None
+    }
+    let parse_sq = sq_cache.clone()
+    parse_sq.settings.insert("CALENDAR", stored_cal)
+    let n = col.len
+    let out = columnar.ColumnVector.with_capacity(.Varchar, n)
+    for r in 0..n {
+        let v = col.get_value(r)
+        if v is .Null {
+            out.push_null()
+        } else if parse_timestamptz_val_exact(v, parse_sq) is .Some((utc_us, rem_ns)) {
+            out.push_value(format_timestamptz_session(utc_us, rem_ns, sq_cache)?)
+        } else {
+            out.push_value(v)
+        }
+    }
+    .Some(move out)
+}
+
+priv fn canonicalize_time_ns_col(
+    col: columnar.ColumnVector,
+    n: u64,
+) -> columnar.ColumnVector fails { engine_core.Error } {
+    let out = columnar.ColumnVector.with_capacity(.Varchar, n)
+    for r in 0..n {
+        let v = col.get_value(r)
+        if v is .Null {
+            out.push_null()
+        } else if cast_value_to_time_strict(v, "TIME_NS", "TIME_NS", true)? is .Some(cv) {
+            out.push_value(cv)
+        } else {
+            out.push_value(v)
+        }
+    }
+    out
+}
+
+priv fn canonicalize_inet_col(
+    col: columnar.ColumnVector,
+    n: u64,
+) -> columnar.ColumnVector {
+    let out = columnar.ColumnVector.with_capacity(.Varchar, n)
+    for r in 0..n {
+        let v = col.get_value(r)
+        if v is .Null {
+            out.push_null()
+        } else if v is .Varchar(s) && duck_inet_parse(s) is .Some(ip) {
+            out.push_str(duck_inet_format(ip, true))
+        } else {
+            out.push_value(v)
+        }
+    }
+    out
+}
+
+priv fn effective_max_decimal_width(sq_cache: SubqueryCache) -> u64 {
+    let raw: u64 = match sq_cache.settings.get_view("max_decimal_width") {
+        .Some(ms) => (try std.num.parse_u64(ms.trim())).ok() ?? 1_000_000u64
+        .None => match sq_cache.settings.get_view("MAX_DECIMAL_WIDTH") {
+            .Some(ms) => (try std.num.parse_u64(ms.trim())).ok() ?? 1_000_000u64
+            .None => 1_000_000u64
+        }
+    }
+    if raw < 38u64 { 38u64 } else { raw }
+}
+
+priv fn is_enum_sql_type_name(st: str, sq_cache: SubqueryCache) -> bool {
+    if st.is_empty() { return false }
+    let up = sqlparser.to_upper_ascii(st.trim().replace("\"", ""))
+    if up.starts_with("ENUM(") { return true }
+    if sq_cache.enum_types.contains(up) { return true }
+    if up.contains(".") {
+        let parts = up.split(".")
+        if sq_cache.enum_types.contains(parts[parts.len() - 1]) { return true }
+    }
+    false
+}
+
+priv fn extract_const_int_expr(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> Option<i64> {
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralInt(i) => .Some(i)
+        .LiteralStr(s) => (try std.num.parse_i64(s.trim())).ok()
+        .Unary { op: .Neg, expr: ue } => match extract_const_int_expr(arena, ue) {
+            .Some(v) => (try std.i64.checked_sub(0i64, v)).ok()
+            .None => .None
+        }
+        .Cast { expr: ce, .. } => extract_const_int_expr(arena, ce)
+        _ => .None
+    }
+}
+
+priv fn compute_decimal_binary_ps(
+    op: sqlparser.BinaryOp,
+    p1: u64,
+    s1: u64,
+    p2: u64,
+    s2: u64,
+    eff_max: u64,
+) -> Result<(u64, u64), str> {
+    if op is .Mul {
+        let os = match (try std.u64.checked_add(s1, s2)).ok() {
+            .Some(v) => v
+            .None => return .Err("Out of Range Error: Multiplication scale overflows maximum DECIMAL width $eff_max")
+        }
+        let raw_w = match (try std.u64.checked_add(p1, p2)).ok() {
+            .Some(v) => v
+            .None => return .Err("Out of Range Error: Multiplication needs a DECIMAL exceeding the maximum DECIMAL width of $eff_max (SET max_decimal_width to allow wider decimals)")
+        }
+        if p1 <= 18u64 && p2 <= 18u64 && os <= 18u64 {
+            return .Ok((std.num.min(18u64, raw_w), os))
+        }
+        if eff_max == 38u64 && p1 <= 38u64 && p2 <= 38u64 {
+            if os > 38u64 {
+                return .Err("Out of Range Error: Multiplication needs a DECIMAL scale of $os, the maximum DECIMAL width is 38")
+            }
+            return .Ok((std.num.min(38u64, raw_w), os))
+        }
+        if raw_w > eff_max {
+            return .Err("Out of Range Error: Multiplication needs a DECIMAL of $raw_w digits, the maximum DECIMAL width is $eff_max (SET max_decimal_width to allow wider decimals)")
+        }
+        return .Ok((raw_w, os))
+    }
+    let os = std.num.max(s1, s2)
+    let int1 = if p1 >= s1 { p1 - s1 } else { 0u64 }
+    let int2 = if p2 >= s2 { p2 - s2 } else { 0u64 }
+    let max_int = std.num.max(int1, int2)
+    if op is .Add || op is .Sub {
+        let raw_w = match (try std.u64.checked_add(max_int, os)).ok() {
+            .Some(v) => match (try std.u64.checked_add(v, 1u64)).ok() {
+                .Some(v2) => v2
+                .None => eff_max + 1u64
+            }
+            .None => eff_max + 1u64
+        }
+        if eff_max == 38u64 && p1 <= 38u64 && p2 <= 38u64 {
+            return .Ok((std.num.min(38u64, raw_w), os))
+        }
+        if raw_w > eff_max {
+            let op_lbl = if op is .Add { "Addition" } else { "Subtraction" }
+            return .Err("Out of Range Error: $op_lbl needs a DECIMAL of $raw_w digits, the maximum DECIMAL width is $eff_max (SET max_decimal_width to allow wider decimals)")
+        }
+        return .Ok((raw_w, os))
+    }
+    // Modulo
+    let raw_w = match (try std.u64.checked_add(max_int, os)).ok() {
+        .Some(v) => v
+        .None => eff_max + 1u64
+    }
+    if eff_max == 38u64 && p1 <= 38u64 && p2 <= 38u64 {
+        return .Ok((std.num.min(38u64, raw_w), os))
+    }
+    if raw_w > eff_max {
+        return .Err("Out of Range Error: Modulo needs a DECIMAL of $raw_w digits, the maximum DECIMAL width is $eff_max (SET max_decimal_width to allow wider decimals)")
+    }
+    .Ok((raw_w, os))
+}
+
+priv fn combine_decimal_ps_checked(
+    p1: u64,
+    s1: u64,
+    p2: u64,
+    s2: u64,
+    eff_max: u64,
+) -> Result<(u64, u64), str> {
+    let os = std.num.max(s1, s2)
+    let int1 = if p1 >= s1 { p1 - s1 } else { 0u64 }
+    let int2 = if p2 >= s2 { p2 - s2 } else { 0u64 }
+    let max_int = std.num.max(int1, int2)
+    let raw_w_opt = (try std.u64.checked_add(max_int, os)).ok()
+    let raw_w = raw_w_opt ?? (eff_max + 1u64)
+    if eff_max == 38u64 && p1 <= 38u64 && p2 <= 38u64 && raw_w > 38u64 {
+        let new_s = if max_int >= 38u64 { 0u64 } else { 38u64 - max_int }
+        return .Ok((38u64, new_s))
+    }
+    if raw_w_opt.is_none() || raw_w > eff_max {
+        return .Err("Binder Error: Combining DECIMAL($p1,$s1) and DECIMAL($p2,$s2) needs a DECIMAL of $raw_w digits, the maximum DECIMAL width is $eff_max (SET max_decimal_width to allow wider decimals)")
+    }
+    .Ok((raw_w, os))
+}
+
+priv fn validate_combined_decimal_exprs(
+    arena: sqlparser.AstArena,
+    exprs: [sqlparser.ExprId],
+    scope: EvalScope,
+    sq_cache: SubqueryCache,
+) fails { engine_core.Error } {
+    let eff_max = effective_max_decimal_width(sq_cache)
+    let acc_ps: Option<(u64, u64)> = .None
+    for e in exprs {
+        let st = resolve_expr_sql_type(arena, e, scope, sq_cache)
+        if parse_decimal_prec_scale_local(st) is .Some((p2, s2)) {
+            match acc_ps {
+                .None => { acc_ps = .Some((p2, s2)) }
+                .Some((p1, s1)) => {
+                    match combine_decimal_ps_checked(p1, s1, p2, s2, eff_max) {
+                        .Ok(comb) => { acc_ps = .Some(comb) }
+                        .Err(msg) => fail .Bind { message: move msg }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn is_wide_numeric_cmp_sql_type(st: str) -> bool {
+    if st.contains("[") { return false }
+    st.starts_with("DECIMAL") || st.starts_with("NUMERIC") || st.starts_with("DEC(") || st.starts_with("FIXED(")
+        || st == "BIGNUM" || st == "VARINT"
+        || st == "HUGEINT" || st == "INT128" || st == "UHUGEINT" || st == "UINT128"
+        || st == "UBIGINT" || st == "UINT64"
+        || st == "VARIANT"
+}
+
+priv fn infer_decimal_ps_from_sql_type(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    st: str,
+) -> (u64, u64) {
+    if parse_decimal_prec_scale_local(st) is .Some(ps) { return ps }
+    if st == "DECIMAL" || st == "NUMERIC" || st == "DEC" || st == "FIXED" { return (18u64, 3u64) }
+    if st == "TINYINT" || st == "INT1" || st == "UTINYINT" || st == "UINT1" || st == "UINT8" { return (3u64, 0u64) }
+    if st == "SMALLINT" || st == "INT2" || st == "INT16" || st == "USMALLINT" || st == "UINT2" || st == "UINT16" { return (5u64, 0u64) }
+    if st == "INTEGER" || st == "INT" || st == "INT4" || st == "INT32" || st == "UINTEGER" || st == "UINT" || st == "UINT4" || st == "UINT32" { return (10u64, 0u64) }
+    if st == "BIGINT" || st == "INT8" || st == "INT64" || st == "UBIGINT" || st == "UINT64" { return (19u64, 0u64) }
+    if st == "HUGEINT" || st == "INT128" || st == "UHUGEINT" || st == "UINT128" { return (38u64, 0u64) }
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralFloat(s) => {
+            let t = trim_sql_ws(s)
+            if bd_parse_value(.Varchar(t)) is .Some((_, digs, sc)) {
+                return (std.num.max(digs.len(), sc + 1u64), sc)
+            }
+            (18u64, 3u64)
+        }
+        .LiteralInt(i) => {
+            if i >= -2_147_483_648 && i <= 2_147_483_647 { (10u64, 0u64) } else { (19u64, 0u64) }
+        }
+        .Unary { op: .Neg, expr } => infer_decimal_ps_from_sql_type(arena, expr, st)
+        _ => (18u64, 3u64)
+    }
+}
+
+priv fn infer_decimal_ps_for_expr(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: EvalScope,
+    sq_cache: SubqueryCache,
+) -> (u64, u64) {
+    let st = infer_typeof_sql_str(arena, eid, scope, sq_cache)
+        ?? resolve_expr_sql_type(arena, eid, scope, sq_cache)
+    if arena.exprs[eid.raw.to_u64()] is .Unary { op: .Neg, expr } && st.is_empty() {
+        return infer_decimal_ps_for_expr(arena, expr, scope, sq_cache)
+    }
+    infer_decimal_ps_from_sql_type(arena, eid, st)
+}
