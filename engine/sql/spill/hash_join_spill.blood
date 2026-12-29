@@ -1,0 +1,1124 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Partitioned Grace Hash Join (`engine/sql/spill/hash_join_spill.blood`)
+// ============================================================================
+// Spills build and probe partitions to compressed Zstd/LZ4 `ObjectSpillWriter`
+// runs under cooperative `MemoryPool` + S3-FIFO reclaim + `TempDirQuota`, then
+// probes partition-by-partition under bounded RAM (supporting INNER, LEFT,
+// RIGHT, FULL, SEMI, ANTI, NULLs, IS NOT DISTINCT FROM, and residuals).
+
+/// Specification for partitioned grace hash join (`SpillHashJoin`).
+priv struct SpillJoinSpec {
+    left_schema: columnar.Schema
+    right_schema: columnar.Schema
+    lkeys: Vec<u64>
+    rkeys: Vec<u64>
+    null_safe: Vec<bool>
+    kind: sqlparser.JoinKind
+    skip_right_cols: Set<u64>
+    using_l_to_r: Map<u64, u64>
+    l_new_pq: Vec<str>
+    r_new_pq: Vec<str>
+    l_base_ncols: u64
+    r_base_ncols: u64
+    l_mask_col: Option<u64>
+    r_mask_col: Option<u64>
+    fast_cmp_ops: Vec<sqlparser.BinaryOp>
+    l_fc_start: u64
+    r_fc_start: u64
+    weak_hash: bool
+}
+
+priv fn spill_join_collect_other_key_types(
+    spec: SpillJoinSpec,
+) -> (Vec<columnar.LogicalType>, Vec<columnar.LogicalType>) {
+    let l_other: Vec<columnar.LogicalType> = Vec.with_capacity(spec.rkeys.len())
+    let r_other: Vec<columnar.LogicalType> = Vec.with_capacity(spec.lkeys.len())
+    for ki in 0..spec.lkeys.len() {
+        l_other.push(spec.right_schema.columns[spec.rkeys[ki]].ty)
+        r_other.push(spec.left_schema.columns[spec.lkeys[ki]].ty)
+    }
+    (l_other, r_other)
+}
+
+/// Hash a single side's join keys with cross-type compatibility matching `join_hash_key_pair_into`.
+priv fn spill_hash_join_side_keys(
+    chunk: columnar.DataChunk,
+    key_cols: [u64],
+    other_types: [columnar.LogicalType],
+    salt: u64,
+    mut hashes: Vec<u64>,
+) {
+    hashes.clear()
+    for ki in 0..key_cols.len() {
+        let col = chunk.columns[key_cols[ki]]
+        let oty = other_types[ki]
+        if col.ty is .Varchar && oty is .Bool {
+            hash_join_varchar_as_bool_into(col, mut hashes, ki > 0u64)
+        } else {
+            let as_f64 = oty is .Float64 && col.ty is .Int64
+            hash_join_col_into(col, as_f64, mut hashes, ki > 0u64)
+        }
+    }
+    if salt != 0u64 {
+        for h in mut hashes { h = spill_mix_u64(h ^ salt) }
+    }
+}
+
+/// Stream chunks of one join side into `num_parts` compressed `.dbsp` partition files.
+priv fn spill_partition_join_side(
+    mut ctx: SpillContext,
+    consumer: engine_core.MemoryConsumer,
+    tag: str,
+    schema: columnar.Schema,
+    chunks: [columnar.DataChunk],
+    key_cols: [u64],
+    other_types: [columnar.LogicalType],
+    num_parts: u64,
+    salt: u64,
+) -> Vec<str> needs { s3fifo.ObjectStore } fails { engine_core.Error } {
+    let writers: Vec<LazyPartWriter> = Vec.with_capacity(num_parts)
+    for _p in 0..num_parts { writers.push(lazy_part_writer_empty()) }
+    let hashes: Vec<u64> = []
+    for ci in 0..chunks.len() {
+        let raw_ch = chunks[ci]
+        if raw_ch.row_count == 0u64 { continue }
+        let ch = spill_align_chunk_to_schema(schema, raw_ch)
+        let est = std.num.max(engine_core.estimate_chunks_bytes([ch.clone()]), 64u64)
+        let _ = spill_ctx_try_reserve_consumer(ctx, consumer, est, 0u64)
+        spill_hash_join_side_keys(ch, key_cols, other_types, salt, mut hashes)
+        let wr = try spill_write_hashed_chunk_to_parts(
+            mut ctx, consumer, tag, schema, ch, hashes.view_of(), num_parts, est, mut writers,
+        )
+        if wr is .Err(e) {
+            abort_all_part_writers(move writers, mut ctx)
+            consumer.shrink(ctx.pool, 0u64)
+            fail e
+        }
+    }
+    let paths = finish_all_part_writers(move writers, mut ctx)?
+    for p in paths {
+        if !p.is_empty() { ctx.metrics.partitions_spilled += 1u64 }
+    }
+    paths
+}
+
+/// Slice a chunk down to its first `base_ncols` columns (stripping auxiliary key/mask/fast-cmp columns).
+priv fn spill_trim_chunk_cols(chunk: columnar.DataChunk, base_ncols: u64) -> columnar.DataChunk {
+    if chunk.columns.len() <= base_ncols { return chunk.clone() }
+    let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(base_ncols)
+    for ci in 0..base_ncols { cols.push(chunk.columns[ci].clone()) }
+    columnar.DataChunk.from_columns(move cols)
+}
+
+/// Materialize matched row pairs `(l_match, r_match)` from partition chunks into `out_chunks`.
+priv fn spill_join_materialize_part(
+    spec: SpillJoinSpec,
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    move l_match: Vec<u32>,
+    move r_match: Vec<u32>,
+    l_has_nulls: bool,
+    r_has_nulls: bool,
+    mut out_chunks: Vec<columnar.DataChunk>,
+) {
+    if l_match.is_empty() { return }
+    let is_semi_anti = spec.kind is .Semi || spec.kind is .Anti
+    let l_base = spill_trim_chunk_cols(lchunk, spec.l_base_ncols)
+    let r_base = spill_trim_chunk_cols(rchunk, spec.r_base_ncols)
+    let coalesce_using = !spec.using_l_to_r.is_empty() && (spec.kind is .Right || spec.kind is .Full)
+    let out_ncols = if is_semi_anti {
+        spec.l_base_ncols
+    } else {
+        spec.l_base_ncols + spec.r_base_ncols - spec.skip_right_cols.len() + spec.l_new_pq.len() + spec.r_new_pq.len()
+    }
+    let mat_spec = JoinMatSpec {
+        out_ncols
+        ln: l_base.row_count
+        rn: r_base.row_count
+        is_semi_anti
+        coalesce_using
+        using_l_to_r: spec.using_l_to_r.clone()
+        skip_right_cols: spec.skip_right_cols.clone()
+        l_match_rows: move l_match
+        r_match_rows: move r_match
+        l_has_nulls
+        r_has_nulls
+        l_new_pq: spec.l_new_pq.clone()
+        r_new_pq: spec.r_new_pq.clone()
+    }
+    let mchunks = join_materialize_output_chunks(mut l_base, mut r_base, mat_spec)
+    for mc in move mchunks {
+        if mc.row_count > 0u64 { out_chunks.push(move mc) }
+    }
+}
+
+priv fn spill_join_emit_unmatched_chunk(
+    spec: SpillJoinSpec,
+    ch: columnar.DataChunk,
+    is_left: bool,
+    empty_l: columnar.DataChunk,
+    empty_r: columnar.DataChunk,
+    mut out_chunks: Vec<columnar.DataChunk>,
+) {
+    let n = ch.row_count
+    if n == 0u64 { return }
+    let is_semi_anti = spec.kind is .Semi || spec.kind is .Anti
+    let lm: Vec<u32> = Vec.with_capacity(n)
+    let rm: Vec<u32> = Vec.with_capacity(if is_semi_anti { 0u64 } else { n })
+    if is_left {
+        for i in 0..n {
+            lm.push(i.to_u32())
+            if !is_semi_anti { rm.push(JOIN_NO_ROW) }
+        }
+        spill_join_materialize_part(spec, ch, empty_r, move lm, move rm, false, !is_semi_anti, mut out_chunks)
+    } else {
+        for i in 0..n {
+            lm.push(JOIN_NO_ROW)
+            rm.push(i.to_u32())
+        }
+        spill_join_materialize_part(spec, empty_l, ch, move lm, move rm, true, false, mut out_chunks)
+    }
+}
+
+/// Emit all rows of a single-sided unmatched partition (`Left`/`Full`/`Anti` on left, or `Right`/`Full` on right).
+priv fn spill_join_emit_unmatched_side(
+    spec: SpillJoinSpec,
+    part_path: str,
+    is_left: bool,
+    mut out_chunks: Vec<columnar.DataChunk>,
+) needs { s3fifo.ObjectStore } fails { engine_core.Error } {
+    let want = if is_left {
+        spec.kind is .Left || spec.kind is .Full || spec.kind is .Anti
+    } else {
+        spec.kind is .Right || spec.kind is .Full
+    }
+    if !want || part_path.is_empty() { return }
+    let r = engine_core.ObjectSpillReader.open(part_path)?
+    let empty_l = columnar.DataChunk.empty_for_schema(spec.left_schema)
+    let empty_r = columnar.DataChunk.empty_for_schema(spec.right_schema)
+    while true {
+        match try r.next_chunk() {
+            .Ok(.Some(ch)) => spill_join_emit_unmatched_chunk(spec, ch, is_left, empty_l, empty_r, mut out_chunks)
+            .Ok(.None) => break
+            .Err(e) => {
+                r.close()
+                fail e
+            }
+        }
+    }
+    r.close()
+}
+
+/// Evaluate carried `FastCmpPred` columns on `(lchunk, l_row)` and `(rchunk, r_row)`.
+priv fn spill_eval_carried_fast_cmps(
+    spec: SpillJoinSpec,
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    l_row: u64,
+    r_row: u64,
+) -> bool {
+    for fi in 0..spec.fast_cmp_ops.len() {
+        let op = spec.fast_cmp_ops[fi]
+        let lc = lchunk.columns[spec.l_fc_start + fi]
+        let rc = rchunk.columns[spec.r_fc_start + fi]
+        let ok = match op {
+            .IsNotDistinctFrom => col_rows_key_eq(lc, l_row, rc, r_row)
+            .IsDistinctFrom => !col_rows_key_eq(lc, l_row, rc, r_row)
+            _ => engine_expr.eval_binary_scalar(op, lc.get_value(l_row), rc.get_value(r_row)) is .Bool(true)
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Check whether row `row` has any NULL key on a non-null-safe join key column.
+priv fn spill_part_row_has_null_key(
+    chunk: columnar.DataChunk,
+    key_cols: [u64],
+    null_safe: [bool],
+    row: u64,
+) -> bool {
+    for ki in 0..key_cols.len() {
+        if !null_safe[ki] {
+            let col = chunk.columns[key_cols[ki]]
+            if !col.validity.all_valid && !col.validity.is_valid(row) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Compare all join keys between `(lchunk, l_row)` and `(rchunk, r_row)`.
+priv fn spill_part_keys_eq(
+    lchunk: columnar.DataChunk,
+    lkeys: [u64],
+    rchunk: columnar.DataChunk,
+    rkeys: [u64],
+    l_row: u64,
+    r_row: u64,
+) -> bool {
+    for ki in 0..lkeys.len() {
+        if !col_rows_key_eq(lchunk.columns[lkeys[ki]], l_row, rchunk.columns[rkeys[ki]], r_row) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn spill_join_left_row_ok(spec: SpillJoinSpec, l_block: columnar.DataChunk, l: u64) -> bool {
+    if spec.l_mask_col is .Some(lmc) {
+        let mc = l_block.columns[lmc]
+        if !((mc.validity.all_valid || mc.validity.is_valid(l)) && mc.bools[l] != 0u8) {
+            return false
+        }
+    }
+    !spill_part_row_has_null_key(l_block, spec.lkeys.view_of(), spec.null_safe.view_of(), l)
+}
+
+priv fn spill_join_row_matches_keys(
+    spec: SpillJoinSpec,
+    l_block: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    l: u64,
+    cu: u64,
+) -> bool {
+    if !spill_part_keys_eq(l_block, spec.lkeys.view_of(), rchunk, spec.rkeys.view_of(), l, cu) {
+        return false
+    }
+    spec.fast_cmp_ops.is_empty() || spill_eval_carried_fast_cmps(spec, l_block, rchunk, l, cu)
+}
+
+/// Record one matched pair `(lu, cu)`; returns `true` when probing should stop early (SEMI/ANTI).
+priv fn spill_join_record_match(
+    spec: SpillJoinSpec,
+    lu: u32,
+    cu: u64,
+    track_right: bool,
+    mut right_matched: Vec<bool>,
+    mut l_match: Vec<u32>,
+    mut r_match: Vec<u32>,
+) -> bool {
+    if track_right { right_matched[cu] = true }
+    if spec.kind is .Semi {
+        l_match.push(lu)
+        return true
+    }
+    if spec.kind is .Anti { return true }
+    l_match.push(lu)
+    r_match.push(cu.to_u32())
+    false
+}
+
+priv fn spill_join_record_unmatched_left(
+    spec: SpillJoinSpec,
+    lu: u32,
+    mut l_match: Vec<u32>,
+    mut r_match: Vec<u32>,
+    mut r_has_nulls: bool,
+) {
+    if spec.kind is .Anti {
+        l_match.push(lu)
+    } else if spec.kind is .Left || spec.kind is .Full {
+        l_match.push(lu)
+        r_match.push(JOIN_NO_ROW)
+        r_has_nulls = true
+    }
+}
+
+priv fn spill_join_emit_unmatched_right(
+    spec: SpillJoinSpec,
+    rchunk: columnar.DataChunk,
+    right_matched: [bool],
+    mut out_chunks: Vec<columnar.DataChunk>,
+) {
+    let lm: Vec<u32> = []
+    let rm: Vec<u32> = []
+    for r in 0..rchunk.row_count {
+        if !right_matched[r] {
+            lm.push(JOIN_NO_ROW)
+            rm.push(r.to_u32())
+        }
+    }
+    if !rm.is_empty() {
+        let empty_l = columnar.DataChunk.empty_for_schema(spec.left_schema)
+        spill_join_materialize_part(spec, empty_l, rchunk, move lm, move rm, true, false, mut out_chunks)
+    }
+}
+
+/// Build an in-memory `FlatHashTable` for one spilled right partition chunk.
+priv fn spill_join_build_part_ht(
+    spec: SpillJoinSpec,
+    rchunk: columnar.DataChunk,
+    move rhashes: Vec<u64>,
+    no_extra: bool,
+) -> FlatHashTable {
+    let rn = rchunk.row_count
+    let is_semi_anti = spec.kind is .Semi || spec.kind is .Anti
+    let dedup = is_semi_anti && no_extra
+    let ht = flat_ht_new_empty(rn, move rhashes)
+    for r in 0..rn {
+        if spec.r_mask_col is .Some(rmc) {
+            let mc = rchunk.columns[rmc]
+            if !((mc.validity.all_valid || mc.validity.is_valid(r)) && mc.bools[r] != 0u8) {
+                continue
+            }
+        }
+        if spill_part_row_has_null_key(rchunk, spec.rkeys.view_of(), spec.null_safe.view_of(), r) {
+            continue
+        }
+        let rh = ht.hashes[r]
+        if dedup {
+            let cur = ht.head[flat_ht_slot(ht, rh)]
+            let dup = false
+            while cur != JOIN_HT_EMPTY {
+                let cu = cur.to_u64()
+                if ht.hashes[cu] == rh && spill_part_keys_eq(rchunk, spec.rkeys.view_of(), rchunk, spec.rkeys.view_of(), r, cu) {
+                    dup = true
+                    break
+                }
+                cur = ht.next[cu]
+            }
+            if dup { continue }
+        }
+        flat_ht_insert_row(mut ht, r)
+    }
+    ht
+}
+
+priv fn spill_join_probe_one_left_row(
+    spec: SpillJoinSpec,
+    ht: FlatHashTable,
+    rchunk: columnar.DataChunk,
+    l_block: columnar.DataChunk,
+    l: u64,
+    lh: u64,
+    has_residual_fn: bool,
+    residual_fn: (columnar.DataChunk, u64, columnar.DataChunk, u64) -> bool,
+    l_base_opt: Option<columnar.DataChunk>,
+    r_base_opt: Option<columnar.DataChunk>,
+    track_right: bool,
+    mut right_matched: Vec<bool>,
+    mut l_match: Vec<u32>,
+    mut r_match: Vec<u32>,
+    mut r_has_nulls: bool,
+) {
+    let lu = l.to_u32()
+    let found_any = false
+    if spill_join_left_row_ok(spec, l_block, l) {
+        let cur = ht.head[flat_ht_slot(ht, lh)]
+        while cur != JOIN_HT_EMPTY {
+            let cu = cur.to_u64()
+            if ht.hashes[cu] == lh && spill_join_row_matches_keys(spec, l_block, rchunk, l, cu) {
+                let res_ok = if !has_residual_fn {
+                    true
+                } else if l_base_opt is .Some(lb) && r_base_opt is .Some(rb) {
+                    residual_fn(lb, l, rb, cu)
+                } else {
+                    residual_fn(l_block, l, rchunk, cu)
+                }
+                if res_ok {
+                    found_any = true
+                    if spill_join_record_match(spec, lu, cu, track_right, mut right_matched, mut l_match, mut r_match) {
+                        break
+                    }
+                }
+            }
+            cur = ht.next[cu]
+        }
+    }
+    if !found_any {
+        spill_join_record_unmatched_left(spec, lu, mut l_match, mut r_match, mut r_has_nulls)
+    }
+}
+
+priv fn spill_join_hash_left_block(
+    spec: SpillJoinSpec,
+    l_block: columnar.DataChunk,
+    l_other_types: [columnar.LogicalType],
+) -> Vec<u64> {
+    let lhashes: Vec<u64> = []
+    spill_hash_join_side_keys(l_block, spec.lkeys.view_of(), l_other_types, 0u64, mut lhashes)
+    if spec.weak_hash {
+        for h in mut lhashes { h = h & 0xFu64 }
+    }
+    lhashes
+}
+
+/// Probe one `l_block` against an in-memory right-partition `FlatHashTable` with optional residual callback.
+priv fn spill_join_probe_block(
+    spec: SpillJoinSpec,
+    ht: FlatHashTable,
+    rchunk: columnar.DataChunk,
+    l_block: columnar.DataChunk,
+    l_other_types: [columnar.LogicalType],
+    has_residual_fn: bool,
+    residual_fn: (columnar.DataChunk, u64, columnar.DataChunk, u64) -> bool,
+    track_right: bool,
+    mut right_matched: Vec<bool>,
+    mut out_chunks: Vec<columnar.DataChunk>,
+) {
+    let ln = l_block.row_count
+    if ln == 0u64 { return }
+    let is_semi_anti = spec.kind is .Semi || spec.kind is .Anti
+    let lhashes = spill_join_hash_left_block(spec, l_block, l_other_types)
+    let l_match: Vec<u32> = Vec.with_capacity(ln)
+    let r_match: Vec<u32> = Vec.with_capacity(if is_semi_anti { 0u64 } else { ln })
+    let r_has_nulls = false
+    let l_base_opt: Option<columnar.DataChunk> = if has_residual_fn {
+        .Some(spill_trim_chunk_cols(l_block, spec.l_base_ncols))
+    } else {
+        .None
+    }
+    let r_base_opt: Option<columnar.DataChunk> = if has_residual_fn {
+        .Some(spill_trim_chunk_cols(rchunk, spec.r_base_ncols))
+    } else {
+        .None
+    }
+    for l in 0..ln {
+        spill_join_probe_one_left_row(
+            spec, ht, rchunk, l_block, l, lhashes[l],
+            has_residual_fn, residual_fn, l_base_opt, r_base_opt,
+            track_right, mut right_matched, mut l_match, mut r_match, mut r_has_nulls,
+        )
+    }
+    spill_join_materialize_part(spec, l_block, rchunk, move l_match, move r_match, false, r_has_nulls, mut out_chunks)
+}
+
+/// Probe a single matched partition pair `(l_path, r_path)` by loading `r_path` and streaming `l_path`.
+priv fn spill_join_probe_partition_pair(
+    mut ctx: SpillContext,
+    consumer: engine_core.MemoryConsumer,
+    spec: SpillJoinSpec,
+    l_path: str,
+    r_path: str,
+    l_other_types: [columnar.LogicalType],
+    r_other_types: [columnar.LogicalType],
+    has_residual_fn: bool,
+    residual_fn: (columnar.DataChunk, u64, columnar.DataChunk, u64) -> bool,
+    depth: u32,
+    mut out_chunks: Vec<columnar.DataChunk>,
+) needs { s3fifo.ObjectStore } fails { engine_core.Error } {
+    let r_chunks = spill_read_all_part_chunks(r_path)?
+    let r_est = engine_core.estimate_chunks_bytes(r_chunks.view_of())
+    let r_total_rows: u64 = 0u64
+    for rc in r_chunks { r_total_rows += rc.row_count }
+    let need_repart = depth < SPILL_MAX_REPARTITION_DEPTH
+        && ctx.run_budget_bytes > 0u64
+        && r_est > ctx.run_budget_bytes.saturating_mul(2u64)
+        && r_total_rows > 64u64
+    if need_repart {
+        let l_chunks = spill_read_all_part_chunks(l_path)?
+        spill_join_run_recursive(
+            mut ctx, consumer, spec, l_chunks.view_of(), r_chunks.view_of(),
+            has_residual_fn, residual_fn, depth + 1u32, mut out_chunks,
+        )?
+        return
+    }
+    let _ = spill_ctx_try_reserve_consumer(ctx, consumer, std.num.max(r_est, 64u64), 0u64)
+    let rchunk = spill_flatten_chunks(spec.right_schema, r_chunks.view_of())
+    let rn = rchunk.row_count
+    if rn == 0u64 {
+        consumer.shrink(ctx.pool, 0u64)
+        spill_join_emit_unmatched_side(spec, l_path, true, mut out_chunks)?
+        return
+    }
+    let no_extra = !has_residual_fn && spec.fast_cmp_ops.is_empty() && spec.l_mask_col.is_none() && spec.r_mask_col.is_none()
+    let rhashes: Vec<u64> = []
+    spill_hash_join_side_keys(rchunk, spec.rkeys.view_of(), r_other_types, 0u64, mut rhashes)
+    if spec.weak_hash {
+        for h in mut rhashes { h = h & 0xFu64 }
+    }
+    let ht = spill_join_build_part_ht(spec, rchunk, move rhashes, no_extra)
+    let track_right = spec.kind is .Right || spec.kind is .Full
+    let right_matched: Vec<bool> = Vec.filled(if track_right { rn } else { 0u64 }, false)
+
+    let l_reader = engine_core.ObjectSpillReader.open(l_path)?
+    while true {
+        match try l_reader.next_chunk() {
+            .Ok(.Some(l_block)) => {
+                spill_join_probe_block(
+                    spec, ht, rchunk, l_block, l_other_types, has_residual_fn, residual_fn,
+                    track_right, mut right_matched, mut out_chunks,
+                )
+            }
+            .Ok(.None) => break
+            .Err(e) => {
+                l_reader.close()
+                consumer.shrink(ctx.pool, 0u64)
+                fail e
+            }
+        }
+    }
+    l_reader.close()
+    if track_right {
+        spill_join_emit_unmatched_right(spec, rchunk, right_matched.view_of(), mut out_chunks)
+    }
+    consumer.shrink(ctx.pool, 0u64)
+}
+
+/// Core recursive partitioned grace hash join driver.
+priv fn spill_join_run_recursive(
+    mut ctx: SpillContext,
+    consumer: engine_core.MemoryConsumer,
+    spec: SpillJoinSpec,
+    left_chunks: [columnar.DataChunk],
+    right_chunks: [columnar.DataChunk],
+    has_residual_fn: bool,
+    residual_fn: (columnar.DataChunk, u64, columnar.DataChunk, u64) -> bool,
+    depth: u32,
+    mut out_chunks: Vec<columnar.DataChunk>,
+) needs { s3fifo.ObjectStore } fails { engine_core.Error } {
+    let l_est = engine_core.estimate_chunks_bytes(left_chunks)
+    let r_est = engine_core.estimate_chunks_bytes(right_chunks)
+    let base_parts = spill_choose_num_partitions(
+        std.num.max(l_est, r_est),
+        ctx.run_budget_bytes,
+        SPILL_MIN_PARTITIONS,
+        SPILL_MAX_PARTITIONS,
+    )
+    let num_parts = if depth > 0u32 { std.num.min(base_parts, 16u64) } else { base_parts }
+    let salt: u64 = depth.to_u64().wrapping_mul(0x9e3779b97f4a7c15u64)
+    let (l_other_types, r_other_types) = spill_join_collect_other_key_types(spec)
+
+    let l_paths = spill_partition_join_side(
+        mut ctx, consumer, "hj_l_d${depth}", spec.left_schema, left_chunks,
+        spec.lkeys.view_of(), l_other_types.view_of(), num_parts, salt,
+    )?
+    let r_paths_r = try spill_partition_join_side(
+        mut ctx, consumer, "hj_r_d${depth}", spec.right_schema, right_chunks,
+        spec.rkeys.view_of(), r_other_types.view_of(), num_parts, salt,
+    )
+    let r_paths = match move r_paths_r {
+        .Ok(ps) => move ps
+        .Err(e) => {
+            spill_ctx_cleanup_paths(mut ctx, l_paths.view_of())
+            fail e
+        }
+    }
+
+    for p in 0..num_parts {
+        let lp = l_paths[p].clone()
+        let rp = r_paths[p].clone()
+        l_paths[p] = ""
+        r_paths[p] = ""
+        let step_r: Result<bool, engine_core.Error> = if lp.is_empty() && rp.is_empty() {
+            .Ok(true)
+        } else if lp.is_empty() {
+            match try spill_join_emit_unmatched_side(spec, rp, false, mut out_chunks) {
+                .Ok(_) => .Ok(true)
+                .Err(e) => .Err(e)
+            }
+        } else if rp.is_empty() {
+            match try spill_join_emit_unmatched_side(spec, lp, true, mut out_chunks) {
+                .Ok(_) => .Ok(true)
+                .Err(e) => .Err(e)
+            }
+        } else {
+            match try spill_join_probe_partition_pair(
+                mut ctx, consumer, spec, lp, rp, l_other_types.view_of(), r_other_types.view_of(),
+                has_residual_fn, residual_fn, depth, mut out_chunks,
+            ) {
+                .Ok(_) => .Ok(true)
+                .Err(e) => .Err(e)
+            }
+        }
+        spill_ctx_delete_run_file(mut ctx, lp)
+        spill_ctx_delete_run_file(mut ctx, rp)
+        if step_r is .Err(e) {
+            spill_ctx_cleanup_paths(mut ctx, l_paths.view_of())
+            spill_ctx_cleanup_paths(mut ctx, r_paths.view_of())
+            fail e
+        }
+    }
+}
+
+/// Standalone `SpillHashJoin` entry point (effect-polymorphic over `s3fifo.ObjectStore`) for unit tests,
+/// differential verification, and engine wiring.
+priv fn spill_hash_join_execute(
+    mut ctx: SpillContext,
+    spec: SpillJoinSpec,
+    left_chunks: [columnar.DataChunk],
+    right_chunks: [columnar.DataChunk],
+    has_residual_fn: bool,
+    residual_fn: (columnar.DataChunk, u64, columnar.DataChunk, u64) -> bool,
+) -> Vec<columnar.DataChunk> needs { s3fifo.ObjectStore } fails { engine_core.Error } {
+    if !ctx.disk_enabled {
+        fail .Exec { message: "Out of Memory Error: memory_limit exceeded in hash join (temp_directory spill disabled)" }
+    }
+    let consumer = ctx.pool.register_consumer("grace_hash_join", .HashJoin, ctx.disk_enabled)
+    let out_chunks: Vec<columnar.DataChunk> = []
+    let run_r = try spill_join_run_recursive(
+        mut ctx, consumer, spec, left_chunks, right_chunks,
+        has_residual_fn, residual_fn, 0u32, mut out_chunks,
+    )
+    consumer.shrink(ctx.pool, 0u64)
+    consumer.unregister(ctx.pool)
+    spill_ctx_finalize_metrics(mut ctx)
+    match run_r {
+        .Ok(_) => out_chunks
+        .Err(e) => fail e
+    }
+}
+
+// ----------------------------------------------------------------------------
+// SQL Engine Grace Hash Join Wiring (`hash_join.blood`)
+// ----------------------------------------------------------------------------
+
+/// Streaming chunked single-key equi-join hook (called before flattening in `exec_hash_join`).
+priv fn spill_try_exec_hash_join_chunked(
+    mut eng: Engine,
+    lscan: ScanOutput,
+    rscan: ScanOutput,
+    l_scope: engine_expr.EvalScope,
+    r_scope: engine_expr.EvalScope,
+    mut out_scope: engine_expr.EvalScope,
+    eff_kind: sqlparser.JoinKind,
+    lk0: u64,
+    rk0: u64,
+    ns0: bool,
+    using_l_to_r: Map<u64, u64>,
+    skip_right_cols: Set<u64>,
+    ln: u64,
+    rn: u64,
+    cond_str: str,
+    log_phys_op: bool,
+) -> Option<ScanOutput> needs { s3fifo.ObjectStore } fails { engine_core.Error } {
+    if !(eff_kind is .Inner || eff_kind is .Left || eff_kind is .Right || eff_kind is .Full || eff_kind is .Semi || eff_kind is .Anti) {
+        return .None
+    }
+    let l_est = engine_core.estimate_chunks_bytes(lscan.chunks.view_of())
+    let r_est = engine_core.estimate_chunks_bytes(rscan.chunks.view_of())
+    if !spill_check_trigger_or_oom(eng.settings, l_est.saturating_add(r_est), ln.saturating_add(rn), "HASH JOIN")? {
+        return .None
+    }
+    let (l_new_pq, r_new_pq) = join_attach_virt_present_cols(eff_kind, l_scope, r_scope, mut out_scope)
+    let l_schema = spill_resolve_effective_schema(l_scope.schema, lscan.chunks.view_of())
+    let r_schema = spill_resolve_effective_schema(r_scope.schema, rscan.chunks.view_of())
+    let spec = SpillJoinSpec {
+        left_schema: l_schema.clone()
+        right_schema: r_schema.clone()
+        lkeys: [lk0]
+        rkeys: [rk0]
+        null_safe: [ns0]
+        kind: eff_kind
+        skip_right_cols: skip_right_cols.clone()
+        using_l_to_r: using_l_to_r.clone()
+        l_new_pq
+        r_new_pq
+        l_base_ncols: l_schema.len()
+        r_base_ncols: r_schema.len()
+        l_mask_col: .None
+        r_mask_col: .None
+        fast_cmp_ops: []
+        l_fc_start: l_schema.len()
+        r_fc_start: r_schema.len()
+        weak_hash: engine_core.weak_hash_tags_enabled(eng.settings)
+    }
+    let ctx = spill_ctx_from_settings(eng.settings, .Some(eng.cache.share()))
+    defer spill_ctx_close(move ctx)
+    let out_chunks = spill_hash_join_execute(
+        mut ctx, spec, lscan.chunks.view_of(), rscan.chunks.view_of(),
+        false, { _lc, _lr, _rc, _rr => true },
+    )?
+    spill_record_engine_metrics(mut eng, ctx.metrics)
+    if log_phys_op {
+        let jt_s = w23_format_join_type(eff_kind, false)
+        let total_matches = join_chunks_total_rows(out_chunks.view_of())
+        w23_log_physical_hash_join(mut eng, jt_s, cond_str, .Hash, true, false, total_matches)
+    }
+    .Some(ScanOutput {
+        scope: out_scope.clone()
+        chunks: move out_chunks
+        stats: merge_stats(lscan.stats, rscan.stats)
+    })
+}
+
+/// Augment a `DataChunk` with auxiliary expression key columns, optional mask column, and fast-cmp columns.
+priv fn spill_join_build_aux_chunk(
+    base_schema: columnar.Schema,
+    base_chunk: columnar.DataChunk,
+    expr_keys: [columnar.ColumnVector],
+    has_mask: bool,
+    mask: [bool],
+    fc_cols: [columnar.ColumnVector],
+) -> (columnar.Schema, columnar.DataChunk, Vec<u64>, Option<u64>, u64) {
+    let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(base_chunk.columns.len() + expr_keys.len() + 1u64 + fc_cols.len())
+    let defs: Vec<columnar.ColumnDef> = Vec.with_capacity(base_schema.len() + expr_keys.len() + 1u64 + fc_cols.len())
+    for ci in 0..base_chunk.columns.len() {
+        cols.push(base_chunk.columns[ci].clone())
+        defs.push(columnar.ColumnDef { name: base_schema.columns[ci].name.clone(), ty: base_chunk.columns[ci].ty })
+    }
+    let extra_key_idxs: Vec<u64> = Vec.with_capacity(expr_keys.len())
+    for ei in 0..expr_keys.len() {
+        extra_key_idxs.push(cols.len())
+        cols.push(expr_keys[ei].clone())
+        defs.push(columnar.ColumnDef { name: "__ek_${ei}", ty: expr_keys[ei].ty })
+    }
+    let mask_idx: Option<u64> = if has_mask {
+        let mc = columnar.ColumnVector.with_capacity(.Bool, mask.len())
+        for b in mask { mc.push_bool(b) }
+        let idx = cols.len()
+        cols.push(move mc)
+        defs.push(columnar.ColumnDef { name: "__mask", ty: .Bool })
+        .Some(idx)
+    } else {
+        .None
+    }
+    let fc_start = cols.len()
+    for fi in 0..fc_cols.len() {
+        cols.push(fc_cols[fi].clone())
+        defs.push(columnar.ColumnDef { name: "__fc_${fi}", ty: fc_cols[fi].ty })
+    }
+    (columnar.Schema.new(move defs), columnar.DataChunk.from_columns(move cols), extra_key_idxs, mask_idx, fc_start)
+}
+
+priv struct SpillSqlJoinResEnv {
+    work_arena: sqlparser.AstArena
+    full_scope: engine_expr.EvalScope
+    residuals: Vec<sqlparser.ExprId>
+    ctes: Map<str, TableData>
+    outer_vals: Map<str, columnar.Value>
+    join_corr: Set<sqlparser.QueryId>
+}
+
+priv fn spill_sql_join_probe_one_row(
+    mut eng: Engine,
+    renv: SpillSqlJoinResEnv,
+    mut join_sq: engine_expr.SubqueryCache,
+    spec: SpillJoinSpec,
+    ht: FlatHashTable,
+    rchunk: columnar.DataChunk,
+    r_base: columnar.DataChunk,
+    l_block: columnar.DataChunk,
+    l_base: columnar.DataChunk,
+    l: u64,
+    lh: u64,
+    track_right: bool,
+    mut right_matched: Vec<bool>,
+    mut l_match: Vec<u32>,
+    mut r_match: Vec<u32>,
+    mut r_has_nulls: bool,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let lu = l.to_u32()
+    let found_any = false
+    if spill_join_left_row_ok(spec, l_block, l) {
+        let cur = ht.head[flat_ht_slot(ht, lh)]
+        while cur != JOIN_HT_EMPTY {
+            let cu = cur.to_u64()
+            if ht.hashes[cu] == lh && spill_join_row_matches_keys(spec, l_block, rchunk, l, cu) {
+                let ok_val = eval_join_residuals_pair_ext(
+                    mut eng, renv.work_arena, renv.residuals.view_of(), renv.full_scope, l_base, r_base, l, cu,
+                    renv.ctes, renv.outer_vals, mut join_sq, renv.join_corr,
+                )?
+                if ok_val {
+                    found_any = true
+                    if spill_join_record_match(spec, lu, cu, track_right, mut right_matched, mut l_match, mut r_match) {
+                        break
+                    }
+                }
+            }
+            cur = ht.next[cu]
+        }
+    }
+    if !found_any {
+        spill_join_record_unmatched_left(spec, lu, mut l_match, mut r_match, mut r_has_nulls)
+    }
+}
+
+priv fn spill_sql_join_probe_block(
+    mut eng: Engine,
+    renv: SpillSqlJoinResEnv,
+    mut join_sq: engine_expr.SubqueryCache,
+    spec: SpillJoinSpec,
+    ht: FlatHashTable,
+    rchunk: columnar.DataChunk,
+    r_base: columnar.DataChunk,
+    l_block: columnar.DataChunk,
+    l_other_types: [columnar.LogicalType],
+    track_right: bool,
+    mut right_matched: Vec<bool>,
+    mut out_chunks: Vec<columnar.DataChunk>,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let ln = l_block.row_count
+    if ln == 0u64 { return }
+    let is_semi_anti = spec.kind is .Semi || spec.kind is .Anti
+    let lhashes = spill_join_hash_left_block(spec, l_block, l_other_types)
+    let l_base = spill_trim_chunk_cols(l_block, spec.l_base_ncols)
+    let l_match: Vec<u32> = Vec.with_capacity(ln)
+    let r_match: Vec<u32> = Vec.with_capacity(if is_semi_anti { 0u64 } else { ln })
+    let r_has_nulls = false
+    for l in 0..ln {
+        spill_sql_join_probe_one_row(
+            mut eng, renv, mut join_sq, spec, ht, rchunk, r_base, l_block, l_base, l, lhashes[l],
+            track_right, mut right_matched, mut l_match, mut r_match, mut r_has_nulls,
+        )?
+    }
+    spill_join_materialize_part(spec, l_block, rchunk, move l_match, move r_match, false, r_has_nulls, mut out_chunks)
+}
+
+/// Probe one SQL general-join partition pair supporting arbitrary SQL `residuals` expressions.
+priv fn spill_sql_join_probe_partition(
+    mut eng: Engine,
+    renv: SpillSqlJoinResEnv,
+    mut join_sq: engine_expr.SubqueryCache,
+    spec: SpillJoinSpec,
+    l_path: str,
+    r_path: str,
+    l_other_types: [columnar.LogicalType],
+    r_other_types: [columnar.LogicalType],
+    mut out_chunks: Vec<columnar.DataChunk>,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let r_chunks = spill_read_all_part_chunks(r_path)?
+    let rchunk = spill_flatten_chunks(spec.right_schema, r_chunks.view_of())
+    let rn = rchunk.row_count
+    if rn == 0u64 {
+        spill_join_emit_unmatched_side(spec, l_path, true, mut out_chunks)?
+        return
+    }
+    let rhashes: Vec<u64> = []
+    spill_hash_join_side_keys(rchunk, spec.rkeys.view_of(), r_other_types, 0u64, mut rhashes)
+    if spec.weak_hash { for h in mut rhashes { h = h & 0xFu64 } }
+    let ht = spill_join_build_part_ht(spec, rchunk, move rhashes, false)
+    let r_base = spill_trim_chunk_cols(rchunk, spec.r_base_ncols)
+    let track_right = spec.kind is .Right || spec.kind is .Full
+    let right_matched: Vec<bool> = Vec.filled(if track_right { rn } else { 0u64 }, false)
+
+    let l_reader = engine_core.ObjectSpillReader.open(l_path)?
+    while true {
+        match try l_reader.next_chunk() {
+            .Ok(.Some(l_block)) => {
+                let pr = try spill_sql_join_probe_block(
+                    mut eng, renv, mut join_sq, spec, ht, rchunk, r_base, l_block, l_other_types,
+                    track_right, mut right_matched, mut out_chunks,
+                )
+                if pr is .Err(e) {
+                    l_reader.close()
+                    fail e
+                }
+            }
+            .Ok(.None) => break
+            .Err(e) => {
+                l_reader.close()
+                fail e
+            }
+        }
+    }
+    l_reader.close()
+    if track_right {
+        spill_join_emit_unmatched_right(spec, rchunk, right_matched.view_of(), mut out_chunks)
+    }
+}
+
+priv fn spill_sql_join_collect_fc_cols(
+    fast_cmps: [FastCmpPred],
+) -> (Vec<columnar.ColumnVector>, Vec<columnar.ColumnVector>, Vec<sqlparser.BinaryOp>) {
+    let l_fc_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(fast_cmps.len())
+    let r_fc_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(fast_cmps.len())
+    let fc_ops: Vec<sqlparser.BinaryOp> = Vec.with_capacity(fast_cmps.len())
+    for fc in fast_cmps {
+        l_fc_cols.push(fc.lcol.clone())
+        r_fc_cols.push(fc.rcol.clone())
+        fc_ops.push(fc.op)
+    }
+    (l_fc_cols, r_fc_cols, fc_ops)
+}
+
+priv fn spill_sql_join_merge_key_idxs(base_keys: [u64], extra_keys: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(base_keys.len() + extra_keys.len())
+    for k in base_keys { out.push(k) }
+    for k in extra_keys { out.push(k) }
+    out
+}
+
+priv fn spill_sql_join_exec_with_residuals(
+    mut ctx: SpillContext,
+    mut eng: Engine,
+    renv: SpillSqlJoinResEnv,
+    mut join_sq: engine_expr.SubqueryCache,
+    spec: SpillJoinSpec,
+    l_chunks: [columnar.DataChunk],
+    r_chunks: [columnar.DataChunk],
+    max_est: u64,
+) -> Vec<columnar.DataChunk> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let consumer = ctx.pool.register_consumer("sql_grace_hash_join", .HashJoin, ctx.disk_enabled)
+    let num_parts = spill_choose_num_partitions(max_est, ctx.run_budget_bytes, SPILL_MIN_PARTITIONS, SPILL_MAX_PARTITIONS)
+    let (l_other_types, r_other_types) = spill_join_collect_other_key_types(spec)
+    let l_paths = spill_partition_join_side(
+        mut ctx, consumer, "sql_hj_l", spec.left_schema, l_chunks,
+        spec.lkeys.view_of(), l_other_types.view_of(), num_parts, 0u64,
+    )?
+    let r_paths_r = try spill_partition_join_side(
+        mut ctx, consumer, "sql_hj_r", spec.right_schema, r_chunks,
+        spec.rkeys.view_of(), r_other_types.view_of(), num_parts, 0u64,
+    )
+    let r_paths = match move r_paths_r {
+        .Ok(ps) => move ps
+        .Err(e) => {
+            spill_ctx_cleanup_paths(mut ctx, l_paths.view_of())
+            consumer.unregister(ctx.pool)
+            fail e
+        }
+    }
+    let chs: Vec<columnar.DataChunk> = []
+    for p in 0..num_parts {
+        let lp = l_paths[p].clone()
+        let rp = r_paths[p].clone()
+        l_paths[p] = ""
+        r_paths[p] = ""
+        let step_r: Result<bool, engine_core.Error> = if lp.is_empty() && rp.is_empty() {
+            .Ok(true)
+        } else if lp.is_empty() {
+            match try spill_join_emit_unmatched_side(spec, rp, false, mut chs) { .Ok(_) => .Ok(true), .Err(e) => .Err(e) }
+        } else if rp.is_empty() {
+            match try spill_join_emit_unmatched_side(spec, lp, true, mut chs) { .Ok(_) => .Ok(true), .Err(e) => .Err(e) }
+        } else {
+            match try spill_sql_join_probe_partition(
+                mut eng, renv, mut join_sq, spec, lp, rp, l_other_types.view_of(), r_other_types.view_of(), mut chs,
+            ) { .Ok(_) => .Ok(true), .Err(e) => .Err(e) }
+        }
+        spill_ctx_delete_run_file(mut ctx, lp)
+        spill_ctx_delete_run_file(mut ctx, rp)
+        if step_r is .Err(e) {
+            spill_ctx_cleanup_paths(mut ctx, l_paths.view_of())
+            spill_ctx_cleanup_paths(mut ctx, r_paths.view_of())
+            consumer.unregister(ctx.pool)
+            fail e
+        }
+    }
+    consumer.shrink(ctx.pool, 0u64)
+    consumer.unregister(ctx.pool)
+    spill_ctx_finalize_metrics(mut ctx)
+    spill_record_engine_metrics(mut eng, ctx.metrics)
+    chs
+}
+
+/// General multi-key / expression-key / masked / residual hash join spill hook in `exec_hash_join`.
+priv fn spill_try_exec_hash_join_general(
+    mut eng: Engine,
+    work_arena: sqlparser.AstArena,
+    lscan_stats: QueryStats,
+    rscan_stats: QueryStats,
+    l_scope: engine_expr.EvalScope,
+    r_scope: engine_expr.EvalScope,
+    full_scope: engine_expr.EvalScope,
+    mut out_scope: engine_expr.EvalScope,
+    eff_kind: sqlparser.JoinKind,
+    lchunk: columnar.DataChunk,
+    rchunk: columnar.DataChunk,
+    lkeys: [u64],
+    rkeys: [u64],
+    expr_lkey_cols: [columnar.ColumnVector],
+    expr_rkey_cols: [columnar.ColumnVector],
+    all_null_safe: [bool],
+    has_l_mask: bool,
+    l_mask: [bool],
+    has_r_mask: bool,
+    r_mask: [bool],
+    fast_cmps: [FastCmpPred],
+    residuals: [sqlparser.ExprId],
+    using_l_to_r: Map<u64, u64>,
+    skip_right_cols: Set<u64>,
+    ctes: Map<str, TableData>,
+    outer_vals: Map<str, columnar.Value>,
+    mut join_sq: engine_expr.SubqueryCache,
+    join_corr: Set<sqlparser.QueryId>,
+) -> Option<ScanOutput> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    if !join_corr.is_empty() || !(eff_kind is .Inner || eff_kind is .Left || eff_kind is .Right || eff_kind is .Full || eff_kind is .Semi || eff_kind is .Anti) {
+        return .None
+    }
+    let l_est = engine_core.estimate_chunks_bytes([lchunk.clone()])
+    let r_est = engine_core.estimate_chunks_bytes([rchunk.clone()])
+    if !spill_check_trigger_or_oom(eng.settings, l_est.saturating_add(r_est), lchunk.row_count.saturating_add(rchunk.row_count), "HASH JOIN")? {
+        return .None
+    }
+    let (l_new_pq, r_new_pq) = join_attach_virt_present_cols(eff_kind, l_scope, r_scope, mut out_scope)
+    let (l_fc_cols, r_fc_cols, fc_ops) = spill_sql_join_collect_fc_cols(fast_cmps)
+    let (l_aug_sch, l_aug_ch, l_ek_idxs, l_mask_col, l_fc_start) = spill_join_build_aux_chunk(
+        l_scope.schema, lchunk, expr_lkey_cols, has_l_mask, l_mask, l_fc_cols.view_of(),
+    )
+    let (r_aug_sch, r_aug_ch, r_ek_idxs, r_mask_col, r_fc_start) = spill_join_build_aux_chunk(
+        r_scope.schema, rchunk, expr_rkey_cols, has_r_mask, r_mask, r_fc_cols.view_of(),
+    )
+    let all_ns: Vec<bool> = Vec.with_capacity(all_null_safe.len())
+    for ns in all_null_safe { all_ns.push(ns) }
+    let spec = SpillJoinSpec {
+        left_schema: l_aug_sch
+        right_schema: r_aug_sch
+        lkeys: spill_sql_join_merge_key_idxs(lkeys, l_ek_idxs.view_of())
+        rkeys: spill_sql_join_merge_key_idxs(rkeys, r_ek_idxs.view_of())
+        null_safe: move all_ns
+        kind: eff_kind
+        skip_right_cols: skip_right_cols.clone()
+        using_l_to_r: using_l_to_r.clone()
+        l_new_pq
+        r_new_pq
+        l_base_ncols: l_scope.schema.len()
+        r_base_ncols: r_scope.schema.len()
+        l_mask_col
+        r_mask_col
+        fast_cmp_ops: move fc_ops
+        l_fc_start
+        r_fc_start
+        weak_hash: engine_core.weak_hash_tags_enabled(eng.settings)
+    }
+    let l_chunks = spill_chunkify(move l_aug_ch)
+    let r_chunks = spill_chunkify(move r_aug_ch)
+    let ctx = spill_ctx_from_settings(eng.settings, .Some(eng.cache.share()))
+    defer spill_ctx_close(move ctx)
+    let out_chunks = if residuals.is_empty() {
+        let chs = spill_hash_join_execute(
+            mut ctx, spec, l_chunks.view_of(), r_chunks.view_of(),
+            false, { _lc, _lr, _rc, _rr => true },
+        )?
+        spill_record_engine_metrics(mut eng, ctx.metrics)
+        chs
+    } else {
+        let res_vec: Vec<sqlparser.ExprId> = Vec.with_capacity(residuals.len())
+        for re in residuals { res_vec.push(re) }
+        let renv = SpillSqlJoinResEnv {
+            work_arena: work_arena.clone()
+            full_scope: full_scope.clone()
+            residuals: move res_vec
+            ctes: ctes.clone()
+            outer_vals: outer_vals.clone()
+            join_corr: join_corr.clone()
+        }
+        spill_sql_join_exec_with_residuals(
+            mut ctx, mut eng, renv, mut join_sq,
+            spec, l_chunks.view_of(), r_chunks.view_of(), std.num.max(l_est, r_est),
+        )?
+    }
+    .Some(ScanOutput {
+        scope: out_scope.clone()
+        chunks: move out_chunks
+        stats: merge_stats(lscan_stats, rscan_stats)
+    })
+}
