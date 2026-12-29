@@ -1,0 +1,1082 @@
+namespace duckblood.engine
+
+priv fn rewrite_update_try_subqueries(
+    mut eng: Engine,
+    mut arena: sqlparser.AstArena,
+    assignments: [(str, sqlparser.ExprId)],
+    ctes: Map<str, TableData>,
+) -> Vec<(str, sqlparser.ExprId)> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let out: Vec<(str, sqlparser.ExprId)> = Vec.with_capacity(assignments.len())
+    for a in assignments {
+        if arena.exprs[a.1.raw.to_u64()] is .Try(inner) && arena.exprs[inner.raw.to_u64()] is .Subquery(qid) {
+            let sv = eval_try_scalar_subquery(mut eng, arena, qid, ctes, Map.new())?
+            let lit_id = arena.add_expr(value_to_ast_literal(sv))
+            out.push((a.0.clone(), lit_id))
+        } else {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+priv fn expr_has_varlen_variant_cast(eng: Engine, arena: sqlparser.AstArena, eid: sqlparser.ExprId, tname: str, depth: u32) -> bool {
+    if depth >= 24u32 { return false }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .Cast { expr, target_type, .. } => {
+            if sqlparser.to_upper_ascii(target_type.trim()) == "VARIANT" {
+                let is_fixed = match arena.exprs[expr.raw.to_u64()] {
+                    .ColumnRef { name: cn, .. } => {
+                        let tkey = resolve_table_key(eng, tname)
+                        let ct = sqlparser.to_upper_ascii(eng.settings.lookup("__COLTYPE__${tkey}__${sqlparser.to_upper_ascii(cn)}") ?? "")
+                        ct == "INTEGER" || ct == "INT" || ct == "BIGINT" || ct == "SMALLINT" || ct == "TINYINT"
+                            || ct == "UINTEGER" || ct == "UBIGINT" || ct == "USMALLINT" || ct == "UTINYINT"
+                            || ct == "FLOAT" || ct == "DOUBLE" || ct == "BOOLEAN" || ct == "BOOL" || ct == "DATE" || ct == "TIMESTAMP"
+                    }
+                    .LiteralInt(_) | .LiteralFloat(_) | .LiteralBool(_) => true
+                    _ => false
+                }
+                if !is_fixed { return true }
+            }
+            expr_has_varlen_variant_cast(eng, arena, expr, tname, nd)
+        }
+        .Unary { expr, .. } | .Try(expr) | .Collate { expr, .. } | .FieldAccess { expr, .. } =>
+            expr_has_varlen_variant_cast(eng, arena, expr, tname, nd)
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } =>
+            expr_has_varlen_variant_cast(eng, arena, left, tname, nd)
+                || expr_has_varlen_variant_cast(eng, arena, right, tname, nd)
+        .Lambda { body, .. } => expr_has_varlen_variant_cast(eng, arena, body, tname, nd)
+        .FuncCall { args, named_args, .. } => {
+            for a in args { if expr_has_varlen_variant_cast(eng, arena, a, tname, nd) { return true } }
+            for na in named_args { if expr_has_varlen_variant_cast(eng, arena, na.1, tname, nd) { return true } }
+            false
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(o) && expr_has_varlen_variant_cast(eng, arena, o, tname, nd) { return true }
+            for w in whens {
+                if expr_has_varlen_variant_cast(eng, arena, w.0, tname, nd)
+                    || expr_has_varlen_variant_cast(eng, arena, w.1, tname, nd)
+                {
+                    return true
+                }
+            }
+            if else_expr is .Some(el) && expr_has_varlen_variant_cast(eng, arena, el, tname, nd) { return true }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn explain_try_fold_null_check_proj(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    tname: str,
+    nd: u32,
+) -> Option<str> {
+    match arena.exprs[eid.raw.to_u64()] {
+        .Unary { op, expr } if op is .IsNull || op is .IsNotNull => {
+            if engine_expr.expr_has_volatile_call(arena, expr, 0u32) || expr_has_varlen_variant_cast(eng, arena, expr, tname, 0u32) {
+                let es = engine_expr.reconstruct_expr_sql_with(arena, expr, engine_expr.ReconstructSqlOptions {}, nd)
+                let kw = if op is .IsNull { "IS NULL" } else { "IS NOT NULL" }
+                return .Some("($es $kw)")
+            }
+            let base_col = match arena.exprs[expr.raw.to_u64()] {
+                .ColumnRef { name: cn, .. } => cn.clone()
+                .Cast { expr: ce, .. } => match arena.exprs[ce.raw.to_u64()] {
+                    .ColumnRef { name: cn, .. } => cn.clone()
+                    _ => ""
+                }
+                _ => ""
+            }
+            if !base_col.is_empty() && explain_node_has_col_no_nulls(eng, tname, base_col) {
+                return .Some(if op is .IsNotNull { "true" } else { "false" })
+            }
+            .None
+        }
+        .FuncCall { name: "COALESCE", args, .. } if args.len() == 2 => {
+            if expr_has_varlen_variant_cast(eng, arena, args[0], tname, 0u32) {
+                return .Some(engine_expr.reconstruct_expr_sql_with(arena, eid, engine_expr.ReconstructSqlOptions { strip_qual: true }, nd))
+            }
+            if arena.exprs[args[0].raw.to_u64()] is .Case { whens, else_expr: .None, .. } && whens.len() == 1 {
+                let then_is_null = match arena.exprs[whens[0].1.raw.to_u64()] {
+                    .LiteralNull => true
+                    .Cast { expr: ce, .. } => arena.exprs[ce.raw.to_u64()] is .LiteralNull
+                    _ => false
+                }
+                if then_is_null {
+                    return .Some(engine_expr.reconstruct_expr_sql_with(arena, args[1], engine_expr.ReconstructSqlOptions {}, nd))
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn find_empty_enum_in_type_str(eng: Engine, ty_str: str) -> Option<str> {
+    let t_up = sqlparser.to_upper_ascii(ty_str.trim())
+    for ek in eng.enum_types.keys_view() {
+        if eng.enum_types.get_view(ek) is .Some(ev) && ev.is_empty() {
+            let short_ek = match engine_expr.split_last_dot(ek) {
+                .Some((_, tail)) => tail
+                .None => ek.clone()
+            }
+            if t_up.contains(short_ek) || t_up.contains(ek) {
+                return .Some(engine_expr.to_lower_ascii(short_ek))
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_empty_enum_in_expr(eng: Engine, arena: sqlparser.AstArena, eid: sqlparser.ExprId, depth: u32) -> Option<str> {
+    if depth >= 32u32 { return .None }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .Cast { expr, target_type, .. } => {
+            if find_empty_enum_in_type_str(eng, target_type) is .Some(en) { return .Some(en) }
+            find_empty_enum_in_expr(eng, arena, expr, nd)
+        }
+        .Unary { expr, .. } | .Try(expr) | .Collate { expr, .. } | .FieldAccess { expr, .. } =>
+            find_empty_enum_in_expr(eng, arena, expr, nd)
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+            if find_empty_enum_in_expr(eng, arena, left, nd) is .Some(en) { return .Some(en) }
+            find_empty_enum_in_expr(eng, arena, right, nd)
+        }
+        .FuncCall { args, named_args, .. } => {
+            for a in args { if find_empty_enum_in_expr(eng, arena, a, nd) is .Some(en) { return .Some(en) } }
+            for na in named_args { if find_empty_enum_in_expr(eng, arena, na.1, nd) is .Some(en) { return .Some(en) } }
+            .None
+        }
+        .StructLit(fs) => {
+            for f in fs { if find_empty_enum_in_expr(eng, arena, f.1, nd) is .Some(en) { return .Some(en) } }
+            .None
+        }
+        .ListLit(xs) | .TupleLit(xs) => {
+            for x in xs { if find_empty_enum_in_expr(eng, arena, x, nd) is .Some(en) { return .Some(en) } }
+            .None
+        }
+        .Subquery(q) | .Exists { query: q, .. } | .InSubquery { query: q, .. } =>
+            find_empty_enum_in_query(eng, arena, q, nd)
+        _ => .None
+    }
+}
+
+priv fn find_empty_enum_in_table_ref(eng: Engine, arena: sqlparser.AstArena, tr_id: sqlparser.TableRefId, depth: u32) -> Option<str> {
+    if depth >= 32u32 { return .None }
+    let nd = depth + 1u32
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Table { name, .. } => {
+            let tkey = resolve_table_key(eng, name)
+            let pref = "__COL_ENUM__${tkey}__"
+            for sk in eng.settings.keys_view() {
+                if sk.starts_with(pref) {
+                    if eng.settings.get_view(sk) is .Some(ev) && ev.to_owned().trim() == "[]" {
+                        return .Some("empty_enum")
+                    }
+                }
+            }
+            .None
+        }
+        .Subquery { query, .. } => find_empty_enum_in_query(eng, arena, query, nd)
+        .Join { left, right, .. } => {
+            if find_empty_enum_in_table_ref(eng, arena, left, nd) is .Some(en) { return .Some(en) }
+            find_empty_enum_in_table_ref(eng, arena, right, nd)
+        }
+        _ => .None
+    }
+}
+
+priv fn find_empty_enum_in_query(eng: Engine, arena: sqlparser.AstArena, qid: sqlparser.QueryId, depth: u32) -> Option<str> {
+    if depth >= 32u32 { return .None }
+    let nd = depth + 1u32
+    match arena.queries[qid.raw.to_u64()] {
+        .Select(st) => {
+            for it in st.items { if find_empty_enum_in_expr(eng, arena, it.expr, nd) is .Some(en) { return .Some(en) } }
+            if st.from is .Some(ftr) {
+                if find_empty_enum_in_table_ref(eng, arena, ftr, nd) is .Some(en) { return .Some(en) }
+            }
+            if st.where_expr is .Some(w) {
+                if find_empty_enum_in_expr(eng, arena, w, nd) is .Some(en) { return .Some(en) }
+            }
+            .None
+        }
+        .SetOp { left, right, .. } => {
+            if find_empty_enum_in_query(eng, arena, left, nd) is .Some(en) { return .Some(en) }
+            find_empty_enum_in_query(eng, arena, right, nd)
+        }
+        .Values { rows, .. } => {
+            for r in rows {
+                for e in r { if find_empty_enum_in_expr(eng, arena, e, nd) is .Some(en) { return .Some(en) } }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+@derive(std.Json)
+priv struct DetachedTrigger {
+    suffix_key: str
+    name: str
+    timing: str
+    event: str
+    update_cols: Vec<str>
+    table_suffix: str
+    for_each_row: bool
+    when_sql: str
+    body_sql: str
+    ref_old: str = ""
+    ref_new: str = ""
+}
+
+priv fn cleanup_attached_alias_catalog(mut eng: Engine, akey: str) {
+    let apref = "$akey."
+    let vdrop: Vec<str> = []
+    for vk in eng.views.keys_view() {
+        if vk.starts_with(apref) { vdrop.push(vk.clone()) }
+    }
+    for vk in vdrop { let _ = eng.views.remove(vk) }
+    let trdrop: Vec<str> = []
+    for tk in eng.triggers.keys_view() {
+        if tk.starts_with(apref) { trdrop.push(tk.clone()) }
+    }
+    for tk in trdrop {
+        let _ = eng.triggers.remove(tk)
+        let _ = eng.settings.remove("__TRIG_REF_OLD__$tk")
+        let _ = eng.settings.remove("__TRIG_REF_NEW__$tk")
+    }
+    let sdrop: Vec<str> = []
+    for sk in eng.settings.keys_view() {
+        if sk.starts_with("__MACRO__$apref")
+            || sk.starts_with("__TABLE_MACRO__$apref")
+            || sk.starts_with("__MACRO_OVL__$apref")
+            || sk.starts_with("__CNAME__MACRO_TYPED__$apref")
+            || sk.starts_with("__CNAME__TMACRO_TYPED__$apref")
+            || sk.starts_with("__CNAME__VIEW_MDEPS__$apref")
+            || sk.starts_with("__CNAME__TBL_MDEPS__$apref")
+            || sk.starts_with("__TYPE__$apref")
+            || sk.starts_with("__TYPE_ALIAS__$apref")
+            || sk.starts_with("__CNAME__TYPE_ALIAS__$apref")
+            || sk.starts_with("__COLTYPE__$apref")
+            || sk.starts_with("__COLCOLL__$apref")
+            || sk.starts_with("__COL_ENUM__$apref")
+            || sk.starts_with("__COL_ENUM_NAME__$apref")
+            || sk.starts_with("__VIEW_SQL__$apref")
+            || sk.starts_with("__EXPR_UNIQ__$apref")
+            || sk.starts_with("__TRIG_REF_OLD__$apref")
+            || sk.starts_with("__TRIG_REF_NEW__$apref")
+        {
+            sdrop.push(sk.clone())
+        }
+    }
+    for sk in sdrop { let _ = eng.settings.remove(sk) }
+    let _ = eng.settings.remove("__ATTACH_SV__$akey")
+    let _ = eng.settings.remove("__ATTACH_TAG__${akey}__storage_version")
+    let _ = eng.settings.remove("__STORAGE_VERSION__$akey")
+    let _ = eng.settings.remove("__ATTACH_NO_WAL__$akey")
+    let _ = eng.settings.remove("__ATTACH_IS_MEM__$akey")
+    clear_db_invalidated(mut eng, akey)
+    let edrop: Vec<str> = []
+    for ek in eng.enum_types.keys_view() {
+        if ek.starts_with(apref) { edrop.push(ek.clone()) }
+    }
+    for ek in edrop { let _ = eng.enum_types.remove(ek) }
+}
+
+priv fn union_member_type_in_decl(col_ct: str, member_name: str) -> Option<str> {
+    let up = sqlparser.to_upper_ascii(col_ct.trim())
+    if !up.starts_with("UNION(") || !up.ends_with(")") { return .None }
+    let inner = col_ct.trim()[6..(col_ct.trim().len() - 1)].trim()
+    let m_up = sqlparser.to_upper_ascii(engine_expr.strip_ident_quotes(member_name.trim()))
+    for part in split_top_level_commas_str(inner) {
+        let pt = part.trim()
+        if (try pt.find(" ")).ok() is .Some(sp) {
+            let fnm = sqlparser.to_upper_ascii(engine_expr.strip_ident_quotes(pt[0..sp].trim()))
+            if fnm == m_up {
+                return .Some(pt[(sp + 1)..pt.len()].trim())
+            }
+        }
+    }
+    .None
+}
+
+priv fn rewrite_struct_dot_refs_in_expr(
+    eng: Engine,
+    tkey: str,
+    expr_sql: str,
+) -> str {
+    let .Some(tbl) = eng.tables.get_view(tkey) else { return expr_sql.clone() }
+    let struct_cols: Set<str> = Set.new()
+    for col in tbl.schema.columns {
+        let cu = sqlparser.to_upper_ascii(col.name)
+        let ct = sqlparser.to_upper_ascii(eng.settings.lookup("__COLTYPE__${tkey}__$cu") ?? "")
+        if ct.starts_with("STRUCT(") || ct.starts_with("UNION(") {
+            let _ = struct_cols.insert(cu)
+        }
+    }
+    if struct_cols.is_empty() { return expr_sql.clone() }
+    let b: [u8] = expr_sql
+    let out = std.bytes.Bytes.with_capacity(b.len() + 32)
+    let i: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    let changed = false
+    while i < b.len() {
+        let c = b[i]
+        if in_sq {
+            out.push_byte(c)
+            if c == '\'' {
+                if i + 1 < b.len() && b[i + 1] == '\'' { out.push_byte('\''); i += 2; continue }
+                in_sq = false
+            }
+            i += 1
+            continue
+        }
+        if in_dq {
+            out.push_byte(c)
+            if c == '"' {
+                if i + 1 < b.len() && b[i + 1] == '"' { out.push_byte('"'); i += 2; continue }
+                in_dq = false
+            }
+            i += 1
+            continue
+        }
+        if c == '\'' { in_sq = true; out.push_byte(c); i += 1; continue }
+        if c == '"' { in_dq = true; out.push_byte(c); i += 1; continue }
+        let prev_ok = i == 0 || !((b[i - 1] >= 'a' && b[i - 1] <= 'z') || (b[i - 1] >= 'A' && b[i - 1] <= 'Z') || (b[i - 1] >= '0' && b[i - 1] <= '9') || b[i - 1] == '_' || b[i - 1] == '.')
+        if prev_ok && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+            let j = i
+            while j < b.len() && ((b[j] >= 'a' && b[j] <= 'z') || (b[j] >= 'A' && b[j] <= 'Z') || (b[j] >= '0' && b[j] <= '9') || b[j] == '_') {
+                j += 1
+            }
+            let ident = expr_sql[i..j].clone()
+            let iup = sqlparser.to_upper_ascii(ident)
+            if j + 1 < b.len() && b[j] == '.' && struct_cols.contains(iup)
+                && ((b[j + 1] >= 'a' && b[j + 1] <= 'z') || (b[j + 1] >= 'A' && b[j + 1] <= 'Z') || b[j + 1] == '_')
+            {
+                let k = j + 1
+                while k < b.len() && ((b[k] >= 'a' && b[k] <= 'z') || (b[k] >= 'A' && b[k] <= 'Z') || (b[k] >= '0' && b[k] <= '9') || b[k] == '_') {
+                    k += 1
+                }
+                let fld = expr_sql[(j + 1)..k].clone()
+                let ct = sqlparser.to_upper_ascii(eng.settings.lookup("__COLTYPE__${tkey}__$iup") ?? "")
+                if ct.starts_with("UNION(") {
+                    out.push_str("union_extract($ident, '${fld.replace("'", "''")}')")
+                    changed = true
+                    i = k
+                    continue
+                }
+            }
+            out.push_str(ident)
+            i = j
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    if changed { out.to_str() ?? expr_sql.clone() } else { expr_sql.clone() }
+}
+
+priv fn rewrite_union_or_struct_index_expr(eng: Engine, tkey: str, raw_ic: str) -> str fails { engine_core.Error } {
+    let .Some(tbl) = eng.tables.get_view(tkey) else { return raw_ic.clone() }
+    if tbl.schema.find_column(raw_ic).is_some() { return raw_ic.clone() }
+    let tr = raw_ic.trim()
+    let inner = if tr.starts_with("(") && tr.ends_with(")") && tr.len() >= 2 {
+        tr[1..(tr.len() - 1)].trim()
+    } else {
+        tr.clone()
+    }
+    if (try inner.find(".")).ok() is .Some(dp) && dp > 0 && dp + 1 < inner.len()
+        && !inner.contains("(") && !inner.contains(" ") && !inner.contains("::")
+    {
+        let col_part = engine_expr.strip_ident_quotes(inner[0..dp].trim())
+        let fld_part = engine_expr.strip_ident_quotes(inner[(dp + 1)..inner.len()].trim())
+        if tbl.schema.find_column(col_part).is_some() && tbl.schema.find_column(fld_part).is_none() {
+            let ct = eng.settings.lookup("__COLTYPE__${tkey}__${sqlparser.to_upper_ascii(col_part)}") ?? ""
+            let ct_up = sqlparser.to_upper_ascii(ct)
+            if ct_up.starts_with("UNION(") {
+                if union_member_type_in_decl(ct, fld_part) is .Some(mty) {
+                    if mty.contains("[") || sqlparser.to_upper_ascii(mty).contains("LIST") {
+                        fail .Bind { message: "Invalid type Error: Invalid Type [$mty]: Invalid type for index key." }
+                    }
+                }
+                return "union_extract($col_part, '${fld_part.replace("'", "''")}')"
+            }
+            return raw_ic.clone()
+        }
+    }
+    rewrite_struct_dot_refs_in_expr(eng, tkey, raw_ic)
+}
+
+priv fn normalize_decimal_key_for_uniq(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() { return s }
+    let b: [u8] = s
+    let start: u64 = if b[0] == '-' || b[0] == '+' { 1 } else { 0 }
+    if start >= b.len() { return s }
+    let dot_pos: Option<u64> = .None
+    let has_digit = false
+    for i in start..b.len() {
+        let c = b[i]
+        if c >= '0' && c <= '9' {
+            has_digit = true
+        } else if c == '.' && dot_pos.is_none() {
+            dot_pos = .Some(i)
+        } else {
+            return s
+        }
+    }
+    if !has_digit { return s }
+    let neg = b[0] == '-'
+    let int_part = match dot_pos {
+        .Some(dp) => s[start..dp].clone()
+        .None => s[start..s.len()].clone()
+    }
+    let frac_part = match dot_pos {
+        .Some(dp) if dp + 1 < s.len() => s[(dp + 1)..s.len()].clone()
+        _ => ""
+    }
+    while int_part.len() > 1 && int_part.starts_with("0") {
+        int_part = int_part[1..int_part.len()].clone()
+    }
+    if int_part.is_empty() { int_part = "0" }
+    while frac_part.ends_with("0") {
+        frac_part = frac_part[0..(frac_part.len() - 1)].clone()
+    }
+    let is_zero = int_part == "0" && frac_part.is_empty()
+    let sign = if neg && !is_zero { "-" } else { "" }
+    if frac_part.is_empty() {
+        "$sign$int_part"
+    } else {
+        "$sign$int_part.$frac_part"
+    }
+}
+
+priv fn decimal_str_digit_count_opt(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let b: [u8] = s
+    let i: u64 = if b[0] == '-' || b[0] == '+' { 1 } else { 0 }
+    if i >= b.len() { return .None }
+    let digits: u64 = 0
+    let seen_dot = false
+    while i < b.len() {
+        let c = b[i]
+        if c >= '0' && c <= '9' {
+            digits += 1
+        } else if c == '.' && !seen_dot {
+            seen_dot = true
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    if digits > 0 { .Some(digits) } else { .None }
+}
+
+priv fn split_top_level_args_str(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let depth: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if in_sq {
+            if c == '\'' {
+                if i + 1 < b.len() && b[i + 1] == '\'' { i += 2; continue }
+                in_sq = false
+            }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if c == '"' {
+                if i + 1 < b.len() && b[i + 1] == '"' { i += 2; continue }
+                in_dq = false
+            }
+            i += 1
+            continue
+        }
+        if c == '\'' { in_sq = true }
+        else if c == '"' { in_dq = true }
+        else if c == '(' || c == '[' || c == '{' { depth += 1 }
+        else if (c == ')' || c == ']' || c == '}') && depth > 0 { depth -= 1 }
+        else if c == ',' && depth == 0 {
+            out.push(s[start..i].trim())
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < s.len() {
+        let tail = s[start..s.len()].trim()
+        if !tail.is_empty() { out.push(tail) }
+    }
+    out
+}
+
+priv fn split_named_field_decl(part: str) -> Option<(str, str)> {
+    let t = part.trim()
+    let b: [u8] = t
+    if b.is_empty() { return .None }
+    let end_nm: u64 = 0
+    let nm = ""
+    if b[0] == '"' {
+        let i: u64 = 1
+        let nb = std.bytes.Bytes.new()
+        while i < b.len() {
+            if b[i] == '"' {
+                if i + 1 < b.len() && b[i + 1] == '"' {
+                    nb.push_byte('"')
+                    i += 2
+                    continue
+                }
+                i += 1
+                break
+            }
+            nb.push_byte(b[i])
+            i += 1
+        }
+        end_nm = i
+        nm = nb.to_str() ?? ""
+    } else {
+        let i: u64 = 0
+        while i < b.len() && b[i] != ' ' && b[i] != '\t' { i += 1 }
+        end_nm = i
+        nm = t[0..i].clone()
+    }
+    if end_nm >= t.len() { return .None }
+    let ty = t[end_nm..t.len()].trim()
+    if ty.is_empty() { return .None }
+    .Some((sqlparser.to_upper_ascii(nm), ty))
+}
+
+priv fn parse_type_list_elem(ty_raw: str) -> Option<str> {
+    let t = ty_raw.trim()
+    let up = sqlparser.to_upper_ascii(t)
+    if t.ends_with("[]") && t.len() > 2 {
+        return .Some(t[0..(t.len() - 2)].trim())
+    }
+    if t.ends_with("]") {
+        let lb: Option<u64> = .None
+        let tb: [u8] = t
+        let i = tb.len()
+        while i > 0 {
+            i -= 1
+            if tb[i] == '[' { lb = .Some(i); break }
+        }
+        if lb is .Some(pos) && pos > 0 {
+            return .Some(t[0..pos].trim())
+        }
+    }
+    if up.starts_with("LIST(") && t.ends_with(")") && t.len() > 6 {
+        return .Some(t[5..(t.len() - 1)].trim())
+    }
+    .None
+}
+
+priv fn type_is_bignum_kind(ty_raw: str) -> bool {
+    let u = sqlparser.to_upper_ascii(ty_raw.trim())
+    u == "BIGNUM" || u == "VARINT"
+}
+
+priv fn type_is_decimal_kind(ty_raw: str) -> bool {
+    let u = sqlparser.to_upper_ascii(ty_raw.trim())
+    u == "DECIMAL" || u == "NUMERIC" || u == "DEC" || u.starts_with("DECIMAL(") || u.starts_with("NUMERIC(") || u.starts_with("DEC(")
+}
+
+priv fn cast_pair_has_bignum_decimal(src_raw: str, dst_raw: str, depth: u32) -> bool {
+    if depth >= 16u32 { return false }
+    let nd = depth + 1u32
+    let s = src_raw.trim()
+    let d = dst_raw.trim()
+    if s.is_empty() || d.is_empty() { return false }
+    if (type_is_bignum_kind(s) && type_is_decimal_kind(d))
+        || (type_is_decimal_kind(s) && type_is_bignum_kind(d))
+    {
+        return true
+    }
+    if parse_type_list_elem(s) is .Some(se) && parse_type_list_elem(d) is .Some(de) {
+        return cast_pair_has_bignum_decimal(se, de, nd)
+    }
+    let su = sqlparser.to_upper_ascii(s)
+    let du = sqlparser.to_upper_ascii(d)
+    // STRUCT -> STRUCT (named matching)
+    if su.starts_with("STRUCT(") && s.ends_with(")") && du.starts_with("STRUCT(") && d.ends_with(")") {
+        let s_inner = s[7..(s.len() - 1)].trim()
+        let d_inner = d[7..(d.len() - 1)].trim()
+        let s_map: Map<str, str> = Map.new()
+        for sp in split_top_level_args_str(s_inner) {
+            if split_named_field_decl(sp) is .Some((sn, st)) { s_map.insert(sn, st) }
+        }
+        for dp in split_top_level_args_str(d_inner) {
+            if split_named_field_decl(dp) is .Some((dn, dt)) {
+                if s_map.get_view(dn) is .Some(st) {
+                    if cast_pair_has_bignum_decimal(st.to_owned(), dt, nd) { return true }
+                }
+            }
+        }
+        return false
+    }
+    // TUPLE / ROW -> STRUCT (positional matching)
+    if (su.starts_with("TUPLE(") || su.starts_with("ROW(")) && s.ends_with(")") && du.starts_with("STRUCT(") && d.ends_with(")") {
+        let off: u64 = if su.starts_with("TUPLE(") { 6 } else { 4 }
+        let s_parts = split_top_level_args_str(s[off..(s.len() - 1)].trim())
+        let d_parts = split_top_level_args_str(d[7..(d.len() - 1)].trim())
+        let n = std.num.min(s_parts.len(), d_parts.len())
+        for i in 0..n {
+            let dt = match split_named_field_decl(d_parts[i]) {
+                .Some((_, t)) => t
+                .None => d_parts[i].clone()
+            }
+            if cast_pair_has_bignum_decimal(s_parts[i], dt, nd) { return true }
+        }
+        return false
+    }
+    // STRUCT -> MAP(K, V): every struct field value casts to V
+    if su.starts_with("STRUCT(") && s.ends_with(")") && du.starts_with("MAP(") && d.ends_with(")") {
+        let m_parts = split_top_level_args_str(d[4..(d.len() - 1)].trim())
+        if m_parts.len() == 2 {
+            let mv = m_parts[1]
+            for sp in split_top_level_args_str(s[7..(s.len() - 1)].trim()) {
+                if split_named_field_decl(sp) is .Some((_, st)) {
+                    if cast_pair_has_bignum_decimal(st, mv, nd) { return true }
+                }
+            }
+        }
+        return false
+    }
+    // MAP -> MAP
+    if su.starts_with("MAP(") && s.ends_with(")") && du.starts_with("MAP(") && d.ends_with(")") {
+        let sp = split_top_level_args_str(s[4..(s.len() - 1)].trim())
+        let dp = split_top_level_args_str(d[4..(d.len() - 1)].trim())
+        if sp.len() == 2 && dp.len() == 2 {
+            return cast_pair_has_bignum_decimal(sp[0], dp[0], nd) || cast_pair_has_bignum_decimal(sp[1], dp[1], nd)
+        }
+        return false
+    }
+    // UNION -> UNION (by matching member names, or promoting whole source into matching target member)
+    if su.starts_with("UNION(") && s.ends_with(")") && du.starts_with("UNION(") && d.ends_with(")") {
+        let s_mems: Vec<(str, str)> = []
+        for sp in split_top_level_args_str(s[6..(s.len() - 1)].trim()) {
+            if split_named_field_decl(sp) is .Some(kv) { s_mems.push(move kv) }
+        }
+        let d_mems: Vec<(str, str)> = []
+        let d_map: Map<str, str> = Map.new()
+        for dp in split_top_level_args_str(d[6..(d.len() - 1)].trim()) {
+            if split_named_field_decl(dp) is .Some((dn, dt)) {
+                d_map.insert(dn.clone(), dt.clone())
+                d_mems.push((move dn, move dt))
+            }
+        }
+        let all_named_match = !s_mems.is_empty()
+        for sm in s_mems {
+            if !d_map.contains(sm.0) { all_named_match = false; break }
+        }
+        if all_named_match {
+            for sm in s_mems {
+                if d_map.get_view(sm.0) is .Some(dt) {
+                    if cast_pair_has_bignum_decimal(sm.1, dt.to_owned(), nd) { return true }
+                }
+            }
+            return false
+        }
+        // Whole source UNION promoted into target member
+        for dm in d_mems {
+            if cast_pair_has_bignum_decimal(s, dm.1, nd) { return true }
+        }
+        return false
+    }
+    // Any scalar/compound -> UNION(members...)
+    if du.starts_with("UNION(") && d.ends_with(")") {
+        for dp in split_top_level_args_str(d[6..(d.len() - 1)].trim()) {
+            if split_named_field_decl(dp) is .Some((_, dt)) {
+                if cast_pair_has_bignum_decimal(s, dt, nd) { return true }
+            }
+        }
+        return false
+    }
+    false
+}
+
+priv fn infer_index_expr_type_hint(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    col_types: Map<str, str>,
+    depth: u32,
+) -> str {
+    if depth >= 16u32 { return "" }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { name, .. } => {
+            col_types.lookup(sqlparser.to_upper_ascii(engine_expr.strip_ident_quotes(name))) ?? ""
+        }
+        .Cast { target_type, .. } => target_type.trim()
+        .Try(inner) => infer_index_expr_type_hint(arena, inner, col_types, nd)
+        .FieldAccess { expr, field } => {
+            let base_t = infer_index_expr_type_hint(arena, expr, col_types, nd)
+            let bu = sqlparser.to_upper_ascii(base_t)
+            let fu = sqlparser.to_upper_ascii(engine_expr.strip_ident_quotes(field))
+            if (bu.starts_with("STRUCT(") || bu.starts_with("UNION(")) && base_t.ends_with(")") {
+                let off: u64 = if bu.starts_with("STRUCT(") { 7 } else { 6 }
+                for sp in split_top_level_args_str(base_t[off..(base_t.len() - 1)].trim()) {
+                    if split_named_field_decl(sp) is .Some((sn, st)) && sn == fu {
+                        return st
+                    }
+                }
+            }
+            ""
+        }
+        .FuncCall { name, args, .. } => {
+            let fu = sqlparser.to_upper_ascii(name)
+            if fu == "ROW" && !args.is_empty() {
+                let pts: Vec<str> = Vec.with_capacity(args.len())
+                for a in args {
+                    let at = infer_index_expr_type_hint(arena, a, col_types, nd)
+                    pts.push(if at.is_empty() { "VARCHAR" } else { at })
+                }
+                return "TUPLE(${std.text.join(pts, ", ")})"
+            }
+            if (fu == "STRUCT_EXTRACT" || fu == "UNION_EXTRACT") && args.len() == 2 {
+                let base_t = infer_index_expr_type_hint(arena, args[0], col_types, nd)
+                if arena.exprs[args[1].raw.to_u64()] is .LiteralStr(fld) {
+                    let bu = sqlparser.to_upper_ascii(base_t)
+                    let flu = sqlparser.to_upper_ascii(fld)
+                    if (bu.starts_with("STRUCT(") || bu.starts_with("UNION(")) && base_t.ends_with(")") {
+                        let off: u64 = if bu.starts_with("STRUCT(") { 7 } else { 6 }
+                        for sp in split_top_level_args_str(base_t[off..(base_t.len() - 1)].trim()) {
+                            if split_named_field_decl(sp) is .Some((sn, st)) && sn == flu {
+                                return st
+                            }
+                        }
+                    }
+                }
+            }
+            ""
+        }
+        .ListLit(elems) if !elems.is_empty() => {
+            let et = infer_index_expr_type_hint(arena, elems[0], col_types, nd)
+            if !et.is_empty() { "${et}[]" } else { "" }
+        }
+        .LiteralInt(_) => "INTEGER"
+        .LiteralFloat(_) => "DOUBLE"
+        .LiteralStr(_) => "VARCHAR"
+        .LiteralBool(_) => "BOOLEAN"
+        _ => ""
+    }
+}
+
+priv fn check_legacy_index_expr_ast(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    col_types: Map<str, str>,
+    db_disp: str,
+    sv_disp: str,
+    depth: u32,
+) fails { engine_core.Error } {
+    if depth >= 32u32 { return }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralFloat(raw) => {
+            if !raw.contains("e") && !raw.contains("E") {
+                if decimal_str_digit_count_opt(raw) is .Some(dg) && dg > 38 {
+                    fail .Bind {
+                        message: "Binder Error: Decimal literal of $dg digits exceeds the maximum DECIMAL width of 38 (index keys of storage version $sv_disp are bound within 38 digits; upgrade the database to storage version v2.1.0 or later for wider keys)"
+                    }
+                }
+            }
+        }
+        .Cast { expr, target_type, .. } => {
+            check_legacy_index_expr_ast(arena, expr, col_types, db_disp, sv_disp, nd)?
+            let tu = sqlparser.to_upper_ascii(target_type.trim())
+            if explain_parse_dec_ps(tu) is .Some((w, _)) && w > 38 {
+                fail .Bind {
+                    message: "Binder Error: DECIMAL type width $w exceeds the maximum DECIMAL width of 38 (index keys of storage version $sv_disp are bound within 38 digits; upgrade the database to storage version v2.1.0 or later for wider keys)"
+                }
+            }
+            let src_t = infer_index_expr_type_hint(arena, expr, col_types, 0u32)
+            if cast_pair_has_bignum_decimal(src_t, target_type, 0u32) {
+                fail .Bind {
+                    message: "Binder Error: Index key expressions with a cast between BIGNUM and DECIMAL are not supported in storage versions prior to v2.1.0 (database \"$db_disp\" is using storage version $sv_disp)"
+                }
+            }
+        }
+        .Unary { expr, .. } | .Try(expr) | .FieldAccess { expr, .. } | .Collate { expr, .. } => {
+            check_legacy_index_expr_ast(arena, expr, col_types, db_disp, sv_disp, nd)?
+        }
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+            check_legacy_index_expr_ast(arena, left, col_types, db_disp, sv_disp, nd)?
+            check_legacy_index_expr_ast(arena, right, col_types, db_disp, sv_disp, nd)?
+        }
+        .FuncCall { args, named_args, .. } => {
+            for a in args { check_legacy_index_expr_ast(arena, a, col_types, db_disp, sv_disp, nd)? }
+            for na in named_args { check_legacy_index_expr_ast(arena, na.1, col_types, db_disp, sv_disp, nd)? }
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(o) { check_legacy_index_expr_ast(arena, o, col_types, db_disp, sv_disp, nd)? }
+            for w in whens {
+                check_legacy_index_expr_ast(arena, w.0, col_types, db_disp, sv_disp, nd)?
+                check_legacy_index_expr_ast(arena, w.1, col_types, db_disp, sv_disp, nd)?
+            }
+            if else_expr is .Some(el) { check_legacy_index_expr_ast(arena, el, col_types, db_disp, sv_disp, nd)? }
+        }
+        .ListLit(elems) | .TupleLit(elems) => {
+            for e in elems { check_legacy_index_expr_ast(arena, e, col_types, db_disp, sv_disp, nd)? }
+        }
+        .StructLit(fields) => {
+            for f in fields { check_legacy_index_expr_ast(arena, f.1, col_types, db_disp, sv_disp, nd)? }
+        }
+        .MapLit(pairs) => {
+            for p in pairs {
+                check_legacy_index_expr_ast(arena, p.0, col_types, db_disp, sv_disp, nd)?
+                check_legacy_index_expr_ast(arena, p.1, col_types, db_disp, sv_disp, nd)?
+            }
+        }
+        .Lambda { body, .. } => {
+            check_legacy_index_expr_ast(arena, body, col_types, db_disp, sv_disp, nd)?
+        }
+        _ => {}
+    }
+}
+
+priv fn validate_legacy_index_key_expr(
+    eng: Engine,
+    tkey: str,
+    table: str,
+    expr_sql: str,
+) fails { engine_core.Error } {
+    if !target_storage_ver_prior_to_2_1(eng, table) { return }
+    let .Some(tbl) = eng.tables.get_view(tkey) else { return }
+    if tbl.schema.find_column(expr_sql).is_some() { return }
+    let .Some((ea, ee)) = (try sqlparser.parse_expr_sql(expr_sql)).ok() else { return }
+    let col_types: Map<str, str> = Map.new()
+    for col in tbl.schema.columns {
+        let cu = sqlparser.to_upper_ascii(col.name)
+        let ct = eng.settings.lookup("__COLTYPE__${tkey}__$cu") ?? col.ty.label()
+        col_types.insert(cu, ct)
+    }
+    let (_, db_disp) = table_target_db_key_and_disp(eng, table)
+    let sv_disp = lookup_target_storage_ver(eng, table) ?? "v2.0.0"
+    check_legacy_index_expr_ast(ea, ee, col_types, db_disp, sv_disp, 0u32)?
+}
+
+priv fn validate_unique_expr_indexes_for_table(mut eng: Engine, tkey: str) needs { std.sys.Clock } fails { engine_core.Error } {
+    let .Some(ej) = eng.settings.lookup("__EXPR_UNIQ__$tkey") else { return }
+    let .Some(expr_groups) = (try std.json.decode<Vec<Vec<str>>>(ej)).ok() else { return }
+    if expr_groups.is_empty() { return }
+    let is_legacy_sv = target_storage_ver_prior_to_2_1(eng, tkey)
+    let prev_mdw = eng.settings.lookup("MAX_DECIMAL_WIDTH")
+    eng.settings.insert("MAX_DECIMAL_WIDTH", if is_legacy_sv { "38" } else { "76" })
+    defer {
+        match prev_mdw {
+            .Some(v) => eng.settings.insert("MAX_DECIMAL_WIDTH", v)
+            .None => { let _ = eng.settings.remove("MAX_DECIMAL_WIDTH") }
+        }
+    }
+    let sq = init_sq_cache(mut eng)
+    let .Some(tbl) = eng.tables.get_view(tkey) else { return }
+    if tbl.chunks.is_empty() { return }
+    let sc = engine_expr.EvalScope.from_schema(tbl.schema.clone(), "")
+    for eg in expr_groups {
+        let parsed: Vec<(sqlparser.AstArena, sqlparser.ExprId)> = []
+        for es in eg {
+            let .Some(p) = (try sqlparser.parse_expr_sql(es)).ok() else { continue }
+            parsed.push(move p)
+        }
+        if parsed.is_empty() { continue }
+        let seen: Set<str> = Set.new()
+        for ch in tbl.chunks {
+            let cols_v: Vec<columnar.ColumnVector> = Vec.with_capacity(parsed.len())
+            for p in parsed {
+                let cv_r = try engine_expr.eval_expr_chunk_full(p.0, p.1, sc, ch, eng.fts_indexes, sq)
+                match move cv_r {
+                    .Ok(cv) => cols_v.push(move cv)
+                    .Err(ev_err) => {
+                        if p.0.exprs[p.1.raw.to_u64()] is .FuncCall { name: "UNION_EXTRACT", args, .. }
+                            && !args.is_empty()
+                            && p.0.exprs[args[0].raw.to_u64()] is .ColumnRef { name: cn, .. }
+                        {
+                            if tbl.schema.find_column(cn) is .Some(ci) {
+                                cols_v.push(ch.columns[ci].clone())
+                                continue
+                            }
+                        }
+                        fail ev_err
+                    }
+                }
+            }
+            for r in 0..ch.row_count {
+                let all_non_null = true
+                let norm_parts: Vec<str> = Vec.with_capacity(cols_v.len())
+                let disp_parts: Vec<str> = Vec.with_capacity(cols_v.len())
+                for ci in 0..cols_v.len() {
+                    let v = cols_v[ci].get_value(r)
+                    if v is .Null { all_non_null = false; break }
+                    let ds = v.to_display_str()
+                    if is_legacy_sv {
+                        if decimal_str_digit_count_opt(ds) is .Some(dg) && dg > 38 {
+                            fail .Exec { message: "Out of Range Error: Overflow in decimal arithmetic (index key exceeds 38 digits)" }
+                        }
+                    }
+                    norm_parts.push(normalize_decimal_key_for_uniq(ds))
+                    disp_parts.push(move ds)
+                }
+                if !all_non_null { continue }
+                let k = std.text.join(norm_parts, "\x1f")
+                if seen.contains(k) {
+                    let disp_k = std.text.join(disp_parts, ", ")
+                    fail .Exec { message: "Constraint Error: Duplicate key \"$disp_k\" violates unique constraint." }
+                }
+                let _ = seen.insert(move k)
+            }
+        }
+    }
+}
+
+priv fn record_unique_expr_index(mut eng: Engine, tkey: str, cols: [str]) needs { std.sys.Clock } fails { engine_core.Error } {
+    let has_expr = false
+    if eng.tables.get_view(tkey) is .Some(tbl) {
+        for c in cols {
+            if tbl.schema.find_column(c).is_none() { has_expr = true; break }
+        }
+    }
+    if !has_expr { return }
+    let existing: Vec<Vec<str>> = match eng.settings.lookup("__EXPR_UNIQ__$tkey") {
+        .Some(ej) => (try std.json.decode<Vec<Vec<str>>>(ej)).ok() ?? []
+        .None => []
+    }
+    let grp: Vec<str> = Vec.with_capacity(cols.len())
+    for c in cols { grp.push(c.clone()) }
+    existing.push(move grp)
+    eng.settings.insert("__EXPR_UNIQ__$tkey", std.json.encode(existing))
+    validate_unique_expr_indexes_for_table(mut eng, tkey)?
+}
+
+priv fn patch_duckdb_memory_allocator(move scan: ScanOutput) -> ScanOutput {
+    let .Some(tag_ci) = scan.scope.schema.find_column("tag") else { return scan }
+    for ch in scan.chunks {
+        for r in 0..ch.row_count {
+            if sqlparser.to_upper_ascii(ch.columns[tag_ci].get_value(r).to_display_str()) == "ALLOCATOR" {
+                return scan
+            }
+        }
+    }
+    let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(scan.scope.schema.len())
+    for ci in 0..scan.scope.schema.len() {
+        let cd = scan.scope.schema.columns[ci]
+        let cv = columnar.ColumnVector.with_capacity(cd.ty, 1)
+        if ci == tag_ci {
+            cv.push_str("ALLOCATOR")
+        } else if cd.ty is .Int64 {
+            cv.push_i64(0i64)
+        } else {
+            cv.push_str("")
+        }
+        cols.push(move cv)
+    }
+    let out_chunks = scan.chunks
+    out_chunks.push(columnar.DataChunk.from_columns(move cols))
+    ScanOutput { scope: scan.scope, chunks: move out_chunks, stats: scan.stats }
+}
+
+priv fn count_cte_table_refs(arena: sqlparser.AstArena, qid: sqlparser.QueryId, cte_key: str, depth: u32) -> u64 {
+    if depth >= 32u32 { return 0 }
+    let nd = depth + 1u32
+    match arena.queries[qid.raw.to_u64()] {
+        .Select(st) => match st.from {
+            .Some(ftr) => count_cte_table_refs_tr(arena, ftr, cte_key, nd)
+            .None => 0
+        }
+        .SetOp { left, right, .. } =>
+            count_cte_table_refs(arena, left, cte_key, nd) + count_cte_table_refs(arena, right, cte_key, nd)
+        _ => 0
+    }
+}
+
+priv fn count_cte_table_refs_tr(arena: sqlparser.AstArena, tr_id: sqlparser.TableRefId, cte_key: str, depth: u32) -> u64 {
+    if depth >= 32u32 { return 0 }
+    let nd = depth + 1u32
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Table { name, .. } => if Engine.table_key(name) == cte_key { 1 } else { 0 }
+        .Join { left, right, .. } =>
+            count_cte_table_refs_tr(arena, left, cte_key, nd) + count_cte_table_refs_tr(arena, right, cte_key, nd)
+        .Subquery { query, .. } => count_cte_table_refs(arena, query, cte_key, nd)
+        _ => 0
+    }
+}
+
+priv fn explain_sql_unwrap_trivial_subq(
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+    settings: Map<str, str>,
+) -> str {
+    let opt_disabled = sqlparser.to_upper_ascii(settings.lookup("DEBUG_DISABLE_OPTIMIZER") ?? "") == "TRUE"
+        || settings.lookup("__DISABLE_OPTIMIZER__") == .Some("1")
+    if arena.queries[qid.raw.to_u64()] is .Select(st) {
+        if st.ctes.is_empty() && st.group_by.is_empty() && !st.group_by_all && st.having.is_none()
+            && !st.distinct && st.distinct_on.is_empty() && st.from is .Some(ftr)
+        {
+            if arena.table_refs[ftr.raw.to_u64()] is .Subquery { query: iq, alias: sub_al, col_aliases } {
+                if arena.queries[iq.raw.to_u64()] is .Select(ist)
+                    && ist.ctes.is_empty() && ist.group_by.is_empty() && !ist.group_by_all
+                    && ist.having.is_none() && !ist.distinct && ist.distinct_on.is_empty()
+                    && ist.limit.is_none() && ist.offset.is_none() && ist.order_by.is_empty()
+                    && ist.from is .Some(iftr)
+                {
+                    let inner_simple_where = match ist.where_expr {
+                        .None => true
+                        .Some(iw) => !engine_expr.expr_has_volatile_call(arena, iw, 0u32)
+                            && !(arena.exprs[iw.raw.to_u64()] is .Binary { left: wl, .. }
+                                && arena.exprs[wl.raw.to_u64()] is .Binary { .. })
+                    }
+                    let outer_has_cast = match st.where_expr {
+                        .Some(ow) => sqlparser.to_upper_ascii(engine_expr.reconstruct_expr_sql_with(arena, ow, engine_expr.ReconstructSqlOptions {}, 0u32)).contains("CAST(")
+                        .None => false
+                    }
+                    let inner_is_star_or_col = ist.items.len() == 1
+                        && (arena.exprs[ist.items[0].expr.raw.to_u64()] is .Star { .. }
+                            || (arena.exprs[ist.items[0].expr.raw.to_u64()] is .ColumnRef { .. } && ist.items[0].alias.is_empty()))
+                    if inner_is_star_or_col && inner_simple_where && !outer_has_cast {
+                        let na = arena.clone()
+                        let merged_st = st.clone()
+                        merged_st.from = .Some(iftr)
+                        if ist.where_expr is .Some(iw) {
+                            merged_st.where_expr = match merged_st.where_expr {
+                                .Some(ow) => .Some(na.add_expr(.Binary { op: .And, left: iw, right: ow }))
+                                .None => .Some(iw)
+                            }
+                        }
+                        let mq = na.add_query(.Select(move merged_st))
+                        return explain_sql_unwrap_trivial_subq(na, mq, settings)
+                    }
+                }
+            }
+            let _ = opt_disabled
+        }
+    }
+    engine_expr.reconstruct_query_sql_inner(arena, qid, 0u32)
+}
+
+priv fn count_type_nesting_depth(ty_s: str) -> u64 {
+    let b: [u8] = ty_s
+    let cur: u64 = 0
+    let mx: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '(' {
+            cur += 1
+            if cur > mx { mx = cur }
+        } else if b[i] == ')' && cur > 0 {
+            cur -= 1
+        }
+    }
+    mx
+}

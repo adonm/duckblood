@@ -1,0 +1,609 @@
+namespace duckblood.engine
+
+priv fn exec_parsed_stmt(
+    mut eng: Engine,
+    parsed: sqlparser.ParsedStmt,
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    hydrate_persisted_storage_settings(mut eng)
+    if eng.tx_active && eng.tx_aborted {
+        let allowed = match parsed.stmt {
+            .RollbackTx | .CommitTx | .RollbackTo { .. } => true
+            _ => false
+        }
+        if !allowed {
+            fail .Exec { message: "TransactionContext Error: Current transaction is aborted (please ROLLBACK)" }
+        }
+    }
+    if stmt_is_mutating_dml_ddl(parsed.stmt) {
+        let stmt_is_temp = stmt_is_temp_mutating(eng, parsed.stmt)
+        if eng.tx_active && eng.settings.get_view("__TX_READ_ONLY__") == .Some("1") {
+            if !stmt_is_temp {
+                fail .Exec { message: "Invalid Input Error: Cannot execute statement of type write on a transaction that is launched in read-only mode" }
+            }
+        }
+        if !eng.tx_active && eng.settings.get_view("DEBUG_FORCE_COMMIT_FAILURE") == .Some("true") {
+            if eng.settings.get_view("DEBUG_FORCE_COMMIT_REVERT_FAILURE") == .Some("true") {
+                if stmt_target_db_key_and_disp(eng, parsed.stmt) is .Some((dbk, dbd)) {
+                    let main_up = Engine.table_key(default_main_db_name(eng))
+                    let msg = "IO Error: Database \"$dbd\" has been invalidated because reverting a failed commit failed."
+                    if eng.attached_dbs.contains(dbk) && dbk != main_up && dbk != "MEMORY" {
+                        mark_db_invalidated(mut eng, dbk, msg)
+                    } else {
+                        mark_all_dbs_invalidated(mut eng, msg)
+                    }
+                }
+            }
+            fail .Exec { message: "TransactionContext Error: Forced commit failure" }
+        }
+        let skip_wal_insert = match parsed.stmt {
+            .Insert { query: iq, .. } => insert_is_wal_skipping_checkpoint(eng, parsed.arena, iq)
+            _ => false
+        }
+        if !eng.tx_active && !skip_wal_insert && debug_checkpoint_abort_mode(eng) == "BEFORE_WAL_FLUSH" {
+            if stmt_target_db_key_and_disp(eng, parsed.stmt) is .Some((dbk, dbd)) {
+                let main_up = Engine.table_key(default_main_db_name(eng))
+                let furi = db_key_file_uri(eng, dbk)
+                if !furi.is_empty() {
+                    let torn: [u8] = [84u8, 79u8, 82u8, 78u8]
+                    if (try s3fifo.ObjectStore.put("${furi}.wal", torn)).is_err() {}
+                }
+                if eng.attached_dbs.contains(dbk) && dbk != main_up && dbk != "MEMORY" {
+                    mark_db_invalidated(
+                        mut eng,
+                        dbk,
+                        "IO Error: Database \"$dbd\" has been invalidated because of a simulated crash",
+                    )
+                }
+            }
+            fail .Exec { message: "FATAL Error: Simulated crash before WAL_FLUSH write" }
+        }
+        if !stmt_is_temp {
+            if stmt_target_db_key_and_disp(eng, parsed.stmt) is .Some((wdbk, _)) {
+                eng.settings.insert("__DB_WAL_DIRTY__$wdbk", "1")
+            }
+            if eng.tx_active {
+                eng.settings.insert("__TX_DIRTY__", "1")
+                if stmt_target_db_key_and_disp(eng, parsed.stmt) is .Some((tdbk, _)) {
+                    let tfuri = db_key_file_uri(eng, tdbk)
+                    if !tfuri.is_empty() {
+                        let mk: [u8] = [49u8]
+                        if (try s3fifo.ObjectStore.put("${tfuri}.__tx_open__", mk)).is_err() {}
+                        let is_ct = parsed.stmt is .CreateTable { .. }
+                        if !is_ct {
+                            if (try s3fifo.ObjectStore.put("${tfuri}.__tx_dml_open__", mk)).is_err() {}
+                        }
+                        eng.settings.insert("__TX_OPEN_URI__", tfuri)
+                    }
+                }
+            }
+        }
+    }
+    let arena = parsed.arena
+    match parsed.stmt {
+        .Query(qid) => exec_stmt_query(mut eng, arena, qid)?
+        .Attach { uri: raw_uri, alias, db_type, data_path, read_only } => exec_stmt_attach(
+            mut eng,
+            AttachStmtArgs {
+                raw_uri: raw_uri.clone(), alias: alias.clone(),
+                db_type: db_type.clone(), data_path: data_path.clone(), read_only,
+            },
+        )?
+        .Detach { alias, if_exists } => exec_stmt_detach(mut eng, alias, if_exists)?
+        .CreateSecret { name, or_replace, if_not_exists, secret_type, options } => {
+            exec_create_secret(mut eng, name, or_replace, if_not_exists, secret_type, options.view_of())?
+        }
+        .DropSecret { name, if_exists } => exec_drop_secret(mut eng, name, if_exists)?
+        .Delete { table, alias, where_expr, using_ref, returning, ctes } =>
+            exec_stmt_delete(mut eng, arena, table, alias, where_expr, using_ref, returning.view_of(), ctes.view_of())?
+        .Update { table, alias, assignments, where_expr, from_ref, returning, ctes } => exec_stmt_update(
+            mut eng,
+            arena,
+            UpdateStmtArgs {
+                raw_table: table.clone(), alias: alias.clone(), assignments: assignments.clone(),
+                where_expr, from_ref, returning: returning.clone(), ctes: ctes.clone(),
+            },
+        )?
+        .AlterTable { table, action, col_name, new_name, col_type } => exec_stmt_alter_table(
+            mut eng,
+            AlterTableSpec {
+                table: table.clone(), action: action.clone(), col_name: col_name.clone(),
+                new_name: new_name.clone(), col_type: col_type.clone(),
+            },
+        )?
+        .CreateSchema { name, if_not_exists } => {
+            reject_system_catalog_ddl(name)?
+            let cs_parts = split_ident_parts_upper(name)
+            if cs_parts.len() >= 2 && eng.sqlite_catalogs.contains(cs_parts[0]) {
+                fail .Bind { message: "Not implemented Error: SQLite databases do not support creating new schemas" }
+            }
+            if cs_parts.len() == 1 && eng.sqlite_catalogs.contains(Engine.table_key(eng.current_schema)) {
+                fail .Bind { message: "Not implemented Error: SQLite databases do not support creating new schemas" }
+            }
+            if cs_parts.len() >= 2 && eng.ducklakes.contains(cs_parts[0]) {
+                check_db_not_read_only(eng, cs_parts[0], false)?
+                let full_k = std.text.join(cs_parts, ".")
+                if eng.schemas.contains(full_k) {
+                    if if_not_exists {
+                        return make_status_result("status", "Schema $name already exists")
+                    }
+                    fail .Bind { message: "schema '$name' already exists" }
+                }
+                let _ = eng.schemas.insert(full_k)
+                w26_sync_ducklake_metadata_tables(mut eng, cs_parts[0])
+                return make_status_result("status", "Created schema $name")
+            }
+            let is_nested_schema = cs_parts.len() >= 3
+                || (cs_parts.len() == 2 && !eng.attached_dbs.contains(cs_parts[0])
+                    && cs_parts[0] != "MEMORY" && cs_parts[0] != "TEMP"
+                    && cs_parts[0] != Engine.table_key(default_main_db_name(eng)))
+            if is_nested_schema && target_storage_ver_prior_to_2_0(eng, name) {
+                fail .Bind { message: "Binder Error: Nested schemas are only supported for storage versions v2.0.0 and newer" }
+            }
+            let cs_res = exec_create_schema(mut eng, name, if_not_exists)?
+            let csp = split_ident_parts_upper(name)
+            if csp.len() == 1 {
+                let main_up = Engine.table_key(default_main_db_name(eng))
+                let cur_db_up = Engine.table_key(eng.settings.lookup("__DATABASE__") ?? main_up)
+                if cur_db_up == main_up || cur_db_up == "MEMORY" {
+                    eng.settings.insert("__MAIN_SCHEMA__${csp[0]}", "1")
+                }
+            }
+            cs_res
+        }
+        .DropSchema { name, if_exists, cascade } => {
+            let dsp_pre = split_ident_parts_upper(name)
+            if dsp_pre.len() >= 2 && eng.sqlite_catalogs.contains(dsp_pre[0]) {
+                fail .Bind { message: "Not implemented Error: SQLite databases do not support dropping schemas" }
+            }
+            if dsp_pre.len() >= 2 && eng.ducklakes.contains(dsp_pre[0]) {
+                check_db_not_read_only(eng, dsp_pre[0], false)?
+                let full_k = std.text.join(dsp_pre, ".")
+                let removed = eng.schemas.remove(full_k)
+                if !removed && !if_exists {
+                    fail .Bind { message: "schema '$name' does not exist" }
+                }
+                w26_sync_ducklake_metadata_tables(mut eng, dsp_pre[0])
+                return make_status_result("status", "Dropped schema $name")
+            }
+            let prev_db = eng.settings.lookup("__DATABASE__") ?? ""
+            let prev_db_up = Engine.table_key(prev_db)
+            let ds_res = exec_drop_schema(mut eng, name, if_exists, cascade)?
+            let dsp = split_ident_parts_upper(name)
+            if dsp.len() == 1 {
+                let _ = eng.settings.remove("__MAIN_SCHEMA__${dsp[0]}")
+            }
+            if eng.current_schema == "main" && !prev_db.is_empty() && prev_db_up != "MEMORY" && eng.attached_dbs.contains(prev_db_up) {
+                eng.current_schema = prev_db.clone()
+                eng.settings.insert("__DATABASE__", prev_db)
+            }
+            ds_res
+        }
+        .UseSchema { name } => w25_exec_use_schema(mut eng, name)?
+        .CreateSequence { name, or_replace, if_not_exists, start, increment, min_val, max_val, cycle } => {
+            reject_system_catalog_ddl(name)?
+            let seq_dbk = table_target_db_key_and_disp(eng, name).0
+            if eng.sqlite_catalogs.contains(seq_dbk) {
+                fail .Bind { message: "Not implemented Error: SQLite databases do not support creating sequences" }
+            }
+            let seq_is_temp = raw_sql_declares_temp_obj(eng) || seq_dbk == "TEMP"
+            let sres = exec_create_sequence(mut eng, name, or_replace, if_not_exists, start, increment, min_val, max_val, cycle)?
+            if seq_is_temp {
+                let sk = create_sequence_key(eng, name)
+                eng.settings.insert("__TEMP_SEQ__$sk", "1")
+            }
+            sres
+        }
+        .DropSequence { name, if_exists } => {
+            let sk = resolve_sequence_key(eng, name)
+            let ds_res = exec_drop_sequence(mut eng, name, if_exists)?
+            let _ = eng.settings.remove("__TEMP_SEQ__$sk")
+            ds_res
+        }
+        .CreateType { name, enum_vals, alias_type } => {
+            let ct_ty_dbk = table_target_db_key_and_disp(eng, name).0
+            if eng.sqlite_catalogs.contains(ct_ty_dbk) {
+                fail .Bind { message: "Not implemented Error: SQLite databases do not support creating types" }
+            }
+            validate_ddl_schema_exists(eng, name)?
+            let clean_alias = strip_sql_line_comments(alias_type)
+            if !clean_alias.is_empty() && target_storage_ver_prior_to_2_1(eng, name)
+                && type_contains_wide_decimal(clean_alias)
+            {
+                fail .Bind { message: "Binder Error: DECIMAL columns wider than 38 digits are not supported in storage versions prior to v2.1.0" }
+            }
+            if !clean_alias.is_empty() && target_storage_ver_prior_to_2_0(eng, name)
+                && type_has_empty_first_struct_member(clean_alias)
+            {
+                fail .Exec { message: "Invalid Input Error: STRUCT types with an empty first member name are not supported in storage versions prior to v2.0.0" }
+            }
+            exec_create_type(mut eng, name, enum_vals.view_of(), clean_alias)?
+        }
+        .DropType { name, if_exists } => exec_drop_type(mut eng, name, if_exists)?
+        .CreateIndex { name, table, unique, if_not_exists, cols } =>
+            exec_stmt_create_index(mut eng, name, table, unique, if_not_exists, cols.view_of())?
+        .DropIndex { name, if_exists } => exec_stmt_drop_index(mut eng, name, if_exists)?
+        .TruncateTable { table } => exec_truncate_table(mut eng, table)?
+        .CopyFrom { table, source, format, options } => {
+            let resolved_s = resolve_copy_target_expr(mut eng, source, Map.new())?
+            if sqlparser.to_upper_ascii(format.trim()) == "POSTGRES_BINARY" { return exec_copy_from_postgres_binary_w32(mut eng, table, resolved_s, options.view_of())? }
+            exec_copy_from(mut eng, table, resolved_s, format, options.view_of())?
+        }
+        .Prepare { name, stmt_sql } => {
+            if (try sqlparser.parse_sql(stmt_sql)).ok() is .Some(pp) {
+                match pp.stmt {
+                    .Insert { table: pt, .. } | .Update { table: pt, .. } | .Delete { table: pt, .. } => {
+                        let qt = w25_ducklake_qualify_dml_table(eng, pt)
+                        let (pdbk, pdbd) = table_target_db_key_and_disp(eng, qt)
+                        w25_delta_check_write_allowed(eng, (pdbk, pdbd))?
+                    }
+                    _ => {}
+                }
+                if pp.stmt is .Query(pqid) {
+                    validate_query_no_cte_at_clause(pp.arena, pqid, Set.new(), 0u32)?
+                    if pp.arena.queries[pqid.raw.to_u64()] is .Select(pst) {
+                        for pc in pst.ctes {
+                            if pc.is_macro && !pc.macro_body_sql.is_empty() {
+                                if (try sqlparser.parse_expr_sql(pc.macro_body_sql)).ok() is .Some((ma, me)) {
+                                    if expr_has_param_node(ma, me, 0u32) {
+                                        fail .Bind { message: "Binder Error: Prepared statement parameters cannot be used inside WITH MACRO definitions" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            exec_prepare(mut eng, name, stmt_sql)
+        }
+        .ExecutePrepared { name, args, named_args } =>
+            exec_execute_prepared_named(mut eng, arena, name, args.view_of(), named_args.view_of())?
+        .Deallocate { name } => exec_deallocate(mut eng, name)?
+        .CreateTable {
+            name, or_replace, if_not_exists, columns, as_query, temp,
+            primary_keys, unique_cols, col_defaults, not_null_cols, check_exprs, generated_cols,
+        } => exec_stmt_create_table(mut eng, arena, CreateTableStmtArgs {
+            name: name.clone(), or_replace, if_not_exists, columns: columns.clone(), as_query, temp,
+            primary_keys: primary_keys.clone(), unique_cols: unique_cols.clone(),
+            col_defaults: col_defaults.clone(), not_null_cols: not_null_cols.clone(),
+            check_exprs: check_exprs.clone(), generated_cols: generated_cols.clone(),
+        })?
+        .CreateView { name, or_replace, if_not_exists, query } =>
+            exec_stmt_create_view(mut eng, arena, name, or_replace, if_not_exists, query)?
+        .DropTable { name, if_exists } => exec_stmt_drop_table(mut eng, name, if_exists)?
+        .DropView { name, if_exists } => exec_stmt_drop_view(mut eng, name, if_exists)?
+        .CreateMacro { name, or_replace, params, is_table, body_sql, param_types, overloads, temp } => {
+            if !temp {
+                let mac_dbk = table_target_db_key_and_disp(eng, name).0
+                if eng.sqlite_catalogs.contains(mac_dbk) {
+                    fail .Bind { message: "Not implemented Error: SQLite databases do not support creating functions" }
+                }
+            }
+            let cm_res_m = exec_create_macro_typed(
+                mut eng,
+                name,
+                or_replace,
+                params.view_of(),
+                is_table,
+                body_sql,
+                param_types.view_of(),
+                overloads.view_of(),
+                temp,
+            )?
+            if !temp {
+                let mac_dbk2 = table_target_db_key_and_disp(eng, name).0
+                if eng.ducklakes.contains(mac_dbk2) {
+                    if eng.ducklakes.remove(mac_dbk2) is .Some(st_cm) {
+                        let ns = st_cm.current_snapshot + 1
+                        st_cm.current_snapshot = ns
+                        st_cm.schema_version += 1
+                        st_cm.snapshots.push(ducklake.Snapshot {
+                            snapshot_id: ns
+                            timestamp_ns: std.sys.Clock.now()
+                            schema_version: st_cm.schema_version
+                            changes: "create_macro:$name"
+                        })
+                        eng.ducklakes.insert(mac_dbk2.clone(), move st_cm)
+                    }
+                    w26_sync_ducklake_metadata_tables(mut eng, mac_dbk2)
+                }
+            }
+            cm_res_m
+        }
+        .DropMacro { name, if_exists, param_types, has_signature, is_table, cascade } => {
+            exec_drop_macro_typed(
+                mut eng,
+                name,
+                if_exists,
+                param_types.view_of(),
+                has_signature,
+                is_table,
+                cascade,
+            )?
+        }
+        .Insert {
+            table, columns, values, query, by_name, or_replace, or_ignore,
+            on_conflict_cols, on_conflict_do_nothing, on_conflict_updates, on_conflict_where, returning, ctes,
+        } => exec_stmt_insert(mut eng, arena, InsertStmtArgs {
+            table: table.clone(), columns: columns.clone(), values: values.clone(), query,
+            by_name, or_replace, or_ignore,
+            on_conflict_cols: on_conflict_cols.clone(), on_conflict_do_nothing,
+            on_conflict_updates: on_conflict_updates.clone(), on_conflict_where,
+            returning: returning.clone(), ctes: ctes.clone(),
+        })?
+        .CopyTo { query, target, format, compression, row_group_size, options } => {
+            let resolved_t = resolve_copy_target_expr(mut eng, target, Map.new())?
+            check_file_path_allowed(eng, resolved_t)?
+            let qres = eval_query(mut eng, arena, query, Map.new())?
+            if sqlparser.to_upper_ascii(format.trim()) == "POSTGRES_BINARY" { return exec_copy_to_postgres_binary_w32(eng, arena, query, qres, resolved_t, options.view_of())? }
+            if sqlparser.to_upper_ascii(format.trim()) == "DELTA" {
+                let norm_t = resolved_t.trim()
+                while norm_t.ends_with("/") && norm_t.len() > 1 {
+                    let nv: view str = norm_t[0..(norm_t.len() - 1)]
+                    norm_t = nv.to_owned()
+                }
+                if (try s3fifo.ObjectStore.read_all("$norm_t/_delta_log/00000000000000000000.json")).is_ok() {
+                    fail .Exec {
+                        message: "Invalid Input Error: COPY ... (FORMAT delta) creates a new Delta table, but '$resolved_t' already holds one: choose another path"
+                    }
+                }
+                // Deduplicate duplicate column names (e.g. `SELECT 1 AS a, 2 AS a` -> `a`, `a_1`)
+                let dedup_defs: Vec<columnar.ColumnDef> = Vec.with_capacity(qres.schema.len())
+                let seen_cnames: Map<str, u64> = Map.new()
+                for c in qres.schema.columns {
+                    let base = c.name.clone()
+                    let cu = sqlparser.to_upper_ascii(base)
+                    let final_nm = match seen_cnames.lookup(cu) {
+                        .Some(cnt) => {
+                            seen_cnames.insert(cu, cnt + 1u64)
+                            "${base}_$cnt"
+                        }
+                        .None => {
+                            seen_cnames.insert(cu, 1u64)
+                            base
+                        }
+                    }
+                    dedup_defs.push(columnar.ColumnDef { name: move final_nm, ty: c.ty })
+                }
+                let dedup_schema = columnar.Schema.new(move dedup_defs)
+                let rc = qres.row_count()
+                if rc == 0u64 {
+                    let cts: Vec<str> = Vec.with_capacity(dedup_schema.len())
+                    for c in dedup_schema.columns { cts.push(c.ty.label()) }
+                    w25_write_delta_empty_create_commit(eng, norm_t, dedup_schema, cts.view_of())?
+                } else {
+                    let _ = try {
+                        delta_write_commit_w33(mut eng, norm_t, dedup_schema, qres.chunks.view_of(), true)?
+                    } catch {
+                        e => fail .Ext { ext: "delta", message: e.message() }
+                    }
+                }
+                return make_status_result("Count", "$rc")
+            }
+            exec_copy_to_core(mut eng, qres, resolved_t, format, compression, row_group_size, options.view_of())?
+        }
+        .Explain { analyze, query, explain_format, explain_type } => {
+            exec_explain_stmt(mut eng, arena, analyze, query, explain_format, explain_type)?
+        }
+        .Describe { target, query } => exec_stmt_describe(mut eng, arena, target, query)?
+        .Summarize { target, query } => exec_stmt_summarize(mut eng, arena, target, query)?
+        .ShowTables => build_scoped_show_tables_result(eng)
+        .Pragma { name, args } => exec_stmt_pragma(mut eng, name, args.view_of())?
+        .SetOption { key, value } => exec_stmt_set_option(mut eng, key, value)?
+        .CommentOn { target_kind, object_name, sub_name, comment } =>
+            exec_stmt_comment_on(mut eng, target_kind, object_name, sub_name, comment)?
+        .AlterSequence {
+            name,
+            if_exists,
+            new_name,
+            increment,
+            min_val,
+            max_val,
+            no_min_val,
+            no_max_val,
+            start_val,
+            restart_val,
+            restart_default,
+            cycle,
+            owned_by,
+        } => {
+            exec_alter_sequence(
+                mut eng,
+                name,
+                if_exists,
+                new_name,
+                increment,
+                min_val,
+                max_val,
+                no_min_val,
+                no_max_val,
+                start_val,
+                restart_val,
+                restart_default,
+                cycle,
+                owned_by,
+            )?
+        }
+        .ShowExternalResources { all } => exec_show_external_resources(eng, all)
+        .SetVariable { name, expr } => {
+            let dummy_scope = engine_expr.EvalScope.from_schema(columnar.Schema.new([]), "")
+            let dummy_chunk = columnar.DataChunk { columns: [], row_count: 1 }
+            let sq_c = init_sq_cache(mut eng)
+            let sv_corr: Set<sqlparser.QueryId> = Set.new()
+            materialize_expr_subqueries(mut eng, arena, expr, Map.new(), Set.new(), mut sq_c, mut sv_corr)?
+            validate_const_map_lits_unique(mut eng, arena, expr, dummy_scope, sq_c, 0u32)?
+            let (raw_val, used_ident_fallback): (columnar.Value, bool) = match (try eval_expr_chunk_seq(mut eng, arena, expr, dummy_scope, dummy_chunk, sq_c)) {
+                .Ok(vc) => (vc.get_value(0), false)
+                .Err(err) => {
+                    if extract_unquoted_var_ident(arena, expr, 0u32) is .Some(ident_s) {
+                        (.Varchar(ident_s), true)
+                    } else {
+                        fail err
+                    }
+                }
+            }
+            let vtype_key = "__VAR_TYPE__${Engine.table_key(name)}"
+            let inferred_vt = if used_ident_fallback {
+                "VARCHAR"
+            } else {
+                infer_set_variable_sql_type(eng, arena, expr, dummy_scope, sq_c, 0u32)
+            }
+            let val = normalize_decimal_map_keys_val(raw_val, inferred_vt)
+            let vkey = "__VAR__${Engine.table_key(name)}"
+            eng.settings.insert(vkey, engine_expr.encode_session_value(val))
+            let vt_up = sqlparser.to_upper_ascii(inferred_vt.trim())
+            let is_nested_vt = vt_up.ends_with("]")
+                || vt_up.starts_with("STRUCT(")
+                || vt_up.starts_with("MAP(")
+                || vt_up.starts_with("UNION(")
+                || vt_up.starts_with("TUPLE(")
+            let vcoll = if is_nested_vt { "" } else { expr_find_first_collation(arena, expr, 0u32) }
+            if !vcoll.is_empty() && vcoll != "C" && vcoll != "BINARY" && vcoll != "POSIX" {
+                eng.settings.insert("__VAR_COLL__${Engine.table_key(name)}", move vcoll)
+            } else {
+                let _ = eng.settings.remove("__VAR_COLL__${Engine.table_key(name)}")
+            }
+            if !inferred_vt.is_empty() && inferred_vt != "SQLNULL" {
+                eng.settings.insert(vtype_key, move inferred_vt)
+            } else {
+                let _ = eng.settings.remove(vtype_key)
+            }
+            make_status_result("status", "Set variable $name")
+        }
+        .BeginTx => {
+            let _ = eng.settings.remove("__TX_WRITE_DB__")
+            let _ = eng.settings.remove("__TX_READ_DBS__")
+            let _ = eng.settings.remove("__TX_DETACHED_DBS__")
+            let _ = eng.settings.remove("__TX_REATTACHED_DBS__")
+            let _ = eng.settings.remove("__TX_REPLACED_ATTACH__")
+            let _ = eng.settings.remove("__TX_READ_ONLY__")
+            let _ = eng.settings.remove("__TX_OPEN_URI__")
+            let raw_b = sqlparser.to_upper_ascii(eng.settings.lookup("__CURRENT_QUERY__") ?? "")
+            let is_ro_tx = raw_b.contains("READ ONLY")
+            let res_b = exec_begin_tx(mut eng)?
+            w22_on_begin_tx(mut eng); sqlite_tx_on_begin_w32(mut eng)
+            // Snapshot DuckLake catalog manifests + file counts for transactional ROLLBACK
+            for dlk in eng.ducklakes.keys_view() {
+                if eng.ducklakes.get_view(dlk) is .Some(st_b) {
+                    let jb = ducklake.encode_catalog_json(st_b)
+                    if (try std.text.from_utf8(jb)).ok() is .Some(js) {
+                        eng.settings.insert("__DL_TX_JSON__$dlk", move js)
+                        eng.settings.insert("__DL_TX_DF_CNT__$dlk", "${st_b.data_files.len()}")
+                        eng.settings.insert("__DL_TX_DEL_CNT__$dlk", "${st_b.delete_files.len()}")
+                    }
+                }
+            }
+            if is_ro_tx {
+                eng.settings.insert("__TX_READ_ONLY__", "1")
+            }
+            res_b
+        }
+        .CommitTx => exec_stmt_commit_tx(mut eng)?
+        .RollbackTx => exec_stmt_rollback_tx(mut eng)?
+        .Savepoint { name } => exec_savepoint(mut eng, name)?
+        .ReleaseSavepoint { name } => exec_release_savepoint(mut eng, name)?
+        .RollbackTo { name } => {
+            let res = exec_rollback_to(mut eng, name)?
+            eng.tx_aborted = false
+            res
+        }
+        .MergeInto { target, target_alias, source, on_expr, clauses, returning, ctes } => {
+            let saved_m: Vec<(str, Option<str>)> = []
+            let non_m = split_dml_macro_ctes(mut eng, ctes.view_of(), mut saved_m)
+            let res = try exec_merge_into(
+                mut eng,
+                arena,
+                target,
+                target_alias,
+                source,
+                on_expr,
+                clauses.view_of(),
+                returning.view_of(),
+                non_m.view_of(),
+            )
+            restore_scoped_macros(mut eng, saved_m)
+            res?
+        }
+        .CreateTrigger { name, or_replace, timing, event, update_cols, table, for_each_row, when_expr, body_sql, .. } => {
+            exec_create_trigger(
+                mut eng,
+                arena,
+                name,
+                or_replace,
+                timing,
+                event,
+                update_cols.view_of(),
+                table,
+                for_each_row,
+                when_expr,
+                body_sql,
+            )?
+        }
+        .DropTrigger { name, table, if_exists } => exec_drop_trigger(mut eng, name, table, if_exists)?
+        .ExportDatabase { dir, format, options } => {
+            let exp_ext_bypass = eng.settings.get_view("ENABLE_EXTERNAL_ACCESS") == .Some("false")
+            if exp_ext_bypass {
+                check_file_path_allowed(eng, dir)?
+                eng.settings.insert("ENABLE_EXTERNAL_ACCESS", "true")
+            }
+            let exp_r = try exec_export_database(mut eng, dir, format, options.view_of())
+            if exp_ext_bypass {
+                eng.settings.insert("ENABLE_EXTERNAL_ACCESS", "false")
+            }
+            exp_r?
+        }
+        .ImportDatabase { dir } => {
+            let imp_ext_bypass = eng.settings.get_view("ENABLE_EXTERNAL_ACCESS") == .Some("false")
+            if imp_ext_bypass {
+                check_file_path_allowed(eng, dir)?
+                eng.settings.insert("ENABLE_EXTERNAL_ACCESS", "true")
+            }
+            let imp_r = try exec_import_database(mut eng, dir)
+            if imp_ext_bypass {
+                eng.settings.insert("ENABLE_EXTERNAL_ACCESS", "false")
+            }
+            imp_r?
+        }
+        .CopyFromDatabase { src_db, dst_db, schema_only } =>
+            exec_stmt_copy_from_database(mut eng, src_db, dst_db, schema_only)?
+        .Checkpoint => exec_stmt_checkpoint(mut eng)?
+        .ResetOption { key } => {
+            let r_up = sqlparser.to_upper_ascii(key.trim())
+            if r_up == "DEFAULT_COLLATION" {
+                let _ = eng.settings.remove("DEFAULT_COLLATION")
+                return make_status_result("status", "Reset default_collation")
+            }
+            w22_validate_set_option_scope(eng, r_up, true)?
+            if r_up == "MAX_EXECUTION_TIME" {
+                let raw_rst = eng.settings.lookup("__CURRENT_QUERY__") ?? ""
+                let words = sql_tokenize_words_upper(raw_rst)
+                let is_global_rst = words.len() >= 3 && words[0] == "RESET" && words[1] == "GLOBAL"
+                if is_global_rst {
+                    let _ = eng.settings.remove("__GLOBAL_OPT__MAX_EXECUTION_TIME")
+                    if !eng.settings.contains("__LOCAL_OPT__MAX_EXECUTION_TIME") {
+                        let _ = eng.settings.remove("MAX_EXECUTION_TIME")
+                    }
+                } else {
+                    let _ = eng.settings.remove("__LOCAL_OPT__MAX_EXECUTION_TIME")
+                    if eng.settings.lookup("__GLOBAL_OPT__MAX_EXECUTION_TIME") is .Some(gv) {
+                        eng.settings.insert("MAX_EXECUTION_TIME", gv)
+                    } else {
+                        let _ = eng.settings.remove("MAX_EXECUTION_TIME")
+                    }
+                }
+                return make_status_result("status", "Reset max_execution_time")
+            }
+            if r_up == "TEMP_DIRECTORY" {
+                let _ = eng.settings.remove("__TEMP_DIR_DISABLED__")
+                let _ = eng.settings.remove("__EXPLICIT_TEMP_DIR__")
+            } else if r_up == "MAX_TEMP_DIRECTORY_SIZE" {
+                let _ = eng.settings.remove("__MAX_TMP_UNLIMITED__")
+            }
+            exec_reset_option(mut eng, key)?
+        }
+    }
+}

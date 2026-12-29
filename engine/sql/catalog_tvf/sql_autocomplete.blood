@@ -1,0 +1,748 @@
+namespace duckblood.engine
+
+priv fn scan_sql_auto_complete(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    args: [sqlparser.ExprId],
+    named_args: [(str, sqlparser.ExprId)],
+    alias: str,
+    outer_vals: Map<str, columnar.Value>,
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    if args.is_empty() {
+        fail .Bind { message: "Binder Error: sql_auto_complete requires a query string parameter" }
+    }
+    let qval = eval_arg_val_outer(mut eng, arena, args[0], outer_vals)?
+    if qval is .Null {
+        fail .Bind { message: "Binder Error: sql_auto_complete first parameter cannot be NULL" }
+    }
+    let query = qval.to_display_str()
+    let max_suggestions: u64 = 100
+    if args.len() >= 2 {
+        let v2 = eval_arg_val_outer(mut eng, arena, args[1], outer_vals)?
+        if engine_expr.val_to_i64_opt(v2) is .Some(lim) && lim > 0 {
+            max_suggestions = lim.to_u64()
+        }
+    }
+    for na in named_args {
+        let ku = sqlparser.to_upper_ascii(na.0)
+        if ku == "MAX_SUGGESTIONS" || ku == "LIMIT" {
+            let nv = eval_arg_val_outer(mut eng, arena, na.1, outer_vals)?
+            if engine_expr.val_to_i64_opt(nv) is .Some(lim) && lim > 0 {
+                max_suggestions = lim.to_u64()
+            }
+        }
+    }
+
+    let (all_toks, unclosed_sq) = ac_tokenize(query)
+
+    // 1. Unclosed single-quoted string -> file path auto-completion!
+    if unclosed_sq is .Some(qstart) {
+        let inner_v: view str = query[(qstart + 1)..query.len()]
+        let inner = inner_v.to_owned()
+        let last_slash: Option<u64> = .None
+        let ib: [u8] = inner
+        for i in 0..ib.len() {
+            if ib[i] == '/' { last_slash = .Some(i) }
+        }
+        let dir_prefix = if last_slash is .Some(ls) {
+            let dv: view str = inner[0..(ls + 1)]
+            dv.to_owned()
+        } else {
+            ""
+        }
+        let file_prefix = if last_slash is .Some(ls) {
+            let fv: view str = inner[(ls + 1)..inner.len()]
+            fv.to_owned()
+        } else {
+            inner.clone()
+        }
+        let sugg_start = qstart + 1 + dir_prefix.len()
+        let f_cands: Vec<AcCand> = []
+        let seen_f: Set<str> = Set.new()
+        let search_pfx = if dir_prefix.is_empty() { "." } else { dir_prefix.clone() }
+        let entries = (try eng.cache.list_prefix(search_pfx)).ok() ?? []
+        let fp_up = sqlparser.to_upper_ascii(file_prefix)
+        for ent in entries {
+            let u = ent.uri
+            let rem: Option<str> = if dir_prefix.is_empty() {
+                if u.starts_with("./") {
+                    let rv: view str = u[2..u.len()]
+                    .Some(rv.to_owned())
+                } else {
+                    .Some(u.clone())
+                }
+            } else if u.starts_with(dir_prefix) {
+                let rv: view str = u[dir_prefix.len()..u.len()]
+                .Some(rv.to_owned())
+            } else {
+                .None
+            }
+            let .Some(r) = move rem else { continue }
+            if r.is_empty() { continue }
+            let suggestion_text: str = if (try r.find("/")).ok() is .Some(sp) {
+                let dv: view str = r[0..(sp + 1)]
+                dv.to_owned()
+            } else {
+                "$r'"
+            }
+            if seen_f.contains(suggestion_text) { continue }
+            let _ = seen_f.insert(suggestion_text.clone())
+            let su = sqlparser.to_upper_ascii(suggestion_text)
+            if fp_up.is_empty() || su.starts_with(fp_up) {
+                f_cands.push(AcCand { text: move suggestion_text, typ: "file", score: 1000 })
+            }
+        }
+        f_cands.sort_by { a, b => a.text.cmp(b.text) }
+        let schema = columnar.Schema.new([
+            columnar.ColumnDef { name: "suggestion", ty: .Varchar },
+            columnar.ColumnDef { name: "suggestion_start", ty: .Int64 },
+            columnar.ColumnDef { name: "suggestion_type", ty: .Varchar },
+        ])
+        let out_n = std.num.min(f_cands.len(), max_suggestions)
+        let c_sg = columnar.ColumnVector.with_capacity(.Varchar, out_n)
+        let c_st = columnar.ColumnVector.with_capacity(.Int64, out_n)
+        let c_ty = columnar.ColumnVector.with_capacity(.Varchar, out_n)
+        for i in 0..out_n {
+            c_sg.push_str(f_cands[i].text.clone())
+            c_st.push_i64(sugg_start.to_i64())
+            c_ty.push_str(f_cands[i].typ.clone())
+        }
+        let ch = columnar.DataChunk.from_columns([move c_sg, move c_st, move c_ty])
+        let qual = if alias.is_empty() { "sql_auto_complete" } else { alias.clone() }
+        return ScanOutput { scope: engine_expr.EvalScope.from_schema(schema, qual), chunks: chunkify(ch), stats: QueryStats {} }
+    }
+
+    // 2. Slice tokens after the last `;` (multi-statement support)
+    let stmt_start_tok: u64 = 0
+    for i in 0..all_toks.len() {
+        if all_toks[i].kind == 4u8 && all_toks[i].raw == ";" {
+            stmt_start_tok = i + 1
+        }
+    }
+    let stmt_toks: Vec<AcToken> = []
+    for i in stmt_start_tok..all_toks.len() {
+        stmt_toks.push(all_toks[i].clone())
+    }
+
+    // Extract trailing prefix word (if query ends right at end of a Word token)
+    let prefix_raw = ""
+    let sugg_start = query.len()
+    let prev: Vec<AcToken> = []
+    if !stmt_toks.is_empty() {
+        let last = stmt_toks[stmt_toks.len() - 1]
+        if last.kind == 0u8 && last.end == query.len() {
+            prefix_raw = last.raw.clone()
+            sugg_start = last.start
+            for i in 0..(stmt_toks.len() - 1) {
+                prev.push(stmt_toks[i].clone())
+            }
+        } else {
+            prev = move stmt_toks
+        }
+    }
+
+    let prefix_up = sqlparser.to_upper_ascii(prefix_raw)
+    let lower_mode = ac_is_all_lower_letters(prefix_raw)
+    let cands: Vec<AcCand> = []
+
+    // 3. Handle nested parentheses without exponential backtracking:
+    // Find innermost unclosed `(`
+    let open_stack: Vec<u64> = []
+    for i in 0..prev.len() {
+        if prev[i].kind == 4u8 && prev[i].raw == "(" {
+            open_stack.push(i)
+        } else if prev[i].kind == 4u8 && prev[i].raw == ")" && !open_stack.is_empty() {
+            let _ = open_stack.pop() catch { NotFound {} => 0 }
+        }
+    }
+    let handled = false
+    if !open_stack.is_empty() {
+        let lp_idx = open_stack[open_stack.len() - 1]
+        let inside_len = prev.len() - (lp_idx + 1)
+        let first_in = if inside_len > 0 { prev[lp_idx + 1].upper.clone() } else { "" }
+
+        // 3a. Subquery inside `(`: `(SELECT ...`, `(FROM ...`, `(WITH ...`
+        if first_in == "SELECT" || first_in == "FROM" || first_in == "WITH" || first_in == "VALUES" {
+            let sub: Vec<AcToken> = []
+            for i in (lp_idx + 1)..prev.len() { sub.push(prev[i].clone()) }
+            prev = move sub
+        } else {
+            // Check token immediately before `(`
+            let before_lp = if lp_idx > 0 { prev[lp_idx - 1].upper.clone() } else { "" }
+            let before2_lp = if lp_idx >= 2 { prev[lp_idx - 2].upper.clone() } else { "" }
+
+            // 3b. Window frame/spec: `OVER (...` or `WINDOW w AS (...`
+            let is_win_as = before_lp == "AS" && lp_idx >= 3 && prev[lp_idx - 3].upper == "WINDOW"
+            if before_lp == "OVER" || is_win_as {
+                let last_in = if inside_len > 0 { prev[prev.len() - 1].upper.clone() } else { "" }
+                if last_in == "PARTITION" || last_in == "ORDER" {
+                    ac_add_kws(mut cands, ["BY"], lower_mode, prefix_up, 900)
+                } else if last_in == "ROWS" || last_in == "RANGE" || last_in == "GROUPS" {
+                    ac_add_kws(mut cands, ["BETWEEN", "UNBOUNDED", "CURRENT"], lower_mode, prefix_up, 900)
+                } else if last_in == "BETWEEN" {
+                    ac_add_kws(mut cands, ["UNBOUNDED", "CURRENT"], lower_mode, prefix_up, 900)
+                } else if last_in == "UNBOUNDED" || (inside_len > 0 && prev[prev.len() - 1].kind == 3u8) {
+                    ac_add_kws(mut cands, ["PRECEDING", "FOLLOWING"], lower_mode, prefix_up, 900)
+                } else if last_in == "CURRENT" {
+                    ac_add_kws(mut cands, ["ROW"], lower_mode, prefix_up, 900)
+                } else {
+                    ac_add_kws(
+                        mut cands,
+                        [
+                            "PARTITION", "ORDER", "BY", "ROWS", "RANGE", "GROUPS", "BETWEEN",
+                            "UNBOUNDED", "PRECEDING", "FOLLOWING", "CURRENT", "AND", "ASC", "DESC",
+                        ],
+                        lower_mode,
+                        prefix_up,
+                        850,
+                    )
+                    for col in ac_collect_columns(eng, .None) {
+                        ac_add(mut cands, col, "column", prefix_up, 700)
+                    }
+                }
+                handled = true
+            } else if before_lp == "USING" {
+                // 3c. `JOIN ... USING (col`
+                for col in ac_collect_columns(eng, .None) {
+                    ac_add(mut cands, col, "column", prefix_up, 950)
+                }
+                handled = true
+            } else if before_lp == "CAST" || before_lp == "TRY_CAST" {
+                // 3d. `CAST(expr AS TYPE`
+                let last_in = if inside_len > 0 { prev[prev.len() - 1].upper.clone() } else { "" }
+                if last_in == "AS" {
+                    for ty in ac_all_sql_types(eng) {
+                        ac_add(mut cands, ty, "type", prefix_up, 950)
+                    }
+                    handled = true
+                }
+            } else if before_lp == "ROW" || before_lp == "STRUCT" {
+                // 3e. `ROW(a INT, b INTE` or `ROW(ts TIMESTAMP WITH TIME ZON`
+                let last_in = if inside_len > 0 { prev[prev.len() - 1].upper.clone() } else { "" }
+                if last_in == "TIME" || last_in == "TIMESTAMP" {
+                    ac_add_kws(mut cands, ["ZONE", "WITH", "WITHOUT"], lower_mode, prefix_up, 950)
+                } else if last_in == "WITH" || last_in == "WITHOUT" {
+                    ac_add_kws(mut cands, ["TIME"], lower_mode, prefix_up, 950)
+                } else {
+                    for ty in ac_all_sql_types(eng) {
+                        ac_add(mut cands, ty, "type", prefix_up, 900)
+                    }
+                }
+                handled = true
+            } else if prev.len() >= 3 && prev[0].upper == "CREATE"
+                && (before2_lp == "TABLE" || (lp_idx >= 3 && prev[1].upper == "TABLE") || (lp_idx >= 4 && prev[2].upper == "TABLE"))
+            {
+                // 3f. `CREATE TABLE tbl (col TYPE CONSTRAINTS, ...)`
+                let seg_start = lp_idx + 1
+                for i in (lp_idx + 1)..prev.len() {
+                    if prev[i].kind == 4u8 && prev[i].raw == "," {
+                        seg_start = i + 1
+                    }
+                }
+                let seg_len = prev.len() - seg_start
+                let last_in = if seg_len > 0 { prev[prev.len() - 1].upper.clone() } else { "" }
+                if seg_len == 0 {
+                    ac_add_kws(mut cands, ["PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "CONSTRAINT"], lower_mode, prefix_up, 900)
+                } else if seg_len == 1 {
+                    for ty in ac_all_sql_types(eng) {
+                        ac_add(mut cands, ty, "type", prefix_up, 950)
+                    }
+                } else {
+                    if last_in == "PRIMARY" || last_in == "FOREIGN" {
+                        ac_add_kws(mut cands, ["KEY"], lower_mode, prefix_up, 980)
+                    } else if last_in == "NOT" {
+                        ac_add_kws(mut cands, ["NULL"], lower_mode, prefix_up, 980)
+                    } else {
+                        ac_add_kws(
+                            mut cands,
+                            ["PRIMARY", "KEY", "UNIQUE", "NOT", "NULL", "DEFAULT", "CHECK", "REFERENCES", "GENERATED", "COLLATE"],
+                            lower_mode,
+                            prefix_up,
+                            900,
+                        )
+                    }
+                }
+                handled = true
+            } else if lp_idx > 0 && prev[lp_idx - 1].kind == 0u8
+                && before_lp != "SELECT" && before_lp != "WHERE" && before_lp != "AND"
+                && before_lp != "OR" && before_lp != "IN" && before_lp != "VALUES"
+                && before_lp != "FROM" && before_lp != "JOIN"
+            {
+                // 3g. Inside function call `sum(disti`, `sum(a, b orde`, `min(l_ord`, `min(42, l_ord`
+                let last_in_opt: Option<AcToken> = if inside_len > 0 { .Some(prev[prev.len() - 1].clone()) } else { .None }
+                let after_expr = if last_in_opt is .Some(lt) {
+                    !ac_is_expr_operand_starter(lt)
+                } else {
+                    false
+                }
+                if after_expr {
+                    ac_add_kws(mut cands, ["ORDER", "BY", "AS", "ASC", "DESC", "AND", "OR", "IS", "IN", "LIKE"], lower_mode, prefix_up, 920)
+                } else {
+                    ac_add_kws(mut cands, ["DISTINCT", "ALL", "CASE", "CAST", "NOT", "NULL", "TRUE", "FALSE"], lower_mode, prefix_up, 820)
+                    for col in ac_collect_columns(eng, .None) {
+                        ac_add(mut cands, col, "column", prefix_up, 920)
+                    }
+                    ac_add_scalar_functions(mut cands, eng, prefix_up, 800)
+                }
+                handled = true
+            } else if open_stack.len() >= 2 && inside_len == 0 {
+                // Deeply nested empty parens like `repeat('(', 25)` or `SELECT (((...`
+                ac_add_kws(mut cands, ["SELECT", "FROM", "WITH", "VALUES", "CASE", "CAST", "NOT", "NULL", "TRUE", "FALSE"], lower_mode, prefix_up, 850)
+                for col in ac_collect_columns(eng, .None) {
+                    ac_add(mut cands, col, "column", prefix_up, 800)
+                }
+                ac_add_scalar_functions(mut cands, eng, prefix_up, 750)
+                handled = true
+            }
+        }
+    }
+
+    // 4. Context-aware dispatch on `prev` tokens
+    if !handled {
+        let n = prev.len()
+        if n == 0 {
+            // Start of statement
+            ac_add_kws(
+                mut cands,
+                [
+                    "SELECT", "FROM", "WITH", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP",
+                    "ALTER", "ATTACH", "DETACH", "COPY", "EXPLAIN", "DESCRIBE", "DESC", "SUMMARIZE",
+                    "SHOW", "PRAGMA", "SET", "RESET", "USE", "CALL", "BEGIN", "COMMIT", "ROLLBACK",
+                    "CHECKPOINT", "VACUUM", "ANALYZE", "PREPARE", "EXECUTE", "DEALLOCATE",
+                    "EXPORT", "IMPORT", "LOAD", "INSTALL", "FORCE", "MERGE", "PIVOT", "UNPIVOT",
+                    "VALUES", "TABLE", "COMMENT", "TRUNCATE",
+                ],
+                lower_mode,
+                prefix_up,
+                900,
+            )
+        } else {
+            let first = prev[0].upper
+            let last = prev[n - 1]
+            let last_up = last.upper
+
+            // 4a. Type after `::`
+            if last.kind == 5u8 && last.raw == "::" {
+                for ty in ac_all_sql_types(eng) {
+                    ac_add(mut cands, ty, "type", prefix_up, 980)
+                }
+                handled = true
+            }
+
+            // 4b. Dotted qualifier `<qual>.<prefix>`
+            if !handled && last.kind == 4u8 && last.raw == "." && n >= 2 {
+                let qual_up = prev[n - 2].upper.clone()
+                let is_attach_cat = eng.attached_dbs.contains(qual_up)
+                let is_user_schema = eng.schemas.contains(qual_up) || qual_up == "MAIN"
+                if first == "CREATE" {
+                    // `CREATE TABLE attached_in_memory.a` -> schemas; `CREATE TABLE abcdefgh.` -> schemas
+                    ac_add_schemas(mut cands, eng, prefix_up, 920)
+                    ac_add_tables_and_views(mut cands, eng, .Some(qual_up), prefix_up, 850)
+                } else if is_user_schema {
+                    ac_add_tables_and_views(mut cands, eng, .Some(qual_up), prefix_up, 960)
+                } else if is_attach_cat {
+                    ac_add_schemas(mut cands, eng, prefix_up, 960)
+                    ac_add_tables_and_views(mut cands, eng, .None, prefix_up, 850)
+                } else {
+                    for col in ac_collect_columns(eng, .Some(qual_up)) {
+                        ac_add(mut cands, col, "column", prefix_up, 960)
+                    }
+                    if cands.is_empty() {
+                        for col in ac_collect_columns(eng, .None) {
+                            ac_add(mut cands, col, "column", prefix_up, 800)
+                        }
+                    }
+                }
+                handled = true
+            }
+
+            // 4c. `SET <setting>`
+            if !handled && first == "SET" && n == 1 {
+                for s in ac_all_settings(eng) {
+                    ac_add(mut cands, s, "setting", prefix_up, 950)
+                }
+                handled = true
+            }
+
+            // 4d. `PRAGMA <pragma_or_setting>`
+            if !handled && first == "PRAGMA" && n == 1 {
+                for p in ac_all_pragmas(eng) {
+                    ac_add(mut cands, p, "pragma", prefix_up, 950)
+                }
+                handled = true
+            }
+
+            // 4e. `CALL <table_function>`
+            if !handled && first == "CALL" && n == 1 {
+                ac_add_table_functions(mut cands, eng, prefix_up, 950)
+                handled = true
+            }
+
+            // 4f. `SHOW ...` (settings + special keywords ONLY; NO arbitrary tables, NO '('!)
+            if !handled && first == "SHOW" && n == 1 {
+                ac_add_kws(
+                    mut cands,
+                    ["DATABASES", "SCHEMAS", "TABLES", "VARIABLES", "ALL", "EXTERNAL", "FUNCTIONS"],
+                    lower_mode,
+                    prefix_up,
+                    920,
+                )
+                for s in ac_all_settings(eng) {
+                    ac_add(mut cands, s, "setting", prefix_up, 940)
+                }
+                handled = true
+            }
+
+            // 4g. `DESCRIBE` / `DESC` / `SUMMARIZE` (tables, schemas, catalogs, '('; NO settings!)
+            if !handled && (first == "DESCRIBE" || first == "DESC" || first == "SUMMARIZE") && n == 1 {
+                ac_add_tables_and_views(mut cands, eng, .None, prefix_up, 960)
+                ac_add_schemas(mut cands, eng, prefix_up, 900)
+                ac_add_catalogs(mut cands, eng, prefix_up, 880)
+                if prefix_up.is_empty() {
+                    cands.push(AcCand { text: "(", typ: "keyword", score: 850 })
+                }
+                handled = true
+            }
+
+            // 4h. `CREATE ...`
+            if !handled && first == "CREATE" {
+                if n == 1 || (n == 2 && (last_up == "TEMP" || last_up == "TEMPORARY"))
+                    || (n == 3 && prev[1].upper == "OR" && prev[2].upper == "REPLACE")
+                {
+                    ac_add_kws(mut cands, ["TABLE"], lower_mode, prefix_up, 990)
+                    ac_add_kws(
+                        mut cands,
+                        ["VIEW", "SCHEMA", "SEQUENCE", "MACRO", "FUNCTION", "TYPE", "INDEX"],
+                        lower_mode,
+                        prefix_up,
+                        960,
+                    )
+                    ac_add_kws(
+                        mut cands,
+                        ["UNIQUE", "TEMP", "TEMPORARY", "OR", "SECRET", "PERSISTENT", "TRIGGER", "DATABASE", "EXTERNAL", "EXTENSION"],
+                        lower_mode,
+                        prefix_up,
+                        920,
+                    )
+                    handled = true
+                } else if last_up == "OR" {
+                    ac_add_kws(mut cands, ["REPLACE"], lower_mode, prefix_up, 980)
+                    handled = true
+                } else if last_up == "IF" {
+                    ac_add_kws(mut cands, ["NOT"], lower_mode, prefix_up, 980)
+                    handled = true
+                } else if n >= 2 && prev[n - 2].upper == "IF" && last_up == "NOT" {
+                    ac_add_kws(mut cands, ["EXISTS"], lower_mode, prefix_up, 980)
+                    handled = true
+                } else if prev.len() >= 2 && prev[1].upper == "SCHEMA" {
+                    ac_add_kws(mut cands, ["IF", "NOT", "EXISTS"], lower_mode, prefix_up, 900)
+                    ac_add_catalogs(mut cands, eng, prefix_up, 950)
+                    handled = true
+                } else if prev.len() >= 2 && prev[1].upper == "SEQUENCE" {
+                    ac_add_kws(
+                        mut cands,
+                        ["INCREMENT", "BY", "MINVALUE", "MAXVALUE", "NO", "START", "WITH", "CYCLE", "OWNED", "IF", "NOT", "EXISTS"],
+                        lower_mode,
+                        prefix_up,
+                        940,
+                    )
+                    handled = true
+                } else if prev.len() >= 2 && (prev[1].upper == "MACRO" || prev[1].upper == "FUNCTION") {
+                    if last.raw == ")" {
+                        ac_add_kws(mut cands, ["AS"], lower_mode, prefix_up, 980)
+                    } else if last_up == "AS" {
+                        ac_add_kws(mut cands, ["TABLE"], lower_mode, prefix_up, 960)
+                    } else if last_up == "TABLE" {
+                        ac_add_kws(mut cands, ["SELECT", "FROM", "WITH", "VALUES"], lower_mode, prefix_up, 960)
+                    } else {
+                        ac_add_kws(mut cands, ["AS", "TABLE", "SELECT", "FROM"], lower_mode, prefix_up, 900)
+                    }
+                    handled = true
+                } else if prev.len() >= 2 && prev[1].upper == "TYPE" {
+                    if last_up == "AS" {
+                        ac_add(mut cands, "ENUM", "type", prefix_up, 980)
+                        for ty in ac_all_sql_types(eng) {
+                            ac_add(mut cands, ty, "type", prefix_up, 920)
+                        }
+                    } else if last_up == "WITH" || last_up == "WITHOUT" {
+                        ac_add_kws(mut cands, ["TIME"], lower_mode, prefix_up, 980)
+                    } else if last_up == "TIME" || last_up == "TIMESTAMP" {
+                        ac_add_kws(mut cands, ["ZONE", "WITH", "WITHOUT"], lower_mode, prefix_up, 980)
+                    } else {
+                        ac_add_kws(mut cands, ["AS"], lower_mode, prefix_up, 950)
+                    }
+                    handled = true
+                } else if last_up == "TABLE" || last_up == "VIEW" || last_up == "INDEX" {
+                    ac_add_kws(mut cands, ["IF", "NOT", "EXISTS"], lower_mode, prefix_up, 850)
+                    ac_add_schemas(mut cands, eng, prefix_up, 940)
+                    ac_add_catalogs(mut cands, eng, prefix_up, 920)
+                    handled = true
+                }
+            }
+
+            // 4i. `DROP ...`
+            if !handled && first == "DROP" {
+                if n == 1 {
+                    ac_add_kws(
+                        mut cands,
+                        ["TABLE", "VIEW", "SCHEMA", "SEQUENCE", "MACRO", "FUNCTION", "TYPE", "INDEX", "SECRET", "TRIGGER"],
+                        lower_mode,
+                        prefix_up,
+                        960,
+                    )
+                } else if last_up == "IF" {
+                    ac_add_kws(mut cands, ["EXISTS"], lower_mode, prefix_up, 980)
+                } else if last_up == "TABLE" || last_up == "VIEW" || last_up == "EXISTS" {
+                    ac_add_kws(mut cands, ["IF", "EXISTS"], lower_mode, prefix_up, 850)
+                    ac_add_tables_and_views(mut cands, eng, .None, prefix_up, 960)
+                    ac_add_schemas(mut cands, eng, prefix_up, 920)
+                    ac_add_catalogs(mut cands, eng, prefix_up, 900)
+                } else {
+                    ac_add_kws(mut cands, ["CASCADE", "RESTRICT"], lower_mode, prefix_up, 960)
+                }
+                handled = true
+            }
+
+            // 4j. `ALTER TABLE <tbl> ...`
+            if !handled && first == "ALTER" {
+                if n == 1 {
+                    ac_add_kws(mut cands, ["TABLE", "VIEW", "SEQUENCE", "DATABASE"], lower_mode, prefix_up, 960)
+                } else if last_up == "TABLE" {
+                    ac_add_tables_and_views(mut cands, eng, .None, prefix_up, 960)
+                    ac_add_schemas(mut cands, eng, prefix_up, 900)
+                } else if last_up == "COLUMN" {
+                    let tbl_opt: Option<str> = if n >= 3 { .Some(prev[2].upper.clone()) } else { .None }
+                    for col in ac_collect_columns(eng, tbl_opt) {
+                        ac_add(mut cands, col, "column", prefix_up, 980)
+                    }
+                } else if last_up == "ADD" || last_up == "DROP" || last_up == "ALTER" || last_up == "RENAME" {
+                    ac_add_kws(mut cands, ["COLUMN", "TO", "IF", "EXISTS", "CONSTRAINT"], lower_mode, prefix_up, 950)
+                    let tbl_opt: Option<str> = if n >= 3 { .Some(prev[2].upper.clone()) } else { .None }
+                    for col in ac_collect_columns(eng, tbl_opt) {
+                        ac_add(mut cands, col, "column", prefix_up, 900)
+                    }
+                } else {
+                    ac_add_kws(mut cands, ["ADD", "DROP", "ALTER", "RENAME", "SET"], lower_mode, prefix_up, 940)
+                }
+                handled = true
+            }
+
+            // 4k. `INSERT ...`
+            if !handled && first == "INSERT" {
+                if n == 1 {
+                    ac_add_kws(mut cands, ["INTO", "OR"], lower_mode, prefix_up, 980)
+                } else if last_up == "OR" {
+                    ac_add_kws(mut cands, ["IGNORE", "REPLACE"], lower_mode, prefix_up, 980)
+                } else if last_up == "INTO" {
+                    ac_add_tables_and_views(mut cands, eng, .None, prefix_up, 960)
+                    ac_add_schemas(mut cands, eng, prefix_up, 900)
+                    ac_add_catalogs(mut cands, eng, prefix_up, 880)
+                } else {
+                    ac_add_kws(mut cands, ["VALUES", "SELECT", "FROM", "WITH", "DEFAULT", "BY", "ON", "RETURNING"], lower_mode, prefix_up, 960)
+                }
+                handled = true
+            }
+
+            // 4l. `UPDATE ...`
+            if !handled && first == "UPDATE" {
+                if n == 1 {
+                    ac_add_tables_and_views(mut cands, eng, .None, prefix_up, 960)
+                    ac_add_schemas(mut cands, eng, prefix_up, 900)
+                } else if n == 2 {
+                    ac_add_kws(mut cands, ["SET", "AS", "FROM"], lower_mode, prefix_up, 960)
+                } else {
+                    let tbl_up = prev[1].upper.clone()
+                    if last_up == "SET" || last.raw == "," || last_up == "WHERE" || last_up == "AND" || last_up == "OR" {
+                        for col in ac_collect_columns(eng, .Some(tbl_up)) {
+                            ac_add(mut cands, col, "column", prefix_up, 980)
+                        }
+                        ac_add_scalar_functions(mut cands, eng, prefix_up, 800)
+                    } else {
+                        ac_add_kws(mut cands, ["WHERE", "FROM", "RETURNING", "AND", "OR"], lower_mode, prefix_up, 920)
+                    }
+                }
+                handled = true
+            }
+
+            // 4m. `COPY ...`
+            if !handled && first == "COPY" {
+                if n == 1 {
+                    ac_add_tables_and_views(mut cands, eng, .None, prefix_up, 960)
+                    ac_add_schemas(mut cands, eng, prefix_up, 900)
+                    ac_add_kws(mut cands, ["FROM"], lower_mode, prefix_up, 850)
+                } else if n == 2 {
+                    ac_add_kws(mut cands, ["FROM", "TO"], lower_mode, prefix_up, 980)
+                } else {
+                    ac_add_kws(
+                        mut cands,
+                        [
+                            "HEADER", "DELIMITER", "FORMAT", "QUOTE", "ESCAPE", "COMPRESSION",
+                            "AUTO_DETECT", "PARTITION_BY", "OVERWRITE", "WITH", "NULLSTR",
+                            "DATEFORMAT", "TIMESTAMPFORMAT", "ENCODING",
+                        ],
+                        lower_mode,
+                        prefix_up,
+                        950,
+                    )
+                }
+                handled = true
+            }
+
+            // 4n. General Query (`SELECT`, `FROM`, `WITH`, `VALUES`, etc.)
+            if !handled {
+                // Find the active top-level clause keyword (outside parens)
+                let pdepth: i64 = 0
+                let clause = ""
+                let clause_idx: u64 = 0
+                for i in 0..n {
+                    let tk = prev[i]
+                    if tk.kind == 4u8 && tk.raw == "(" { pdepth += 1 }
+                    else if tk.kind == 4u8 && tk.raw == ")" { if pdepth > 0 { pdepth -= 1 } }
+                    else if pdepth == 0 && tk.kind == 0u8 {
+                        let u = tk.upper
+                        let is_distinct_from = u == "FROM" && i > 0 && prev[i - 1].upper == "DISTINCT"
+                        if !is_distinct_from && (u == "SELECT" || u == "FROM" || u == "WHERE" || u == "GROUP" || u == "ORDER"
+                            || u == "HAVING" || u == "QUALIFY" || u == "LIMIT" || u == "OFFSET"
+                            || u == "UNION" || u == "EXCEPT" || u == "INTERSECT" || u == "WINDOW"
+                            || u == "JOIN" || u == "ON" || u == "USING")
+                        {
+                            clause = u.clone()
+                            clause_idx = i
+                        }
+                    }
+                }
+
+                // Special exact transitions regardless of clause
+                if last_up == "GROUP" || last_up == "ORDER" || last_up == "PARTITION" {
+                    ac_add_kws(mut cands, ["BY"], lower_mode, prefix_up, 990)
+                } else if n >= 2 && (prev[n - 2].upper == "GROUP" || prev[n - 2].upper == "ORDER") && last_up == "BY" {
+                    ac_add_kws(mut cands, ["ALL"], lower_mode, prefix_up, 970)
+                    for col in ac_collect_columns(eng, .None) {
+                        ac_add(mut cands, col, "column", prefix_up, 940)
+                    }
+                    ac_add_scalar_functions(mut cands, eng, prefix_up, 820)
+                } else if last_up == "INNER" || last_up == "CROSS" || last_up == "OUTER"
+                    || last_up == "ANTI" || last_up == "SEMI" || last_up == "POSITIONAL" || last_up == "ASOF"
+                {
+                    ac_add_kws(mut cands, ["JOIN"], lower_mode, prefix_up, 990)
+                } else if last_up == "LEFT" || last_up == "RIGHT" || last_up == "FULL" {
+                    ac_add_kws(mut cands, ["OUTER", "JOIN", "SEMI", "ANTI"], lower_mode, prefix_up, 980)
+                } else if last_up == "NATURAL" {
+                    ac_add_kws(mut cands, ["JOIN", "INNER", "LEFT", "RIGHT", "FULL"], lower_mode, prefix_up, 980)
+                } else if last_up == "UNION" || last_up == "EXCEPT" || last_up == "INTERSECT" {
+                    ac_add_kws(mut cands, ["ALL", "BY", "DISTINCT", "SELECT", "FROM", "WITH", "VALUES"], lower_mode, prefix_up, 980)
+                } else if n >= 2
+                    && (prev[n - 2].upper == "UNION" || prev[n - 2].upper == "EXCEPT" || prev[n - 2].upper == "INTERSECT")
+                    && (last_up == "ALL" || last_up == "DISTINCT")
+                {
+                    ac_add_kws(mut cands, ["SELECT", "FROM", "WITH", "VALUES"], lower_mode, prefix_up, 980)
+                } else if last_up == "IS" {
+                    ac_add_kws(mut cands, ["NOT", "NULL", "DISTINCT", "TRUE", "FALSE"], lower_mode, prefix_up, 980)
+                } else if n >= 2 && prev[n - 2].upper == "IS" && last_up == "NOT" {
+                    ac_add_kws(mut cands, ["NULL", "DISTINCT", "TRUE", "FALSE"], lower_mode, prefix_up, 980)
+                } else if last_up == "DISTINCT" && n >= 2 && (prev[n - 2].upper == "IS" || (n >= 3 && prev[n - 3].upper == "IS" && prev[n - 2].upper == "NOT")) {
+                    ac_add_kws(mut cands, ["FROM"], lower_mode, prefix_up, 990)
+                } else if last_up == "CASE" {
+                    ac_add_kws(mut cands, ["WHEN"], lower_mode, prefix_up, 990)
+                    for col in ac_collect_columns(eng, .None) {
+                        ac_add(mut cands, col, "column", prefix_up, 880)
+                    }
+                } else if (clause == "FROM" || clause == "JOIN") && (last_up == "FROM" || last_up == "JOIN" || last.raw == ",") {
+                    // Relation position in FROM / JOIN
+                    ac_add_tables_and_views(mut cands, eng, .None, prefix_up, 980)
+                    ac_add_table_functions(mut cands, eng, prefix_up, 940)
+                    ac_add_schemas(mut cands, eng, prefix_up, 910)
+                    ac_add_catalogs(mut cands, eng, prefix_up, 900)
+                } else if clause == "FROM" || clause == "JOIN" || clause == "USING" {
+                    // After a table/relation in FROM or JOIN
+                    ac_add_kws(
+                        mut cands,
+                        [
+                            "WHERE", "GROUP", "ORDER", "HAVING", "QUALIFY", "LIMIT", "OFFSET",
+                            "WINDOW", "UNION", "EXCEPT", "INTERSECT", "SELECT",
+                            "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL",
+                            "ANTI", "SEMI", "POSITIONAL", "ASOF", "OUTER", "ON", "USING", "AS",
+                            "PIVOT", "UNPIVOT", "SAMPLE", "TABLESAMPLE",
+                        ],
+                        lower_mode,
+                        prefix_up,
+                        950,
+                    )
+                } else if clause == "LIMIT" {
+                    ac_add_kws(mut cands, ["OFFSET", "PERCENT", "BY", "UNION", "EXCEPT", "INTERSECT"], lower_mode, prefix_up, 960)
+                } else if clause == "GROUP" && last_up == "ALL" {
+                    ac_add_kws(mut cands, ["HAVING", "ORDER", "QUALIFY", "LIMIT", "OFFSET", "WINDOW", "UNION", "EXCEPT", "INTERSECT"], lower_mode, prefix_up, 960)
+                } else if clause == "QUALIFY" && n > clause_idx + 1 && !ac_is_expr_operand_starter(last) {
+                    ac_add_kws(mut cands, ["ORDER", "LIMIT", "OFFSET", "WINDOW", "UNION", "EXCEPT", "INTERSECT", "AND", "OR"], lower_mode, prefix_up, 960)
+                } else if ac_is_expr_operand_starter(last) {
+                    // Expecting expression operand: columns + scalar functions + starter keywords
+                    for col in ac_collect_columns(eng, .None) {
+                        ac_add(mut cands, col, "column", prefix_up, 960)
+                    }
+                    ac_add_scalar_functions(mut cands, eng, prefix_up, 900)
+                    ac_add_kws(
+                        mut cands,
+                        ["CASE", "WHEN", "CAST", "DISTINCT", "NOT", "NULL", "TRUE", "FALSE", "EXISTS", "ALL", "SELECT"],
+                        lower_mode,
+                        prefix_up,
+                        820,
+                    )
+                } else {
+                    // After an expression operand (e.g. `SELECT * FR`, `SELECT sum(a) filt`, `SELECT col COLL`, `SELECT col BETW`, `SELECT ... END FR`)
+                    ac_add_kws(
+                        mut cands,
+                        [
+                            "FROM", "WHERE", "GROUP", "ORDER", "HAVING", "QUALIFY", "LIMIT", "OFFSET",
+                            "WINDOW", "UNION", "EXCEPT", "INTERSECT",
+                            "AS", "AND", "OR", "IS", "IN", "NOT", "BETWEEN", "LIKE", "ILIKE",
+                            "GLOB", "SIMILAR", "COLLATE", "FILTER", "OVER",
+                            "WHEN", "THEN", "ELSE", "END", "ASC", "DESC", "NULLS",
+                        ],
+                        lower_mode,
+                        prefix_up,
+                        950,
+                    )
+                }
+            }
+        }
+    }
+
+    // 5. Sort descending by score, then alphabetically, and deduplicate
+    cands.sort_by { a, b =>
+        if a.score != b.score {
+            if a.score > b.score { .Less } else { .Greater }
+        } else {
+            a.text.cmp(b.text)
+        }
+    }
+    let seen_out: Set<str> = Set.new()
+    let dedup: Vec<AcCand> = []
+    for c in move cands {
+        if dedup.len() >= max_suggestions { break }
+        if seen_out.contains(c.text) { continue }
+        let _ = seen_out.insert(c.text.clone())
+        dedup.push(move c)
+    }
+
+    let schema = columnar.Schema.new([
+        columnar.ColumnDef { name: "suggestion", ty: .Varchar },
+        columnar.ColumnDef { name: "suggestion_start", ty: .Int64 },
+        columnar.ColumnDef { name: "suggestion_type", ty: .Varchar },
+    ])
+    let c_sg = columnar.ColumnVector.with_capacity(.Varchar, dedup.len())
+    let c_st = columnar.ColumnVector.with_capacity(.Int64, dedup.len())
+    let c_ty = columnar.ColumnVector.with_capacity(.Varchar, dedup.len())
+    for c in move dedup {
+        c_sg.push_str(move c.text)
+        c_st.push_i64(sugg_start.to_i64())
+        c_ty.push_str(move c.typ)
+    }
+    let ch = columnar.DataChunk.from_columns([move c_sg, move c_st, move c_ty])
+    let qual = if alias.is_empty() { "sql_auto_complete" } else { alias.clone() }
+    ScanOutput { scope: engine_expr.EvalScope.from_schema(schema, qual), chunks: chunkify(ch), stats: QueryStats {} }
+}
+

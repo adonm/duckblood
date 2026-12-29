@@ -1,0 +1,1147 @@
+namespace duckblood.engine
+
+priv fn stmt_target_db_key_and_disp(eng: Engine, stmt: sqlparser.Stmt) -> Option<(str, str)> {
+    match stmt {
+        .CreateTable { name, .. } | .DropTable { name, .. } | .CreateView { name, .. }
+        | .DropView { name, .. } | .CreateSequence { name, .. } | .DropSequence { name, .. }
+        | .CreateType { name, .. } | .DropType { name, .. } =>
+            .Some(table_target_db_key_and_disp(eng, name))
+        .Insert { table, .. } | .Update { table, .. } | .Delete { table, .. }
+        | .AlterTable { table, .. } | .TruncateTable { table, .. } | .CreateIndex { table, .. }
+        | .CopyFrom { table, .. } =>
+            .Some(table_target_db_key_and_disp(eng, table))
+        .MergeInto { target, .. } =>
+            .Some(table_target_db_key_and_disp(eng, target))
+        _ => .None
+    }
+}
+
+priv fn mark_all_dbs_invalidated(mut eng: Engine, msg: str) {
+    mark_db_invalidated(mut eng, "MEMORY", msg)
+    let main_up = Engine.table_key(default_main_db_name(eng))
+    mark_db_invalidated(mut eng, main_up, msg)
+    let adbs: Vec<str> = []
+    for k in eng.attached_dbs.items_view() { adbs.push(k.clone()) }
+    for k in adbs { mark_db_invalidated(mut eng, k, msg) }
+}
+
+priv fn db_key_file_uri(eng: Engine, dbk: str) -> str {
+    let main_up = Engine.table_key(default_main_db_name(eng))
+    if dbk == "MEMORY" || dbk == "MAIN" || dbk == main_up {
+        let u = eng.settings.lookup("__ATTACH_URI__MAIN") ?? ""
+        if !u.is_empty() && u != ":memory:" { return u }
+    }
+    let u2 = eng.settings.lookup("__ATTACH_URI__$dbk") ?? ""
+    if !u2.is_empty() && u2 != ":memory:" { u2 } else { "" }
+}
+
+priv fn next_attach_gen(mut eng: Engine) -> str {
+    let cur = (try std.num.parse_u64(eng.settings.lookup("__NEXT_ATTACH_GEN__") ?? "0")).ok() ?? 0u64
+    let nxt = cur + 1
+    eng.settings.insert("__NEXT_ATTACH_GEN__", "$nxt")
+    "$nxt"
+}
+
+priv fn check_tx_single_db_write(mut eng: Engine, db_key: str, is_temp: bool) fails { engine_core.Error } {
+    if !eng.tx_active || is_temp || db_key == "TEMP" { return }
+    let gen = eng.settings.lookup("__ATTACH_GEN__$db_key") ?? "0"
+    let tag = "$db_key:$gen"
+    if eng.settings.get_view("__TX_WRITE_DB__") is .Some(prev) {
+        if prev != tag {
+            fail .Exec { message: "TransactionContext Error: a single transaction can only write to a single attached database" }
+        }
+    } else {
+        eng.settings.insert("__TX_WRITE_DB__", tag)
+    }
+}
+
+priv fn check_create_table_cross_catalog_types(eng: Engine, tbl_name: str, columns: [(str, str)]) fails { engine_core.Error } {
+    let (tgt_db, _) = table_target_db_key_and_disp(eng, tbl_name)
+    let main_db_up = Engine.table_key(default_main_db_name(eng))
+    let tbl_owner_sc = key_parent_prefix(create_table_key(eng, tbl_name))
+    for c in columns {
+        let raw_ct = c.1.trim()
+        if raw_ct.is_empty() || raw_ct.contains(".") || raw_ct.contains("(") || raw_ct.contains("[") || raw_ct.contains(" ") {
+            continue
+        }
+        if columnar.LogicalType.parse(raw_ct).is_some() { continue }
+        let up = Engine.table_key(raw_ct)
+        let in_owner = !tbl_owner_sc.is_empty()
+            && (eng.enum_types.contains("$tbl_owner_sc.$up") || lookup_type_alias_setting(eng, "$tbl_owner_sc.$up").is_some())
+        if in_owner { continue }
+        let in_tgt = if tgt_db == main_db_up || tgt_db == "MEMORY" {
+            eng.enum_types.contains(up) || lookup_type_alias_setting(eng, up).is_some()
+        } else {
+            eng.enum_types.contains("$tgt_db.$up") || lookup_type_alias_setting(eng, "$tgt_db.$up").is_some()
+        }
+        if in_tgt { continue }
+        let suf = ".$up"
+        let in_other = for ek in eng.enum_types.keys_view() {
+            if ek.ends_with(suf) && !ek.starts_with("$tgt_db.") { break true }
+        } else {
+            false
+        }
+        if in_other {
+            fail .Bind { message: "Catalog Error: Type with name $raw_ct does not exist!" }
+        }
+        let _ = resolve_logical_type_checked(eng, raw_ct)?
+    }
+}
+
+priv fn view_query_is_safe_user_macro_only(eng: Engine, arena: sqlparser.AstArena, qid: sqlparser.QueryId) -> bool {
+    let .Select(st) = arena.queries[qid.raw.to_u64()] else { return false }
+    if !st.ctes.is_empty() || st.from.is_some() || st.where_expr.is_some() { return false }
+    if st.items.is_empty() { return false }
+    for it in st.items {
+        if it.alias == "\x01EMPTY" { return false }
+        let .FuncCall { name, args, .. } = arena.exprs[it.expr.raw.to_u64()] else { return false }
+        let mkey = "__MACRO__${Engine.table_key(name)}"
+        if eng.settings.contains(mkey) && args.len() == 1 {
+            continue
+        }
+        if args.len() == 2 && arena.exprs[args[0].raw.to_u64()] is .ColumnRef { table, name: cnm } {
+            let qname = if !table.is_empty() { "$table.$cnm.$name" } else { "$cnm.$name" }
+            let qkey = "__MACRO__${Engine.table_key(qname)}"
+            if eng.settings.contains(qkey) {
+                continue
+            }
+        }
+        return false
+    }
+    true
+}
+
+priv fn rewrite_qualified_user_macro_calls_in_view(eng: Engine, mut arena: sqlparser.AstArena, qid: sqlparser.QueryId) {
+    let .Select(st) = arena.queries[qid.raw.to_u64()] else { return }
+    for it in st.items {
+        let idx = it.expr.raw.to_u64()
+        if arena.exprs[idx].clone() is .FuncCall { name, args, named_args, distinct, star_arg, filter, order_by, ignore_nulls, export_state } {
+            if args.len() == 2 && arena.exprs[args[0].raw.to_u64()] is .ColumnRef { table, name: cnm } {
+                let qname = if !table.is_empty() { "$table.$cnm.$name" } else { "$cnm.$name" }
+                let qkey = "__MACRO__${Engine.table_key(qname)}"
+                if eng.settings.contains(qkey) {
+                    arena.exprs[idx] = .FuncCall {
+                        name: Engine.table_key(qname)
+                        args: [args[1]]
+                        named_args
+                        distinct
+                        star_arg
+                        filter
+                        order_by
+                        ignore_nulls
+                        export_state
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn propagate_view_coltypes_from_base(mut eng: Engine, arena: sqlparser.AstArena, vkey: str, qid: sqlparser.QueryId) {
+    let .Select(st) = arena.queries[qid.raw.to_u64()] else { return }
+    let .Some(ftr) = st.from else { return }
+    let .Table { name: base_tbl, .. } = arena.table_refs[ftr.raw.to_u64()] else { return }
+    let base_key = resolve_table_key(eng, base_tbl)
+    let .Some(btbl) = eng.tables.get_view(base_key) else { return }
+    let col_names: Vec<str> = Vec.with_capacity(btbl.schema.columns.len())
+    for cd in btbl.schema.columns { col_names.push(cd.name.clone()) }
+    if st.items.len() == 1 && arena.exprs[st.items[0].expr.raw.to_u64()] is .Star {
+        for cn in col_names {
+            let cup = sqlparser.to_upper_ascii(cn)
+            if eng.settings.lookup("__COLTYPE__${base_key}__$cup") is .Some(ct) {
+                eng.settings.insert("__COLTYPE__${vkey}__$cup", ct)
+            }
+        }
+        return
+    }
+    for vi in 0..st.items.len() {
+        let vit = st.items[vi]
+        if arena.exprs[vit.expr.raw.to_u64()] is .ColumnRef { name: scn, .. } {
+            let src_up = sqlparser.to_upper_ascii(scn)
+            let dst_cn = if vit.alias.is_empty() { scn.clone() } else { vit.alias.clone() }
+            let dst_up = sqlparser.to_upper_ascii(dst_cn)
+            if eng.settings.lookup("__COLTYPE__${base_key}__$src_up") is .Some(ct) {
+                eng.settings.insert("__COLTYPE__${vkey}__$dst_up", ct)
+            }
+        }
+    }
+}
+
+priv fn rename_cte_ref_in_expr(
+    mut arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    old_key: str,
+    new_name: str,
+    depth: u32,
+) {
+    if depth >= 32u32 { return }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()].clone() {
+        .Subquery(sq) | .Exists { query: sq, .. } =>
+            rename_cte_ref_in_query(mut arena, sq, old_key, new_name, nd)
+        .InSubquery { expr, query: sq, .. } => {
+            rename_cte_ref_in_expr(mut arena, expr, old_key, new_name, nd)
+            rename_cte_ref_in_query(mut arena, sq, old_key, new_name, nd)
+        }
+        .QuantifiedCmp { left, right_expr, right_query, .. } => {
+            rename_cte_ref_in_expr(mut arena, left, old_key, new_name, nd)
+            if right_expr is .Some(re) { rename_cte_ref_in_expr(mut arena, re, old_key, new_name, nd) }
+            if right_query is .Some(rq) { rename_cte_ref_in_query(mut arena, rq, old_key, new_name, nd) }
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .Collate { expr, .. } | .FieldAccess { expr, .. } =>
+            rename_cte_ref_in_expr(mut arena, expr, old_key, new_name, nd)
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+            rename_cte_ref_in_expr(mut arena, left, old_key, new_name, nd)
+            rename_cte_ref_in_expr(mut arena, right, old_key, new_name, nd)
+        }
+        .Between { expr, lo, hi, .. } => {
+            rename_cte_ref_in_expr(mut arena, expr, old_key, new_name, nd)
+            rename_cte_ref_in_expr(mut arena, lo, old_key, new_name, nd)
+            rename_cte_ref_in_expr(mut arena, hi, old_key, new_name, nd)
+        }
+        .InList { expr, items, .. } => {
+            rename_cte_ref_in_expr(mut arena, expr, old_key, new_name, nd)
+            for it in items { rename_cte_ref_in_expr(mut arena, it, old_key, new_name, nd) }
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(op) { rename_cte_ref_in_expr(mut arena, op, old_key, new_name, nd) }
+            for w in whens {
+                rename_cte_ref_in_expr(mut arena, w.0, old_key, new_name, nd)
+                rename_cte_ref_in_expr(mut arena, w.1, old_key, new_name, nd)
+            }
+            if else_expr is .Some(el) { rename_cte_ref_in_expr(mut arena, el, old_key, new_name, nd) }
+        }
+        .FuncCall { args, named_args, filter, .. } => {
+            for a in args { rename_cte_ref_in_expr(mut arena, a, old_key, new_name, nd) }
+            for na in named_args { rename_cte_ref_in_expr(mut arena, na.1, old_key, new_name, nd) }
+            if filter is .Some(fe) { rename_cte_ref_in_expr(mut arena, fe, old_key, new_name, nd) }
+        }
+        .ListLit(es) | .TupleLit(es) => {
+            for e in es { rename_cte_ref_in_expr(mut arena, e, old_key, new_name, nd) }
+        }
+        .StructLit(fs) => {
+            for f in fs { rename_cte_ref_in_expr(mut arena, f.1, old_key, new_name, nd) }
+        }
+        .MapLit(ps) => {
+            for p in ps {
+                rename_cte_ref_in_expr(mut arena, p.0, old_key, new_name, nd)
+                rename_cte_ref_in_expr(mut arena, p.1, old_key, new_name, nd)
+            }
+        }
+        .Window { func, .. } => rename_cte_ref_in_expr(mut arena, func, old_key, new_name, nd)
+        _ => {}
+    }
+}
+
+priv fn rename_cte_ref_in_tr(
+    mut arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    old_key: str,
+    new_name: str,
+    depth: u32,
+) {
+    if depth >= 32u32 { return }
+    let nd = depth + 1u32
+    let idx = tr_id.raw.to_u64()
+    match arena.table_refs[idx].clone() {
+        .Table { name, alias, version, col_aliases } => {
+            if Engine.table_key(name) == old_key {
+                let eff_alias = if alias.is_empty() { name.clone() } else { alias.clone() }
+                arena.table_refs[idx] = .Table {
+                    name: new_name.clone()
+                    alias: eff_alias
+                    version
+                    col_aliases
+                }
+            }
+        }
+        .Join { left, right, on, .. } => {
+            rename_cte_ref_in_tr(mut arena, left, old_key, new_name, nd)
+            rename_cte_ref_in_tr(mut arena, right, old_key, new_name, nd)
+            if on is .Some(oe) { rename_cte_ref_in_expr(mut arena, oe, old_key, new_name, nd) }
+        }
+        .Subquery { query, .. } => rename_cte_ref_in_query(mut arena, query, old_key, new_name, nd)
+        .Pivot { source, .. } | .Unpivot { source, .. } | .Sample { source, .. } | .MatchRecognize { source, .. } =>
+            rename_cte_ref_in_tr(mut arena, source, old_key, new_name, nd)
+        _ => {}
+    }
+}
+
+priv fn rename_cte_ref_in_query(
+    mut arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+    old_key: str,
+    new_name: str,
+    depth: u32,
+) {
+    if depth >= 32u32 { return }
+    let nd = depth + 1u32
+    match arena.queries[qid.raw.to_u64()].clone() {
+        .Select(st) => {
+            let shadowed = for c in st.ctes {
+                if !c.is_macro && Engine.table_key(c.name) == old_key { break true }
+                rename_cte_ref_in_query(mut arena, c.query, old_key, new_name, nd)
+            } else {
+                false
+            }
+            if shadowed { return }
+            if st.from is .Some(ftr) { rename_cte_ref_in_tr(mut arena, ftr, old_key, new_name, nd) }
+            for it in st.items { rename_cte_ref_in_expr(mut arena, it.expr, old_key, new_name, nd) }
+            if st.where_expr is .Some(we) { rename_cte_ref_in_expr(mut arena, we, old_key, new_name, nd) }
+            if st.having is .Some(he) { rename_cte_ref_in_expr(mut arena, he, old_key, new_name, nd) }
+            if st.qualify is .Some(qe) { rename_cte_ref_in_expr(mut arena, qe, old_key, new_name, nd) }
+        }
+        .SetOp { left, right, .. } => {
+            rename_cte_ref_in_query(mut arena, left, old_key, new_name, nd)
+            rename_cte_ref_in_query(mut arena, right, old_key, new_name, nd)
+        }
+        _ => {}
+    }
+}
+
+priv fn rename_self_recursive_cte_in_view(
+    mut arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+    view_key: str,
+    view_leaf_key: str,
+) {
+    let qidx = qid.raw.to_u64()
+    let .Select(st) = arena.queries[qidx].clone() else { return }
+    if st.ctes.is_empty() { return }
+    let renames: Vec<(str, str)> = []
+    for ci in 0..st.ctes.len() {
+        if st.ctes[ci].recursive && !st.ctes[ci].is_macro {
+            let ck = Engine.table_key(st.ctes[ci].name)
+            if ck == view_key || ck == view_leaf_key {
+                let new_nm = "__duckblood_rec_${st.ctes[ci].name}"
+                st.ctes[ci].name = new_nm.clone()
+                renames.push((ck, new_nm))
+            }
+        }
+    }
+    if renames.is_empty() { return }
+    arena.queries[qidx] = .Select(st.clone())
+    for rn in renames {
+        for c in st.ctes {
+            rename_cte_ref_in_query(mut arena, c.query, rn.0, rn.1, 0u32)
+        }
+        if st.from is .Some(ftr) { rename_cte_ref_in_tr(mut arena, ftr, rn.0, rn.1, 0u32) }
+        for it in st.items { rename_cte_ref_in_expr(mut arena, it.expr, rn.0, rn.1, 0u32) }
+        if st.where_expr is .Some(we) { rename_cte_ref_in_expr(mut arena, we, rn.0, rn.1, 0u32) }
+        if st.having is .Some(he) { rename_cte_ref_in_expr(mut arena, he, rn.0, rn.1, 0u32) }
+        if st.qualify is .Some(qe) { rename_cte_ref_in_expr(mut arena, qe, rn.0, rn.1, 0u32) }
+    }
+}
+
+priv fn expr_refs_view_key(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    target_key: str,
+    cte_names: Set<str>,
+    mut visited: Set<str>,
+    depth: u32,
+) -> bool {
+    if depth >= 16u32 { return false }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()].clone() {
+        .Subquery(sq) | .Exists { query: sq, .. } =>
+            view_query_depends_on_view(eng, arena, sq, target_key, cte_names, mut visited, nd)
+        .InSubquery { expr, query: sq, .. } =>
+            expr_refs_view_key(eng, arena, expr, target_key, cte_names, mut visited, nd)
+                || view_query_depends_on_view(eng, arena, sq, target_key, cte_names, mut visited, nd)
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .Collate { expr, .. } | .FieldAccess { expr, .. } =>
+            expr_refs_view_key(eng, arena, expr, target_key, cte_names, mut visited, nd)
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } =>
+            expr_refs_view_key(eng, arena, left, target_key, cte_names, mut visited, nd)
+                || expr_refs_view_key(eng, arena, right, target_key, cte_names, mut visited, nd)
+        .FuncCall { args, .. } => {
+            for a in args {
+                if expr_refs_view_key(eng, arena, a, target_key, cte_names, mut visited, nd) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn tr_depends_on_view(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    target_key: str,
+    cte_names: Set<str>,
+    mut visited: Set<str>,
+    depth: u32,
+) -> bool {
+    if depth >= 16u32 { return false }
+    let nd = depth + 1u32
+    match arena.table_refs[tr_id.raw.to_u64()].clone() {
+        .Table { name, .. } => {
+            let nk = Engine.table_key(name)
+            if cte_names.contains(nk) { return false }
+            let rk = resolve_table_key(eng, name)
+            if rk == target_key || nk == target_key { return true }
+            let vkey = if eng.views.contains(rk) { rk } else if eng.views.contains(nk) { nk } else { "" }
+            if !vkey.is_empty() && visited.insert(vkey.clone()) {
+                if eng.views.get_view(vkey) is .Some(vw) {
+                    let v_arena = vw.arena.clone()
+                    let v_q = vw.query
+                    if view_query_depends_on_view(eng, v_arena, v_q, target_key, Set.new(), mut visited, nd) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        .Join { left, right, .. } =>
+            tr_depends_on_view(eng, arena, left, target_key, cte_names, mut visited, nd)
+                || tr_depends_on_view(eng, arena, right, target_key, cte_names, mut visited, nd)
+        .Subquery { query, .. } =>
+            view_query_depends_on_view(eng, arena, query, target_key, cte_names, mut visited, nd)
+        _ => false
+    }
+}
+
+priv fn view_query_depends_on_view(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+    target_key: str,
+    outer_ctes: Set<str>,
+    mut visited: Set<str>,
+    depth: u32,
+) -> bool {
+    if depth >= 16u32 { return false }
+    let nd = depth + 1u32
+    match arena.queries[qid.raw.to_u64()].clone() {
+        .Select(st) => {
+            let local_ctes = outer_ctes.clone()
+            for c in st.ctes { let _ = local_ctes.insert(Engine.table_key(c.name)) }
+            for c in st.ctes {
+                if view_query_depends_on_view(eng, arena, c.query, target_key, local_ctes, mut visited, nd) {
+                    return true
+                }
+            }
+            if st.from is .Some(ftr) && tr_depends_on_view(eng, arena, ftr, target_key, local_ctes, mut visited, nd) {
+                return true
+            }
+            for it in st.items {
+                if expr_refs_view_key(eng, arena, it.expr, target_key, local_ctes, mut visited, nd) { return true }
+            }
+            if st.where_expr is .Some(we) && expr_refs_view_key(eng, arena, we, target_key, local_ctes, mut visited, nd) {
+                return true
+            }
+            false
+        }
+        .SetOp { left, right, .. } =>
+            view_query_depends_on_view(eng, arena, left, target_key, outer_ctes, mut visited, nd)
+                || view_query_depends_on_view(eng, arena, right, target_key, outer_ctes, mut visited, nd)
+        _ => false
+    }
+}
+
+priv fn view_query_refs_table_key(eng: Engine, arena: sqlparser.AstArena, qid: sqlparser.QueryId, target_key: str, depth: u32) -> bool {
+    if depth >= 16u32 { return false }
+    let nd = depth + 1u32
+    match arena.queries[qid.raw.to_u64()] {
+        .Select(st) => {
+            if st.from is .Some(ftr) && tr_refs_table_key(eng, arena, ftr, target_key, nd) { return true }
+            false
+        }
+        .SetOp { left, right, .. } =>
+            view_query_refs_table_key(eng, arena, left, target_key, nd)
+                || view_query_refs_table_key(eng, arena, right, target_key, nd)
+        _ => false
+    }
+}
+
+priv fn tr_refs_table_key(eng: Engine, arena: sqlparser.AstArena, tr_id: sqlparser.TableRefId, target_key: str, depth: u32) -> bool {
+    if depth >= 16u32 { return false }
+    let nd = depth + 1u32
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Table { name, .. } => resolve_table_key(eng, name) == target_key || Engine.table_key(name) == target_key
+        .Join { left, right, .. } =>
+            tr_refs_table_key(eng, arena, left, target_key, nd)
+                || tr_refs_table_key(eng, arena, right, target_key, nd)
+        .Subquery { query, .. } => view_query_refs_table_key(eng, arena, query, target_key, nd)
+        _ => false
+    }
+}
+
+priv fn current_cat_and_schema_keys(eng: Engine) -> (str, str) {
+    let main_db = default_main_db_name(eng)
+    let cur_db = eng.settings.lookup("__DATABASE__") ?? main_db
+    let cur_cat_up = Engine.table_key(cur_db)
+    let cur_sc_up = Engine.table_key(eng.current_schema)
+    let eff_sc = if cur_sc_up.is_empty() || cur_sc_up == "MAIN" || cur_sc_up == cur_cat_up {
+        "MAIN"
+    } else if cur_sc_up.starts_with("$cur_cat_up.") {
+        cur_sc_up[(cur_cat_up.len() + 1)..cur_sc_up.len()].clone()
+    } else {
+        cur_sc_up
+    }
+    (cur_cat_up, eff_sc)
+}
+
+priv fn split_obj_key_cat_schema_name(eng: Engine, obj_key: str, raw_name: str) -> (str, str, str) {
+    let main_db_up = Engine.table_key(default_main_db_name(eng))
+    let kparts = obj_key.split(".")
+    let rparts = split_ident_parts_raw(raw_name)
+    let leaf = if !rparts.is_empty() { rparts[rparts.len() - 1].clone() } else { raw_name.clone() }
+    if kparts.len() >= 3 {
+        let p0 = kparts[0]
+        let sc_leaf = kparts[kparts.len() - 2].clone()
+        if eng.attached_dbs.contains(p0) || p0 == main_db_up || p0 == "MEMORY" || p0 == "TEMP" {
+            return (p0.clone(), sc_leaf, leaf)
+        }
+        return (main_db_up, sc_leaf, leaf)
+    }
+    if kparts.len() == 2 {
+        let p0 = kparts[0]
+        if eng.attached_dbs.contains(p0) || p0 == main_db_up || p0 == "MEMORY" || p0 == "TEMP" {
+            return (p0.clone(), "MAIN", leaf)
+        }
+        return (main_db_up, p0.clone(), leaf)
+    }
+    (main_db_up, "MAIN", leaf)
+}
+
+priv fn build_show_databases_result(eng: Engine) -> QueryResult {
+    let mem_detached = eng.settings.get_view("__MEMORY_DETACHED__") == .Some("1")
+    let dbs = collect_databases(eng)
+    let names: Vec<str> = []
+    for db in dbs {
+        if !db.3 && !(mem_detached && Engine.table_key(db.0) == "MEMORY") {
+            names.push(db.0.clone())
+        }
+    }
+    names.sort()
+    let out_s = columnar.Schema.new([
+        columnar.ColumnDef { name: "database_name", ty: .Varchar },
+    ])
+    let cn = columnar.ColumnVector.with_capacity(.Varchar, names.len())
+    for n in names { cn.push_str(n.clone()) }
+    QueryResult {
+        schema: out_s
+        chunks: [columnar.DataChunk.from_columns([move cn])]
+        stats: QueryStats { rows_returned: names.len() }
+    }
+}
+
+priv fn build_show_schemas_result(eng: Engine) -> QueryResult {
+    let mem_detached = eng.settings.get_view("__MEMORY_DETACHED__") == .Some("1")
+    let (cur_cat_up, cur_sc_up) = current_cat_and_schema_keys(eng)
+    let main_db = default_main_db_name(eng)
+    let main_db_up = Engine.table_key(main_db)
+    let dbs = collect_databases(eng)
+    let rows: Vec<(str, str, bool)> = []
+    let seen: Set<str> = Set.new()
+    for db in dbs {
+        if db.3 { continue }
+        let dname = db.0.clone()
+        let dup = Engine.table_key(dname)
+        if mem_detached && dup == "MEMORY" { continue }
+        let k_main = "$dup.MAIN"
+        if seen.insert(k_main) {
+            rows.push((dname.clone(), "main", dup == cur_cat_up && cur_sc_up == "MAIN"))
+        }
+        for sk in eng.schemas.items_view() {
+            let sk_up = Engine.table_key(sk)
+            if sk_up == dup || sk_up == "MAIN" || sk_up == "TEMP" || sk_up == "SYSTEM" || sk_up == "MEMORY" {
+                continue
+            }
+            if sk_up.starts_with("$dup.") {
+                let srest = sk[(dup.len() + 1)..sk.len()].clone()
+                let srest_up = Engine.table_key(srest)
+                if srest_up.is_empty() || srest_up == "MAIN" { continue }
+                let kk = "$dup.$srest_up"
+                if seen.insert(kk) {
+                    rows.push((dname.clone(), engine_expr.to_lower_ascii(srest), dup == cur_cat_up && srest_up == cur_sc_up))
+                }
+            } else if !sk_up.contains(".") && !eng.attached_dbs.contains(sk_up) && dup == main_db_up {
+                let kk = "$dup.$sk_up"
+                if seen.insert(kk) {
+                    rows.push((dname.clone(), engine_expr.to_lower_ascii(sk), dup == cur_cat_up && sk_up == cur_sc_up))
+                }
+            }
+        }
+    }
+    rows.sort_by { a, b =>
+        let c1 = a.0.cmp(b.0)
+        if c1 is .Equal { a.1.cmp(b.1) } else { c1 }
+    }
+    let out_s = columnar.Schema.new([
+        columnar.ColumnDef { name: "database_name", ty: .Varchar },
+        columnar.ColumnDef { name: "schema_name", ty: .Varchar },
+        columnar.ColumnDef { name: "is_default", ty: .Bool },
+    ])
+    let c_db = columnar.ColumnVector.with_capacity(.Varchar, rows.len())
+    let c_sc = columnar.ColumnVector.with_capacity(.Varchar, rows.len())
+    let c_df = columnar.ColumnVector.with_capacity(.Bool, rows.len())
+    for r in rows {
+        c_db.push_str(r.0.clone())
+        c_sc.push_str(r.1.clone())
+        c_df.push_bool(r.2)
+    }
+    QueryResult {
+        schema: out_s
+        chunks: [columnar.DataChunk.from_columns([move c_db, move c_sc, move c_df])]
+        stats: QueryStats { rows_returned: rows.len() }
+    }
+}
+
+priv fn format_col_decl_type_for_show(eng: Engine, tkey: str, col: columnar.ColumnDef) -> str {
+    let up_c = sqlparser.to_upper_ascii(col.name)
+    let decl_ty = eng.settings.lookup("__COLTYPE__${tkey}__$up_c") ?? ""
+    if !decl_ty.is_empty() {
+        let du = sqlparser.to_upper_ascii(decl_ty.trim())
+        if du == "INT" || du == "INT4" || du == "SIGNED" { return "INTEGER" }
+        if du == "TEXT" || du == "STRING" { return "VARCHAR" }
+        if du == "BOOL" { return "BOOLEAN" }
+        if du == "INT2" || du == "SHORT" { return "SMALLINT" }
+        if du == "INT8" || du == "LONG" { return "BIGINT" }
+        if du == "FLOAT4" || du == "REAL" { return "FLOAT" }
+        if du == "FLOAT8" { return "DOUBLE" }
+        return du
+    }
+    col.ty.label()
+}
+
+priv fn build_show_all_tables_result(eng: Engine) -> QueryResult {
+    let rows: Vec<(str, str, str, str, str, bool)> = []
+    let keys = eng.tables.keys_view()
+    for i in 0..keys.len() {
+        let tk = keys[i]
+        if eng.tables.get_view(tk) is .Some(t) {
+            let (cat_up, sc_up, leaf) = split_obj_key_cat_schema_name(eng, tk, t.name)
+            let cnames: Vec<str> = Vec.with_capacity(t.schema.columns.len())
+            let ctypes: Vec<str> = Vec.with_capacity(t.schema.columns.len())
+            for col in t.schema.columns {
+                cnames.push(col.name.clone())
+                ctypes.push(format_col_decl_type_for_show(eng, tk, col))
+            }
+            let cn_s = "[${std.text.join(cnames, ", ")}]"
+            let ct_s = "[${std.text.join(ctypes, ", ")}]"
+            let is_tmp = cat_up == "TEMP"
+            rows.push((engine_expr.to_lower_ascii(cat_up), engine_expr.to_lower_ascii(sc_up), leaf, move cn_s, move ct_s, is_tmp))
+        }
+    }
+    let vkeys = eng.views.keys_view()
+    for vi in 0..vkeys.len() {
+        let vk = vkeys[vi]
+        if eng.views.get_view(vk) is .Some(vw) {
+            let (cat_up, sc_up, leaf) = split_obj_key_cat_schema_name(eng, vk, vw.name)
+            let metas = resolve_describe_query_meta(eng, vw.arena, vw.query, Map.new(), 0u32)
+            let exp_cols: Vec<str> = if eng.settings.get_view("__VIEW_COLS__$vk") is .Some(vcj) {
+                (try std.json.decode<Vec<str>>(vcj.to_owned())).ok() ?? []
+            } else {
+                []
+            }
+            let cnames: Vec<str> = Vec.with_capacity(metas.len())
+            let ctypes: Vec<str> = Vec.with_capacity(metas.len())
+            for mi in 0..metas.len() {
+                let cname = if mi < exp_cols.len() { exp_cols[mi].clone() } else { metas[mi].col_name.clone() }
+                let ctype = match metas[mi].col_type {
+                    .Some(t) if !t.is_empty() => normalize_describe_type_label(t)
+                    _ => "INTEGER"
+                }
+                cnames.push(move cname)
+                ctypes.push(move ctype)
+            }
+            let cn_s = "[${std.text.join(cnames, ", ")}]"
+            let ct_s = "[${std.text.join(ctypes, ", ")}]"
+            let is_tmp = cat_up == "TEMP"
+            rows.push((engine_expr.to_lower_ascii(cat_up), engine_expr.to_lower_ascii(sc_up), leaf, move cn_s, move ct_s, is_tmp))
+        }
+    }
+    rows.sort_by { a, b =>
+        let c1 = a.0.cmp(b.0)
+        if !(c1 is .Equal) { return c1 }
+        let c2 = a.1.cmp(b.1)
+        if !(c2 is .Equal) { return c2 }
+        a.2.cmp(b.2)
+    }
+    let out_s = columnar.Schema.new([
+        columnar.ColumnDef { name: "database", ty: .Varchar },
+        columnar.ColumnDef { name: "schema", ty: .Varchar },
+        columnar.ColumnDef { name: "name", ty: .Varchar },
+        columnar.ColumnDef { name: "column_names", ty: .Varchar },
+        columnar.ColumnDef { name: "column_types", ty: .Varchar },
+        columnar.ColumnDef { name: "temporary", ty: .Bool },
+    ])
+    let c0 = columnar.ColumnVector.with_capacity(.Varchar, rows.len())
+    let c1 = columnar.ColumnVector.with_capacity(.Varchar, rows.len())
+    let c2 = columnar.ColumnVector.with_capacity(.Varchar, rows.len())
+    let c3 = columnar.ColumnVector.with_capacity(.Varchar, rows.len())
+    let c4 = columnar.ColumnVector.with_capacity(.Varchar, rows.len())
+    let c5 = columnar.ColumnVector.with_capacity(.Bool, rows.len())
+    for r in rows {
+        c0.push_str(r.0.clone())
+        c1.push_str(r.1.clone())
+        c2.push_str(r.2.clone())
+        c3.push_str(r.3.clone())
+        c4.push_str(r.4.clone())
+        c5.push_bool(r.5)
+    }
+    QueryResult {
+        schema: out_s
+        chunks: [columnar.DataChunk.from_columns([move c0, move c1, move c2, move c3, move c4, move c5])]
+        stats: QueryStats { rows_returned: rows.len() }
+    }
+}
+
+priv fn build_scoped_show_tables_result(eng: Engine) -> QueryResult {
+    let raw = (eng.settings.lookup("__CURRENT_QUERY__") ?? "").trim()
+    while raw.ends_with(";") { raw = raw[0..(raw.len() - 1)].trim() }
+    let up = sqlparser.to_upper_ascii(raw)
+    if up == "SHOW DATABASES" {
+        return build_show_databases_result(eng)
+    }
+    if up == "DESCRIBE" || up == "DESC" || up.starts_with("SHOW ALL TABLES") || up.starts_with("DESCRIBE ALL TABLES") || up.starts_with("DESC ALL TABLES") {
+        return build_show_all_tables_result(eng)
+    }
+    let (want_cat_up, want_sc_up) = current_cat_and_schema_keys(eng)
+    let has_explicit_from = false
+    if (try up.find(" FROM ")).ok() is .Some(fp) {
+        has_explicit_from = true
+        let tgt = raw[(fp + 6)..raw.len()].trim()
+        let parts = split_ident_parts_upper(tgt)
+        if parts.len() >= 2 {
+            want_cat_up = parts[0].clone()
+            want_sc_up = parts[1].clone()
+        } else if parts.len() == 1 {
+            let p0 = parts[0]
+            let main_db_up = Engine.table_key(default_main_db_name(eng))
+            if eng.attached_dbs.contains(p0) || p0 == main_db_up || p0 == "MEMORY" {
+                want_cat_up = p0.clone()
+                want_sc_up = "MAIN"
+            } else {
+                want_sc_up = p0.clone()
+            }
+        }
+    }
+    let include_main_fallback = !has_explicit_from && want_sc_up != "MAIN"
+    let names: Vec<str> = []
+    let seen_names: Set<str> = Set.new()
+    let keys = eng.tables.keys_view()
+    for i in 0..keys.len() {
+        let tk = keys[i]
+        if eng.tables.get_view(tk) is .Some(t) {
+            let (cat_up, sc_up, leaf) = split_obj_key_cat_schema_name(eng, tk, t.name)
+            if cat_up == want_cat_up && (sc_up == want_sc_up || (include_main_fallback && sc_up == "MAIN")) {
+                if seen_names.insert(sqlparser.to_upper_ascii(leaf)) {
+                    names.push(move leaf)
+                }
+            }
+        }
+    }
+    let vkeys = eng.views.keys_view()
+    for i in 0..vkeys.len() {
+        let vk = vkeys[i]
+        if eng.views.get_view(vk) is .Some(vw) {
+            let (cat_up, sc_up, leaf) = split_obj_key_cat_schema_name(eng, vk, vw.name)
+            if cat_up == want_cat_up && (sc_up == want_sc_up || (include_main_fallback && sc_up == "MAIN")) {
+                if seen_names.insert(sqlparser.to_upper_ascii(leaf)) {
+                    names.push(move leaf)
+                }
+            }
+        }
+    }
+    let dl_keys = eng.ducklakes.keys_view()
+    for i in 0..dl_keys.len() {
+        if eng.ducklakes.get_view(dl_keys[i]) is .Some(st) {
+            let st_up = Engine.table_key(st.catalog_name)
+            if st_up == want_cat_up || eng.attached_dbs.is_empty() {
+                for tbl in st.tables {
+                    if tbl.begin_snapshot <= st.current_snapshot
+                        && (tbl.end_snapshot < 0 || tbl.end_snapshot > st.current_snapshot)
+                    {
+                        names.push(if st_up == want_cat_up { tbl.table_name.clone() } else { "${st.catalog_name}.${tbl.table_name}" })
+                    }
+                }
+            }
+        }
+    }
+    if eng.settings.get_view("__SQLITE_TABLES__$want_cat_up") is .Some(sq_tj) {
+        if (try std.json.decode<Vec<str>>(sq_tj.to_owned())).ok() is .Some(sq_tnames) {
+            for sq_tn in sq_tnames {
+                if seen_names.insert(sqlparser.to_upper_ascii(sq_tn)) {
+                    names.push(sq_tn.clone())
+                }
+            }
+        }
+    }
+    names.sort()
+    let out_s = columnar.Schema.new([
+        columnar.ColumnDef { name: "name", ty: .Varchar },
+    ])
+    let cn = columnar.ColumnVector.with_capacity(.Varchar, names.len())
+    for n in names { cn.push_str(n.clone()) }
+    QueryResult {
+        schema: out_s
+        chunks: [columnar.DataChunk.from_columns([move cn])]
+        stats: QueryStats { rows_returned: names.len() }
+    }
+}
+
+priv fn stmt_is_mutating_dml_ddl(stmt: sqlparser.Stmt) -> bool {
+    match stmt {
+        .CreateTable { .. } | .DropTable { .. } | .Insert { .. } | .Update { .. }
+        | .Delete { .. } | .AlterTable { .. } | .TruncateTable { .. }
+        | .CreateView { .. } | .DropView { .. } | .CreateIndex { .. } | .DropIndex { .. }
+        | .CreateSchema { .. } | .DropSchema { .. } | .CreateSequence { .. }
+        | .DropSequence { .. } | .AlterSequence { .. } | .CreateType { .. } | .DropType { .. }
+        | .MergeInto { .. } | .CopyFrom { .. } => true
+        _ => false
+    }
+}
+
+priv fn persist_storage_setting(mut eng: Engine, key: str, val: str) {
+    eng.settings.insert(key.clone(), val.clone())
+    eng.settings.insert("__CNAME__ST__$key", val.clone())
+}
+
+priv fn remove_storage_setting(mut eng: Engine, key: str) {
+    let _ = eng.settings.remove(key)
+    let _ = eng.settings.remove("__CNAME__ST__$key")
+}
+
+priv fn hydrate_persisted_storage_settings(mut eng: Engine) {
+    if eng.settings.contains("__ST_HYDRATED__") { return }
+    eng.settings.insert("__ST_HYDRATED__", "1")
+    let to_restore: Vec<(str, str)> = []
+    for sk in eng.settings.keys_view() {
+        if sk.starts_with("__CNAME__ST__") {
+            let orig: view str = sk[13..sk.len()]
+            let orig_s = orig.to_owned()
+            if !eng.settings.contains(orig_s) {
+                if eng.settings.get_view(sk) is .Some(v) {
+                    to_restore.push((move orig_s, v.to_owned()))
+                }
+            }
+        }
+    }
+    for kv in to_restore {
+        eng.settings.insert(kv.0.clone(), kv.1.clone())
+    }
+}
+
+priv fn sync_storage_settings_to_cname(mut eng: Engine) {
+    let to_mirror: Vec<(str, str)> = []
+    for sk in eng.settings.keys_view() {
+        if sk.starts_with("__COL_COMP__")
+            || sk.starts_with("__COL_VAL_COMP__")
+            || sk.starts_with("__COLTYPE__")
+            || sk.starts_with("__CHECKPOINTED__")
+            || sk.starts_with("__GEO_SHRED_TYPE__")
+            || sk.starts_with("__GEO_SHRED_ROWS__")
+            || sk.starts_with("__VARIANT_SHRED_SCHEMA__")
+            || sk.starts_with("__VARIANT_DECL_INNER__")
+            || sk.starts_with("__VARIANT_SHRED_STATS__")
+            || sk.starts_with("__VARIANT_SHRED_ROWS__")
+            || sk.starts_with("__VARIANT_SHRED_DIRTY__")
+            || sk.starts_with("__DB_WAL_BYTES__")
+            || sk.starts_with("__DB_WAL_ENTRIES__")
+            || sk.starts_with("__DB_WAL_DIRTY__")
+            || sk.starts_with("__VAR_IDX_ENC_VER__")
+            || sk.starts_with("__VAR_IDX_ENC_NAME__")
+            || sk.starts_with("__VAR_IDX_FK_PARENT__")
+            || sk.starts_with("__W22_")
+        {
+            if eng.settings.get_view(sk) is .Some(v) {
+                to_mirror.push((sk.clone(), v.to_owned()))
+            }
+        }
+    }
+    for kv in to_mirror {
+        eng.settings.insert("__CNAME__ST__${kv.0}", kv.1.clone())
+    }
+}
+
+priv fn parse_attach_encryption_cipher_flag(eng: Engine) -> str {
+    let raw = eng.settings.lookup("__CURRENT_QUERY__") ?? ""
+    let up = sqlparser.to_upper_ascii(raw)
+    let .Some(kp) = (try up.find("ENCRYPTION_CIPHER")).ok() else { return "GCM" }
+    let b: [u8] = raw
+    let n = b.len()
+    let i = kp + 17
+    while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r' || b[i] == '=') {
+        i += 1
+    }
+    if i >= n { return "GCM" }
+    if b[i] == '\'' || b[i] == '"' {
+        let q = b[i]
+        i += 1
+        let s0 = i
+        while i < n && b[i] != q { i += 1 }
+        let cv = sqlparser.to_upper_ascii(raw[s0..i].trim())
+        return if cv.is_empty() { "GCM" } else { cv }
+    }
+    let s0 = i
+    while i < n && b[i] != ',' && b[i] != ')' && b[i] != ';' && b[i] != ' ' && b[i] != '\t' { i += 1 }
+    let cv = sqlparser.to_upper_ascii(raw[s0..i].trim())
+    if cv.is_empty() { "GCM" } else { cv }
+}
+
+priv fn attach_has_explicit_encryption_cipher(eng: Engine) -> bool {
+    let raw = eng.settings.lookup("__CURRENT_QUERY__") ?? ""
+    sqlparser.to_upper_ascii(raw).contains("ENCRYPTION_CIPHER")
+}
+
+priv fn raw_sql_declares_temp_obj(eng: Engine) -> bool {
+    let raw = eng.settings.lookup("__CURRENT_QUERY__") ?? ""
+    let up = sqlparser.to_upper_ascii(raw)
+    let b: [u8] = up
+    let n = b.len()
+    let i: u64 = 0
+    let word_idx: u64 = 0
+    while i < n && word_idx < 8 {
+        while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1 }
+        if i + 1 < n && b[i] == '-' && b[i + 1] == '-' {
+            while i < n && b[i] != '\n' { i += 1 }
+            continue
+        }
+        let s0 = i
+        while i < n && ((b[i] >= 'A' && b[i] <= 'Z') || b[i] == '_') { i += 1 }
+        if i == s0 { break }
+        let w = up[s0..i]
+        if word_idx == 0 && w != "CREATE" { return false }
+        if word_idx > 0 && (w == "TEMP" || w == "TEMPORARY") { return true }
+        if w == "TABLE" || w == "VIEW" || w == "SEQUENCE" || w == "MACRO" || w == "FUNCTION" || w == "TRIGGER" || w == "INDEX" {
+            return false
+        }
+        word_idx += 1
+    }
+    false
+}
+
+priv fn is_temp_table_ref(eng: Engine, table: str) -> bool {
+    let tk = resolve_table_key(eng, table)
+    if tk.starts_with("TEMP.") || eng.settings.contains("__TEMP_TBL__$tk")
+        || eng.settings.get_view("__TEMP_TABLE__$tk") == .Some("1")
+    {
+        return true
+    }
+    table_target_db_key_and_disp(eng, table).0 == "TEMP"
+}
+
+priv fn is_temp_view_ref(eng: Engine, name: str) -> bool {
+    let k1 = Engine.table_key(name)
+    let k2 = create_table_key(eng, name)
+    if k1.starts_with("TEMP.") || k2.starts_with("TEMP.")
+        || eng.settings.contains("__TEMP_VIEW__$k1")
+        || eng.settings.contains("__TEMP_VIEW__$k2")
+    {
+        return true
+    }
+    table_target_db_key_and_disp(eng, name).0 == "TEMP"
+}
+
+priv fn is_temp_seq_ref(eng: Engine, name: str) -> bool {
+    let k1 = create_sequence_key(eng, name)
+    let k2 = resolve_sequence_key(eng, name)
+    if k1.starts_with("TEMP.") || k2.starts_with("TEMP.")
+        || eng.settings.contains("__TEMP_SEQ__$k1")
+        || eng.settings.contains("__TEMP_SEQ__$k2")
+    {
+        return true
+    }
+    table_target_db_key_and_disp(eng, name).0 == "TEMP"
+}
+
+priv fn is_temp_index_ref(eng: Engine, name: str) -> bool {
+    if resolve_index_key(eng, name) is .Some(ik) {
+        if ik.starts_with("TEMP.") || eng.settings.contains("__TEMP_IDX__$ik") {
+            return true
+        }
+        if eng.indexes.get_view(ik) is .Some(idef) {
+            return is_temp_table_ref(eng, idef.table)
+        }
+    }
+    false
+}
+
+priv fn expr_writes_persistent_seq(eng: Engine, arena: sqlparser.AstArena, eid: sqlparser.ExprId, depth: u32) -> bool {
+    if depth >= 32u32 { return false }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .FuncCall { name, args, named_args, .. } => {
+            let fn_up = sqlparser.to_upper_ascii(name)
+            if (fn_up == "NEXTVAL" || fn_up == "SETVAL") && !args.is_empty() {
+                if arena.exprs[args[0].raw.to_u64()] is .LiteralStr(seq_raw) {
+                    let sk = resolve_sequence_key(eng, seq_raw)
+                    if eng.sequences.contains(sk) && !is_temp_seq_ref(eng, seq_raw) {
+                        return true
+                    }
+                }
+            }
+            for a in args { if expr_writes_persistent_seq(eng, arena, a, nd) { return true } }
+            for na in named_args { if expr_writes_persistent_seq(eng, arena, na.1, nd) { return true } }
+            false
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .FieldAccess { expr, .. } | .Collate { expr, .. } =>
+            expr_writes_persistent_seq(eng, arena, expr, nd)
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } =>
+            expr_writes_persistent_seq(eng, arena, left, nd) || expr_writes_persistent_seq(eng, arena, right, nd)
+        .Subquery(q) | .Exists { query: q, .. } => query_writes_persistent_seq(eng, arena, q, nd)
+        .InSubquery { expr, query, .. } =>
+            expr_writes_persistent_seq(eng, arena, expr, nd) || query_writes_persistent_seq(eng, arena, query, nd)
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(o) && expr_writes_persistent_seq(eng, arena, o, nd) { return true }
+            for w in whens {
+                if expr_writes_persistent_seq(eng, arena, w.0, nd) || expr_writes_persistent_seq(eng, arena, w.1, nd) {
+                    return true
+                }
+            }
+            if else_expr is .Some(el) && expr_writes_persistent_seq(eng, arena, el, nd) { return true }
+            false
+        }
+        .ListLit(elems) | .TupleLit(elems) => {
+            for e in elems { if expr_writes_persistent_seq(eng, arena, e, nd) { return true } }
+            false
+        }
+        .StructLit(fields) => {
+            for f in fields { if expr_writes_persistent_seq(eng, arena, f.1, nd) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn tr_writes_persistent_seq(eng: Engine, arena: sqlparser.AstArena, tr_id: sqlparser.TableRefId, depth: u32) -> bool {
+    if depth >= 32u32 { return false }
+    let nd = depth + 1u32
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Join { left, right, on, .. } => {
+            if tr_writes_persistent_seq(eng, arena, left, nd) || tr_writes_persistent_seq(eng, arena, right, nd) {
+                return true
+            }
+            if on is .Some(oe) && expr_writes_persistent_seq(eng, arena, oe, nd) { return true }
+            false
+        }
+        .Subquery { query, .. } => query_writes_persistent_seq(eng, arena, query, nd)
+        _ => false
+    }
+}
+
+priv fn query_writes_persistent_seq(eng: Engine, arena: sqlparser.AstArena, qid: sqlparser.QueryId, depth: u32) -> bool {
+    if depth >= 32u32 { return false }
+    let nd = depth + 1u32
+    match arena.queries[qid.raw.to_u64()] {
+        .Select(st) => {
+            for c in st.ctes {
+                if !c.is_macro && c.copy_sql.is_empty() && query_writes_persistent_seq(eng, arena, c.query, nd) {
+                    return true
+                }
+            }
+            if st.from is .Some(ftr) && tr_writes_persistent_seq(eng, arena, ftr, nd) { return true }
+            for it in st.items { if expr_writes_persistent_seq(eng, arena, it.expr, nd) { return true } }
+            if st.where_expr is .Some(w) && expr_writes_persistent_seq(eng, arena, w, nd) { return true }
+            if st.having is .Some(h) && expr_writes_persistent_seq(eng, arena, h, nd) { return true }
+            for ob in st.order_by { if expr_writes_persistent_seq(eng, arena, ob.expr, nd) { return true } }
+            false
+        }
+        .SetOp { left, right, .. } =>
+            query_writes_persistent_seq(eng, arena, left, nd) || query_writes_persistent_seq(eng, arena, right, nd)
+        .Values { rows } => {
+            for row in rows {
+                for e in row { if expr_writes_persistent_seq(eng, arena, e, nd) { return true } }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn recompute_spill_accounting(mut eng: Engine) {
+    let total_b: u64 = 0
+    let cnt: u64 = 0
+    for sk in eng.settings.keys_view() {
+        if sk.starts_with("__SPILL_TBL__") {
+            if eng.settings.get_view(sk) is .Some(sv) {
+                if (try std.num.parse_u64(sv.to_owned())).ok() is .Some(b) && b > 0 {
+                    total_b += b
+                    cnt += 1
+                }
+            }
+        }
+    }
+    eng.spilled_bytes = total_b
+    eng.spill_counter = cnt
+}
+
+priv fn estimate_ctas_query_bytes(arena: sqlparser.AstArena, qid: sqlparser.QueryId) -> u64 {
+    let .Select(st) = arena.queries[qid.raw.to_u64()] else { return 0u64 }
+    let .Some(ftr) = st.from else { return 0u64 }
+    let range_n: u64 = match arena.table_refs[ftr.raw.to_u64()] {
+        .TableFunc { name, args, .. } => {
+            let fn_up = sqlparser.to_upper_ascii(name)
+            if (fn_up == "RANGE" || fn_up == "GENERATE_SERIES") && !args.is_empty() {
+                match zm_try_const(arena, args[0]) {
+                    .Some(.Int64(v)) if v > 0 => v.to_u64()
+                    _ => 0u64
+                }
+            } else {
+                0u64
+            }
+        }
+        _ => 0u64
+    }
+    if range_n == 0 { return 0u64 }
+    let per_row: u64 = 0
+    for it in st.items {
+        let item_b: u64 = match arena.exprs[it.expr.raw.to_u64()] {
+            .FuncCall { name, args, .. } if sqlparser.to_upper_ascii(name) == "REPEAT" && args.len() >= 2 => {
+                let rep_n = match zm_try_const(arena, args[1]) {
+                    .Some(.Int64(rv)) if rv > 0 => rv.to_u64()
+                    _ => 16u64
+                }
+                rep_n + 16u64
+            }
+            _ => 9u64
+        }
+        per_row += item_b
+    }
+    if per_row == 0 { per_row = 9u64 }
+    range_n * per_row
+}
+
+priv fn check_db_not_read_only(eng: Engine, db_key: str, is_temp: bool) fails { engine_core.Error } {
+    if is_temp || db_key == "TEMP" { return }
+    if eng.settings.get_view("__ATTACH_RO__$db_key") == .Some("1") {
+        fail .Exec { message: "Invalid Input Error: Cannot write to database \"${engine_expr.to_lower_ascii(db_key)}\" which is attached in read-only mode!" }
+    }
+}
+
+priv fn check_create_table_cross_catalog_sequences(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tbl_name: str,
+    temp: bool,
+    col_defaults: [(str, sqlparser.ExprId)],
+) fails { engine_core.Error } {
+    if temp || col_defaults.is_empty() { return }
+    let (tgt_db, _) = table_target_db_key_and_disp(eng, tbl_name)
+    for cd in col_defaults {
+        if arena.exprs[cd.1.raw.to_u64()] is .FuncCall { name, args, .. } {
+            let fn_up = sqlparser.to_upper_ascii(name)
+            if (fn_up == "NEXTVAL" || fn_up == "CURRVAL") && !args.is_empty() {
+                if arena.exprs[args[0].raw.to_u64()] is .LiteralStr(seq_raw) {
+                    if !seq_raw.contains(".") {
+                        let su = Engine.table_key(engine_expr.strip_ident_quotes(seq_raw))
+                        if eng.sequences.contains("$tgt_db.$su") || eng.sequences.contains("$tgt_db.MAIN.$su") {
+                            continue
+                        }
+                    }
+                    let (seq_db, _) = table_target_db_key_and_disp(eng, seq_raw)
+                    if seq_db != tgt_db {
+                        fail .Bind {
+                            message: "Binder Error: Cannot create a default value referencing sequence \"$seq_raw\" in a different catalog"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
