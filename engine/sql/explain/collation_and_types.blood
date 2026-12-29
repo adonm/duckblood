@@ -1,0 +1,1022 @@
+namespace duckblood.engine
+
+priv struct ExplainNode {
+    op: str
+    display: str
+    extra: Vec<(str, str)> = []
+    est_rows: u64 = 1
+    actual_rows: u64 = 0
+    time_s: f64 = 0.0
+    children: Vec<ExplainNode> = []
+    phys_elide: bool = false
+}
+
+priv fn validate_explain_sql_tables(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+    cte_names: Set<str>,
+    depth: u32,
+) fails { engine_core.Error } {
+    if depth >= 32u32 { return }
+    let nd = depth + 1u32
+    match arena.queries[qid.raw.to_u64()] {
+        .Select(st) => {
+            let local_ctes = cte_names.clone()
+            for cte in st.ctes {
+                if !cte.is_macro {
+                    let _ = local_ctes.insert(Engine.table_key(cte.name))
+                    if cte.copy_sql.is_empty() {
+                        validate_explain_sql_tables(eng, arena, cte.query, local_ctes, nd)?
+                    }
+                }
+            }
+            if st.from is .Some(tr_id) {
+                let stack: Vec<sqlparser.TableRefId> = [tr_id]
+                while !stack.is_empty() {
+                    let .Ok(cur) = try stack.pop() else { break }
+                    match arena.table_refs[cur.raw.to_u64()] {
+                        .Table { name, .. } => {
+                            let k = Engine.table_key(name)
+                            let tbl_key = resolve_table_key(eng, name)
+                            let exists = local_ctes.contains(k)
+                                || eng.tables.contains(tbl_key)
+                                || eng.views.contains(k)
+                                || k == "SQLITE_MASTER" || k == "SQLITE_TEMP_MASTER"
+                                || try_scan_system_table(eng, name, "").is_some()
+                                || split_two_part(name).is_some()
+                            if !exists {
+                                fail .Bind { message: "Catalog Error: Table with name $name does not exist!" }
+                            }
+                        }
+                        .Subquery { query, .. } => validate_explain_sql_tables(eng, arena, query, local_ctes, nd)?
+                        .Join { left, right, .. } => {
+                            stack.push(right)
+                            stack.push(left)
+                        }
+                        .Pivot { source, .. } | .Unpivot { source, .. } | .Sample { source, .. }
+                            | .MatchRecognize { source, .. } => stack.push(source)
+                        _ => {}
+                    }
+                }
+            }
+        }
+        .SetOp { left, right, .. } => {
+            let set_ctes = cte_names.clone()
+            let cur_l = left
+            let lhops: u32 = 0u32
+            while lhops < 32u32 {
+                match arena.queries[cur_l.raw.to_u64()] {
+                    .Select(lst) => {
+                        for c in lst.ctes {
+                            if !c.is_macro { let _ = set_ctes.insert(Engine.table_key(c.name)) }
+                        }
+                        break
+                    }
+                    .SetOp { left: ll, .. } => { cur_l = ll; lhops += 1u32 }
+                    _ => break
+                }
+            }
+            validate_explain_sql_tables(eng, arena, left, set_ctes, nd)?
+            validate_explain_sql_tables(eng, arena, right, set_ctes, nd)?
+        }
+        _ => {}
+    }
+}
+
+priv fn expr_has_combine_aggr(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> bool {
+    let stack: Vec<sqlparser.ExprId> = [eid]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        match arena.exprs[cur.raw.to_u64()] {
+            .FuncCall { name, args, .. } => {
+                if name == "COMBINE_AGGR" || name == "COMBINE" { return true }
+                for a in args { stack.push(a) }
+            }
+            .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) => stack.push(expr)
+            .Binary { left, right, .. } => {
+                stack.push(right)
+                stack.push(left)
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn expr_is_const_empty_filter(arena: sqlparser.AstArena, wid: sqlparser.ExprId) -> bool {
+    if expr_is_const_false(arena, wid) { return true }
+    let conjuncts: Vec<sqlparser.ExprId> = []
+    flatten_and_conjuncts(arena, wid, mut conjuncts)
+    // Detect `atom AND NOT(atom)`
+    let pos_atoms: Set<str> = Set.new()
+    let neg_atoms: Set<str> = Set.new()
+    for c in conjuncts {
+        if arena.exprs[c.raw.to_u64()] is .Unary { op: .Not, expr: inner } {
+            let s = sqlparser.to_upper_ascii(engine_expr.reconstruct_expr_sql_with(arena, inner, engine_expr.ReconstructSqlOptions { strip_qual: true }, 0u32))
+            if pos_atoms.contains(s) { return true }
+            let _ = neg_atoms.insert(move s)
+        } else {
+            let s = sqlparser.to_upper_ascii(engine_expr.reconstruct_expr_sql_with(arena, c, engine_expr.ReconstructSqlOptions { strip_qual: true }, 0u32))
+            if neg_atoms.contains(s) { return true }
+            let _ = pos_atoms.insert(move s)
+        }
+    }
+    // Detect `x IS NULL AND x IS NOT NULL` and contradictory constant comparisons on same column/expr
+    let is_null_cols: Set<str> = Set.new()
+    let is_not_null_cols: Set<str> = Set.new()
+    let eq_vals: Map<str, columnar.Value> = Map.new()
+    let gt_ints: Map<str, (i64, bool)> = Map.new() // (bound, strict)
+    let lt_ints: Map<str, (i64, bool)> = Map.new() // (bound, strict)
+    for c in conjuncts {
+        if expr_is_const_false(arena, c) { return true }
+        if w33_list_contains_const_empty(arena, c) { return true }
+        if zm_try_const(arena, c) is .Some(cv) {
+            if cv is .Null || cv is .Bool(false) { return true }
+        }
+        match arena.exprs[c.raw.to_u64()] {
+            .Unary { op: .IsNull, expr } => {
+                let es = sqlparser.to_upper_ascii(engine_expr.reconstruct_expr_sql_with(arena, expr, engine_expr.ReconstructSqlOptions { strip_qual: true }, 0u32))
+                if is_not_null_cols.contains(es) { return true }
+                let _ = is_null_cols.insert(move es)
+            }
+            .Unary { op: .IsNotNull, expr } => {
+                let es = sqlparser.to_upper_ascii(engine_expr.reconstruct_expr_sql_with(arena, expr, engine_expr.ReconstructSqlOptions { strip_qual: true }, 0u32))
+                if is_null_cols.contains(es) { return true }
+                let _ = is_not_null_cols.insert(move es)
+            }
+            .Binary { op, left, right } if op is .Gt || op is .Ge || op is .Lt || op is .Le => {
+                if zm_try_const(arena, right) is .Some(.Int64(rv)) {
+                    let lk = sqlparser.to_upper_ascii(engine_expr.reconstruct_expr_sql_with(arena, left, engine_expr.ReconstructSqlOptions { strip_qual: true }, 0u32))
+                    if op is .Gt || op is .Ge {
+                        let st_gt = op is .Gt
+                        if lt_ints.get_view(lk) is .Some(ltp) {
+                            if rv > ltp.0 || (rv == ltp.0 && (st_gt || ltp.1)) { return true }
+                        }
+                        if gt_ints.get_view(lk) is .Some(prev) {
+                            if rv > prev.0 || (rv == prev.0 && st_gt) { gt_ints.insert(move lk, (rv, st_gt)) }
+                        } else {
+                            gt_ints.insert(move lk, (rv, st_gt))
+                        }
+                    } else {
+                        let st_lt = op is .Lt
+                        if gt_ints.get_view(lk) is .Some(gtp) {
+                            if gtp.0 > rv || (gtp.0 == rv && (gtp.1 || st_lt)) { return true }
+                        }
+                        if lt_ints.get_view(lk) is .Some(prev) {
+                            if rv < prev.0 || (rv == prev.0 && st_lt) { lt_ints.insert(move lk, (rv, st_lt)) }
+                        } else {
+                            lt_ints.insert(move lk, (rv, st_lt))
+                        }
+                    }
+                }
+            }
+            .Binary { op: .Eq, left, right } => {
+                if arena.exprs[left.raw.to_u64()] is .ColumnRef { name, .. } {
+                    if zm_try_const(arena, right) is .Some(rv) {
+                        if rv is .Null { return true }
+                        let cu = sqlparser.to_upper_ascii(name)
+                        if eq_vals.get_view(cu) is .Some(prev) {
+                            if !prev.key_eq(rv) { return true }
+                        } else {
+                            eq_vals.insert(move cu, move rv)
+                        }
+                    }
+                }
+            }
+            .Binary { op: .Ne, left, right } => {
+                if arena.exprs[left.raw.to_u64()] is .ColumnRef { table: lt, name: ln }
+                    && arena.exprs[right.raw.to_u64()] is .ColumnRef { table: rt, name: rn }
+                    && sqlparser.to_upper_ascii(lt) == sqlparser.to_upper_ascii(rt)
+                    && sqlparser.to_upper_ascii(ln) == sqlparser.to_upper_ascii(rn)
+                {
+                    return true
+                }
+            }
+            .InList { items, negated, .. } => {
+                if !negated {
+                    let all_null = for it in items {
+                        let is_nl = match arena.exprs[it.raw.to_u64()] {
+                            .LiteralNull => true
+                            .Cast { expr: ce, .. } => arena.exprs[ce.raw.to_u64()] is .LiteralNull
+                            _ => false
+                        }
+                        if !is_nl { break false }
+                    } else {
+                        true
+                    }
+                    if all_null { return true }
+                } else {
+                    let any_null = for it in items {
+                        let is_nl = match arena.exprs[it.raw.to_u64()] {
+                            .LiteralNull => true
+                            .Cast { expr: ce, .. } => arena.exprs[ce.raw.to_u64()] is .LiteralNull
+                            _ => false
+                        }
+                        if is_nl { break true }
+                    } else {
+                        false
+                    }
+                    if any_null && items.len() < 6u64 { return true }
+                }
+            }
+            _ => {}
+        }
+    }
+    match arena.exprs[wid.raw.to_u64()] {
+        .InSubquery { query, negated, .. } => {
+            // `x NOT IN (SELECT NULL)` or `x IN (SELECT NULL)` in WHERE is always empty!
+            if arena.queries[query.raw.to_u64()] is .Select(ist) && ist.from.is_none() && ist.items.len() == 1 {
+                let ie = ist.items[0].expr
+                let is_null_lit = match arena.exprs[ie.raw.to_u64()] {
+                    .LiteralNull => true
+                    .Cast { expr, .. } => arena.exprs[expr.raw.to_u64()] is .LiteralNull
+                    _ => false
+                }
+                if is_null_lit { return true }
+            }
+            let _ = negated
+            false
+        }
+        .Unary { op: .IsNull, expr } => {
+            if arena.exprs[expr.raw.to_u64()] is .ColumnRef { name, .. }
+                && sqlparser.to_upper_ascii(name) == "FILE_ROW_NUMBER"
+            {
+                return true
+            }
+            false
+        }
+        .Binary { op: .Lt, left, right } => {
+            if arena.exprs[left.raw.to_u64()] is .ColumnRef { name, .. }
+                && sqlparser.to_upper_ascii(name) == "FILE_ROW_NUMBER"
+                && arena.exprs[right.raw.to_u64()] is .LiteralInt(v)
+                && v <= 0
+            {
+                return true
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn expr_collation_in_map(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    inner_map: Map<str, str>,
+    depth: u32,
+) -> str {
+    if depth >= 24u32 { return "" }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .Collate { collation, .. } => sqlparser.to_upper_ascii(collation.trim())
+        .Slice { expr: base, .. } | .Subscript { expr: base, .. } =>
+            expr_collation_in_map(arena, base, inner_map, nd)
+        .ListLit(xs) => {
+            for x in xs {
+                let xc = expr_collation_in_map(arena, x, inner_map, nd)
+                if !xc.is_empty() && xc != "C" && xc != "BINARY" && xc != "POSIX" {
+                    return xc
+                }
+            }
+            ""
+        }
+        .StructLit(fs) => {
+            for f in fs {
+                let fc = expr_collation_in_map(arena, f.1, inner_map, nd)
+                if !fc.is_empty() && fc != "C" && fc != "BINARY" && fc != "POSIX" {
+                    return fc
+                }
+            }
+            ""
+        }
+        .FuncCall { name: fnm, args: fargs, .. } if !fargs.is_empty()
+            && (fnm == "MIN" || fnm == "MAX" || fnm == "FIRST" || fnm == "LAST"
+                || fnm == "FINALIZE" || fnm == "COMBINE_AGGR" || fnm == "CONCAT"
+                || fnm == "UPPER" || fnm == "LOWER" || fnm == "SUBSTRING" || fnm == "SUBSTR"
+                || fnm == "LIST_SORT" || fnm == "LIST_MIN" || fnm == "LIST_MAX" || fnm == "LIST_VALUE") =>
+            expr_collation_in_map(arena, fargs[0], inner_map, nd)
+        .ColumnRef { table: ct, name: cn } => {
+            let cnu = sqlparser.to_upper_ascii(cn)
+            if !ct.is_empty() {
+                inner_map.lookup("${sqlparser.to_upper_ascii(ct)}.$cnu") ?? ""
+            } else {
+                inner_map.lookup(cnu) ?? ""
+            }
+        }
+        _ => ""
+    }
+}
+
+priv fn collect_from_alias_colls(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    mut out: Map<str, str>,
+    depth: u32,
+) {
+    if depth >= 24u32 { return }
+    let nd = depth + 1u32
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Table { name, alias, .. } => {
+            let tkey = resolve_table_key(eng, name)
+            let q_up = sqlparser.to_upper_ascii(if alias.is_empty() { name.clone() } else { alias.clone() })
+            let pref = "__COLCOLL__${tkey}__"
+            for sk in eng.settings.keys_view() {
+                if sk.starts_with(pref) {
+                    let cn = sk[pref.len()..sk.len()].clone()
+                    if eng.settings.get_view(sk) is .Some(cv) {
+                        let cval = cv.to_owned()
+                        if !q_up.is_empty() { out.insert("$q_up.$cn", cval.clone()) }
+                        if !out.contains(cn) { out.insert(move cn, move cval) }
+                    }
+                }
+            }
+            let cpref = "__CNAME__${tkey}.__COLLATE__$"
+            for sk in eng.settings.keys_view() {
+                if sk.starts_with(cpref) && eng.settings.get_view(sk) is .Some(cv) {
+                    let cn = sk[cpref.len()..sk.len()].clone(); let cval = cv.to_owned()
+                    if !q_up.is_empty() { out.insert("$q_up.$cn", cval.clone()) }; if !out.contains(cn) { out.insert(move cn, move cval) }
+                }
+            }
+            let vk = Engine.table_key(name)
+            if eng.views.get_view(vk) is .Some(vw) {
+                let sel_vq = match vw.arena.queries[vw.query.raw.to_u64()] {
+                    .SetOp { left, .. } => left
+                    _ => vw.query
+                }
+                if vw.arena.queries[sel_vq.raw.to_u64()] is .Select(vst) {
+                    let inner_map: Map<str, str> = Map.new()
+                    if vst.from is .Some(vftr) {
+                        collect_from_alias_colls(eng, vw.arena, vftr, mut inner_map, nd)
+                    }
+                    for ii in 0..vst.items.len() {
+                        let it = vst.items[ii]
+                        let icoll = expr_collation_in_map(vw.arena, it.expr, inner_map, 0u32)
+                        if !icoll.is_empty() {
+                            let out_c = if !it.alias.is_empty() {
+                                it.alias.clone()
+                            } else if vw.arena.exprs[it.expr.raw.to_u64()] is .ColumnRef { name: cn, .. } {
+                                cn.clone()
+                            } else {
+                                ""
+                            }
+                            if !out_c.is_empty() {
+                                let ocu = sqlparser.to_upper_ascii(out_c)
+                                if !q_up.is_empty() { out.insert("$q_up.$ocu", icoll.clone()) }
+                                if !out.contains(ocu) { out.insert(move ocu, move icoll) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Subquery { query, alias, col_aliases } => {
+            let q_up = sqlparser.to_upper_ascii(alias)
+            let sel_q = match arena.queries[query.raw.to_u64()] {
+                .SetOp { left, .. } => left
+                _ => query
+            }
+            if arena.queries[sel_q.raw.to_u64()] is .Select(st) {
+                let inner_map: Map<str, str> = Map.new()
+                if st.from is .Some(ftr) {
+                    collect_from_alias_colls(eng, arena, ftr, mut inner_map, nd)
+                }
+                for ii in 0..st.items.len() {
+                    let it = st.items[ii]
+                    let icoll = expr_collation_in_map(arena, it.expr, inner_map, 0u32)
+                    if !icoll.is_empty() {
+                        let out_c = if ii < col_aliases.len() {
+                            col_aliases[ii].clone()
+                        } else if !it.alias.is_empty() {
+                            it.alias.clone()
+                        } else if arena.exprs[it.expr.raw.to_u64()] is .ColumnRef { name: cn, .. } {
+                            cn.clone()
+                        } else {
+                            ""
+                        }
+                        if !out_c.is_empty() {
+                            let ocu = sqlparser.to_upper_ascii(out_c)
+                            if !q_up.is_empty() { out.insert("$q_up.$ocu", icoll.clone()) }
+                            if !out.contains(ocu) { out.insert(move ocu, move icoll) }
+                        }
+                    }
+                }
+            }
+        }
+        .Join { left, right, .. } => {
+            collect_from_alias_colls(eng, arena, left, mut out, nd)
+            collect_from_alias_colls(eng, arena, right, mut out, nd)
+        }
+        .Sample { source, .. } => collect_from_alias_colls(eng, arena, source, mut out, nd)
+        _ => {}
+    }
+}
+
+priv fn lookup_col_collation_with_aliases(
+    eng: Engine,
+    scope: engine_expr.EvalScope,
+    expr: sqlparser.ExprId,
+    arena: sqlparser.AstArena,
+    alias_colls: Map<str, str>,
+) -> str {
+    let direct = lookup_col_collation(eng, scope, expr, arena)
+    if !direct.is_empty() { return direct }
+    if arena.exprs[expr.raw.to_u64()] is .Collate { collation, .. } {
+        return sqlparser.to_upper_ascii(collation.trim())
+    }
+    if arena.exprs[expr.raw.to_u64()] is .Slice { expr: base, .. } {
+        return lookup_col_collation_with_aliases(eng, scope, base, arena, alias_colls)
+    }
+    if arena.exprs[expr.raw.to_u64()] is .Subscript { expr: base, .. } {
+        return lookup_col_collation_with_aliases(eng, scope, base, arena, alias_colls)
+    }
+    if arena.exprs[expr.raw.to_u64()] is .Binary { op: .Concat, left: bl, right: br } {
+        let lc = lookup_col_collation_with_aliases(eng, scope, bl, arena, alias_colls)
+        if !lc.is_empty() && lc != "C" && lc != "BINARY" && lc != "POSIX" { return lc }
+        let rc = lookup_col_collation_with_aliases(eng, scope, br, arena, alias_colls)
+        if !rc.is_empty() && rc != "C" && rc != "BINARY" && rc != "POSIX" { return rc }
+    }
+    if arena.exprs[expr.raw.to_u64()] is .Subquery(sq_qid) {
+        if arena.queries[sq_qid.raw.to_u64()] is .Select(sq_st) && sq_st.items.len() == 1 {
+            let sq_map: Map<str, str> = alias_colls.clone()
+            if sq_st.from is .Some(sq_ftr) {
+                collect_from_alias_colls(eng, arena, sq_ftr, mut sq_map, 0u32)
+            }
+            let sc = lookup_col_collation_with_aliases(eng, scope, sq_st.items[0].expr, arena, sq_map)
+            if !sc.is_empty() && sc != "C" && sc != "BINARY" && sc != "POSIX" { return sc }
+        }
+    }
+    if arena.exprs[expr.raw.to_u64()] is .Case { whens, else_expr, .. } {
+        for w in whens {
+            let wc = lookup_col_collation_with_aliases(eng, scope, w.1, arena, alias_colls)
+            if !wc.is_empty() && wc != "C" && wc != "BINARY" && wc != "POSIX" { return wc }
+        }
+        if else_expr is .Some(ee) {
+            let ec = lookup_col_collation_with_aliases(eng, scope, ee, arena, alias_colls)
+            if !ec.is_empty() && ec != "C" && ec != "BINARY" && ec != "POSIX" { return ec }
+        }
+    }
+    if arena.exprs[expr.raw.to_u64()] is .ListLit(xs) {
+        for x in xs {
+            let xc = lookup_col_collation_with_aliases(eng, scope, x, arena, alias_colls)
+            if !xc.is_empty() && xc != "C" && xc != "BINARY" && xc != "POSIX" { return xc }
+        }
+    }
+    if arena.exprs[expr.raw.to_u64()] is .StructLit(fs) {
+        for f in fs {
+            let fc = lookup_col_collation_with_aliases(eng, scope, f.1, arena, alias_colls)
+            if !fc.is_empty() && fc != "C" && fc != "BINARY" && fc != "POSIX" { return fc }
+        }
+    }
+    if arena.exprs[expr.raw.to_u64()] is .FuncCall { name: fnm, args: fargs, .. } && !fargs.is_empty() {
+        if (fnm == "ARG_MIN" || fnm == "ARG_MAX") && fargs.len() >= 2 {
+            let c1 = lookup_col_collation_with_aliases(eng, scope, fargs[1], arena, alias_colls)
+            if !c1.is_empty() { return c1 }
+            let c0 = lookup_col_collation_with_aliases(eng, scope, fargs[0], arena, alias_colls)
+            if !c0.is_empty() { return c0 }
+        }
+        if fnm == "FINALIZE" || fnm == "COMBINE_AGGR" || fnm == "COMBINE"
+            || fnm == "MIN" || fnm == "MAX" || fnm == "FIRST" || fnm == "LAST" || fnm == "CONCAT"
+        {
+            let inner_c = lookup_col_collation_with_aliases(eng, scope, fargs[0], arena, alias_colls)
+            if !inner_c.is_empty() { return inner_c }
+        }
+    }
+    if arena.exprs[expr.raw.to_u64()] is .FuncCall { name: "GETVARIABLE", args: gargs, .. } && gargs.len() == 1 {
+        if arena.exprs[gargs[0].raw.to_u64()] is .LiteralStr(vn) {
+            if eng.settings.get_view("__VAR_COLL__${Engine.table_key(vn)}") is .Some(vc) {
+                return vc.to_owned()
+            }
+        }
+    }
+    if arena.exprs[expr.raw.to_u64()] is .ColumnRef { table, name } {
+        let nu = sqlparser.to_upper_ascii(name)
+        if !table.is_empty() {
+            let tu = sqlparser.to_upper_ascii(table)
+            if alias_colls.lookup("$tu.$nu") is .Some(c) { return c }
+        }
+        if alias_colls.lookup(nu) is .Some(c) { return c }
+    }
+    ""
+}
+
+priv fn expr_is_variant_typed(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: engine_expr.EvalScope,
+    depth: u32,
+) -> bool {
+    if depth >= 16u32 { return false }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .FuncCall { name, args, .. } =>
+            name == "VARIANT_EXTRACT"
+                || (name == "STRUCT_EXTRACT" && !args.is_empty() && expr_is_variant_typed(eng, arena, args[0], scope, nd))
+        .Cast { target_type, .. } => sqlparser.to_upper_ascii(target_type.trim()) == "VARIANT"
+        .FieldAccess { expr, .. } | .Subscript { expr, .. } => expr_is_variant_typed(eng, arena, expr, scope, nd)
+        .ColumnRef { table, name } => {
+            // Check `v.k` where `v` is a VARIANT column in `scope`!
+            if !table.is_empty() {
+                let tu = sqlparser.to_upper_ascii(table)
+                if scope.resolve_column("", table) is .Some(ci) {
+                    let qual = scope.qualifiers[ci]
+                    if !qual.is_empty() {
+                        let tkey = resolve_table_key(eng, qual)
+                        if eng.settings.get_view("__COLTYPE__${tkey}__$tu") is .Some(ct) {
+                            if sqlparser.to_upper_ascii(ct.to_owned()).contains("VARIANT") { return true }
+                        }
+                    }
+                    if sqlparser.to_upper_ascii(qual).contains("VARIANT_JSON") { return true }
+                }
+            }
+            let nu = sqlparser.to_upper_ascii(name)
+            if scope.resolve_column(table, name) is .Some(ci) {
+                let qual = scope.qualifiers[ci]
+                if !qual.is_empty() {
+                    let tkey = resolve_table_key(eng, qual)
+                    if eng.settings.get_view("__COLTYPE__${tkey}__$nu") is .Some(ct) {
+                        if sqlparser.to_upper_ascii(ct.to_owned()).contains("VARIANT") { return true }
+                    }
+                }
+                if sqlparser.to_upper_ascii(qual).contains("VARIANT_JSON") { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn rewrite_collated_typeof_and_variant_json(
+    eng: Engine,
+    mut arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: engine_expr.EvalScope,
+    alias_colls: Map<str, str>,
+    depth: u32,
+) {
+    if depth >= 48u32 { return }
+    let nd = depth + 1u32
+    let idx = eid.raw.to_u64()
+    match arena.exprs[idx].clone() {
+        .FuncCall { name, args, named_args, filter, order_by, .. } => {
+            if name == "TYPEOF" && args.len() == 1 {
+                let is_plain_scalar_arg = match arena.exprs[args[0].raw.to_u64()] {
+                    .ListLit(_) | .StructLit(_) | .TupleLit(_) | .MapLit(_) => false
+                    .FuncCall { name: fn_inner, .. } => {
+                        let fu = sqlparser.to_upper_ascii(fn_inner)
+                        fu != "MIN" && fu != "MAX" && fu != "LIST" && fu != "ARRAY_AGG"
+                            && fu != "ROW" && fu != "STRUCT_PACK" && fu != "LIST_VALUE"
+                            && fu != "MAP" && fu != "UNION_VALUE"
+                    }
+                    _ => true
+                }
+                if is_plain_scalar_arg {
+                    let coll = lookup_col_collation_with_aliases(eng, scope, args[0], arena, alias_colls)
+                    if !coll.is_empty() && coll != "C" && coll != "BINARY" && coll != "POSIX" {
+                        arena.exprs[idx] = .LiteralStr("VARCHAR('${engine_expr.to_lower_ascii(coll)}')")
+                        return
+                    }
+                }
+            }
+            for a in args { rewrite_collated_typeof_and_variant_json(eng, mut arena, a, scope, alias_colls, nd) }
+            for na in named_args { rewrite_collated_typeof_and_variant_json(eng, mut arena, na.1, scope, alias_colls, nd) }
+            if filter is .Some(fe) { rewrite_collated_typeof_and_variant_json(eng, mut arena, fe, scope, alias_colls, nd) }
+            for ob in order_by { rewrite_collated_typeof_and_variant_json(eng, mut arena, ob.expr, scope, alias_colls, nd) }
+            if name == "TO_JSON" && args.len() == 1
+                && expr_is_variant_typed(eng, arena, args[0], scope, 0u32)
+            {
+                arena.exprs[idx] = build_variant_to_json_expr(mut arena, args[0], false)
+            }
+        }
+        .Cast { expr, target_type, try_cast } => {
+            let tu = sqlparser.to_upper_ascii(target_type.trim())
+            if tu == "VARIANT" && arena.exprs[expr.raw.to_u64()] is .Cast { expr: inner_e, target_type: inner_tt, .. }
+                && sqlparser.to_upper_ascii(inner_tt.trim()) == "JSON"
+            {
+                rewrite_collated_typeof_and_variant_json(eng, mut arena, inner_e, scope, alias_colls, nd)
+                return
+            }
+            rewrite_collated_typeof_and_variant_json(eng, mut arena, expr, scope, alias_colls, nd)
+            if tu == "JSON"
+                && expr_is_variant_typed(eng, arena, expr, scope, 0u32)
+            {
+                arena.exprs[idx] = build_variant_to_json_expr(mut arena, expr, try_cast)
+            }
+        }
+        .FieldAccess { expr, field } => {
+            rewrite_collated_typeof_and_variant_json(eng, mut arena, expr, scope, alias_colls, nd)
+            let inner_node = arena.exprs[expr.raw.to_u64()].clone()
+            if inner_node is .FuncCall { name: "VARIANT_EXTRACT", .. } {
+                let kf = arena.add_expr(.LiteralStr(field.clone()))
+                arena.exprs[idx] = .FuncCall {
+                    name: "VARIANT_EXTRACT"
+                    args: [expr, kf]
+                    named_args: []
+                    distinct: false
+                    star_arg: false
+                    filter: .None
+                    order_by: []
+                    ignore_nulls: false
+                    export_state: false
+                }
+            } else if inner_node is .ColumnRef { table: ct, name: f1 }
+                && !ct.is_empty()
+                && scope.resolve_column(ct, f1).is_none()
+                && scope.resolve_column("", ct).is_some()
+            {
+                let base_col = arena.add_expr(.ColumnRef { table: "", name: ct.clone() })
+                let k1 = arena.add_expr(.LiteralStr(f1.clone()))
+                let ext1 = arena.add_expr(.FuncCall {
+                    name: "VARIANT_EXTRACT"
+                    args: [base_col, k1]
+                    named_args: []
+                    distinct: false
+                    star_arg: false
+                    filter: .None
+                    order_by: []
+                    ignore_nulls: false
+                    export_state: false
+                })
+                let k2 = arena.add_expr(.LiteralStr(field.clone()))
+                arena.exprs[idx] = .FuncCall {
+                    name: "VARIANT_EXTRACT"
+                    args: [ext1, k2]
+                    named_args: []
+                    distinct: false
+                    star_arg: false
+                    filter: .None
+                    order_by: []
+                    ignore_nulls: false
+                    export_state: false
+                }
+            }
+        }
+        .ColumnRef { table: ct, name: f1 } => {
+            if !ct.is_empty()
+                && scope.resolve_column(ct, f1).is_none()
+                && scope.resolve_column("", ct).is_some()
+            {
+                let base_col = arena.add_expr(.ColumnRef { table: "", name: ct.clone() })
+                let k1 = arena.add_expr(.LiteralStr(f1.clone()))
+                arena.exprs[idx] = .FuncCall {
+                    name: "VARIANT_EXTRACT"
+                    args: [base_col, k1]
+                    named_args: []
+                    distinct: false
+                    star_arg: false
+                    filter: .None
+                    order_by: []
+                    ignore_nulls: false
+                    export_state: false
+                }
+            }
+        }
+        .Unary { expr, .. } | .Try(expr) | .Collate { expr, .. } =>
+            rewrite_collated_typeof_and_variant_json(eng, mut arena, expr, scope, alias_colls, nd)
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } => {
+            rewrite_collated_typeof_and_variant_json(eng, mut arena, left, scope, alias_colls, nd)
+            rewrite_collated_typeof_and_variant_json(eng, mut arena, right, scope, alias_colls, nd)
+        }
+        .Between { expr, lo, hi, .. } => {
+            rewrite_collated_typeof_and_variant_json(eng, mut arena, expr, scope, alias_colls, nd)
+            rewrite_collated_typeof_and_variant_json(eng, mut arena, lo, scope, alias_colls, nd)
+            rewrite_collated_typeof_and_variant_json(eng, mut arena, hi, scope, alias_colls, nd)
+        }
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(o) { rewrite_collated_typeof_and_variant_json(eng, mut arena, o, scope, alias_colls, nd) }
+            for w in whens {
+                rewrite_collated_typeof_and_variant_json(eng, mut arena, w.0, scope, alias_colls, nd)
+                rewrite_collated_typeof_and_variant_json(eng, mut arena, w.1, scope, alias_colls, nd)
+            }
+            if else_expr is .Some(el) { rewrite_collated_typeof_and_variant_json(eng, mut arena, el, scope, alias_colls, nd) }
+        }
+        .ListLit(xs) | .TupleLit(xs) => {
+            for x in xs { rewrite_collated_typeof_and_variant_json(eng, mut arena, x, scope, alias_colls, nd) }
+        }
+        .StructLit(fs) => {
+            for f in fs { rewrite_collated_typeof_and_variant_json(eng, mut arena, f.1, scope, alias_colls, nd) }
+        }
+        _ => {}
+    }
+}
+
+priv fn inject_window_spec_collations(
+    eng: Engine,
+    mut arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: engine_expr.EvalScope,
+    alias_colls: Map<str, str>,
+    depth: u32,
+) -> sqlparser.ExprId {
+    let def_c = sqlparser.to_upper_ascii((eng.settings.lookup("DEFAULT_COLLATION") ?? "").trim())
+    if (alias_colls.is_empty() && def_c.is_empty()) || depth >= 32u32 { return eid }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()].clone() {
+        .Window { func, spec } => {
+            let changed = false
+            let npb: Vec<sqlparser.ExprId> = Vec.with_capacity(spec.partition_by.len())
+            for pe in spec.partition_by {
+                let pc = lookup_col_collation_with_aliases(eng, scope, pe, arena, alias_colls)
+                if pc.is_empty() && !def_c.is_empty() && expr_is_string_typed_hint(arena, pe, scope) {
+                    pc = def_c.clone()
+                }
+                if !pc.is_empty() && pc != "C" && pc != "BINARY" && pc != "POSIX" {
+                    npb.push(arena.add_expr(.Collate { expr: pe, collation: pc }))
+                    changed = true
+                } else {
+                    npb.push(pe)
+                }
+            }
+            let nob: Vec<sqlparser.OrderItem> = Vec.with_capacity(spec.order_by.len())
+            for oi in spec.order_by {
+                let oc = lookup_col_collation_with_aliases(eng, scope, oi.expr, arena, alias_colls)
+                if oc.is_empty() && !def_c.is_empty() && expr_is_string_typed_hint(arena, oi.expr, scope) {
+                    oc = def_c.clone()
+                }
+                if !oc.is_empty() && oc != "C" && oc != "BINARY" && oc != "POSIX" {
+                    let n_oi = oi
+                    n_oi.expr = arena.add_expr(.Collate { expr: oi.expr, collation: oc })
+                    nob.push(n_oi)
+                    changed = true
+                } else {
+                    nob.push(oi)
+                }
+            }
+            if !changed { return eid }
+            let nspec = spec.clone()
+            nspec.partition_by = move npb
+            nspec.order_by = move nob
+            arena.add_expr(.Window { func, spec: move nspec })
+        }
+        .Binary { op, left, right } => {
+            let nl = inject_window_spec_collations(eng, mut arena, left, scope, alias_colls, nd)
+            let nr = inject_window_spec_collations(eng, mut arena, right, scope, alias_colls, nd)
+            if nl == left && nr == right { eid } else { arena.add_expr(.Binary { op, left: nl, right: nr }) }
+        }
+        .Cast { expr, target_type, try_cast } => {
+            let ne = inject_window_spec_collations(eng, mut arena, expr, scope, alias_colls, nd)
+            if ne == expr { eid } else { arena.add_expr(.Cast { expr: ne, target_type, try_cast }) }
+        }
+        .Unary { op, expr } => {
+            let ne = inject_window_spec_collations(eng, mut arena, expr, scope, alias_colls, nd)
+            if ne == expr { eid } else { arena.add_expr(.Unary { op, expr: ne }) }
+        }
+        _ => eid
+    }
+}
+
+priv fn try_unwrap_outer_owned_agg_subquery(
+    mut arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    outer_scope: engine_expr.EvalScope,
+    depth: u32,
+) -> Option<sqlparser.ExprId> {
+    if depth >= 16u32 { return .None }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()].clone() {
+        .Subquery(qid) => {
+            if arena.queries[qid.raw.to_u64()] is .Select(ist)
+                && ist.from.is_none()
+                && ist.ctes.is_empty()
+                && ist.where_expr.is_none()
+                && ist.group_by.is_empty()
+                && ist.having.is_none()
+                && ist.items.len() == 1
+            {
+                let inner_e = ist.items[0].expr
+                if expr_has_outer_col_in_agg(arena, inner_e, outer_scope, 0u32) {
+                    return .Some(inner_e)
+                }
+                if try_unwrap_outer_owned_agg_subquery(mut arena, inner_e, outer_scope, nd) is .Some(deep_u) {
+                    return .Some(deep_u)
+                }
+            }
+            .None
+        }
+        .Cast { expr, target_type, try_cast } => {
+            if try_unwrap_outer_owned_agg_subquery(mut arena, expr, outer_scope, nd) is .Some(ne) {
+                return .Some(arena.add_expr(.Cast { expr: ne, target_type, try_cast }))
+            }
+            .None
+        }
+        .Binary { op, left, right } => {
+            let nl = try_unwrap_outer_owned_agg_subquery(mut arena, left, outer_scope, nd)
+            let nr = try_unwrap_outer_owned_agg_subquery(mut arena, right, outer_scope, nd)
+            if nl.is_some() || nr.is_some() {
+                return .Some(arena.add_expr(.Binary { op, left: nl ?? left, right: nr ?? right }))
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn expr_has_explicit_binary_collate(arena: sqlparser.AstArena, eid: sqlparser.ExprId, depth: u32) -> bool {
+    if depth >= 16u32 { return false }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .Collate { collation, .. } => {
+            let cu = sqlparser.to_upper_ascii(collation.trim())
+            cu == "C" || cu == "BINARY" || cu == "POSIX"
+        }
+        .ListLit(xs) => {
+            for x in xs {
+                if expr_has_explicit_binary_collate(arena, x, nd) { return true }
+            }
+            false
+        }
+        .StructLit(fs) => {
+            for f in fs {
+                if expr_has_explicit_binary_collate(arena, f.1, nd) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn inject_table_col_collations(
+    eng: Engine,
+    mut arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: engine_expr.EvalScope,
+    alias_colls: Map<str, str>,
+    depth: u32,
+) -> sqlparser.ExprId {
+    if depth >= 48u32 { return eid }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()].clone() {
+        .Collate { .. } => eid
+        .Binary { op, left, right } => {
+            if op is .Eq || op is .Ne || op is .Lt || op is .Le || op is .Gt || op is .Ge
+                || op is .IsDistinctFrom || op is .IsNotDistinctFrom
+            {
+                let l_exp_coll = arena.exprs[left.raw.to_u64()] is .Collate { .. }
+                let r_exp_coll = arena.exprs[right.raw.to_u64()] is .Collate { .. }
+                if !l_exp_coll && !r_exp_coll
+                    && !expr_has_explicit_binary_collate(arena, left, 0u32)
+                    && !expr_has_explicit_binary_collate(arena, right, 0u32)
+                {
+                    let lc = lookup_col_collation_with_aliases(eng, scope, left, arena, alias_colls)
+                    let rc = lookup_col_collation_with_aliases(eng, scope, right, arena, alias_colls)
+                    let def_c = sqlparser.to_upper_ascii((eng.settings.lookup("DEFAULT_COLLATION") ?? "").trim())
+                    let eff = if !lc.is_empty() {
+                        lc
+                    } else if !rc.is_empty() {
+                        rc
+                    } else if !def_c.is_empty() && (expr_is_string_typed_hint(arena, left, scope) || expr_is_string_typed_hint(arena, right, scope)) {
+                        def_c
+                    } else {
+                        ""
+                    }
+                    if !eff.is_empty() && eff != "C" && eff != "BINARY" && eff != "POSIX" {
+                        let nl = arena.add_expr(.Collate { expr: left, collation: eff.clone() })
+                        let nr = arena.add_expr(.Collate { expr: right, collation: eff })
+                        return arena.add_expr(.Binary { op, left: nl, right: nr })
+                    }
+                }
+                return eid
+            }
+            let nl = inject_table_col_collations(eng, mut arena, left, scope, alias_colls, nd)
+            let nr = inject_table_col_collations(eng, mut arena, right, scope, alias_colls, nd)
+            if nl == left && nr == right { eid } else { arena.add_expr(.Binary { op, left: nl, right: nr }) }
+        }
+        .FuncCall { name, args, named_args, distinct, star_arg, filter, order_by, ignore_nulls, export_state } => {
+            // Reconstruct weighted COUNT(*)/COUNT(col) when partial aggregate pushdown added `__pap_w_*` columns
+            if name == "COUNT" && !distinct && filter.is_none() && order_by.is_empty() && !ignore_nulls && !export_state && named_args.is_empty() {
+                let pap_cols: Vec<str> = []
+                for sci in 0..scope.schema.len() {
+                    let scn = scope.schema.columns[sci].name
+                    if scn.starts_with("__pap_w_") { pap_cols.push(scn.clone()) }
+                }
+                if !pap_cols.is_empty() {
+                    let w_expr = arena.add_expr(.ColumnRef { table: "", name: pap_cols[0].clone() })
+                    for pi in 1..pap_cols.len() {
+                        let rhs_w = arena.add_expr(.ColumnRef { table: "", name: pap_cols[pi].clone() })
+                        w_expr = arena.add_expr(.Binary { op: .Mul, left: w_expr, right: rhs_w })
+                    }
+                    let sum_arg = if star_arg || args.is_empty() {
+                        w_expr
+                    } else if args.len() == 1 {
+                        let is_nn = arena.add_expr(.Unary { op: .IsNotNull, expr: args[0] })
+                        let z0 = arena.add_expr(.LiteralInt(0i64))
+                        arena.add_expr(.Case { operand: .None, whens: [(is_nn, w_expr)], else_expr: .Some(z0) })
+                    } else {
+                        w_expr
+                    }
+                    let sum_e = arena.add_expr(.FuncCall {
+                        name: "SUM"
+                        args: [sum_arg]
+                        named_args: []
+                        distinct: false
+                        star_arg: false
+                        filter: .None
+                        order_by: []
+                        ignore_nulls: false
+                        export_state: false
+                    })
+                    return arena.add_expr(.Cast { expr: sum_e, target_type: "BIGINT", try_cast: false })
+                }
+            }
+            if (name == "STARTS_WITH" || name == "CONTAINS" || name == "PREFIX" || name == "SUFFIX") && args.len() == 2 {
+                let l_exp = arena.exprs[args[0].raw.to_u64()] is .Collate { .. }
+                let r_exp = arena.exprs[args[1].raw.to_u64()] is .Collate { .. }
+                if !l_exp && !r_exp {
+                    let lc = lookup_col_collation_with_aliases(eng, scope, args[0], arena, alias_colls)
+                    let rc = lookup_col_collation_with_aliases(eng, scope, args[1], arena, alias_colls)
+                    let def_c = sqlparser.to_upper_ascii((eng.settings.lookup("DEFAULT_COLLATION") ?? "").trim())
+                    let eff = if !lc.is_empty() { lc } else if !rc.is_empty() { rc } else { def_c }
+                    if !eff.is_empty() && eff != "C" && eff != "BINARY" && eff != "POSIX" {
+                        let a0 = arena.add_expr(.Collate { expr: args[0], collation: eff.clone() })
+                        let a1 = arena.add_expr(.Collate { expr: args[1], collation: eff })
+                        return arena.add_expr(.FuncCall {
+                            name, args: [a0, a1], named_args, distinct, star_arg, filter, order_by, ignore_nulls, export_state
+                        })
+                    }
+                }
+            }
+            if filter is .Some(fe) {
+                let nfe = inject_table_col_collations(eng, mut arena, fe, scope, alias_colls, nd)
+                if nfe != fe {
+                    return arena.add_expr(.FuncCall {
+                        name, args, named_args, distinct, star_arg, filter: .Some(nfe), order_by, ignore_nulls, export_state
+                    })
+                }
+            }
+            eid
+        }
+        .Unary { op, expr } => {
+            let ne = inject_table_col_collations(eng, mut arena, expr, scope, alias_colls, nd)
+            if ne == expr { eid } else { arena.add_expr(.Unary { op, expr: ne }) }
+        }
+        .InList { expr, items, negated } => {
+            let lc = lookup_col_collation_with_aliases(eng, scope, expr, arena, alias_colls)
+            if !lc.is_empty() && lc != "C" && lc != "BINARY" && lc != "POSIX" {
+                let nl = arena.add_expr(.Collate { expr, collation: lc.clone() })
+                let nitems: Vec<sqlparser.ExprId> = Vec.with_capacity(items.len())
+                for it in items { nitems.push(arena.add_expr(.Collate { expr: it, collation: lc.clone() })) }
+                return arena.add_expr(.InList { expr: nl, items: move nitems, negated })
+            }
+            eid
+        }
+        .Case { operand: .Some(op_e), whens, else_expr } => {
+            let op_coll = lookup_col_collation_with_aliases(eng, scope, op_e, arena, alias_colls)
+            if !op_coll.is_empty() && op_coll != "C" && op_coll != "BINARY" && op_coll != "POSIX" {
+                let nws: Vec<(sqlparser.ExprId, sqlparser.ExprId)> = Vec.with_capacity(whens.len())
+                for w in whens {
+                    let nw0 = arena.add_expr(.Collate { expr: w.0, collation: op_coll.clone() })
+                    nws.push((nw0, w.1))
+                }
+                return arena.add_expr(.Case { operand: .Some(op_e), whens: move nws, else_expr })
+            }
+            eid
+        }
+        .Exists { query, negated } => {
+            if arena.queries[query.raw.to_u64()] is .Select(ist)
+                && ist.ctes.is_empty()
+                && ist.group_by.is_empty()
+                && !ist.group_by_all
+                && ist.grouping_sets.is_empty()
+                && ist.having.is_none()
+                && ist.from is .Some(iftr)
+                && ist.where_expr is .Some(iwid)
+            {
+                if arena.table_refs[iftr.raw.to_u64()] is .Table { name: tn, alias: ta, .. } {
+                    let iw_c: Vec<sqlparser.ExprId> = []
+                    flatten_and_conjuncts(arena, iwid, mut iw_c)
+                    for ic in iw_c {
+                        if w28_expr_guaranteed_null_on_aliased_table(eng, arena, ic, tn, ta, 0u32) {
+                            return arena.add_expr(.LiteralBool(negated))
+                        }
+                    }
+                }
+            }
+            eid
+        }
+        .InSubquery { query, negated, .. } => {
+            if arena.queries[query.raw.to_u64()] is .Select(ist)
+                && ist.ctes.is_empty()
+                && ist.group_by.is_empty()
+                && !ist.group_by_all
+                && ist.grouping_sets.is_empty()
+                && ist.having.is_none()
+                && ist.from is .Some(iftr)
+                && ist.where_expr is .Some(iwid)
+            {
+                if arena.table_refs[iftr.raw.to_u64()] is .Table { name: tn, alias: ta, .. } {
+                    let iw_c: Vec<sqlparser.ExprId> = []
+                    flatten_and_conjuncts(arena, iwid, mut iw_c)
+                    for ic in iw_c {
+                        if w28_expr_guaranteed_null_on_aliased_table(eng, arena, ic, tn, ta, 0u32) {
+                            return arena.add_expr(.LiteralBool(negated))
+                        }
+                    }
+                }
+            }
+            eid
+        }
+        _ => eid
+    }
+}
