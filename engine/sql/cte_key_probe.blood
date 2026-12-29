@@ -1,0 +1,660 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Persistent Incremental Key-Probe Operator for `WITH RECURSIVE ... USING KEY`
+// (`engine/sql/cte_key_probe.blood`)
+//   - Eliminates per-epoch `recurring.<cte>` chunk cloning & hash-table rebuilds
+//   - Supports complete-key (`RECURSIVE_KEY_JOIN`) and partial-key
+//     (`RECURSIVE_PARTIAL_KEY_JOIN`) inner joins with mixed `=` / `IS NOT DISTINCT FROM`
+//   - Parallel morsel-driven concurrent read-only probing via `engine_core.MorselDispatcher`
+// ============================================================================
+
+priv struct CteProbePred {
+    rec_col_idx: u64
+    probe_tbl_up: str
+    probe_col_up: str
+    null_safe: bool
+}
+
+priv struct CteKeyProbePlan {
+    probe_side: sqlparser.TableRefId
+    rec_on_right: bool
+    rec_alias: str
+    preds: Vec<CteProbePred>
+    where_expr: Option<sqlparser.ExprId>
+    items: Vec<sqlparser.SelectItem>
+}
+
+priv struct CteKeyProbeIndex {
+    rec_col_idxs: Vec<u64>
+    ht_cap: u64
+    ht_mask: u64
+    ht_head: Vec<u64>
+    ht_next: Vec<u64> = []
+    ht_hashes: Vec<u64> = []
+    n_indexed: u64 = 0u64
+}
+
+@inline(always)
+priv fn cte_probe_val_hash(v: columnar.Value) -> u64 {
+    match v {
+        .Float64(f) => {
+            if f == 0.0 {
+                columnar.Value.Float64(0.0).hash_u64()
+            } else {
+                v.hash_u64()
+            }
+        }
+        _ => v.hash_u64()
+    }
+}
+
+@inline(always)
+priv fn cte_probe_val_eq(a: columnar.Value, b: columnar.Value) -> bool {
+    match (a, b) {
+        (.Float64(fa), .Float64(fb)) => {
+            if fa == 0.0 && fb == 0.0 { return true }
+            a.key_eq(b)
+        }
+        _ => a.key_eq(b)
+    }
+}
+
+priv fn cte_probe_hash_row(row: [columnar.Value], cols: [u64]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for ci in cols {
+        h = columnar.hash_u64_mix(h ^ cte_probe_val_hash(row[ci]))
+    }
+    h
+}
+
+priv fn cte_key_probe_index_new(rec_col_idxs: [u64], init_cap: u64) -> CteKeyProbeIndex {
+    let cap = agg_next_pow2(std.num.max(init_cap, 256u64))
+    let cols: Vec<u64> = Vec.with_capacity(rec_col_idxs.len())
+    for c in rec_col_idxs { cols.push(c) }
+    CteKeyProbeIndex {
+        rec_col_idxs: move cols
+        ht_cap: cap
+        ht_mask: cap - 1u64
+        ht_head: Vec.filled(cap, std.u64.MAX)
+    }
+}
+
+priv fn cte_key_probe_index_sync_new_rows(mut idx: CteKeyProbeIndex, keyed_rows: [Vec<columnar.Value>]) {
+    let n_total = keyed_rows.len()
+    if idx.n_indexed >= n_total { return }
+    let need_cap = idx.ht_cap
+    while n_total * 2u64 >= need_cap { need_cap = need_cap * 2u64 }
+    if need_cap > idx.ht_cap {
+        let new_mask = need_cap - 1u64
+        let new_head = Vec.filled(need_cap, std.u64.MAX)
+        for ri in 0..idx.n_indexed {
+            let s = idx.ht_hashes[ri] & new_mask
+            idx.ht_next[ri] = new_head[s]
+            new_head[s] = ri
+        }
+        idx.ht_head = move new_head
+        idx.ht_cap = need_cap
+        idx.ht_mask = new_mask
+    }
+    let cols = idx.rec_col_idxs.view_of()
+    for ri in idx.n_indexed..n_total {
+        let h = cte_probe_hash_row(keyed_rows[ri].view_of(), cols)
+        let s = h & idx.ht_mask
+        idx.ht_hashes.push(h)
+        idx.ht_next.push(idx.ht_head[s])
+        idx.ht_head[s] = ri
+    }
+    idx.n_indexed = n_total
+}
+
+priv fn cte_probe_tref_references_name(arena: sqlparser.AstArena, tr: sqlparser.TableRefId, target_key: str, depth: u32) -> bool {
+    if depth >= 32u32 { return true }
+    let nd = depth + 1u32
+    match arena.table_refs[tr.raw.to_u64()] {
+        .Table { name, .. } => Engine.table_key(name) == target_key
+        .Subquery { query, .. } => query_references_cte_name(arena, query, target_key, 0u32)
+        .Join { left, right, .. } =>
+            cte_probe_tref_references_name(arena, left, target_key, nd)
+                || cte_probe_tref_references_name(arena, right, target_key, nd)
+        .TableFunc { .. } => false
+        _ => true
+    }
+}
+
+priv fn cte_probe_expr_is_simple(arena: sqlparser.AstArena, eid: sqlparser.ExprId, depth: u32) -> bool {
+    if depth >= 32u32 { return false }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { .. } | .LiteralNull | .LiteralBool(_) | .LiteralInt(_) | .LiteralFloat(_)
+            | .LiteralStr(_) | .LiteralDate(_) | .LiteralTimestamp(_) | .LiteralInterval { .. } => true
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr)
+            | .FieldAccess { expr, .. } | .Collate { expr, .. } =>
+            cte_probe_expr_is_simple(arena, expr, nd)
+        .Binary { left, right, .. } | .Subscript { expr: left, index: right } =>
+            cte_probe_expr_is_simple(arena, left, nd) && cte_probe_expr_is_simple(arena, right, nd)
+        .Between { expr, lo, hi, .. } =>
+            cte_probe_expr_is_simple(arena, expr, nd)
+                && cte_probe_expr_is_simple(arena, lo, nd)
+                && cte_probe_expr_is_simple(arena, hi, nd)
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(o) && !cte_probe_expr_is_simple(arena, o, nd) { return false }
+            for w in whens {
+                if !cte_probe_expr_is_simple(arena, w.0, nd) || !cte_probe_expr_is_simple(arena, w.1, nd) { return false }
+            }
+            if else_expr is .Some(el) && !cte_probe_expr_is_simple(arena, el, nd) { return false }
+            true
+        }
+        .FuncCall { name, args, named_args, distinct, filter, order_by, export_state, .. } => {
+            if distinct || filter.is_some() || !order_by.is_empty() || export_state || !named_args.is_empty() {
+                return false
+            }
+            let up = sqlparser.to_upper_ascii(name)
+            if up == "NEXTVAL" || up == "SETVAL" || up == "CURRVAL" || up == "RANDOM" || up == "UUID"
+                || up == "UNNEST" || up == "GENERATE_SERIES" || up == "RANGE"
+                || engine_expr.is_aggregate_name(up)
+            {
+                return false
+            }
+            for a in args {
+                if !cte_probe_expr_is_simple(arena, a, nd) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn try_plan_recursive_key_probe(
+    arena: sqlparser.AstArena,
+    rec_q: sqlparser.QueryId,
+    rec_alias_key: str,
+    cte_schema: columnar.Schema,
+    key_idxs: [u64],
+) -> Option<CteKeyProbePlan> {
+    let .Select(rst) = arena.queries[rec_q.raw.to_u64()] else { return .None }
+    if !rst.ctes.is_empty() || rst.distinct || !rst.group_by.is_empty() || rst.group_by_all
+        || rst.having.is_some() || !rst.order_by.is_empty() || rst.order_by_all
+        || rst.limit.is_some() || rst.offset.is_some() || rst.sample.is_some()
+        || rst.qualify.is_some() || rst.items.is_empty()
+    {
+        return .None
+    }
+    let .Some(ftr) = rst.from else { return .None }
+    let .Join { left, right, kind, on, using_cols } = arena.table_refs[ftr.raw.to_u64()] else {
+        return .None
+    }
+    if !(kind is .Inner) { return .None }
+
+    let rec_on_right = false
+    let rec_alias = ""
+    let probe_side = left
+    if arena.table_refs[right.raw.to_u64()] is .Table { name: rn, alias: ral, .. }
+        && Engine.table_key(rn) == rec_alias_key
+    {
+        rec_on_right = true
+        rec_alias = if ral.is_empty() { rn.clone() } else { ral.clone() }
+        probe_side = left
+    } else if arena.table_refs[left.raw.to_u64()] is .Table { name: ln, alias: lal, .. }
+        && Engine.table_key(ln) == rec_alias_key
+    {
+        rec_on_right = false
+        rec_alias = if lal.is_empty() { ln.clone() } else { lal.clone() }
+        probe_side = right
+    } else {
+        return .None
+    }
+    if cte_probe_tref_references_name(arena, probe_side, rec_alias_key, 0u32) {
+        return .None
+    }
+    // Check probe_side is not a LATERAL join
+    if arena.table_refs[probe_side.raw.to_u64()] is .Join { .. } {
+        if cte_probe_tref_has_lateral(arena, probe_side, 0u32) { return .None }
+    }
+
+    let rec_alias_up = sqlparser.to_upper_ascii(rec_alias)
+    let key_idx_set: Set<u64> = Set.new()
+    for ki in key_idxs { let _ = key_idx_set.insert(ki) }
+
+    let preds: Vec<CteProbePred> = []
+    let used_rec_cols: Set<u64> = Set.new()
+    if !using_cols.is_empty() {
+        for uc in using_cols {
+            let .Some(rci) = cte_schema.find_column(uc) else { return .None }
+            if !key_idx_set.contains(rci) { return .None }
+            if !used_rec_cols.insert(rci) { return .None }
+            preds.push(CteProbePred {
+                rec_col_idx: rci
+                probe_tbl_up: ""
+                probe_col_up: sqlparser.to_upper_ascii(uc)
+                null_safe: false
+            })
+        }
+    } else if on is .Some(oe) {
+        let conjs: Vec<sqlparser.ExprId> = []
+        flatten_and_conjuncts(arena, oe, mut conjs)
+        if conjs.is_empty() { return .None }
+        for cj in conjs {
+            let .Binary { op, left: cl, right: cr } = arena.exprs[cj.raw.to_u64()] else { return .None }
+            let null_safe = match op {
+                .Eq => false
+                .IsNotDistinctFrom => true
+                _ => return .None
+            }
+            let .ColumnRef { table: lt, name: ln } = arena.exprs[cl.raw.to_u64()] else { return .None }
+            let .ColumnRef { table: rt, name: rn } = arena.exprs[cr.raw.to_u64()] else { return .None }
+            let ltu = sqlparser.to_upper_ascii(lt)
+            let rtu = sqlparser.to_upper_ascii(rt)
+            if ltu == rec_alias_up && rtu != rec_alias_up {
+                let .Some(rci) = cte_schema.find_column(ln) else { return .None }
+                if !key_idx_set.contains(rci) || !used_rec_cols.insert(rci) { return .None }
+                preds.push(CteProbePred {
+                    rec_col_idx: rci
+                    probe_tbl_up: move rtu
+                    probe_col_up: sqlparser.to_upper_ascii(rn)
+                    null_safe
+                })
+            } else if rtu == rec_alias_up && ltu != rec_alias_up {
+                let .Some(rci) = cte_schema.find_column(rn) else { return .None }
+                if !key_idx_set.contains(rci) || !used_rec_cols.insert(rci) { return .None }
+                preds.push(CteProbePred {
+                    rec_col_idx: rci
+                    probe_tbl_up: move ltu
+                    probe_col_up: sqlparser.to_upper_ascii(ln)
+                    null_safe
+                })
+            } else {
+                return .None
+            }
+        }
+    } else {
+        return .None
+    }
+    if preds.is_empty() { return .None }
+
+    if rst.where_expr is .Some(we) && !cte_probe_expr_is_simple(arena, we, 0u32) {
+        return .None
+    }
+    for it in rst.items {
+        if arena.exprs[it.expr.raw.to_u64()] is .Star { .. } { return .None }
+        if !cte_probe_expr_is_simple(arena, it.expr, 0u32) { return .None }
+    }
+
+    .Some(CteKeyProbePlan {
+        probe_side
+        rec_on_right
+        rec_alias: move rec_alias
+        preds: move preds
+        where_expr: rst.where_expr
+        items: rst.items.clone()
+    })
+}
+
+priv fn cte_probe_tref_has_lateral(arena: sqlparser.AstArena, tr: sqlparser.TableRefId, depth: u32) -> bool {
+    if depth >= 32u32 { return true }
+    match arena.table_refs[tr.raw.to_u64()] {
+        .Join { left, right, .. } =>
+            cte_probe_tref_has_lateral(arena, left, depth + 1u32)
+                || cte_probe_tref_has_lateral(arena, right, depth + 1u32)
+        .Subquery { lateral, .. } => lateral
+        .TableFunc { lateral, .. } => lateral
+        _ => false
+    }
+}
+
+priv fn cte_probe_resolve_probe_col(scope: engine_expr.EvalScope, tbl_up: str, col_up: str) -> Option<u64> {
+    if !tbl_up.is_empty() {
+        for ci in 0..scope.schema.columns.len() {
+            if sqlparser.to_upper_ascii(scope.qualifiers[ci]) == tbl_up
+                && sqlparser.to_upper_ascii(scope.schema.columns[ci].name) == col_up
+            {
+                return .Some(ci)
+            }
+        }
+    }
+    let hit: Option<u64> = .None
+    for ci in 0..scope.schema.columns.len() {
+        if sqlparser.to_upper_ascii(scope.schema.columns[ci].name) == col_up {
+            if hit.is_some() { return .None }
+            hit = .Some(ci)
+        }
+    }
+    hit
+}
+
+priv fn cte_probe_flush_batch(
+    arena: sqlparser.AstArena,
+    plan: CteKeyProbePlan,
+    joined_scope: engine_expr.EvalScope,
+    probe_ch: columnar.DataChunk,
+    keyed_rows: [Vec<columnar.Value>],
+    cte_schema: columnar.Schema,
+    probe_rows: [u64],
+    rec_rows: [u64],
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: engine_expr.SubqueryCache,
+    mut out_chunks: Vec<columnar.DataChunk>,
+) fails { engine_core.Error } {
+    let n = probe_rows.len()
+    if n == 0u64 { return }
+    let n_pcols = probe_ch.columns.len()
+    let n_rcols = cte_schema.columns.len()
+    let jcols: Vec<columnar.ColumnVector> = Vec.with_capacity(n_pcols + n_rcols)
+    if plan.rec_on_right {
+        for ci in 0..n_pcols {
+            let src = probe_ch.columns[ci]
+            let dst = columnar.ColumnVector.with_capacity(src.ty, n)
+            let all_v = src.validity.all_valid
+            match src.ty {
+                .Int64 | .Date | .Timestamp => {
+                    for i in 0..n {
+                        let r = probe_rows[i]
+                        if !all_v && !src.validity.is_valid(r) { dst.push_null() } else { dst.push_i64(src.ints[r]) }
+                    }
+                }
+                .Float64 => {
+                    for i in 0..n {
+                        let r = probe_rows[i]
+                        if !all_v && !src.validity.is_valid(r) { dst.push_null() } else { dst.push_f64(src.floats[r]) }
+                    }
+                }
+                .Varchar => {
+                    for i in 0..n {
+                        let r = probe_rows[i]
+                        if !all_v && !src.validity.is_valid(r) { dst.push_null() } else { dst.push_str(src.strs[r].clone()) }
+                    }
+                }
+                _ => {
+                    for i in 0..n { dst.push_value(src.get_value(probe_rows[i])) }
+                }
+            }
+            jcols.push(move dst)
+        }
+        for ci in 0..n_rcols {
+            let dst = columnar.ColumnVector.with_capacity(cte_schema.columns[ci].ty, n)
+            for i in 0..n { dst.push_value(keyed_rows[rec_rows[i]][ci]) }
+            jcols.push(move dst)
+        }
+    } else {
+        for ci in 0..n_rcols {
+            let dst = columnar.ColumnVector.with_capacity(cte_schema.columns[ci].ty, n)
+            for i in 0..n { dst.push_value(keyed_rows[rec_rows[i]][ci]) }
+            jcols.push(move dst)
+        }
+        for ci in 0..n_pcols {
+            let src = probe_ch.columns[ci]
+            let dst = columnar.ColumnVector.with_capacity(src.ty, n)
+            for i in 0..n { dst.push_value(src.get_value(probe_rows[i])) }
+            jcols.push(move dst)
+        }
+    }
+    let jch = columnar.DataChunk.from_columns(move jcols)
+    let work_ch = if plan.where_expr is .Some(we) {
+        let fcol = engine_expr.eval_expr_chunk_full(arena, we, joined_scope, jch, fts_indexes, sq_cache)?
+        let keep: Vec<u64> = []
+        for i in 0..jch.row_count {
+            if fcol.get_value(i) is .Bool(true) { keep.push(i) }
+        }
+        if keep.is_empty() { return }
+        if keep.len() == jch.row_count {
+            move jch
+        } else {
+            let fcols: Vec<columnar.ColumnVector> = Vec.with_capacity(jch.columns.len())
+            for ci in 0..jch.columns.len() {
+                let nc = columnar.ColumnVector.with_capacity(jch.columns[ci].ty, keep.len())
+                for r in keep { nc.push_value(jch.columns[ci].get_value(r)) }
+                fcols.push(move nc)
+            }
+            columnar.DataChunk.from_columns(move fcols)
+        }
+    } else {
+        move jch
+    }
+    let pcols: Vec<columnar.ColumnVector> = Vec.with_capacity(plan.items.len())
+    for it in plan.items {
+        pcols.push(engine_expr.eval_expr_chunk_full(arena, it.expr, joined_scope, work_ch, fts_indexes, sq_cache)?)
+    }
+    out_chunks.push(columnar.DataChunk.from_columns(move pcols))
+}
+
+priv fn cte_probe_process_chunk(
+    arena: sqlparser.AstArena,
+    plan: CteKeyProbePlan,
+    idx: CteKeyProbeIndex,
+    keyed_rows: [Vec<columnar.Value>],
+    cte_schema: columnar.Schema,
+    joined_scope: engine_expr.EvalScope,
+    probe_ch: columnar.DataChunk,
+    probe_col_idxs: [u64],
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: engine_expr.SubqueryCache,
+    mut out_chunks: Vec<columnar.DataChunk>,
+) fails { engine_core.Error } {
+    let rc = probe_ch.row_count
+    if rc == 0u64 { return }
+    let np = plan.preds.len()
+    let batch_p: Vec<u64> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
+    let batch_r: Vec<u64> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
+    let single_i64_fast = np == 1u64 && !plan.preds[0].null_safe
+        && (probe_ch.columns[probe_col_idxs[0]].ty is .Int64
+            || probe_ch.columns[probe_col_idxs[0]].ty is .Date
+            || probe_ch.columns[probe_col_idxs[0]].ty is .Timestamp)
+    if single_i64_fast {
+        let pcol = probe_ch.columns[probe_col_idxs[0]]
+        let pty = pcol.ty
+        let rci = plan.preds[0].rec_col_idx
+        let all_v = pcol.validity.all_valid
+        for r in 0..rc {
+            if !all_v && !pcol.validity.is_valid(r) { continue }
+            let pv = pcol.ints[r]
+            let pval_h = match pty {
+                .Date => columnar.Value.Date(pv).hash_u64()
+                .Timestamp => columnar.Value.Timestamp(pv).hash_u64()
+                _ => columnar.Value.Int64(pv).hash_u64()
+            }
+            let h = columnar.hash_u64_mix(14695981039346656037u64 ^ pval_h)
+            let cur = idx.ht_head[h & idx.ht_mask]
+            while cur != std.u64.MAX {
+                if idx.ht_hashes[cur] == h {
+                    let matched = match (pty, keyed_rows[cur][rci]) {
+                        (.Int64, .Int64(rv)) => rv == pv
+                        (.Date, .Date(rv)) => rv == pv
+                        (.Timestamp, .Timestamp(rv)) => rv == pv
+                        _ => false
+                    }
+                    if matched {
+                        batch_p.push(r)
+                        batch_r.push(cur)
+                        if batch_p.len() >= columnar.STANDARD_VECTOR_SIZE {
+                            cte_probe_flush_batch(
+                                arena, plan, joined_scope, probe_ch, keyed_rows, cte_schema,
+                                batch_p.view_of(), batch_r.view_of(), fts_indexes, sq_cache, mut out_chunks,
+                            )?
+                            batch_p.clear()
+                            batch_r.clear()
+                        }
+                    }
+                }
+                cur = idx.ht_next[cur]
+            }
+        }
+    } else {
+        let pvals: Vec<columnar.Value> = Vec.with_capacity(np)
+        for r in 0..rc {
+            pvals.clear()
+            let skip = false
+            let h: u64 = 14695981039346656037u64
+            for pi in 0..np {
+                let pv = probe_ch.columns[probe_col_idxs[pi]].get_value(r)
+                if pv is .Null && !plan.preds[pi].null_safe {
+                    skip = true
+                    break
+                }
+                h = columnar.hash_u64_mix(h ^ cte_probe_val_hash(pv))
+                pvals.push(move pv)
+            }
+            if skip { continue }
+            let cur = idx.ht_head[h & idx.ht_mask]
+            while cur != std.u64.MAX {
+                if idx.ht_hashes[cur] == h {
+                    let matched = for pi in 0..np {
+                        let rv = keyed_rows[cur][plan.preds[pi].rec_col_idx]
+                        if rv is .Null && !plan.preds[pi].null_safe { break false }
+                        if !cte_probe_val_eq(rv, pvals[pi]) { break false }
+                    } else {
+                        true
+                    }
+                    if matched {
+                        batch_p.push(r)
+                        batch_r.push(cur)
+                        if batch_p.len() >= columnar.STANDARD_VECTOR_SIZE {
+                            cte_probe_flush_batch(
+                                arena, plan, joined_scope, probe_ch, keyed_rows, cte_schema,
+                                batch_p.view_of(), batch_r.view_of(), fts_indexes, sq_cache, mut out_chunks,
+                            )?
+                            batch_p.clear()
+                            batch_r.clear()
+                        }
+                    }
+                }
+                cur = idx.ht_next[cur]
+            }
+        }
+    }
+    if !batch_p.is_empty() {
+        cte_probe_flush_batch(
+            arena, plan, joined_scope, probe_ch, keyed_rows, cte_schema,
+            batch_p.view_of(), batch_r.view_of(), fts_indexes, sq_cache, mut out_chunks,
+        )?
+    }
+}
+
+priv enum CteProbeWorkerRes {
+    Ok(Vec<columnar.DataChunk>)
+    Err(engine_core.Error)
+}
+
+priv fn try_eval_recursive_key_probe_epoch(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    plan: CteKeyProbePlan,
+    idx: CteKeyProbeIndex,
+    keyed_rows: [Vec<columnar.Value>],
+    cte_schema: columnar.Schema,
+    ctes: Map<str, TableData>,
+    outer_vals: Map<str, columnar.Value>,
+) -> Option<QueryResult> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let probe_scan = eval_table_ref_with_outer(
+        mut eng, arena, plan.probe_side, ctes, outer_vals, true, Set.new(), .None,
+    )?
+    let probe_col_idxs: Vec<u64> = Vec.with_capacity(plan.preds.len())
+    for p in plan.preds {
+        let .Some(pci) = cte_probe_resolve_probe_col(probe_scan.scope, p.probe_tbl_up, p.probe_col_up) else {
+            return .None
+        }
+        let pty = probe_scan.scope.schema.columns[pci].ty
+        let rty = cte_schema.columns[p.rec_col_idx].ty
+        if !(pty is .Null) && !(rty is .Null) && pty != rty {
+            return .None
+        }
+        probe_col_idxs.push(pci)
+    }
+
+    // Build combined EvalScope matching join logical column order
+    let j_defs: Vec<columnar.ColumnDef> = []
+    let j_quals: Vec<str> = []
+    if plan.rec_on_right {
+        for ci in 0..probe_scan.scope.schema.columns.len() {
+            j_defs.push(probe_scan.scope.schema.columns[ci].clone())
+            j_quals.push(probe_scan.scope.qualifiers[ci].clone())
+        }
+        for ci in 0..cte_schema.columns.len() {
+            j_defs.push(cte_schema.columns[ci].clone())
+            j_quals.push(plan.rec_alias.clone())
+        }
+    } else {
+        for ci in 0..cte_schema.columns.len() {
+            j_defs.push(cte_schema.columns[ci].clone())
+            j_quals.push(plan.rec_alias.clone())
+        }
+        for ci in 0..probe_scan.scope.schema.columns.len() {
+            j_defs.push(probe_scan.scope.schema.columns[ci].clone())
+            j_quals.push(probe_scan.scope.qualifiers[ci].clone())
+        }
+    }
+    let joined_scope = engine_expr.EvalScope {
+        schema: columnar.Schema.new(move j_defs)
+        qualifiers: move j_quals
+    }
+
+    let n_chunks = probe_scan.chunks.len()
+    let sq_cache = init_sq_cache(mut eng)
+    let fts_idx = eng.fts_indexes
+    let out_chunks: Vec<columnar.DataChunk> = []
+    let n_threads = std.tasks.Tasks.width()
+    if n_chunks >= 2u64 && n_threads > 1u64 && engine_core.shortcut_enabled(eng.settings, "parallel_scan") {
+        let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16u64)
+        let morsel_sz = std.num.max(n_chunks / (n_workers * 4u64), 1u64)
+        let disp = engine_core.MorselDispatcher.new(n_chunks, morsel_sz)
+        let w_res: Vec<CteProbeWorkerRes> = std.tasks.run_workers(
+            n_workers,
+            { _wid =>
+                let local_out: Vec<columnar.DataChunk> = []
+                let err_opt: Option<engine_core.Error> = .None
+                while disp.next_morsel() is .Some(mr) {
+                    for ci in mr.start..mr.end {
+                        match try cte_probe_process_chunk(
+                            arena, plan, idx, keyed_rows, cte_schema, joined_scope,
+                            probe_scan.chunks[ci], probe_col_idxs.view_of(), fts_idx, sq_cache, mut local_out,
+                        ) {
+                            .Ok(_) => {}
+                            .Err(e) => { err_opt = .Some(move e); break }
+                        }
+                    }
+                    disp.complete_rows(mr.len())
+                    if err_opt.is_some() { break }
+                }
+                if move err_opt is .Some(e) { CteProbeWorkerRes.Err(move e) } else { CteProbeWorkerRes.Ok(move local_out) }
+            },
+        )
+        for wr in move w_res {
+            match move wr {
+                .Err(e) => fail e
+                .Ok(lch) => {
+                    for ch in move lch { out_chunks.push(move ch) }
+                }
+            }
+        }
+    } else {
+        for ci in 0..n_chunks {
+            cte_probe_process_chunk(
+                arena, plan, idx, keyed_rows, cte_schema, joined_scope,
+                probe_scan.chunks[ci], probe_col_idxs.view_of(), fts_idx, sq_cache, mut out_chunks,
+            )?
+        }
+    }
+
+    let out_defs: Vec<columnar.ColumnDef> = Vec.with_capacity(plan.items.len())
+    for i in 0..plan.items.len() {
+        let it = plan.items[i]
+        let nm = if !it.alias.is_empty() { it.alias.clone() } else { expr_default_name(arena, it.expr, i) }
+        let ty = if !out_chunks.is_empty() && i < out_chunks[0].columns.len() {
+            out_chunks[0].columns[i].ty
+        } else if i < cte_schema.columns.len() {
+            cte_schema.columns[i].ty
+        } else {
+            columnar.LogicalType.Varchar
+        }
+        out_defs.push(columnar.ColumnDef { name: move nm, ty })
+    }
+    .Some(QueryResult {
+        schema: columnar.Schema.new(move out_defs)
+        chunks: move out_chunks
+        stats: QueryStats {}
+    })
+}
