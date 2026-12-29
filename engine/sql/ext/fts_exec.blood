@@ -1,0 +1,1131 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Embedded Full-Text Search (BM25 + Roaring + ObjectCache `.dfts` Segments)
+// ============================================================================
+
+
+priv fn bm25_doc_key_to_val(k: bm25.DocKey) -> columnar.Value {
+    match k {
+        .Int(n) => .Int64(n)
+        .Text(s) => .Varchar(s.clone())
+    }
+}
+
+priv fn save_fts_to_cache(
+    idx: bm25.Index,
+    cache: s3fifo.ObjectCache,
+    uri: str,
+) -> u64 needs { s3fifo.ObjectStore, std.sys.Clock } fails { engine_core.Error } {
+    let encoded = bm25.encode_segment(idx)
+    let sz = encoded.len()
+    let _ = try { cache.put(uri, encoded.view_of())? } catch { e => fail .Vfs(e) }
+    sz
+}
+
+priv fn load_fts_from_cache(
+    cache: s3fifo.ObjectCache,
+    uri: str,
+) -> bm25.Index needs { s3fifo.ObjectStore, std.sys.Clock, std.tasks.Tasks } fails { engine_core.Error } {
+    let raw = try { cache.read_all(uri)? } catch { e => fail .Vfs(e) }
+    try { bm25.decode_segment(raw.view_of())? } catch { e => fail .Ext { ext: "fts", message: e.message() } }
+}
+
+@derive(std.Json)
+priv struct W28FtsDocIdState {
+    next_id: i64
+    ids: Map<str, i64>
+    sigs: Map<str, str>
+}
+
+priv fn w28_fts_split_ident_parts(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let s = raw.trim()
+    if s.is_empty() { return out }
+    let b: [u8] = s
+    let cur = std.bytes.Bytes.new()
+    let in_q = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' {
+            if in_q && i + 1 < b.len() && b[i + 1] == '"' {
+                cur.push_byte('"')
+                i += 2
+                continue
+            }
+            in_q = !in_q
+            i += 1
+            continue
+        }
+        if c == '.' && !in_q {
+            let p = (cur.to_str() ?? "").trim()
+            if !p.is_empty() { out.push(move p) }
+            cur.clear()
+            i += 1
+            continue
+        }
+        cur.push_byte(c)
+        i += 1
+    }
+    let last = (cur.to_str() ?? "").trim()
+    if !last.is_empty() { out.push(move last) }
+    out
+}
+
+priv fn w28_fts_check_no_nested_schema(eng: Engine, raw_name: str) fails { engine_core.Error } {
+    let parts = w28_fts_split_ident_parts(raw_name)
+    if parts.len() >= 4 {
+        fail .Bind { message: "Binder Error: FTS does not support nested schemas yet" }
+    }
+    if parts.len() == 3 {
+        let k0 = Engine.table_key(parts[0])
+        let main_k = Engine.table_key(default_main_db_name(eng))
+        let is_cat = k0 == "MEMORY" || k0 == "TEMP" || k0 == "MAIN" || k0 == main_k
+            || eng.attached_dbs.contains(k0)
+            || eng.ducklakes.contains(k0)
+            || eng.sqlite_catalogs.contains(k0)
+        if !is_cat {
+            fail .Bind { message: "Binder Error: FTS does not support nested schemas yet" }
+        }
+    }
+}
+
+priv fn w28_fts_schema_prefix_from_parts(eng: Engine, raw_name: str) -> (str, str) {
+    let parts = w28_fts_split_ident_parts(raw_name)
+    if parts.len() == 3 {
+        ("${parts[0]}.fts_${parts[1]}_${parts[2]}", parts[0].clone())
+    } else if parts.len() == 2 {
+        ("fts_${parts[0]}_${parts[1]}", "")
+    } else if parts.len() == 1 {
+        ("fts_${eng.current_schema}_${parts[0]}", "")
+    } else {
+        ("fts_${eng.current_schema}_${engine_expr.strip_ident_quotes(raw_name.trim())}", "")
+    }
+}
+
+priv fn w28_fts_remove_triggers(mut eng: Engine, schema_prefix: str) {
+    let trig_base = if (try schema_prefix.find(".")).ok() is .Some(dp) && dp + 1 < schema_prefix.len() {
+        let v: view str = schema_prefix[(dp + 1)..schema_prefix.len()]
+        v.to_owned()
+    } else {
+        schema_prefix.clone()
+    }
+    let want_lo = uri_lower("__fts_${trig_base}_")
+    let drop_keys: Vec<str> = []
+    for tk in eng.triggers.keys_view() {
+        if eng.triggers.get_view(tk) is .Some(tr) {
+            if uri_lower(tr.name).starts_with(want_lo) {
+                drop_keys.push(tk.clone())
+            }
+        }
+    }
+    for dk in drop_keys {
+        let _ = eng.triggers.remove(dk)
+    }
+}
+
+priv fn w28_fts_register_triggers(mut eng: Engine, schema_prefix: str, tbl_name: str, db_cat: str, is_layered: bool) {
+    w28_fts_remove_triggers(mut eng, schema_prefix)
+    let trig_base = if (try schema_prefix.find(".")).ok() is .Some(dp) && dp + 1 < schema_prefix.len() {
+        let v: view str = schema_prefix[(dp + 1)..schema_prefix.len()]
+        v.to_owned()
+    } else {
+        schema_prefix.clone()
+    }
+    let key_pfx = if !db_cat.is_empty() { "${Engine.table_key(db_cat)}." } else { "" }
+    let specs: [(str, str); 20] = [
+        ("ai_00_docs", "INSERT"),
+        ("ai_10_dict_insert", "INSERT"),
+        ("ai_20_terms", "INSERT"),
+        ("ai_30_dict_df", "INSERT"),
+        ("ai_40_stats", "INSERT"),
+        ("ad_00_dict_df", "DELETE"),
+        ("ad_10_terms", "DELETE"),
+        ("ad_15_stats", "DELETE"),
+        ("ad_20_docs", "DELETE"),
+        ("ad_30_dict_prune", "DELETE"),
+        ("au_del_00_dict_df", "UPDATE"),
+        ("au_del_10_terms", "UPDATE"),
+        ("au_del_15_stats", "UPDATE"),
+        ("au_del_20_docs", "UPDATE"),
+        ("au_del_30_dict_prune", "UPDATE"),
+        ("au_ins_00_docs", "UPDATE"),
+        ("au_ins_10_dict_insert", "UPDATE"),
+        ("au_ins_20_terms", "UPDATE"),
+        ("au_ins_30_dict_df", "UPDATE"),
+        ("au_ins_40_stats", "UPDATE"),
+    ]
+    for sp in specs {
+        let tname = "__fts_${trig_base}_${sp.0}"
+        let tkey = "${key_pfx}${Engine.table_key(tname)}"
+        eng.triggers.insert(
+            tkey,
+            TriggerDef {
+                name: move tname
+                timing: "AFTER"
+                event: sp.1.clone()
+                update_cols: []
+                table: tbl_name.clone()
+                for_each_row: true
+                when_sql: ""
+                body_sql: "SELECT 1"
+            },
+        )
+    }
+    if is_layered {
+        let tname = "__fts_${trig_base}_term_stats_insert"
+        let tkey = "${key_pfx}${Engine.table_key(tname)}"
+        eng.triggers.insert(
+            tkey,
+            TriggerDef {
+                name: move tname
+                timing: "AFTER"
+                event: "INSERT"
+                update_cols: []
+                table: tbl_name.clone()
+                for_each_row: true
+                when_sql: ""
+                body_sql: "SELECT 1"
+            },
+        )
+        let tname2 = "__fts_${trig_base}_ai_19_term_prefixes"
+        let tkey2 = "${key_pfx}${Engine.table_key(tname2)}"
+        eng.triggers.insert(
+            tkey2,
+            TriggerDef {
+                name: move tname2
+                timing: "AFTER"
+                event: "INSERT"
+                update_cols: []
+                table: tbl_name.clone()
+                for_each_row: true
+                when_sql: ""
+                body_sql: "SELECT 1"
+            },
+        )
+        let tname3 = "__fts_${trig_base}_ai_19_raw_term_grams"
+        let tkey3 = "${key_pfx}${Engine.table_key(tname3)}"
+        eng.triggers.insert(
+            tkey3,
+            TriggerDef {
+                name: move tname3
+                timing: "AFTER"
+                event: "INSERT"
+                update_cols: []
+                table: tbl_name.clone()
+                for_each_row: true
+                when_sql: ""
+                body_sql: "SELECT 1"
+            },
+        )
+    }
+}
+
+priv fn w28_fts_utf8_char_count(s: str) -> i64 {
+    let n: i64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+priv fn w28_fts_utf8_prefix(s: str, max_chars: i64) -> str {
+    let sb: [u8] = s
+    let taken: i64 = 0
+    let bi: u64 = 0
+    while bi < sb.len() && taken < max_chars {
+        bi += 1
+        while bi < sb.len() && !s.is_char_boundary(bi) { bi += 1 }
+        taken += 1
+    }
+    let pv: view str = s[0..bi]
+    pv.to_owned()
+}
+
+priv fn w28_fts_trigram_count(s: str) -> i64 {
+    let rb: [u8] = s
+    if rb.len() < 3 { return 0 }
+    let seen: Set<str> = Set.new()
+    let bi: u64 = 0
+    while bi + 3 <= rb.len() {
+        if s.is_char_boundary(bi) && s.is_char_boundary(bi + 3) {
+            let gv: view str = s[bi..(bi + 3)]
+            let _ = seen.insert(gv.to_owned())
+        }
+        bi += 1
+    }
+    seen.len().to_i64()
+}
+
+priv fn w28_fts_postprocess_index(
+    mut eng: Engine,
+    tkey: str,
+    schema_prefix: str,
+    id_col_name: str,
+    text_col_names: [str],
+    is_incremental: bool,
+    is_layered: bool,
+    is_clustered: bool,
+    is_refresh: bool,
+) {
+    let fts_sc_key = Engine.table_key(schema_prefix)
+    let .Some(tbl_v) = eng.tables.get_cloned(tkey) else { return }
+    let .Some(id_idx) = tbl_v.schema.find_column(id_col_name) else { return }
+    let txt_idxs: Vec<u64> = []
+    for tc in text_col_names {
+        if tc == "*" {
+            for ci in 0..tbl_v.schema.len() {
+                if tbl_v.schema.columns[ci].ty is .Varchar { txt_idxs.push(ci) }
+            }
+        } else if tbl_v.schema.find_column(tc) is .Some(ti) {
+            txt_idxs.push(ti)
+        }
+    }
+
+    // 0. If a custom character-class ignore pattern was provided that does not strip '_',
+    //    preserve '_' in tokens by re-splitting with the exact character class (when unstemmed).
+    let (cfg_ign, stop_ign) = fts_load_cfg(eng, fts_sc_key)
+    if !cfg_ign.ignore_pat.is_empty() && cfg_ign.ignore_pat.starts_with("[") && !cfg_ign.ignore_pat.contains("_") && cfg_ign.stemmer == "none" {
+        let ip = cfg_ign.ignore_pat
+        if (try ip.find("]")).ok() is .Some(rb_pos) && rb_pos > 1 {
+            let cls_v: view str = ip[1..rb_pos]
+            let cls_s = cls_v.to_owned()
+            let cls_bytes: [u8] = cls_s
+            let term_id_map: Map<str, i64> = Map.new()
+            let dict_terms: Vec<str> = []
+            let dict_dfs: Vec<i64> = []
+            let posts_ign: Vec<(i64, i64, i64, i64)> = []
+            let doc_names: Vec<str> = []
+            let doc_lens: Vec<i64> = []
+            let total_len_ign: i64 = 0
+            let cur_d: i64 = 0
+            for ch in tbl_v.chunks {
+                for r in 0..ch.row_count {
+                    doc_names.push(ch.columns[id_idx].get_value(r).to_display_str())
+                    let dlen: i64 = 0
+                    let seen_dt: Set<i64> = Set.new()
+                    for fi in 0..txt_idxs.len() {
+                        let v = ch.columns[txt_idxs[fi]].get_value(r)
+                        let s = if v is .Null { "" } else { v.to_display_str() }
+                        let tok_b = std.bytes.Bytes.new()
+                        let pos_i: i64 = 0
+                        let sb: [u8] = s
+                        let bi: u64 = 0
+                        while bi <= sb.len() {
+                            let is_sep = if bi == sb.len() {
+                                true
+                            } else {
+                                let b = sb[bi]
+                                if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+                                    true
+                                } else {
+                                    for cb in cls_bytes { if cb == b { break true } } else { false }
+                                }
+                            }
+                            if is_sep {
+                                if !tok_b.is_empty() {
+                                    let raw_t = tok_b.to_str() ?? ""
+                                    let eff_t = if cfg_ign.lower { engine_expr.to_lower_ascii(raw_t) } else { raw_t }
+                                    if !eff_t.is_empty() && !stop_ign.contains(eff_t) {
+                                        let tid: i64 = match term_id_map.lookup(eff_t) {
+                                            .Some(e) => e
+                                            .None => {
+                                                let nt = dict_terms.len().to_i64()
+                                                term_id_map.insert(eff_t.clone(), nt)
+                                                dict_terms.push(eff_t.clone())
+                                                dict_dfs.push(0)
+                                                nt
+                                            }
+                                        }
+                                        if seen_dt.insert(tid) { dict_dfs[tid.to_u64()] += 1 }
+                                        posts_ign.push((cur_d, tid, fi.to_i64(), pos_i))
+                                        pos_i += 1
+                                        dlen += 1
+                                    }
+                                    tok_b = std.bytes.Bytes.new()
+                                }
+                            } else {
+                                tok_b.push_byte(sb[bi])
+                            }
+                            bi += 1
+                        }
+                    }
+                    doc_lens.push(dlen)
+                    total_len_ign += dlen
+                    cur_d += 1
+                }
+            }
+            let c_di = columnar.ColumnVector.with_capacity(.Int64, dict_terms.len())
+            let c_dt = columnar.ColumnVector.with_capacity(.Varchar, dict_terms.len())
+            let c_df = columnar.ColumnVector.with_capacity(.Int64, dict_terms.len())
+            for ti in 0..dict_terms.len() {
+                c_di.push_i64(ti.to_i64())
+                c_dt.push_str(dict_terms[ti].clone())
+                c_df.push_i64(dict_dfs[ti])
+            }
+            let dict_nm = "${schema_prefix}.dict"
+            eng.tables.insert(Engine.table_key(dict_nm), TableData {
+                name: move dict_nm
+                schema: columnar.Schema.new([
+                    columnar.ColumnDef { name: "termid", ty: .Int64 },
+                    columnar.ColumnDef { name: "term", ty: .Varchar },
+                    columnar.ColumnDef { name: "df", ty: .Int64 },
+                ])
+                chunks: chunkify(columnar.DataChunk.from_columns([move c_di, move c_dt, move c_df]))
+            })
+            let c_pd = columnar.ColumnVector.with_capacity(.Int64, posts_ign.len())
+            let c_pt = columnar.ColumnVector.with_capacity(.Int64, posts_ign.len())
+            let c_pf = columnar.ColumnVector.with_capacity(.Int64, posts_ign.len())
+            let c_pp = columnar.ColumnVector.with_capacity(.Int64, posts_ign.len())
+            for p in posts_ign {
+                c_pd.push_i64(p.0); c_pt.push_i64(p.1); c_pf.push_i64(p.2); c_pp.push_i64(p.3)
+            }
+            let t_nm = "${schema_prefix}.terms"
+            eng.tables.insert(Engine.table_key(t_nm), TableData {
+                name: move t_nm
+                schema: columnar.Schema.new([
+                    columnar.ColumnDef { name: "docid", ty: .Int64 },
+                    columnar.ColumnDef { name: "termid", ty: .Int64 },
+                    columnar.ColumnDef { name: "fieldid", ty: .Int64 },
+                    columnar.ColumnDef { name: "position", ty: .Int64 },
+                ])
+                chunks: chunkify(columnar.DataChunk.from_columns([move c_pd, move c_pt, move c_pf, move c_pp]))
+            })
+            let _ = (doc_names, doc_lens, total_len_ign)
+        }
+    }
+
+    // 1. Preserve docids across incremental updates when indexed text is unchanged
+    //    (new/changed rows get COALESCE(MAX(kept_docid) + 1, 0), matching DuckDB triggers)
+    let docid_remap: Map<i64, i64> = Map.new()
+    if is_incremental {
+        let prev_state: W28FtsDocIdState = if is_refresh {
+            match eng.settings.lookup("__FTS_DOCIDS__$fts_sc_key") {
+                .Some(js) => (try std.json.decode<W28FtsDocIdState>(js)).ok() ?? W28FtsDocIdState { next_id: 0, ids: Map.new(), sigs: Map.new() }
+                .None => W28FtsDocIdState { next_id: 0, ids: Map.new(), sigs: Map.new() }
+            }
+        } else {
+            W28FtsDocIdState { next_id: 0, ids: Map.new(), sigs: Map.new() }
+        }
+        let row_nms: Vec<str> = []
+        let row_sigs: Vec<str> = []
+        let row_kept: Vec<Option<i64>> = []
+        let max_kept: i64 = -1
+        for ch in tbl_v.chunks {
+            for r in 0..ch.row_count {
+                let nm = ch.columns[id_idx].get_value(r).to_display_str()
+                let sig_b = std.bytes.Bytes.new()
+                for ti in txt_idxs {
+                    let v = ch.columns[ti].get_value(r)
+                    if v is .Null { sig_b.push_str("\x00NULL\x1f") } else { sig_b.push_str(v.to_display_str()); sig_b.push_byte('\x1f') }
+                }
+                let sig = sig_b.to_str() ?? ""
+                let kept_id: Option<i64> = if is_refresh && prev_state.sigs.lookup(nm) == .Some(sig.clone()) {
+                    prev_state.ids.lookup(nm)
+                } else {
+                    .None
+                }
+                if kept_id is .Some(kid) && kid > max_kept {
+                    max_kept = kid
+                }
+                row_nms.push(move nm)
+                row_sigs.push(move sig)
+                row_kept.push(kept_id)
+            }
+        }
+        let next_id: i64 = max_kept + 1
+        let new_ids: Map<str, i64> = Map.new()
+        let new_sigs: Map<str, str> = Map.new()
+        for idx in 0..row_nms.len() {
+            let assigned: i64 = match row_kept[idx] {
+                .Some(kid) => kid
+                .None => {
+                    let a = next_id
+                    next_id += 1
+                    a
+                }
+            }
+            docid_remap.insert(idx.to_i64(), assigned)
+            new_ids.insert(row_nms[idx].clone(), assigned)
+            new_sigs.insert(row_nms[idx].clone(), row_sigs[idx].clone())
+        }
+        eng.settings.insert(
+            "__FTS_DOCIDS__$fts_sc_key",
+            std.json.encode(W28FtsDocIdState { next_id, ids: move new_ids, sigs: move new_sigs }),
+        )
+        // Remap docids in docs and terms
+        let docs_k = Engine.table_key("${schema_prefix}.docs")
+        if eng.tables.remove(docs_k) is .Some(dt) {
+            let new_chs: Vec<columnar.DataChunk> = []
+            for ch in dt.chunks {
+                let cols = ch.columns.clone()
+                if !cols.is_empty() {
+                    let c0 = columnar.ColumnVector.with_capacity(.Int64, ch.row_count)
+                    for r in 0..ch.row_count {
+                        let old_d = if ch.columns[0].get_value(r) is .Int64(iv) { iv } else { 0i64 }
+                        c0.push_i64(docid_remap.lookup(old_d) ?? old_d)
+                    }
+                    cols[0] = move c0
+                }
+                new_chs.push(columnar.DataChunk.from_columns(move cols))
+            }
+            eng.tables.insert(docs_k, TableData { name: dt.name, schema: dt.schema, chunks: move new_chs })
+        }
+        let terms_k = Engine.table_key("${schema_prefix}.terms")
+        if eng.tables.remove(terms_k) is .Some(tt) {
+            let new_chs: Vec<columnar.DataChunk> = []
+            for ch in tt.chunks {
+                let cols = ch.columns.clone()
+                if !cols.is_empty() {
+                    let c0 = columnar.ColumnVector.with_capacity(.Int64, ch.row_count)
+                    for r in 0..ch.row_count {
+                        let old_d = if ch.columns[0].get_value(r) is .Int64(iv) { iv } else { 0i64 }
+                        c0.push_i64(docid_remap.lookup(old_d) ?? old_d)
+                    }
+                    cols[0] = move c0
+                }
+                new_chs.push(columnar.DataChunk.from_columns(move cols))
+            }
+            eng.tables.insert(terms_k, TableData { name: tt.name, schema: tt.schema, chunks: move new_chs })
+        }
+    }
+
+    // 2. For layered_search=true, rebuild raw_dict, raw_term_grams, term_prefixes,
+    //    term_stats (with term_len, gram_count), term_stats_by_len, and terms(..., rawtermid)
+    if is_layered {
+        let (cfg, stop_set) = fts_load_cfg(eng, fts_sc_key)
+        let term_to_id: Map<str, i64> = Map.new()
+        if eng.tables.get_view(Engine.table_key("${schema_prefix}.dict")) is .Some(dt) {
+            for ch in dt.chunks {
+                for r in 0..ch.row_count {
+                    let tid = if ch.columns[0].get_value(r) is .Int64(iv) { iv } else { 0i64 }
+                    let tm = ch.columns[1].get_value(r).to_display_str()
+                    term_to_id.insert(move tm, tid)
+                }
+            }
+        }
+        let raw_to_id: Map<str, i64> = Map.new()
+        let raw_terms: Vec<str> = []
+        let raw_tids: Vec<i64> = []
+        let raw_dfs: Vec<i64> = []
+        let posts: Vec<(i64, i64, i64, i64, i64)> = []
+        let cur_doc: i64 = 0
+        for ch in tbl_v.chunks {
+            for r in 0..ch.row_count {
+                let eff_docid = docid_remap.lookup(cur_doc) ?? cur_doc
+                let seen_rt: Set<str> = Set.new()
+                for fi in 0..txt_idxs.len() {
+                    let v = ch.columns[txt_idxs[fi]].get_value(r)
+                    let f_txt = if v is .Null { "" } else { v.to_display_str() }
+                    let toks = if f_txt.is_empty() { [] } else { fts_analyze_tokens_cfg(f_txt, cfg, stop_set) }
+                    for at in toks {
+                        let tid = term_to_id.lookup(at.term) ?? 0i64
+                        let rkey = "${at.raw_term}\x1f$tid"
+                        let rid: i64 = match raw_to_id.lookup(rkey) {
+                            .Some(e) => e
+                            .None => {
+                                let nr = raw_terms.len().to_i64()
+                                raw_to_id.insert(rkey.clone(), nr)
+                                raw_terms.push(at.raw_term.clone())
+                                raw_tids.push(tid)
+                                raw_dfs.push(0)
+                                nr
+                            }
+                        }
+                        if seen_rt.insert(rkey) {
+                            raw_dfs[rid.to_u64()] += 1
+                        }
+                        posts.push((eff_docid, tid, fi.to_i64(), at.position, rid))
+                    }
+                }
+                cur_doc += 1
+            }
+        }
+        if cfg.cluster_terms && posts.len() > 1 {
+            posts.sort_by { a, b =>
+                if a.1 < b.1 { .Less }
+                else if a.1 > b.1 { .Greater }
+                else if a.0 < b.0 { .Less }
+                else if a.0 > b.0 { .Greater }
+                else if a.2 < b.2 { .Less }
+                else if a.2 > b.2 { .Greater }
+                else if a.3 < b.3 { .Less }
+                else if a.3 > b.3 { .Greater }
+                else { .Equal }
+            }
+        }
+        let c_td = columnar.ColumnVector.with_capacity(.Int64, posts.len())
+        let c_tt = columnar.ColumnVector.with_capacity(.Int64, posts.len())
+        let c_tf = columnar.ColumnVector.with_capacity(.Int64, posts.len())
+        let c_tp = columnar.ColumnVector.with_capacity(.Int64, posts.len())
+        let c_tr = columnar.ColumnVector.with_capacity(.Int64, posts.len())
+        for p in posts {
+            c_td.push_i64(p.0)
+            c_tt.push_i64(p.1)
+            c_tf.push_i64(p.2)
+            c_tp.push_i64(p.3)
+            c_tr.push_i64(p.4)
+        }
+        let terms_nm = "${schema_prefix}.terms"
+        eng.tables.insert(Engine.table_key(terms_nm), TableData {
+            name: move terms_nm
+            schema: columnar.Schema.new([
+                columnar.ColumnDef { name: "docid", ty: .Int64 },
+                columnar.ColumnDef { name: "termid", ty: .Int64 },
+                columnar.ColumnDef { name: "fieldid", ty: .Int64 },
+                columnar.ColumnDef { name: "position", ty: .Int64 },
+                columnar.ColumnDef { name: "rawtermid", ty: .Int64 },
+            ])
+            chunks: chunkify(columnar.DataChunk.from_columns([move c_td, move c_tt, move c_tf, move c_tp, move c_tr]))
+        })
+        let c_rid = columnar.ColumnVector.with_capacity(.Int64, raw_terms.len())
+        let c_rtid = columnar.ColumnVector.with_capacity(.Int64, raw_terms.len())
+        let c_rtm = columnar.ColumnVector.with_capacity(.Varchar, raw_terms.len())
+        let c_rdf = columnar.ColumnVector.with_capacity(.Int64, raw_terms.len())
+        let c_rg_g = columnar.ColumnVector.with_capacity(.Varchar, raw_terms.len() * 2)
+        let c_rg_id = columnar.ColumnVector.with_capacity(.Int64, raw_terms.len() * 2)
+        let c_tp_len = columnar.ColumnVector.with_capacity(.Int64, raw_terms.len() * 4)
+        let c_tp_pfx = columnar.ColumnVector.with_capacity(.Varchar, raw_terms.len() * 4)
+        let c_tp_rid = columnar.ColumnVector.with_capacity(.Int64, raw_terms.len() * 4)
+        for ri in 0..raw_terms.len() {
+            c_rid.push_i64(ri.to_i64())
+            c_rtid.push_i64(raw_tids[ri])
+            c_rtm.push_str(raw_terms[ri].clone())
+            c_rdf.push_i64(raw_dfs[ri])
+            let rt = raw_terms[ri]
+            let clen = w28_fts_utf8_char_count(rt)
+            let max_p = if clen < 3 { clen } else { 3i64 }
+            let plen: i64 = 2
+            while plen <= max_p {
+                c_tp_len.push_i64(plen)
+                c_tp_pfx.push_str(w28_fts_utf8_prefix(rt, plen))
+                c_tp_rid.push_i64(ri.to_i64())
+                plen += 1
+            }
+            let rb: [u8] = rt
+            if rb.len() >= 3 {
+                let seen_g: Set<str> = Set.new()
+                let bi: u64 = 0
+                while bi + 3 <= rb.len() {
+                    if rt.is_char_boundary(bi) && rt.is_char_boundary(bi + 3) {
+                        let gv: view str = rt[bi..(bi + 3)]
+                        let gs = gv.to_owned()
+                        if seen_g.insert(gs.clone()) {
+                            c_rg_g.push_str(move gs)
+                            c_rg_id.push_i64(ri.to_i64())
+                        }
+                    }
+                    bi += 1
+                }
+            }
+        }
+        let rd_nm = "${schema_prefix}.raw_dict"
+        eng.tables.insert(Engine.table_key(rd_nm), TableData {
+            name: move rd_nm
+            schema: columnar.Schema.new([
+                columnar.ColumnDef { name: "rawtermid", ty: .Int64 },
+                columnar.ColumnDef { name: "termid", ty: .Int64 },
+                columnar.ColumnDef { name: "raw_term", ty: .Varchar },
+                columnar.ColumnDef { name: "df", ty: .Int64 },
+            ])
+            chunks: chunkify(columnar.DataChunk.from_columns([move c_rid, move c_rtid, move c_rtm, move c_rdf]))
+        })
+        let rg_nm = "${schema_prefix}.raw_term_grams"
+        eng.tables.insert(Engine.table_key(rg_nm), TableData {
+            name: move rg_nm
+            schema: columnar.Schema.new([
+                columnar.ColumnDef { name: "gram", ty: .Varchar },
+                columnar.ColumnDef { name: "rawtermid", ty: .Int64 },
+            ])
+            chunks: chunkify(columnar.DataChunk.from_columns([move c_rg_g, move c_rg_id]))
+        })
+        let tp_nm = "${schema_prefix}.term_prefixes"
+        eng.tables.insert(Engine.table_key(tp_nm), TableData {
+            name: move tp_nm
+            schema: columnar.Schema.new([
+                columnar.ColumnDef { name: "prefix_len", ty: .Int64 },
+                columnar.ColumnDef { name: "prefix", ty: .Varchar },
+                columnar.ColumnDef { name: "rawtermid", ty: .Int64 },
+            ])
+            chunks: chunkify(columnar.DataChunk.from_columns([move c_tp_len, move c_tp_pfx, move c_tp_rid]))
+        })
+        // Upgrade term_stats with term_len & gram_count, and build term_stats_by_len
+        let ts_k = Engine.table_key("${schema_prefix}.term_stats")
+        if eng.tables.get_view(ts_k) is .Some(tst) {
+            let ts_rows: Vec<(i64, str, i64, i64, i64, i64)> = []
+            for ch in tst.chunks {
+                for r in 0..ch.row_count {
+                    let tid = if ch.columns[0].get_value(r) is .Int64(iv) { iv } else { 0i64 }
+                    let tm = ch.columns[1].get_value(r).to_display_str()
+                    let df_v = if ch.columns[2].get_value(r) is .Int64(iv) { iv } else { 0i64 }
+                    let cf_v = if ch.columns.len() >= 4 && ch.columns[3].get_value(r) is .Int64(iv) { iv } else { df_v }
+                    let tlen = w28_fts_utf8_char_count(tm)
+                    let gcnt = w28_fts_trigram_count(tm)
+                    ts_rows.push((tid, move tm, df_v, cf_v, tlen, gcnt))
+                }
+            }
+            let c_ts_id = columnar.ColumnVector.with_capacity(.Int64, ts_rows.len())
+            let c_ts_tm = columnar.ColumnVector.with_capacity(.Varchar, ts_rows.len())
+            let c_ts_df = columnar.ColumnVector.with_capacity(.Int64, ts_rows.len())
+            let c_ts_cf = columnar.ColumnVector.with_capacity(.Int64, ts_rows.len())
+            let c_ts_tl = columnar.ColumnVector.with_capacity(.Int64, ts_rows.len())
+            let c_ts_gc = columnar.ColumnVector.with_capacity(.Int64, ts_rows.len())
+            for tr in ts_rows {
+                c_ts_id.push_i64(tr.0)
+                c_ts_tm.push_str(tr.1.clone())
+                c_ts_df.push_i64(tr.2)
+                c_ts_cf.push_i64(tr.3)
+                c_ts_tl.push_i64(tr.4)
+                c_ts_gc.push_i64(tr.5)
+            }
+            eng.tables.insert(ts_k, TableData {
+                name: "${schema_prefix}.term_stats"
+                schema: columnar.Schema.new([
+                    columnar.ColumnDef { name: "termid", ty: .Int64 },
+                    columnar.ColumnDef { name: "term", ty: .Varchar },
+                    columnar.ColumnDef { name: "df", ty: .Int64 },
+                    columnar.ColumnDef { name: "cf", ty: .Int64 },
+                    columnar.ColumnDef { name: "term_len", ty: .Int64 },
+                    columnar.ColumnDef { name: "gram_count", ty: .Int64 },
+                ])
+                chunks: chunkify(columnar.DataChunk.from_columns([move c_ts_id, move c_ts_tm, move c_ts_df, move c_ts_cf, move c_ts_tl, move c_ts_gc]))
+            })
+            if ts_rows.len() > 1 {
+                ts_rows.sort_by { a, b =>
+                    if a.4 < b.4 { .Less }
+                    else if a.4 > b.4 { .Greater }
+                    else if a.0 < b.0 { .Less }
+                    else if a.0 > b.0 { .Greater }
+                    else { .Equal }
+                }
+            }
+            let c_bl_tl = columnar.ColumnVector.with_capacity(.Int64, ts_rows.len())
+            let c_bl_id = columnar.ColumnVector.with_capacity(.Int64, ts_rows.len())
+            let c_bl_tm = columnar.ColumnVector.with_capacity(.Varchar, ts_rows.len())
+            let c_bl_df = columnar.ColumnVector.with_capacity(.Int64, ts_rows.len())
+            let c_bl_cf = columnar.ColumnVector.with_capacity(.Int64, ts_rows.len())
+            let c_bl_gc = columnar.ColumnVector.with_capacity(.Int64, ts_rows.len())
+            for tr in ts_rows {
+                c_bl_tl.push_i64(tr.4)
+                c_bl_id.push_i64(tr.0)
+                c_bl_tm.push_str(tr.1.clone())
+                c_bl_df.push_i64(tr.2)
+                c_bl_cf.push_i64(tr.3)
+                c_bl_gc.push_i64(tr.5)
+            }
+            let bl_nm = "${schema_prefix}.term_stats_by_len"
+            eng.tables.insert(Engine.table_key(bl_nm), TableData {
+                name: move bl_nm
+                schema: columnar.Schema.new([
+                    columnar.ColumnDef { name: "term_len", ty: .Int64 },
+                    columnar.ColumnDef { name: "termid", ty: .Int64 },
+                    columnar.ColumnDef { name: "term", ty: .Varchar },
+                    columnar.ColumnDef { name: "df", ty: .Int64 },
+                    columnar.ColumnDef { name: "cf", ty: .Int64 },
+                    columnar.ColumnDef { name: "gram_count", ty: .Int64 },
+                ])
+                chunks: chunkify(columnar.DataChunk.from_columns([move c_bl_tl, move c_bl_id, move c_bl_tm, move c_bl_df, move c_bl_cf, move c_bl_gc]))
+            })
+        }
+    }
+
+    // 3. For incremental=true + cluster_terms=true, store postings in __terms_storage and expose `terms` as a VIEW
+    let terms_k_final = Engine.table_key("${schema_prefix}.terms")
+    let stor_k_final = Engine.table_key("${schema_prefix}.__terms_storage")
+    if is_incremental && is_clustered {
+        if eng.tables.remove(terms_k_final) is .Some(tt_stor) {
+            eng.tables.insert(
+                stor_k_final,
+                TableData { name: "${schema_prefix}.__terms_storage", schema: tt_stor.schema, chunks: tt_stor.chunks },
+            )
+            let vsql = "SELECT * FROM \"$schema_prefix\".\"__terms_storage\""
+            if (try sqlparser.parse_sql(vsql)).ok() is .Some(vp) {
+                if vp.stmt is .Query(vqid) {
+                    eng.views.insert(
+                        terms_k_final.clone(),
+                        ViewDef { name: "${schema_prefix}.terms", arena: vp.arena, query: vqid },
+                    )
+                    eng.settings.insert("__VIEW_SQL__$terms_k_final", "CREATE VIEW \"$schema_prefix\".\"terms\" AS $vsql;")
+                }
+            }
+        }
+    } else {
+        let _ = eng.views.remove(terms_k_final)
+        let _ = eng.settings.remove("__VIEW_SQL__$terms_k_final")
+        let _ = eng.tables.remove(stor_k_final)
+    }
+}
+
+priv fn w28_fts_validate_inc_ids(eng: Engine, tkey: str) fails { engine_core.Error } {
+    let .Some(aj) = eng.settings.lookup("__FTS_INC_TBL__$tkey") else { return }
+    let .Some(args) = (try std.json.decode<Vec<str>>(aj)).ok() else { return }
+    if args.len() < 2 { return }
+    let id_col_name = engine_expr.strip_ident_quotes(fts_unquote_sql_str(args[1]).trim())
+    let .Some(t) = eng.tables.get_view(tkey) else { return }
+    let .Some(id_ci) = t.schema.find_column(id_col_name) else { return }
+    let seen_ids: Set<str> = Set.new()
+    for ch in t.chunks {
+        for r in 0..ch.row_count {
+            let iv = ch.columns[id_ci].get_value(r)
+            if iv is .Null {
+                fail .Exec { message: "Constraint Error: NOT NULL constraint failed: $id_col_name" }
+            }
+            let is_s = iv.to_display_str()
+            if !seen_ids.insert(move is_s) {
+                fail .Exec { message: "Constraint Error: Duplicate document id in incremental FTS index" }
+            }
+        }
+    }
+}
+
+priv fn w28_fts_quote_schema_prefix(schema_prefix: str) -> str {
+    let parts = schema_prefix.split(".")
+    let out = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        if i > 0 { out.push_byte('.') }
+        let p = engine_expr.strip_ident_quotes(parts[i].trim()).replace("\"", "\"\"")
+        out.push_byte('"')
+        out.push_str(p)
+        out.push_byte('"')
+    }
+    out.to_str() ?? schema_prefix.clone()
+}
+
+priv fn w28_fts_register_macros(
+    mut eng: Engine,
+    schema_prefix: str,
+    is_layered: bool,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let qsc = w28_fts_quote_schema_prefix(schema_prefix)
+    let call_sc = "\"__fts_call__${schema_prefix.replace("\"", "\"\"")}\""
+    let (cfg_m, _swm) = fts_load_cfg(eng, Engine.table_key(schema_prefix))
+    let tok_lit = cfg_m.tokenizer.replace("'", "''")
+    let ign_lit = cfg_m.ignore_pat.replace("'", "''")
+    let strip_lit = if cfg_m.strip_accents { "true" } else { "false" }
+    let lower_lit = if cfg_m.lower { "true" } else { "false" }
+    let tspan_sql = "CREATE OR REPLACE MACRO $qsc.tokenize_spans(s) AS CASE WHEN (s) IS NULL THEN NULL ELSE fts_tokenize_spans(CAST(s AS VARCHAR), '$tok_lit', '$ign_lit', $strip_lit, $lower_lit) END"
+    let tok_sql = "CREATE OR REPLACE MACRO $qsc.tokenize(s) AS CASE WHEN (s) IS NULL THEN NULL ELSE fts_tokenize(CAST(s AS VARCHAR), '$tok_lit', '$ign_lit', $strip_lit, $lower_lit) END"
+    let ddls: Vec<str> = [
+        "CREATE OR REPLACE MACRO $qsc.analyze_text(s) AS TABLE SELECT raw_term, term, CAST(position AS UINTEGER) AS position, CAST(position_increment AS UINTEGER) AS position_increment, CAST(position_length AS UINTEGER) AS position_length, CAST(start_offset AS UINTEGER) AS start_offset, CAST(end_offset AS UINTEGER) AS end_offset, token_type FROM $call_sc.analyze_text(s) WHERE (s) IS NOT NULL",
+        move tspan_sql,
+        move tok_sql,
+        "CREATE OR REPLACE MACRO $qsc.highlight(text_arg, query_string, open_tag := '<b>', close_tag := '</b>', query_mode := 'standard') AS (SELECT docname FROM $call_sc.search_layered_bm25(json_object('__fts_op', 'highlight', 'text', text_arg, 'q', query_string, 'q_is_null', (query_string) IS NULL, 'open_tag', open_tag, 'close_tag', close_tag, 'query_mode', query_mode)))",
+        "CREATE OR REPLACE MACRO $qsc.snippet(text_arg, query_string, open_tag := '<b>', close_tag := '</b>', ellipsis := '...', max_tokens := 64, query_mode := 'standard') AS (SELECT docname FROM $call_sc.search_layered_bm25(json_object('__fts_op', 'snippet', 'text', text_arg, 'q', query_string, 'q_is_null', (query_string) IS NULL, 'open_tag', open_tag, 'close_tag', close_tag, 'ellipsis', ellipsis, 'max_tokens_type', typeof(max_tokens), 'max_tokens_val', CAST(max_tokens AS VARCHAR), 'query_mode', query_mode)))",
+        "CREATE OR REPLACE MACRO $qsc.match_bm25(docname, query_string, fields := NULL, k := 1.2, b := 0.75, conjunctive := 0, field_weights := NULL, field_b := NULL, scoring_model := 'bm25f', tie_breaker := 0.0) AS (SELECT score FROM $call_sc.search_layered_bm25(json_object('__fts_op', 'match_bm25', 'doc', CAST(docname AS VARCHAR), 'doc_is_null', (docname) IS NULL, 'q', query_string, 'q_is_null', (query_string) IS NULL, 'fields', fields, 'k', k, 'b', b, 'conjunctive', conjunctive, 'field_weights', CAST(field_weights AS VARCHAR), 'field_b', CAST(field_b AS VARCHAR), 'scoring_model', scoring_model, 'scoring_model_is_null', (scoring_model) IS NULL, 'tie_breaker', tie_breaker, 'tie_breaker_str', CAST(tie_breaker AS VARCHAR))))",
+    ]
+    if is_layered {
+        ddls.push("CREATE OR REPLACE MACRO $qsc.__search_layered_bm25_non_pattern(query_string) AS TABLE SELECT * FROM $call_sc.search_layered_bm25(query_string)")
+        ddls.push("CREATE OR REPLACE MACRO $qsc.search_layered_bm25(query_string, fields := NULL, top_k := 50, k := 1.2, b := 0.75, term_limit := 32, max_df_ratio := 0.15, max_df := 50000, enable_prefix := true, enable_substring := true, enable_fuzzy := true, enable_short_fuzzy := true, expand_exact_terms := false, query_mode := 'standard', field_weights := NULL, field_b := NULL, scoring_model := 'bm25f', tie_breaker := 0.0, near_distance := 10, conjunctive := 0) AS TABLE SELECT * FROM $call_sc.search_layered_bm25(json_object('__fts_op', 'search', 'q', query_string, 'q_is_null', (query_string) IS NULL, 'fields', fields, 'top_k', top_k, 'k', k, 'b', b, 'term_limit', term_limit, 'max_df_ratio', max_df_ratio, 'max_df', max_df, 'enable_prefix', enable_prefix, 'enable_substring', enable_substring, 'enable_fuzzy', enable_fuzzy, 'enable_short_fuzzy', enable_short_fuzzy, 'expand_exact_terms', expand_exact_terms, 'query_mode', query_mode, 'field_weights', CAST(field_weights AS VARCHAR), 'field_b', CAST(field_b AS VARCHAR), 'scoring_model', scoring_model, 'scoring_model_is_null', (scoring_model) IS NULL, 'tie_breaker', tie_breaker, 'tie_breaker_str', CAST(tie_breaker AS VARCHAR), 'near_distance_type', typeof(near_distance), 'near_distance_val', CAST(near_distance AS VARCHAR), 'conjunctive', conjunctive))")
+        ddls.push("CREATE OR REPLACE MACRO $qsc.search_layered_bm25_query(query_json, fields := NULL, top_k := 50, k := 1.2, b := 0.75, term_limit := 32, max_df_ratio := 0.15, max_df := 50000, enable_prefix := true, enable_substring := true, enable_fuzzy := true, enable_short_fuzzy := true, expand_exact_terms := false, query_mode := 'standard', field_weights := NULL, field_b := NULL, scoring_model := 'bm25f', tie_breaker := 0.0, near_distance := 10, conjunctive := 0, max_leaf_clauses := 1024, max_boolean_depth := 64) AS TABLE SELECT * FROM $call_sc.search_layered_bm25_query(json_object('__fts_op', 'search', 'q', CAST(query_json AS VARCHAR), 'q_is_null', (query_json) IS NULL, 'fields', fields, 'top_k', top_k, 'k', k, 'b', b, 'term_limit', term_limit, 'max_df_ratio', max_df_ratio, 'max_df', max_df, 'enable_prefix', enable_prefix, 'enable_substring', enable_substring, 'enable_fuzzy', enable_fuzzy, 'enable_short_fuzzy', enable_short_fuzzy, 'expand_exact_terms', expand_exact_terms, 'query_mode', query_mode, 'field_weights', CAST(field_weights AS VARCHAR), 'field_b', CAST(field_b AS VARCHAR), 'scoring_model', scoring_model, 'scoring_model_is_null', (scoring_model) IS NULL, 'tie_breaker', tie_breaker, 'tie_breaker_str', CAST(tie_breaker AS VARCHAR), 'near_distance_type', typeof(near_distance), 'near_distance_val', CAST(near_distance AS VARCHAR), 'conjunctive', conjunctive, 'max_leaf_clauses_type', typeof(max_leaf_clauses), 'max_leaf_clauses_val', CAST(max_leaf_clauses AS VARCHAR), 'max_leaf_clauses_is_null', (max_leaf_clauses) IS NULL, 'max_boolean_depth_type', typeof(max_boolean_depth), 'max_boolean_depth_val', CAST(max_boolean_depth AS VARCHAR), 'max_boolean_depth_is_null', (max_boolean_depth) IS NULL))")
+        ddls.push("CREATE OR REPLACE MACRO $qsc.match_layered_bm25(docname, query_string, fields := NULL, k := 1.2, b := 0.75, term_limit := 32, max_df_ratio := 0.15, max_df := 50000, enable_prefix := true, enable_substring := true, enable_fuzzy := true, enable_short_fuzzy := true, expand_exact_terms := false, query_mode := 'standard', field_weights := NULL, field_b := NULL, scoring_model := 'bm25f', tie_breaker := 0.0, near_distance := 10, conjunctive := 0) AS (SELECT score FROM $call_sc.search_layered_bm25(json_object('__fts_op', 'match_layered', 'doc', CAST(docname AS VARCHAR), 'doc_is_null', (docname) IS NULL, 'q', query_string, 'q_is_null', (query_string) IS NULL, 'fields', fields, 'k', k, 'b', b, 'term_limit', term_limit, 'max_df_ratio', max_df_ratio, 'max_df', max_df, 'enable_prefix', enable_prefix, 'enable_substring', enable_substring, 'enable_fuzzy', enable_fuzzy, 'enable_short_fuzzy', enable_short_fuzzy, 'expand_exact_terms', expand_exact_terms, 'query_mode', query_mode, 'field_weights', CAST(field_weights AS VARCHAR), 'field_b', CAST(field_b AS VARCHAR), 'scoring_model', scoring_model, 'scoring_model_is_null', (scoring_model) IS NULL, 'tie_breaker', tie_breaker, 'tie_breaker_str', CAST(tie_breaker AS VARCHAR), 'near_distance_type', typeof(near_distance), 'near_distance_val', CAST(near_distance AS VARCHAR), 'conjunctive', conjunctive)))")
+        ddls.push("CREATE OR REPLACE MACRO $qsc.match_layered_bm25_query(docname, query_json, fields := NULL, k := 1.2, b := 0.75, term_limit := 32, max_df_ratio := 0.15, max_df := 50000, enable_prefix := true, enable_substring := true, enable_fuzzy := true, enable_short_fuzzy := true, expand_exact_terms := false, query_mode := 'standard', field_weights := NULL, field_b := NULL, scoring_model := 'bm25f', tie_breaker := 0.0, near_distance := 10, conjunctive := 0, max_leaf_clauses := 1024, max_boolean_depth := 64) AS (SELECT score FROM $call_sc.search_layered_bm25_query(json_object('__fts_op', 'match_layered', 'doc', CAST(docname AS VARCHAR), 'doc_is_null', (docname) IS NULL, 'q', CAST(query_json AS VARCHAR), 'q_is_null', (query_json) IS NULL, 'fields', fields, 'k', k, 'b', b, 'term_limit', term_limit, 'max_df_ratio', max_df_ratio, 'max_df', max_df, 'enable_prefix', enable_prefix, 'enable_substring', enable_substring, 'enable_fuzzy', enable_fuzzy, 'enable_short_fuzzy', enable_short_fuzzy, 'expand_exact_terms', expand_exact_terms, 'query_mode', query_mode, 'field_weights', CAST(field_weights AS VARCHAR), 'field_b', CAST(field_b AS VARCHAR), 'scoring_model', scoring_model, 'scoring_model_is_null', (scoring_model) IS NULL, 'tie_breaker', tie_breaker, 'tie_breaker_str', CAST(tie_breaker AS VARCHAR), 'near_distance_type', typeof(near_distance), 'near_distance_val', CAST(near_distance AS VARCHAR), 'conjunctive', conjunctive, 'max_leaf_clauses_type', typeof(max_leaf_clauses), 'max_leaf_clauses_val', CAST(max_leaf_clauses AS VARCHAR), 'max_leaf_clauses_is_null', (max_leaf_clauses) IS NULL, 'max_boolean_depth_type', typeof(max_boolean_depth), 'max_boolean_depth_val', CAST(max_boolean_depth AS VARCHAR), 'max_boolean_depth_is_null', (max_boolean_depth) IS NULL)))")
+    }
+    for sql in ddls {
+        if (try eng.execute_sql(sql)).is_err() {}
+    }
+}
+
+priv fn w28_fts_drop_macros(mut eng: Engine, fts_sc_key: str) {
+    let pref = "__MACRO__${fts_sc_key}."
+    let to_rm: Vec<str> = []
+    for k in eng.settings.keys_view() {
+        if k.starts_with(pref) {
+            to_rm.push(k.clone())
+        }
+    }
+    for k in to_rm {
+        let _ = eng.settings.remove(k)
+    }
+}
+
+priv fn w28_fts_run_create(
+    mut eng: Engine,
+    args: [str],
+    is_refresh: bool,
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    if args.len() < 3 {
+        fail .Bind { message: "PRAGMA create_fts_index(table, id_col, text_col1, ...) requires at least 3 arguments" }
+    }
+    let raw_tbl_name = fts_unquote_sql_str(args[0])
+    w28_fts_check_no_nested_schema(eng, raw_tbl_name)?
+    let tbl_name = engine_expr.strip_ident_quotes(raw_tbl_name.trim())
+    let id_col_name = engine_expr.strip_ident_quotes(fts_unquote_sql_str(args[1]).trim())
+    let text_col_names: Vec<str> = []
+    let is_incremental = false
+    let is_layered = false
+    let is_clustered = false
+    let clean_args: Vec<str> = []
+    for ai in 0..args.len() {
+        let a = args[ai]
+        if ai >= 2 && (try a.find("=")).ok() is .Some(eq_pos) && eq_pos > 0 {
+            let k_v: view str = a[0..eq_pos]
+            let v_v: view str = a[(eq_pos + 1)..a.len()]
+            let k = sqlparser.to_upper_ascii(k_v.to_owned().trim())
+            let v_raw = v_v.to_owned().trim()
+            let val_s = fts_unquote_sql_str(v_raw)
+            if k == "INCREMENTAL" {
+                is_incremental = fts_parse_bool_opt(val_s, false)
+            } else if k == "LAYERED_SEARCH" {
+                is_layered = fts_parse_bool_opt(val_s, false)
+            } else if k == "CLUSTER_TERMS" {
+                is_clustered = fts_parse_bool_opt(val_s, false)
+            } else if k == "STOPWORDS" {
+                let sw_lo = uri_lower(val_s.trim())
+                if sw_lo != "english" && sw_lo != "none" && sw_lo != "false" && sw_lo != "0" && !sw_lo.is_empty() {
+                    w28_fts_check_no_nested_schema(eng, val_s)?
+                }
+            }
+            if k == "IGNORE" && v_raw.starts_with("'") && v_raw.ends_with("'") && v_raw.contains("''") {
+                let inner_v: view str = v_raw[1..(v_raw.len() - 1)]
+                let unesc = inner_v.to_owned().replace("''", "'")
+                clean_args.push("${k_v.to_owned()}='$unesc'")
+            } else {
+                clean_args.push(a.clone())
+            }
+        } else {
+            if ai >= 2 {
+                let cn = engine_expr.strip_ident_quotes(fts_unquote_sql_str(a).trim())
+                if !cn.is_empty() { text_col_names.push(move cn) }
+            }
+            clean_args.push(a.clone())
+        }
+    }
+    let tkey = resolve_table_key(eng, tbl_name)
+    if is_incremental && !is_refresh {
+        if target_storage_ver_prior_to_2_0(eng, tbl_name) {
+            fail .Bind { message: "Binder Error: incremental FTS indexes require trigger support (storage version v2.0.0 or higher)" }
+        }
+        let id_up = sqlparser.to_upper_ascii(id_col_name)
+        let is_nn = match eng.table_not_nulls.get_view(tkey) {
+            .Some(nns) => {
+                for ni in 0..nns.len() { if sqlparser.to_upper_ascii(nns[ni]) == id_up { break true } } else { false }
+            }
+            .None => false
+        }
+        let is_pk = match eng.table_pks.get_view(tkey) {
+            .Some(pks) => {
+                for pi in 0..pks.len() { if sqlparser.to_upper_ascii(pks[pi]) == id_up { break true } } else { false }
+            }
+            .None => false
+        }
+        if !is_nn && !is_pk {
+            fail .Bind { message: "Binder Error: incremental FTS indexes require the document id column to be NOT NULL" }
+        }
+        if eng.tables.get_view(tkey) is .Some(t) {
+            if t.schema.find_column(id_col_name) is .Some(id_ci) {
+                let seen_ids: Set<str> = Set.new()
+                for ch in t.chunks {
+                    for r in 0..ch.row_count {
+                        let iv = ch.columns[id_ci].get_value(r)
+                        if iv is .Null {
+                            fail .Bind { message: "Binder Error: incremental FTS indexes require the document id column to be NOT NULL" }
+                        }
+                        let is_s = iv.to_display_str()
+                        if !seen_ids.insert(move is_s) {
+                            fail .Bind { message: "Constraint Error: Duplicate document id in table '$tbl_name'" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if is_refresh {
+        clean_args.push("overwrite=true")
+    }
+    let res = exec_create_fts_index_v27(mut eng, clean_args.view_of())?
+    let (schema_prefix, db_cat) = w28_fts_schema_prefix_from_parts(eng, raw_tbl_name)
+    w28_fts_postprocess_index(
+        mut eng,
+        tkey,
+        schema_prefix,
+        id_col_name,
+        text_col_names.view_of(),
+        is_incremental,
+        is_layered,
+        is_clustered,
+        is_refresh,
+    )
+    if !is_refresh {
+        if !is_layered {
+            let stale_layered: [str; 6] = ["term_stats", "term_stats_by_len", "term_grams", "term_prefixes", "raw_dict", "raw_term_grams"]
+            for slt in stale_layered {
+                let _ = eng.tables.remove(Engine.table_key("${schema_prefix}.$slt"))
+            }
+            w28_fts_drop_macros(mut eng, Engine.table_key(schema_prefix))
+        }
+        w28_fts_register_macros(mut eng, schema_prefix, is_layered)
+    }
+    if is_incremental {
+        if !is_refresh {
+            w28_fts_register_triggers(mut eng, schema_prefix, tbl_name, db_cat, is_layered)
+            let saved_args: Vec<str> = []
+            for a in clean_args { saved_args.push(a.clone()) }
+            eng.settings.insert("__FTS_INC_TBL__$tkey", std.json.encode(saved_args))
+        }
+    } else {
+        w28_fts_remove_triggers(mut eng, schema_prefix)
+        let _ = eng.settings.remove("__FTS_INC_TBL__$tkey")
+        let _ = eng.settings.remove("__FTS_DOCIDS__${Engine.table_key(schema_prefix)}")
+    }
+    res
+}
+
+priv fn w28_fts_refresh_incremental(
+    mut eng: Engine,
+    tkey: str,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let .Some(aj) = eng.settings.lookup("__FTS_INC_TBL__$tkey") else { return }
+    let .Some(args) = (try std.json.decode<Vec<str>>(aj)).ok() else { return }
+    if (try w28_fts_run_create(mut eng, args.view_of(), true)).is_err() {}
+}
+
+priv fn exec_fts_pragma(
+    mut eng: Engine,
+    name: str,
+    args: [str],
+) -> Option<QueryResult> needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    if name == "CREATE_FTS_INDEX" {
+        return .Some(w28_fts_run_create(mut eng, args, false)?)
+    }
+    if name == "DROP_FTS_INDEX" {
+        if args.is_empty() { fail .Bind { message: "PRAGMA drop_fts_index(table) requires table name" } }
+        let raw_t = fts_unquote_sql_str(args[0])
+        w28_fts_check_no_nested_schema(eng, raw_t)?
+        let clean_t = engine_expr.strip_ident_quotes(raw_t.trim())
+        let (schema_prefix, _) = w28_fts_schema_prefix_from_parts(eng, raw_t)
+        let fts_sc_key = Engine.table_key(schema_prefix)
+        let sub_tbls: [str; 14] = ["docs", "dict", "terms", "__terms_storage", "stats", "stopwords", "fields", "term_stats", "term_stats_by_len", "term_grams", "term_prefixes", "raw_dict", "raw_term_grams", "index_metadata"]
+        let had_tbl = false
+        for st in sub_tbls {
+            if eng.tables.remove(Engine.table_key("${schema_prefix}.$st")).is_some() {
+                had_tbl = true
+            }
+        }
+        let tv_k = Engine.table_key("${schema_prefix}.terms")
+        if eng.views.remove(tv_k).is_some() {
+            had_tbl = true
+        }
+        let _ = eng.settings.remove("__VIEW_SQL__$tv_k")
+        let _ = eng.settings.remove("__FTS_CFG__$fts_sc_key")
+        let _ = eng.settings.remove("__FTS_DOCIDS__$fts_sc_key")
+        let _ = eng.schemas.remove(fts_sc_key)
+        w28_fts_drop_macros(mut eng, fts_sc_key)
+        w28_fts_remove_triggers(mut eng, schema_prefix)
+        let tkey = resolve_table_key(eng, clean_t)
+        let _ = eng.settings.remove("__FTS_INC_TBL__$tkey")
+        let had_idx = if had_tbl { eng.fts_indexes.remove(tkey).is_some() } else { false }
+        if !had_tbl && !had_idx {
+            fail .Bind { message: "Catalog Error: Schema with name $schema_prefix does not exist!" }
+        }
+        return .Some(make_status_result("status", "Dropped FTS index on $clean_t"))
+    }
+    if name == "CREATE_FTS_BOOLEAN_QUERY_MACROS" {
+        if args.is_empty() { fail .Bind { message: "PRAGMA create_fts_boolean_query_macros(table) requires table name" } }
+        let raw_t = fts_unquote_sql_str(args[0])
+        let (schema_prefix, _) = w28_fts_schema_prefix_from_parts(eng, raw_t)
+        let fts_sc_key = Engine.table_key(schema_prefix)
+        let has_rtg = eng.tables.contains(Engine.table_key("${schema_prefix}.raw_term_grams"))
+        let has_np = eng.settings.contains("__MACRO__${fts_sc_key}.__SEARCH_LAYERED_BM25_NON_PATTERN")
+        if !has_rtg || !has_np {
+            fail .Bind { message: "Binder Error: create_fts_boolean_query_macros requires an FTS index using the current layered index format; drop and recreate the index with layered_search=true" }
+        }
+        w28_fts_register_macros(mut eng, schema_prefix, true)
+        return .Some(make_status_result("status", "Created FTS boolean query macros for $schema_prefix"))
+    }
+    if name == "SAVE_FTS_INDEX" {
+        if args.len() < 2 { fail .Bind { message: "PRAGMA save_fts_index(table, uri) requires 2 arguments" } }
+        let tkey = Engine.table_key(args[0])
+        let .Some(idx) = eng.fts_indexes.get_view(tkey) else {
+            fail .Bind { message: "FTS index for '${args[0]}' not found" }
+        }
+        let nbytes = save_fts_to_cache(idx, eng.cache, args[1])?
+        return .Some(make_status_result("status", "Saved FTS segment (${nbytes} B) to ${args[1]}"))
+    }
+    if name == "LOAD_FTS_INDEX" {
+        if args.len() < 2 { fail .Bind { message: "PRAGMA load_fts_index(table, uri) requires 2 arguments" } }
+        let tkey = Engine.table_key(args[0])
+        let idx = load_fts_from_cache(eng.cache, args[1])?
+        let n_docs = idx.len()
+        let n_terms = idx.term_count()
+        eng.fts_indexes.insert(tkey, move idx)
+        return .Some(make_status_result(
+            "status",
+            "Loaded FTS BM25 index for ${args[0]} ($n_docs docs, $n_terms terms)",
+        ))
+    }
+    .None
+}
+
+priv fn scan_fts_match_bm25_tvf(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    args: [sqlparser.ExprId],
+    named_args: [(str, sqlparser.ExprId)],
+    alias: str,
+) -> ScanOutput fails { engine_core.Error } {
+    if args.len() < 2 {
+        fail .Bind { message: "fts_match_bm25(table, query [, conjunctive, top_k]) requires at least 2 arguments" }
+    }
+    let tbl_name = eval_const_arg_str(arena, args[0])?
+    let query_str = eval_const_arg_str(arena, args[1])?
+    let tkey = Engine.table_key(tbl_name)
+    let .Some(idx) = eng.fts_indexes.get_view(tkey) else {
+        fail .Bind { message: "FTS index for table '$tbl_name' not found; run PRAGMA create_fts_index first" }
+    }
+    let opts = bm25.SearchOptions.default()
+    if args.len() >= 3 {
+        opts.conjunctive = eval_const_arg_bool(arena, args[2])?
+    }
+    if args.len() >= 4 {
+        let tk = eval_const_arg_i64(arena, args[3])?
+        if tk > 0 { opts.top_k = tk.to_u64() }
+    }
+    for na in named_args {
+        if na.0 == "CONJUNCTIVE" {
+            opts.conjunctive = eval_const_arg_bool(arena, na.1)?
+        } else if na.0 == "TOP_K" || na.0 == "LIMIT" {
+            let tk = eval_const_arg_i64(arena, na.1)?
+            if tk > 0 { opts.top_k = tk.to_u64() }
+        } else if na.0 == "K" || na.0 == "K1" {
+            opts.k1 = eval_const_arg_f64(arena, na.1)?
+        } else if na.0 == "B" {
+            opts.b = eval_const_arg_f64(arena, na.1)?
+        }
+    }
+    let hits = idx.search(query_str, opts)
+    let key_ty: columnar.LogicalType = match idx.doc_key(0u32) {
+        .Some(.Text(_)) => .Varchar
+        _ => .Int64
+    }
+    let schema = columnar.Schema.new([
+        columnar.ColumnDef { name: "doc_id", ty: key_ty },
+        columnar.ColumnDef { name: "score", ty: .Float64 },
+    ])
+    let c_id = columnar.ColumnVector.with_capacity(key_ty, hits.len())
+    let c_sc = columnar.ColumnVector.with_capacity(.Float64, hits.len())
+    for h in hits {
+        c_id.push_value(bm25_doc_key_to_val(h.doc_key))
+        c_sc.push_f64(h.score)
+    }
+    let qual = if alias.is_empty() { "fts_match_bm25" } else { alias.clone() }
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(schema, qual)
+        chunks: [columnar.DataChunk.from_columns([move c_id, move c_sc])]
+        stats: QueryStats {}
+    }
+}
