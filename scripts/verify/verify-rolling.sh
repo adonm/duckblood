@@ -31,7 +31,7 @@ else
     git log -1 --format='%H %s' | tee "$out/revision.log"
     blood --version | tee "$out/blood-version.log"
 fi
-mkdir -p .tmp/build/{xtask,slt-opt1,default,opt3-thin}
+mkdir -p .tmp/build/{dev,slt-opt1,default,opt3-thin}
 printf 'Verification artifacts: %s\n' "$out"
 
 failed=0
@@ -65,7 +65,7 @@ build() {
 run bandage bandage --baseline bandage-baseline.json --fail-on error || true
 run bandage-arch bandage arch --fail-on error || true
 
-build xtask duckblood_xtask.main .tmp/build/xtask/xtask || true
+build xtask duckblood_xtask.main .tmp/build/dev/xtask --dev || true
 build duckblood-slt duckblood.slt.main .tmp/build/slt-opt1/duckblood-slt-fast --opt 1 --lto off || true
 xtask="$out/xtask"
 slt="$out/duckblood-slt"
