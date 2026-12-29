@@ -1,5 +1,219 @@
 namespace duckblood
 
+priv fn run_proto_worker_from_ch(
+    work_ch: std.sync.Channel<ActiveConn>,
+    idle_ch: std.sync.Channel<ActiveConn>,
+    waker_ch: std.sync.Channel<std.sys.Waker>,
+    move state: std.sync.Shared<ProtoServerState>,
+) needs {
+    ProtoRouter,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let wres = try waker_ch.recv()
+    match move wres {
+        .Ok(waker) => run_proto_worker(work_ch, idle_ch, move state, move waker)
+        .Err(_) => release_shared_state(move state)
+    }
+}
+
+priv fn send_waker_or_release(ch: std.sync.Channel<std.sys.Waker>, move w: std.sys.Waker) {
+    match ch.try_send(move w) {
+        .Ok(()) => {}
+        .Err(.Closed { item }) | .Err(.Full { item }) => std.sys.Waker.release(move item)
+    }
+}
+
+priv fn run_scoped_reactor_task(
+    ready_ch: std.sync.Channel<u16>,
+    waker_ch: std.sync.Channel<std.sys.Waker>,
+    shutdown_waker_ch: std.sync.Channel<std.sys.Waker>,
+    worker_count: u64,
+    work_ch: std.sync.Channel<ActiveConn>,
+    idle_ch: std.sync.Channel<ActiveConn>,
+    move state: std.sync.Shared<ProtoServerState>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer release_shared_state(move state)
+    let (host, req_port) = state.with { s => (s.config.host.clone(), s.config.port) }
+    let addr = match (try parse_bind_addr(host, req_port)) {
+        .Ok(a) => a
+        .Err(_) => {
+            let _ = ready_ch.send(0u16)
+            return
+        }
+    }
+    let lres = try std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 128 })
+    let listener = match move lres {
+        .Ok(fd) => fd
+        .Err(_) => {
+            let _ = ready_ch.send(0u16)
+            return
+        }
+    }
+    let bound_port = (try std.sys.Net.local_port(listener)).ok() ?? 0u16
+    if bound_port == 0u16 {
+        std.sys.Net.close_quiet(move listener)
+        let _ = ready_ch.send(0u16)
+        return
+    }
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+
+    let pres = try std.sys.Poll.open()
+    let poller = match move pres {
+        .Ok(p) => p
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            let _ = ready_ch.send(0u16)
+            return
+        }
+    }
+    let wres = try poller.waker(std.sys.Token { raw: TOKEN_WAKER })
+    let waker = match move wres {
+        .Ok(w) => w
+        .Err(_) => {
+            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Net.close_quiet(move listener)
+            let _ = ready_ch.send(0u16)
+            return
+        }
+    }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: TOKEN_LISTENER }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !reg_ok {
+        std.sys.Waker.release(move waker)
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close_quiet(move listener)
+        let _ = ready_ch.send(0u16)
+        return
+    }
+
+    for _wi in 0..worker_count {
+        send_waker_or_release(waker_ch, waker.share())
+    }
+    send_waker_or_release(shutdown_waker_ch, move waker)
+    let _ = ready_ch.send(bound_port)
+
+    run_reactor_loop(move listener, mut poller, work_ch, idle_ch, state, false)
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+
+// ============================================================================
+// Public Server Runners (Production CLI + Scoped Test Harness)
+// ============================================================================
+
+
+/// Runs the protocol server on `127.0.0.1:0` (or `cfg.host:cfg.port`) under any provided
+/// `ProtoRouter` layer, invokes `body(bound_port, state)`, then cleanly shuts down and joins
+/// every worker and socket before returning.
+priv fn with_proto_server_router<R>(
+    cfg: ProtoServerConfig,
+    move eng: duckblood.engine.Engine,
+    body: |u16, std.sync.Shared<ProtoServerState>| -> R from { body },
+) -> R needs {
+    ProtoRouter,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    let state = std.sync.Shared.new(ProtoServerState.new(cfg, move eng, make_req_prefix()))
+    defer release_shared_state(move state)
+
+    let ready_ch: std.sync.Channel<u16> = std.sync.Channel.new(1)
+    let waker_ch: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new(0)
+    let shutdown_waker_ch: std.sync.Channel<std.sys.Waker> = std.sync.Channel.new(0)
+    let work_ch: std.sync.Channel<ActiveConn> = std.sync.Channel.new(0)
+    let idle_ch: std.sync.Channel<ActiveConn> = std.sync.Channel.new(0)
+
+    let out = scope {
+        let reactor_task = fork {
+            run_scoped_reactor_task(ready_ch, waker_ch, shutdown_waker_ch, 4u64, work_ch, idle_ch, state.share())
+        }
+        let w0 = fork { run_proto_worker_from_ch(work_ch, idle_ch, waker_ch, state.share()) }
+        let w1 = fork { run_proto_worker_from_ch(work_ch, idle_ch, waker_ch, state.share()) }
+        let w2 = fork { run_proto_worker_from_ch(work_ch, idle_ch, waker_ch, state.share()) }
+        let w3 = fork { run_proto_worker_from_ch(work_ch, idle_ch, waker_ch, state.share()) }
+
+        let port = (try ready_ch.recv()).ok() ?? 0u16
+        if port == 0u16 {
+            state.with { s => s.request_shutdown() }
+            match shutdown_waker_ch.try_recv() {
+                .Ok(w) => {
+                    w.wake()
+                    std.sys.Waker.release(move w)
+                }
+                .Err(_) => {}
+            }
+            std.tasks.Task.join_ok(move reactor_task)
+            std.sync.Channel.close(waker_ch)
+            std.sync.Channel.close(work_ch)
+            std.sync.Channel.close(idle_ch)
+            std.tasks.Task.join_ok(move w0)
+            std.tasks.Task.join_ok(move w1)
+            std.tasks.Task.join_ok(move w2)
+            std.tasks.Task.join_ok(move w3)
+            std.sync.Channel.release(move ready_ch)
+            std.sync.Channel.close_drain(move waker_ch) { move w => std.sys.Waker.release(move w) }
+            std.sync.Channel.close_drain(move shutdown_waker_ch) { move w => std.sys.Waker.release(move w) }
+            std.sync.Channel.close_drain(move work_ch) { move c => close_active_conn(move c, state) }
+            std.sync.Channel.close_drain(move idle_ch) { move c => close_active_conn(move c, state) }
+            fail std.sys.io_of(std.os.EADDRINUSE, "proto_server bind failed")
+        }
+
+        let res = body(port, state)
+
+        state.with { s => s.request_shutdown() }
+        match shutdown_waker_ch.try_recv() {
+            .Ok(w) => {
+                w.wake()
+                std.sys.Waker.release(move w)
+            }
+            .Err(_) => {}
+        }
+        std.tasks.Task.join_ok(move reactor_task)
+        std.sync.Channel.close(waker_ch)
+        std.sync.Channel.close(work_ch)
+        std.sync.Channel.close(idle_ch)
+        std.tasks.Task.join_ok(move w0)
+        std.tasks.Task.join_ok(move w1)
+        std.tasks.Task.join_ok(move w2)
+        std.tasks.Task.join_ok(move w3)
+        res
+    }
+
+    std.sync.Channel.release(move ready_ch)
+    std.sync.Channel.close_drain(move waker_ch) { move w => std.sys.Waker.release(move w) }
+    std.sync.Channel.close_drain(move shutdown_waker_ch) { move w => std.sys.Waker.release(move w) }
+    std.sync.Channel.close_drain(move work_ch) { move c => close_active_conn(move c, state) }
+    std.sync.Channel.close_drain(move idle_ch) { move c => close_active_conn(move c, state) }
+    out
+}
+
+/// Runs the production dual-protocol server (`DefaultProtoRouter`) for scoped integration tests.
+priv fn with_proto_server<R>(
+    cfg: ProtoServerConfig,
+    move eng: duckblood.engine.Engine,
+    body: |u16, std.sync.Shared<ProtoServerState>| -> R from { body },
+) -> R needs {
+    s3fifo.ObjectStore,
+    duckblood.engine.HostExt,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    provide { DefaultProtoRouter } {
+        with_proto_server_router(cfg, move eng, body)?
+    }
+}
+
+
 // ============================================================================
 // Pure-Blood Loopback TCP Integration Tests for `app/proto_server.blood`
 // ============================================================================
