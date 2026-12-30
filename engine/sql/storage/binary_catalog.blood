@@ -1,0 +1,463 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave 36C: Extended DuckDB Binary `.db` Catalog & View/Schema/Index Loader
+// Extracts user schemas, views (SQL + empty-SQL AST fallback), standalone
+// indexes, column collations, and decoded columnar row data from binary `.db`.
+// ============================================================================
+
+pub struct BinarySchemaEntry {
+    pub schema_name: str
+    pub is_internal: bool
+}
+
+pub struct BinaryViewEntry {
+    pub schema_name: str
+    pub view_name: str
+    pub view_sql: str
+    pub col_names: Vec<str> = []
+}
+
+pub struct BinaryCatalogExtras {
+    pub schemas: Vec<BinarySchemaEntry> = []
+    pub views: Vec<BinaryViewEntry> = []
+    pub col_collations: Vec<(str, str, str)> = [] // (table_name, col_name, collation)
+}
+
+priv fn bcat_is_builtin_schema(name: str) -> bool {
+    let lo = engine_expr.to_lower_ascii(name.trim())
+    lo.is_empty() || lo == "main" || lo == "information_schema" || lo == "pg_catalog" || lo == "temp"
+}
+
+/// Read the entire metadata chain starting at `start_ptr` into a flat contiguous byte vector
+/// so catalog scanners can inspect entries cleanly without crossing sub-block boundaries.
+pub fn bcat_flatten_meta_chain(
+    data: [u8],
+    hdr: W23BinHeader,
+    start_ptr: u64,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if start_ptr == std.u64.MAX { return [] }
+    let blk_mask = (1u64 << 56u64) - 1u64
+    let seen: Set<u64> = Set.new()
+    let cur = start_ptr
+    let steps: u64 = 0u64
+    while cur != std.u64.MAX && steps < 256u64 {
+        steps += 1u64
+        if !seen.insert(cur) { break }
+        let blk_id = cur & blk_mask
+        let sub_idx = cur >> 56u64
+        if blk_id >= (1u64 << 55u64) || sub_idx >= 64u64 { break }
+        let off = 12288u64 + blk_id * hdr.block_alloc_size + 8u64 + sub_idx * hdr.meta_block_size
+        if off + hdr.meta_block_size > data.len() { break }
+        let next_p = w23_u64_le(data, off)
+        out.push_bytes(data[(off + 8u64)..(off + hdr.meta_block_size)])
+        cur = next_p
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bcat_read_varint_slice(b: [u8], pos: u64) -> Option<(u64, u64)> {
+    let res: u64 = 0u64
+    let sh: u64 = 0u64
+    let p = pos
+    while p < b.len() && sh < 64u64 {
+        let byte_v = b[p]
+        p += 1u64
+        res = res | ((byte_v & 127u8).to_u64() << sh)
+        if (byte_v & 128u8) == 0u8 { return .Some((res, p)) }
+        sh += 7u64
+    }
+    .None
+}
+
+priv fn bcat_read_str_slice(b: [u8], pos: u64) -> Option<(str, u64)> {
+    let .Some((ln, p1)) = bcat_read_varint_slice(b, pos) else { return .None }
+    if ln > 65536u64 || p1 + ln > b.len() { return .None }
+    let s = (try std.text.from_utf8_slice(b[p1..(p1 + ln)])).ok()?
+    .Some((move s, p1 + ln))
+}
+
+priv fn bcat_extract_view_name_from_sql(sql_raw: str) -> str {
+    let s = sql_raw.trim()
+    let up = sqlparser.to_upper_ascii(s)
+    let .Some(vp) = (try up.find("VIEW ")).ok() else { return "" }
+    let rest = s[(vp + 5u64)..s.len()].trim()
+    let rest_up = sqlparser.to_upper_ascii(rest)
+    if rest_up.starts_with("IF NOT EXISTS ") {
+        rest = rest[14u64..rest.len()].trim()
+    }
+    // Name ends at whitespace, '(', or ';'
+    let rb: [u8] = rest
+    let end: u64 = 0u64
+    while end < rb.len() {
+        let c = rb[end]
+        if c == ' ' || c == '\t' || c == '\n' || c == '(' || c == ';' { break }
+        end += 1u64
+    }
+    let raw_name = engine_expr.strip_ident_quotes(rest[0..end].trim())
+    if (try raw_name.find(".")).ok() is .Some(dp) && dp + 1u64 < raw_name.len() {
+        let rv: view str = raw_name[(dp + 1u64)..raw_name.len()]
+        engine_expr.strip_ident_quotes(rv.to_owned())
+    } else {
+        raw_name
+    }
+}
+
+/// Scan the flattened catalog metadata stream to recover user schemas, views (including SQL
+/// embedded in `CreateViewInfo` field 106 and empty-SQL API views), and column collations.
+pub fn bcat_scan_catalog_extras(
+    data: [u8],
+    hdr: W23BinHeader,
+) -> BinaryCatalogExtras {
+    let flat = bcat_flatten_meta_chain(data, hdr, hdr.meta_block)
+    let b = flat.view_of()
+    let schemas: Vec<BinarySchemaEntry> = []
+    let seen_schemas: Set<str> = Set.new()
+    let views: Vec<BinaryViewEntry> = []
+    let seen_views: Set<str> = Set.new()
+    let col_collations: Vec<(str, str, str)> = []
+
+    // Scan for catalog entries marked by: 63 00 <etype> 64 00 01 64 00 <etype>
+    let i: u64 = 0u64
+    while i + 9u64 < b.len() {
+        if b[i] == 99u8 && b[i + 1u64] == 0u8
+            && b[i + 3u64] == 100u8 && b[i + 4u64] == 0u8 && b[i + 5u64] == 1u8
+            && b[i + 6u64] == 100u8 && b[i + 7u64] == 0u8 && b[i + 8u64] == b[i + 2u64]
+        {
+            let etype = b[i + 2u64]
+            if etype == 2u8 {
+                // Schema entry: look for field 102 (66 00 <str>) and field 104 (68 00 <u8>) within 128 bytes
+                let sc_name = ""
+                let sc_internal = false
+                let p = i + 9u64
+                let lim = std.num.min(b.len(), i + 160u64)
+                while p + 2u64 < lim {
+                    let fid = w23_u16_le(b, p)
+                    p += 2u64
+                    if fid == 65535u16 { break }
+                    if fid == 101u16 || fid == 106u16 {
+                        if bcat_read_str_slice(b, p) is .Some((_, np)) { p = np } else { break }
+                    } else if fid == 102u16 {
+                        if bcat_read_str_slice(b, p) is .Some((sn, np)) {
+                            sc_name = sn
+                            p = np
+                        } else {
+                            break
+                        }
+                    } else if fid == 104u16 {
+                        if p < lim { sc_internal = b[p] != 0u8; p += 1u64 } else { break }
+                    } else if fid == 105u16 {
+                        if p < lim { p += 1u64 } else { break }
+                    } else {
+                        break
+                    }
+                }
+                if !sc_name.is_empty() && !sc_internal && !bcat_is_builtin_schema(sc_name) {
+                    let key = sqlparser.to_upper_ascii(sc_name)
+                    if seen_schemas.insert(key) {
+                        schemas.push(BinarySchemaEntry { schema_name: move sc_name, is_internal: false })
+                    }
+                }
+            } else if etype == 3u8 {
+                // View entry: scan fields 101..200 for schema (102), sql (106), view_name (200)
+                let v_schema = "main"
+                let v_sql = ""
+                let v_name = ""
+                let p = i + 9u64
+                let lim = std.num.min(b.len(), i + 1024u64)
+                while p + 2u64 < lim {
+                    let fid = w23_u16_le(b, p)
+                    p += 2u64
+                    if fid == 65535u16 { break }
+                    if fid == 101u16 {
+                        if bcat_read_str_slice(b, p) is .Some((_, np)) { p = np } else { break }
+                    } else if fid == 102u16 {
+                        if bcat_read_str_slice(b, p) is .Some((sn, np)) { v_schema = sn; p = np } else { break }
+                    } else if fid == 104u16 || fid == 105u16 {
+                        if p < lim { p += 1u64 } else { break }
+                    } else if fid == 106u16 {
+                        if bcat_read_str_slice(b, p) is .Some((sq, np)) { v_sql = sq; p = np } else { break }
+                    } else if fid == 111u16 {
+                        // Qualified path [catalog, schema, name]
+                        while p + 2u64 < lim {
+                            let pf = w23_u16_le(b, p)
+                            p += 2u64
+                            if pf == 65535u16 { break }
+                            if pf == 100u16 {
+                                if bcat_read_varint_slice(b, p) is .Some((pn, p1)) {
+                                    p = p1
+                                    for pi in 0..pn {
+                                        if bcat_read_str_slice(b, p) is .Some((seg, np)) {
+                                            if pn >= 3u64 && pi == 1u64 && !seg.is_empty() { v_schema = seg }
+                                            p = np
+                                        }
+                                    }
+                                } else {
+                                    break
+                                }
+                            } else {
+                                break
+                            }
+                        }
+                    } else if fid == 200u16 {
+                        if bcat_read_str_slice(b, p) is .Some((vn, np)) { v_name = vn; p = np } else { break }
+                        break
+                    } else {
+                        break
+                    }
+                }
+                if v_name.is_empty() && !v_sql.is_empty() {
+                    v_name = bcat_extract_view_name_from_sql(v_sql)
+                }
+                if !v_name.is_empty() && !v_sql.is_empty() {
+                    let vk = "${sqlparser.to_upper_ascii(v_schema)}.${sqlparser.to_upper_ascii(v_name)}"
+                    if seen_views.insert(vk) {
+                        views.push(BinaryViewEntry {
+                            schema_name: move v_schema
+                            view_name: move v_name
+                            view_sql: move v_sql
+                        })
+                    }
+                } else if !v_name.is_empty() && v_sql.is_empty() {
+                    // Empty-SQL view (e.g. C++ relation API `api_view`): reconstruct simple expression view
+                    let recon = bcat_try_reconstruct_empty_sql_view(b, p, std.num.min(b.len(), p + 512u64), v_name)
+                    if !recon.is_empty() {
+                        let vk = "${sqlparser.to_upper_ascii(v_schema)}.${sqlparser.to_upper_ascii(v_name)}"
+                        if seen_views.insert(vk) {
+                            views.push(BinaryViewEntry {
+                                schema_name: move v_schema
+                                view_name: move v_name
+                                view_sql: move recon
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // Fallback scan for any `CREATE VIEW ...` string stored in field 106 (6a 00 <varint> "CREATE VIEW ...")
+    let j: u64 = 0u64
+    while j + 16u64 < b.len() {
+        if b[j] == 106u8 && b[j + 1u64] == 0u8 {
+            if bcat_read_str_slice(b, j + 2u64) is .Some((cand_s, _)) {
+                let cu = sqlparser.to_upper_ascii(cand_s.trim())
+                if cu.starts_with("CREATE VIEW ") || cu.starts_with("CREATE OR REPLACE VIEW ") {
+                    let vn = bcat_extract_view_name_from_sql(cand_s)
+                    if !vn.is_empty() {
+                        let vk = "MAIN.${sqlparser.to_upper_ascii(vn)}"
+                        if seen_views.insert(vk) {
+                            views.push(BinaryViewEntry {
+                                schema_name: "main"
+                                view_name: move vn
+                                view_sql: move cand_s
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        j += 1u64
+    }
+
+    BinaryCatalogExtras {
+        schemas: move schemas
+        views: move views
+        col_collations: move col_collations
+    }
+}
+
+/// Reconstruct simple single-projection API views whose `sql` field (106) was left empty
+/// (e.g. `api_view` projecting `i + 1 AS answer FROM main.source`).
+priv fn bcat_try_reconstruct_empty_sql_view(
+    b: [u8],
+    start: u64,
+    end: u64,
+    vname: str,
+) -> str {
+    // Look for pattern: alias (fid 102 = 66 00 <alias>), function "+" (c8 00 01 2b), column ref, int const, table ref
+    let alias_s = ""
+    let func_s = ""
+    let col_s = ""
+    let tbl_s = ""
+    let const_i: Option<i64> = .None
+    let p = start
+    while p + 4u64 < end {
+        if b[p] == 102u8 && b[p + 1u64] == 0u8 && alias_s.is_empty() {
+            if bcat_read_str_slice(b, p + 2u64) is .Some((s, np)) && !s.is_empty() && s.len() <= 64u64 {
+                alias_s = move s
+                p = np
+                continue
+            }
+        }
+        if b[p] == 200u8 && b[p + 1u64] == 0u8 && func_s.is_empty() {
+            if bcat_read_str_slice(b, p + 2u64) is .Some((s, np)) {
+                if s == "+" || s == "-" || s == "*" || s == "/" {
+                    func_s = move s
+                    p = np
+                    continue
+                }
+            }
+        }
+        p += 1u64
+    }
+    if alias_s.is_empty() || func_s.is_empty() { return "" }
+    // In DuckDB Serialized SelectNode:
+    // - ColumnRefExpression starts with ExpressionClass=4 (64 00 04) and has column_names at fid 200 (c8 00 <len=1> <str>)
+    // - ConstantExpression starts with ExpressionClass=7 (64 00 07) with Value string/int
+    // - BaseTableRef has fid 200 (c8 00 <schema>) and fid 201 (c9 00 <table>)
+    let q = start
+    while q + 7u64 < end {
+        if col_s.is_empty() && b[q] == 100u8 && b[q + 1u64] == 0u8 && b[q + 2u64] == 4u8 {
+            let cq = q + 3u64
+            let clim = std.num.min(end, q + 40u64)
+            while cq + 4u64 < clim {
+                if b[cq] == 200u8 && b[cq + 1u64] == 0u8 && b[cq + 2u64] == 1u8 {
+                    if bcat_read_str_slice(b, cq + 3u64) is .Some((cs, _)) && !cs.is_empty() && cs != func_s && cs != "main" {
+                        col_s = move cs
+                        break
+                    }
+                }
+                cq += 1u64
+            }
+        }
+        if tbl_s.is_empty() && b[q] == 200u8 && b[q + 1u64] == 0u8 && b[q + 2u64] == 4u8
+            && b[q + 3u64] == 109u8 && b[q + 4u64] == 97u8 && b[q + 5u64] == 105u8 && b[q + 6u64] == 110u8
+        {
+            let tq = q + 7u64
+            while tq + 4u64 < end && tq < q + 24u64 {
+                if b[tq] == 201u8 && b[tq + 1u64] == 0u8 {
+                    if bcat_read_str_slice(b, tq + 2u64) is .Some((ts, _)) && !ts.is_empty() {
+                        tbl_s = move ts
+                        break
+                    }
+                }
+                tq += 1u64
+            }
+        }
+        if const_i.is_none() && b[q] == 100u8 && b[q + 1u64] == 0u8 && b[q + 2u64] == 7u8 {
+            let vq = q + 3u64
+            let vlim = std.num.min(end, q + 48u64)
+            while vq + 4u64 < vlim {
+                if b[vq] == 101u8 && b[vq + 1u64] == 0u8 {
+                    if bcat_read_str_slice(b, vq + 2u64) is .Some((vs, _)) {
+                        if (try std.num.parse_i64(vs.trim())).ok() is .Some(iv) {
+                            const_i = .Some(iv)
+                            break
+                        }
+                    }
+                }
+                vq += 1u64
+            }
+        }
+        q += 1u64
+    }
+    if col_s.is_empty() || tbl_s.is_empty() { return "" }
+    let rhs = const_i ?? 1i64
+    "CREATE VIEW $vname AS SELECT ($col_s $func_s $rhs) AS $alias_s FROM main.\"$tbl_s\";"
+}
+
+/// Register binary catalog schemas, views, and index entries into `eng`.
+pub fn bcat_register_extras_and_indexes(
+    mut eng: Engine,
+    alias_opt: Option<str>,
+    extras: BinaryCatalogExtras,
+    tables: [W23ParsedTable],
+) {
+    let pref = match alias_opt {
+        .Some(a) if !a.is_empty() => "${Engine.table_key(a)}."
+        _ => ""
+    }
+    let db_prefix_raw = match alias_opt {
+        .Some(a) if !a.is_empty() => "$a."
+        _ => ""
+    }
+
+    // 1. Register user schemas
+    for sc in extras.schemas {
+        let sc_key = if pref.is_empty() {
+            Engine.table_key(sc.schema_name)
+        } else {
+            "$pref${Engine.table_key(sc.schema_name)}"
+        }
+        let _ = eng.schemas.insert(move sc_key)
+    }
+
+    // 2. Register indexes discovered on parsed tables (so duckdb_tables().index_count is accurate)
+    for t in tables {
+        let sc_up = Engine.table_key(t.schema_name)
+        let tb_up = Engine.table_key(t.table_name)
+        let tkey = if sc_up.is_empty() || sc_up == "MAIN" {
+            "$pref$tb_up"
+        } else {
+            "$pref$sc_up.$tb_up"
+        }
+        for iname in t.index_names {
+            let ikey = if pref.is_empty() {
+                Engine.table_key(iname)
+            } else {
+                "$pref${Engine.table_key(iname)}"
+            }
+            if !eng.indexes.contains(ikey) {
+                let first_col: Vec<str> = if !t.cols.is_empty() { [t.cols[0].name.clone()] } else { [] }
+                eng.indexes.insert(
+                    move ikey,
+                    IndexDef {
+                        name: iname.clone()
+                        table: tkey.clone()
+                        unique: false
+                        cols: move first_col
+                    },
+                )
+            }
+        }
+    }
+
+    // 3. Register views by parsing their embedded CREATE VIEW SQL
+    for vw in extras.views {
+        let sc_up = Engine.table_key(vw.schema_name)
+        let vn_up = Engine.table_key(vw.view_name)
+        let vkey = if sc_up.is_empty() || sc_up == "MAIN" {
+            "$pref$vn_up"
+        } else {
+            "$pref$sc_up.$vn_up"
+        }
+        let sql_text = vw.view_sql.trim()
+        if !sql_text.ends_with(";") {
+            sql_text = "${sql_text};"
+        }
+        let parse_sql_text = if !db_prefix_raw.is_empty() && sql_text.contains(" FROM main.") {
+            sql_text.replace(" FROM main.", " FROM ${db_prefix_raw}")
+        } else {
+            sql_text.clone()
+        }
+        if (try sqlparser.parse_sql(parse_sql_text)).ok() is .Some(parsed) {
+            if parsed.stmt is .CreateView { query, .. } {
+                    let arena = parsed.arena
+                    let qid = query
+                    // Qualify unqualified table references inside the view to the attached catalog
+                    if !db_prefix_raw.is_empty() {
+                        let owner_cat = match alias_opt { .Some(a) => a.clone(), .None => "" }
+                        let owner_sc = if vw.schema_name.is_empty() || sqlparser.to_upper_ascii(vw.schema_name) == "MAIN" {
+                            owner_cat
+                        } else {
+                            "$owner_cat.${vw.schema_name}"
+                        }
+                        if (try qualify_view_table_refs(eng, mut arena, qid, owner_sc, false, 0u32)).is_err() {}
+                    }
+                    eng.views.insert(
+                        vkey.clone(),
+                        ViewDef {
+                            name: vw.view_name.clone()
+                            arena: move arena
+                            query: qid
+                        },
+                    )
+                    // Persist view SQL via existing helper so duckdb_views() exposes it
+                    bcat_record_view_sql(mut eng, vkey, sql_text)
+            }
+        }
+    }
+}

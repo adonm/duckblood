@@ -162,6 +162,7 @@ priv fn exec_stmt_commit_tx(mut eng: Engine) -> QueryResult needs {
         let flush_db = if !tx_db.is_empty() { tx_db } else { Engine.table_key(default_main_db_name(eng)) }
         record_wal_activity(mut eng, flush_db, tx_wb, tx_we + 1u64, true)
     }
+    eng.storage_rt.tx_had_update = false
     cm_res
 }
 
@@ -435,19 +436,26 @@ priv fn stmt_ckpt_prune_rowid_ranges(
     cp_main_up: str,
     is_force_cp: bool,
 ) {
-    let max_vac: i64 = (try std.num.parse_i64((eng.settings.lookup("MAX_VACUUM_TASKS") ?? "0").trim())).ok() ?? 0i64
-    let drop_rg: Vec<str> = []
-    for sk in eng.settings.keys_view() {
-        if !sk.starts_with("__ROWID_DEL_RANGES__") { continue }
-        let rest: view str = sk[20..sk.len()]
-        let rest_s = rest.to_owned()
-        let rest_db = target_db_for_key(eng, rest_s)
-        let in_cp_db = if rest_db.is_empty() { cp_dbk == cp_main_up || cp_dbk == "MEMORY" } else { rest_db == cp_dbk }
-        let do_vacuum_remap = in_cp_db && max_vac > 0 && (is_force_cp || !w22_table_has_any_index_or_constraint(eng, rest_s))
-        let in_mem_remap = in_cp_db && db_is_in_memory(eng, cp_dbk) && (eng.settings.lookup("MAX_VACUUM_TASKS") ?? "").trim() != "0"
-        if target_storage_ver_prior_to_2_1(eng, rest_s) || do_vacuum_remap || in_mem_remap { drop_rg.push(sk.clone()) }
+    let open_readers = eng.storage_rt.mvcc_open_conns
+    let rg_size: u64 = if eng.settings.get_view("__ATTACH_RGS__$cp_dbk") is .Some(rs) {
+        let p = (try std.num.parse_u64(rs.to_owned().trim())).ok() ?? 0u64
+        if p > 0u64 { p } else { 122880u64 }
+    } else if eng.settings.get_view("__ATTACH_OPT__${cp_dbk}__row_group_size") is .Some(rs) {
+        let p = (try std.num.parse_u64(rs.to_owned().trim())).ok() ?? 0u64
+        if p > 0u64 { p } else { 122880u64 }
+    } else {
+        122880u64
     }
-    for dk in drop_rg { let _ = eng.settings.remove(dk) }
+    let tks: Vec<str> = []
+    for tk in eng.tables.keys_view() {
+        if engine_is_temp_table_key(eng, tk) { continue }
+        let tdb = target_db_for_key(eng, tk)
+        let in_cp_db = if tdb.is_empty() { cp_dbk == cp_main_up || cp_dbk == "MEMORY" || cp_dbk == "MAIN" } else { tdb == cp_dbk }
+        if in_cp_db { tks.push(tk.clone()) }
+    }
+    for tk in tks {
+        rg_checkpoint_sync_table(mut eng, tk, rg_size, open_readers, is_force_cp)
+    }
 }
 
 priv fn stmt_ckpt_run_compaction_and_persist(
@@ -457,7 +465,7 @@ priv fn stmt_ckpt_run_compaction_and_persist(
 ) needs { s3fifo.ObjectStore } {
     let pre_clean_ckpt: Set<str> = Set.new()
     for tk in eng.tables.keys_view() {
-        if eng.settings.get_view("__CHECKPOINTED__$tk") == .Some("1") && !eng.settings.contains("__W22_DIRTY_CKPT__$tk") {
+        if storage_is_table_checkpointed(eng, tk) && !engine_is_table_dirty_ckpt(eng, tk) {
             let _ = pre_clean_ckpt.insert(tk.clone())
         }
     }
@@ -525,6 +533,57 @@ priv fn exec_stmt_checkpoint(mut eng: Engine) -> QueryResult needs {
                 fail .Exec { message: "Out of Memory Error: failed to allocate data (in-memory checkpoint exceeded memory limit)" }
             }
         }
+    }
+    if db_find_unbound_replay_index_err(eng, cp_dbk) is .Some(ub_err) {
+        fail .Exec { message: "TransactionContext Error: Cannot CHECKPOINT: $ub_err" }
+    }
+    storage_clear_all_idx_wal_replays(mut eng)
+    let open_readers_cp = eng.storage_rt.mvcc_open_conns
+    let cur_ep_cp = eng.storage_rt.mvcc_cur_epoch
+    let had_dirty_ckpt_tbl = false
+    for tk in eng.tables.keys_view() {
+        let tdb = target_db_for_key(eng, tk)
+        let in_db = if tdb.is_empty() { cp_dbk == cp_main_up || cp_dbk == "MEMORY" || cp_dbk == "MAIN" } else { tdb == cp_dbk }
+        if !in_db { continue }
+        if storage_is_table_checkpointed(eng, tk) && engine_is_table_dirty_ckpt(eng, tk) {
+            had_dirty_ckpt_tbl = true
+        }
+        if open_readers_cp > 0u64 {
+            if storage_get_vacuum_rg_counts(eng, tk).is_none() {
+                if storage_lookup_tbl_rg_counts(eng, tk) is .Some(rgc) && !rgc.is_empty() {
+                    storage_set_vacuum_rg_counts(mut eng, tk, rgc)
+                } else if eng.tables.get_view(tk) is .Some(td_v) {
+                    let live_r = td_v.row_count()
+                    let del_r: u64 = 0u64
+                    for p in storage_get_rowid_del_ranges(eng, tk) { del_r += p.1 }
+                    let orig_r = live_r + del_r
+                    let n_rg = (orig_r + 122879u64) / 122880u64
+                    if n_rg > 1u64 && ((live_r + 122879u64) / 122880u64) < n_rg {
+                        let per = std.num.max(1u64, live_r / n_rg)
+                        let parts_v: Vec<str> = []
+                        let rem_v = live_r
+                        for ri in 0..n_rg {
+                            let take = if ri + 1u64 == n_rg { rem_v } else { std.num.min(per, rem_v) }
+                            if take > 0u64 { parts_v.push("$take") }
+                            rem_v -= take
+                        }
+                        if !parts_v.is_empty() {
+                            storage_set_vacuum_rg_counts(mut eng, tk, std.text.join(parts_v, ","))
+                        }
+                    }
+                }
+            }
+        } else {
+            storage_clear_vacuum_rg_counts(mut eng, tk)
+            let _ = eng.storage_rt.piecemeal_del_tx.remove(tk)
+            let _ = eng.storage_rt.piecemeal_del_rows.remove(tk)
+        }
+    }
+    if had_dirty_ckpt_tbl && open_readers_cp > 0u64 {
+        storage_record_deferred_free(mut eng, cp_dbk, 4u64, 2u64, cur_ep_cp)
+    }
+    if open_readers_cp == 0u64 {
+        eng.storage_rt.art_work_bytes = 0u64
     }
     remove_storage_setting(mut eng, "__DB_WAL_DIRTY__$cp_dbk")
     remove_storage_setting(mut eng, "__DB_WAL_BYTES__$cp_dbk")
