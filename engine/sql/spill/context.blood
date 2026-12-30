@@ -53,6 +53,7 @@ priv linear struct SpillContext {
     metrics: SpillMetrics
     file_seq: std.sync.Atomic<u64>
     reclaim_count: std.sync.Atomic<u64>
+    run_nonce: u64
 }
 
 /// Select spill block compression codec from settings (Zstd default; LZ4 or Raw opt-in).
@@ -87,6 +88,84 @@ priv fn spill_parse_operator_limit(settings: Map<str, str>) -> u64 {
     0u64
 }
 
+/// Fast zero-allocation guard checking whether any memory-limit setting key is present.
+@inline(always)
+priv fn spill_has_mem_limit_key(settings: Map<str, str>) -> bool {
+    settings.get_view("MEMORY_LIMIT").is_some()
+        || settings.get_view("OPERATOR_MEMORY_LIMIT").is_some()
+        || settings.get_view("operator_memory_limit").is_some()
+}
+
+/// Fast zero-allocation guard checking whether any forced-external/spill verification key is present.
+@inline(always)
+priv fn spill_has_force_setting_key(settings: Map<str, str>) -> bool {
+    settings.get_view("DEBUG_FORCE_EXTERNAL").is_some()
+        || settings.get_view("debug_force_external").is_some()
+        || settings.get_view("VERIFY_EXTERNAL").is_some()
+        || settings.get_view("verify_external").is_some()
+        || settings.get_view("DEBUG_VERIFICATION_MODE").is_some()
+        || settings.get_view("debug_verification_mode").is_some()
+        || settings.get_view("DUCKBLOOD_VERIFY").is_some()
+        || settings.get_view("duckblood_verify").is_some()
+        || settings.get_view("FORCE_SPILL").is_some()
+        || settings.get_view("force_spill").is_some()
+        || settings.get_view("DUCKBLOOD_FORCE_SPILL").is_some()
+        || settings.get_view("duckblood_force_spill").is_some()
+        || settings.get_view("DUCKBLOOD_FORCE_SPILL_BYTES").is_some()
+        || settings.get_view("duckblood_force_spill_bytes").is_some()
+}
+
+/// Fast zero-overhead check: returns `false` immediately when no spill/memory-limit setting exists.
+@inline(always)
+priv fn spill_may_trigger(settings: Map<str, str>) -> bool {
+    if settings.is_empty() { return false }
+    spill_has_mem_limit_key(settings) || spill_has_force_setting_key(settings)
+}
+
+/// Estimate resident heap bytes for a single column without cloning.
+priv fn spill_estimate_col_bytes(col: columnar.ColumnVector) -> u64 {
+    let n = col.len
+    if col.is_compact_const() { return 32u64 }
+    let base: u64 = match col.ty {
+        .Bool | .Null => n
+        .Int64 | .Float64 | .Date | .Timestamp => n * 8u64
+        .Varchar => {
+            if col.strs.is_empty() && col.str_views is .Some(sv) {
+                n * 16u64 + sv.arena.total_bytes
+            } else {
+                let sbytes: u64 = n * 24u64
+                for r in 0..col.strs.len() { sbytes += col.strs[r].len() }
+                sbytes
+            }
+        }
+        .Blob => {
+            let bbytes: u64 = n * 24u64
+            for r in 0..col.blobs.len() { bbytes += col.blobs[r].len() }
+            bbytes
+        }
+    }
+    if col.validity.all_valid { base } else { base + (n + 7u64) / 8u64 }
+}
+
+/// Estimate resident heap bytes for a single `DataChunk` without cloning.
+priv fn spill_estimate_chunk_bytes(ch: columnar.DataChunk) -> u64 {
+    let total: u64 = 0u64
+    for col in ch.columns {
+        total += spill_estimate_col_bytes(col)
+    }
+    total
+}
+
+/// Return the largest single-chunk byte footprint across `chunks` without cloning.
+priv fn spill_max_chunk_bytes(chunks: [columnar.DataChunk]) -> u64 {
+    let max_b: u64 = 0u64
+    for ch in chunks {
+        let cb = spill_estimate_chunk_bytes(ch)
+        if cb > max_b { max_b = cb }
+    }
+    max_b
+}
+
 /// Compute effective byte limit (`min(MEMORY_LIMIT, OPERATOR_MEMORY_LIMIT)`, `0` = unlimited).
 priv fn spill_effective_memory_limit(settings: Map<str, str>) -> u64 {
     let mem_lim = engine_core.parse_memory_limit_setting(settings)
@@ -118,8 +197,11 @@ priv fn spill_compute_run_budget(
         let target = if half >= SPILL_MIN_RUN_BUDGET_BYTES { half } else { std.num.min(share, lim) }
         return std.num.max(target, 4096u64)
     }
-    if force_external || force_spill {
+    if force_spill {
         return SPILL_DEFAULT_EXT_BUDGET_BYTES
+    }
+    if force_external {
+        return 4_194_304u64
     }
     0u64
 }
@@ -128,7 +210,7 @@ priv fn spill_compute_run_budget(
 priv fn spill_ctx_from_settings(
     settings: Map<str, str>,
     move cache_opt: Option<s3fifo.ObjectCache>,
-) -> SpillContext {
+) -> SpillContext needs { std.sys.Clock } {
     let vm = engine_core.VerifyModes.from_settings(settings)
     let base_pool = engine_core.memory_pool_from_settings(settings)
     let base_lim = base_pool.limit()
@@ -149,6 +231,7 @@ priv fn spill_ctx_from_settings(
         force_ext, force_sp, vm.force_spill_bytes, move cache_opt,
     )
     ctx.settings = settings.clone()
+    ctx.run_nonce = spill_mix_u64(std.sys.Clock.wall().ns.to_u64() ^ std.sys.Clock.now())
     ctx
 }
 
@@ -191,6 +274,7 @@ priv fn spill_ctx_with_pool(
         metrics: SpillMetrics {}
         file_seq: std.sync.Atomic.new(0u64)
         reclaim_count: std.sync.Atomic.new(0u64)
+        run_nonce: 0u64
     }
 }
 
@@ -255,7 +339,7 @@ priv fn spill_ctx_ensure_temp_dir(ctx: SpillContext) fails { engine_core.Error }
 priv fn spill_ctx_next_spill_path(ctx: SpillContext, tag: str) -> str {
     let seq = ctx.file_seq.fetch_add(1u64, .AcqRel)
     let uid = std.sync.next_unique_id()
-    std.path.join(ctx.temp_dir, "${tag}_${seq}_${uid}.dbsp")
+    std.path.join(ctx.temp_dir, "${tag}_${ctx.run_nonce}_${seq}_${uid}.dbsp")
 }
 
 /// Record finalized `SpillFileStats` into `ctx.metrics`.
@@ -352,35 +436,72 @@ priv fn spill_choose_num_partitions(
 // Linear Lazy Partition Writers & Streaming Reader Helpers
 // ----------------------------------------------------------------------------
 
-/// Linear lazy partition writer opening a streaming `.dbsp` file on first non-empty chunk.
+/// Linear buffered lazy partition writer coalescing scattered small chunks before writing `.dbsp` blocks.
 priv linear struct LazyPartWriter {
     writer: Option<engine_core.ObjectSpillWriter>
     path: str
+    tag: str
+    pending: Vec<columnar.DataChunk>
+    pending_bytes: u64
+    pending_schema: Option<columnar.Schema>
+    flush_bytes: u64
 }
 
-priv fn lazy_part_writer_empty() -> LazyPartWriter {
-    LazyPartWriter { writer: .None, path: "" }
+priv fn lazy_part_writer_new(ctx: SpillContext) -> LazyPartWriter {
+    let base = engine_core.SPILL_BLOCK_DEFAULT_BYTES
+    let flush_bytes = if ctx.pool.limit() > 0u64 || ctx.force_spill {
+        std.num.min(base, std.num.max(ctx.run_budget_bytes / 4u64, 4096u64))
+    } else {
+        base
+    }
+    LazyPartWriter {
+        writer: .None
+        path: ""
+        tag: ""
+        pending: []
+        pending_bytes: 0u64
+        pending_schema: .None
+        flush_bytes
+    }
 }
 
-priv fn lazy_part_writer_write(
+priv fn lazy_part_writer_flush(
     mut lw: LazyPartWriter,
     mut ctx: SpillContext,
-    tag: str,
-    schema: columnar.Schema,
-    chunk: columnar.DataChunk,
 ) needs { s3fifo.ObjectStore } fails { engine_core.Error } {
-    if chunk.row_count == 0u64 { return }
+    if lw.pending.is_empty() { return }
+    let schema = match lw.pending_schema {
+        .Some(s) => s.clone()
+        .None => {
+            lw.pending.clear()
+            lw.pending_bytes = 0u64
+            return
+        }
+    }
+    let flat = if lw.pending.len() == 1u64 {
+        let .Ok(single) = try lw.pending.pop() else {
+            lw.pending_bytes = 0u64
+            return
+        }
+        move single
+    } else {
+        let f = spill_flatten_chunks(schema, lw.pending.view_of())
+        lw.pending.clear()
+        move f
+    }
+    lw.pending_bytes = 0u64
+    if flat.row_count == 0u64 { return }
     let cur = std.mem.replace(mut lw.writer, .None)
     let w = match move cur {
         .Some(existing) => move existing
         .None => {
             spill_ctx_ensure_temp_dir(ctx)?
-            let p = spill_ctx_next_spill_path(ctx, tag)
+            let p = spill_ctx_next_spill_path(ctx, lw.tag)
             lw.path = p.clone()
             engine_core.ObjectSpillWriter.open(p, schema, ctx.codec, engine_core.SPILL_BLOCK_DEFAULT_BYTES, ctx.quota)
         }
     }
-    let wr = try w.write_chunk(chunk, ctx.quota)
+    let wr = try w.write_chunk(flat, ctx.quota)
     if wr is .Err(e) {
         w.abort(ctx.quota)
         lw.path = ""
@@ -393,11 +514,37 @@ priv fn lazy_part_writer_write(
     }
 }
 
+priv fn lazy_part_writer_write(
+    mut lw: LazyPartWriter,
+    mut ctx: SpillContext,
+    tag: str,
+    schema: columnar.Schema,
+    chunk: columnar.DataChunk,
+) needs { s3fifo.ObjectStore } fails { engine_core.Error } {
+    if chunk.row_count == 0u64 { return }
+    if lw.tag.is_empty() { lw.tag = tag.clone() }
+    if lw.pending_schema.is_none() { lw.pending_schema = .Some(schema.clone()) }
+    let est = spill_estimate_chunk_bytes(chunk)
+    lw.pending.push(chunk.clone())
+    lw.pending_bytes = lw.pending_bytes.saturating_add(est)
+    if lw.pending_bytes >= lw.flush_bytes || lw.pending.len() >= 64u64 {
+        lazy_part_writer_flush(mut lw, mut ctx)?
+    }
+}
+
 priv fn lazy_part_writer_finish(
     move lw: LazyPartWriter,
     mut ctx: SpillContext,
 ) -> str needs { s3fifo.ObjectStore } fails { engine_core.Error } {
-    let LazyPartWriter { writer, path } = move lw
+    let cur_lw = move lw
+    if !cur_lw.pending.is_empty() {
+        let fl_r = try lazy_part_writer_flush(mut cur_lw, mut ctx)
+        if fl_r is .Err(e) {
+            lazy_part_writer_abort(move cur_lw, mut ctx)
+            fail e
+        }
+    }
+    let LazyPartWriter { writer, path, .. } = move cur_lw
     match move writer {
         .Some(w) => {
             let stats = w.finish(ctx.quota)?
@@ -410,7 +557,10 @@ priv fn lazy_part_writer_finish(
 }
 
 priv fn lazy_part_writer_abort(move lw: LazyPartWriter, mut ctx: SpillContext) needs { s3fifo.ObjectStore } {
-    let LazyPartWriter { writer, path } = move lw
+    let cur_lw = move lw
+    cur_lw.pending.clear()
+    cur_lw.pending_bytes = 0u64
+    let LazyPartWriter { writer, path, .. } = move cur_lw
     match move writer {
         .Some(w) => w.abort(ctx.quota)
         .None => {
