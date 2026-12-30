@@ -1,0 +1,747 @@
+namespace duckblood.engine
+
+// ============================================================================
+// DuckLake Compaction (`merge_adjacent_files`) & Rewrite (`rewrite_data_files`)
+//   - Greedy target_file_size bin-packing + max_compacted_files per table
+//   - Branch-scoped, partition-scoped, and v1.0 schema-version-scoped grouping
+//   - Target-file-size output rotation + parquet_compression/row_group_size
+//   - Row-ID preservation across merges & delete rewrites
+//   - Immediate scheduling of replaced source files for deletion
+// ============================================================================
+
+priv struct DlCompactionReq {
+    pub cat_name: str
+    pub table_opt: Option<str>
+    pub schema_opt: Option<str>
+    pub max_files_opt: Option<u64>
+    pub target_size_opt: Option<u64>
+    pub max_file_size_opt: Option<u64>
+    pub older_than_us: Option<i64>
+    pub newer_than_us: Option<i64>
+    pub delete_threshold: f64
+    pub is_rewrite: bool
+    pub alias: str
+}
+
+priv struct DlCompCand {
+    pub df_idx: u64
+    pub file_id: i64
+    pub eff_size: u64
+    pub group_key: str
+    pub hive_subpath: str
+    pub part_id_opt: Option<i64>
+    pub part_vals: Vec<(i64, str)>
+}
+
+priv fn dl_comp_compression_name(eng: Engine, key: str) -> str {
+    match dl_lookup_global_option(eng, key, "parquet_compression") {
+        .Some(v) => uri_lower(v.trim())
+        .None => "zstd"
+    }
+}
+
+priv fn dl_comp_write_pq(
+    schema: columnar.Schema,
+    chunks: [columnar.DataChunk],
+    codec_name: str,
+    rg_size: u64,
+) -> Vec<u8> fails { formats.Error } {
+    match codec_name {
+        "uncompressed" | "none" => formats.write_parquet_bytes(schema, chunks, .Uncompressed, rg_size)?
+        "snappy" => formats.write_parquet_bytes(schema, chunks, .Snappy, rg_size)?
+        "gzip" => formats.write_parquet_bytes(schema, chunks, .Gzip, rg_size)?
+        _ => formats.write_parquet_bytes(schema, chunks, .Zstd, rg_size)?
+    }
+}
+
+priv fn dl_comp_row_group_size(eng: Engine, key: str) -> u64 {
+    match dl_lookup_global_option(eng, key, "parquet_row_group_size") {
+        .Some(v) => match (try std.num.parse_u64(v.trim())).ok() {
+            .Some(n) if n > 0 => n
+            _ => 122880u64
+        }
+        .None => 122880u64
+    }
+}
+
+priv fn dl_comp_load_tx_compacted(eng: Engine, key: str) -> Set<i64> {
+    let out: Set<i64> = Set.new()
+    if !eng.tx_active { return out }
+    if eng.settings.lookup("ducklake.tx_compacted:$key") is .Some(j) {
+        if (try std.json.decode<Vec<i64>>(j)).ok() is .Some(v) {
+            for id in v { let _ = out.insert(id) }
+        }
+    }
+    out
+}
+
+priv fn dl_comp_save_tx_compacted(mut eng: Engine, key: str, ids: Set<i64>) {
+    if !eng.tx_active { return }
+    let v: Vec<i64> = []
+    for id in ids.items_view() { v.push(id) }
+    eng.settings.insert("ducklake.tx_compacted:$key", std.json.encode(v))
+}
+
+priv fn dl_comp_snap_schema_ver(st: ducklake.CatalogState, snap_id: i64) -> i64 {
+    for sn in st.snapshots {
+        if sn.snapshot_id == snap_id { return sn.schema_version }
+    }
+    st.schema_version
+}
+
+priv fn dl_comp_extract_hive_subpath(rel_path: str, tbl_rel_path: str) -> str {
+    let p = rel_path.trim()
+    let base = ducklake.trim_slash(tbl_rel_path)
+    let tail = if !base.is_empty() && p.starts_with("$base/") {
+        p[(base.len() + 1)..p.len()].clone()
+    } else {
+        p
+    }
+    let segs = tail.split("/")
+    if segs.len() <= 1 { return "" }
+    let hive_segs: Vec<str> = []
+    for si in 0..(segs.len() - 1) {
+        if segs[si].contains("=") {
+            hive_segs.push(segs[si].clone())
+        }
+    }
+    std.text.join(hive_segs, "/")
+}
+
+priv fn dl_comp_abs_diff(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn dl_comp_save_file_rowsnaps(mut eng: Engine, key: str, fid: i64, snaps: [i64]) {
+    if snaps.is_empty() || snaps.len() > 50000 { return }
+    let first = snaps[0]
+    let all_same = for i in 1..snaps.len() {
+        if snaps[i] != first { break false }
+    } else { true }
+    if !all_same {
+        let v: Vec<i64> = []
+        for s in snaps { v.push(s) }
+        eng.settings.insert("ducklake.file_rowsnaps:$key:$fid", std.json.encode(v))
+    }
+}
+
+priv fn dl_comp_slice_rows(
+    schema: columnar.Schema,
+    chunks: [columnar.DataChunk],
+    row_ids: [i64],
+    start_row: u64,
+    take_rows: u64,
+) -> (columnar.DataChunk, Vec<i64>) {
+    let ncol = schema.len()
+    let out_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(ncol)
+    for ci in 0..ncol {
+        out_cols.push(columnar.ColumnVector.with_capacity(schema.columns[ci].ty, take_rows))
+    }
+    let out_rids: Vec<i64> = Vec.with_capacity(take_rows)
+    let end_row = start_row + take_rows
+    let g_idx: u64 = 0
+    for ch in chunks {
+        let ch_end = g_idx + ch.row_count
+        if ch_end <= start_row {
+            g_idx = ch_end
+            continue
+        }
+        if g_idx >= end_row { break }
+        let lo = if start_row > g_idx { start_row - g_idx } else { 0u64 }
+        let hi = if end_row < ch_end { end_row - g_idx } else { ch.row_count }
+        for r in lo..hi {
+            for ci in 0..ncol {
+                out_cols[ci].push_value(ch.columns[ci].get_value(r))
+            }
+            let abs_r = g_idx + r
+            if abs_r < row_ids.len() {
+                out_rids.push(row_ids[abs_r])
+            }
+        }
+        g_idx = ch_end
+    }
+    (columnar.DataChunk.from_columns(move out_cols), move out_rids)
+}
+
+priv fn dl_comp_save_file_rowids(mut eng: Engine, key: str, fid: i64, rids: [i64]) {
+    if rids.is_empty() { return }
+    let contiguous = true
+    let base = rids[0]
+    for i in 1..rids.len() {
+        if rids[i] != base + i.to_i64() {
+            contiguous = false
+            break
+        }
+    }
+    if contiguous {
+        eng.settings.insert("ducklake.file_rowid_start:$key:$fid", "$base")
+    } else if rids.len() <= 50000 {
+        let v: Vec<i64> = []
+        for id in rids { v.push(id) }
+        eng.settings.insert("ducklake.file_rowids:$key:$fid", std.json.encode(v))
+    } else {
+        eng.settings.insert("ducklake.file_rowid_start:$key:$fid", "$base")
+    }
+}
+
+priv fn dl_comp_branch_fork_snap(eng: Engine, key: str) -> i64 {
+    let active_bid = dl_active_branch_id(eng, key)
+    if active_bid == 0 { return -1i64 }
+    let active_lo = uri_lower(dl_active_branch_name(eng, key))
+    if eng.ducklake_branches.get_view(key) is .Some(blist) {
+        for br in blist.view_of() {
+            if br.branch_id == active_bid || uri_lower(br.branch_name) == active_lo {
+                return br.parent_branch_snapshot ?? -1i64
+            }
+        }
+    }
+    -1i64
+}
+
+priv fn dl_comp_read_source_chunks(
+    eng: Engine,
+    st: ducklake.CatalogState,
+    key: str,
+    tbl: ducklake.LakeTable,
+    df: ducklake.DataFile,
+    cur_snap: i64,
+    is_rewrite: bool,
+    base_rid_map: Map<i64, i64>,
+    mut out_chunks: Vec<columnar.DataChunk>,
+    mut out_rids: Vec<i64>,
+    mut out_snaps: Vec<i64>,
+) -> u64 needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let tbl_schema = tbl.schema()
+    let uri = st.resolve_data_uri(df.path, df.path_is_relative)
+    let pq = try {
+        formats.read_parquet_ranged(eng.cache, uri, [], [])?
+    } catch {
+        e => fail .Format(e)
+    }
+    // Map parquet columns to latest table schema (supports cross-schema merges & column renames!)
+    let mappings = dl_w32_load_col_mappings(eng, key)
+    let mapping_idx = dl_w32_find_added_file_mapping(eng, key, df, mappings.view_of())
+    let col_map: Vec<(Option<u64>, str)> = Vec.with_capacity(tbl_schema.len())
+    for ti in 0..tbl_schema.len() {
+        let tcol = tbl_schema.columns[ti]
+        let .Some(tlo) = dl_w32_file_source_name(df, tbl.columns[ti], mappings.view_of(), mapping_idx) else {
+            col_map.push((.None, ""))
+            continue
+        }
+        let found: Option<u64> = .None
+        for li in 0..pq.schema.len() {
+            if uri_lower(pq.schema.columns[li].name) == tlo {
+                if dl_w32_scan_types_compatible(pq.schema.columns[li].ty, tcol.ty) { found = .Some(li) }
+                break
+            }
+        }
+        if df.path_is_relative && found.is_none() && pq.schema.len() == tbl_schema.len() && ti < pq.schema.len() {
+            let src_lo = uri_lower(pq.schema.columns[ti].name)
+            let claimed_elsewhere = for oi in 0..tbl_schema.len() {
+                if oi != ti && uri_lower(tbl_schema.columns[oi].name) == src_lo { break true }
+            } else { false }
+            if !claimed_elsewhere && dl_w32_scan_types_compatible(pq.schema.columns[ti].ty, tcol.ty) {
+                found = .Some(ti)
+            }
+        }
+        col_map.push((found, move tlo))
+    }
+    let hive_kv = dl_w32_extract_hive_kv(uri)
+    let dels = if is_rewrite {
+        dl_read_delete_positions(eng, st, df.file_id, cur_snap)
+    } else {
+        Set.new()
+    }
+    let explicit_rids_opt: Option<Vec<i64>> = match eng.settings.lookup("ducklake.file_rowids:$key:${df.file_id}") {
+        .Some(j) => (try std.json.decode<Vec<i64>>(j)).ok()
+        .None => .None
+    }
+    let explicit_snaps_opt: Option<Vec<i64>> = match eng.settings.lookup("ducklake.file_rowsnaps:$key:${df.file_id}") {
+        .Some(j) => (try std.json.decode<Vec<i64>>(j)).ok()
+        .None => .None
+    }
+    let file_base_rid = match eng.settings.lookup("ducklake.file_rowid_start:$key:${df.file_id}") {
+        .Some(s) => (try std.num.parse_i64(s.trim())).ok() ?? (base_rid_map.lookup(df.file_id) ?? 0i64)
+        .None => base_rid_map.lookup(df.file_id) ?? 0i64
+    }
+    let row_off: u64 = 0
+    let added_rows: u64 = 0
+    for ch in pq.chunks {
+        let rc = ch.row_count
+        let sel = columnar.SelectionVector.with_capacity(rc)
+        for r in 0..rc {
+            let abs_pos = (row_off + r).to_i64()
+            if !dels.contains(abs_pos) {
+                sel.indices.push(r.to_u32())
+                let orig_rid = match explicit_rids_opt {
+                    .Some(er) if (row_off + r) < er.len() => er[row_off + r]
+                    _ => file_base_rid + abs_pos
+                }
+                let orig_snap = match explicit_snaps_opt {
+                    .Some(es) if (row_off + r) < es.len() => es[row_off + r]
+                    _ => df.begin_snapshot
+                }
+                out_rids.push(orig_rid)
+                out_snaps.push(orig_snap)
+            }
+        }
+        row_off += rc
+        if sel.is_empty() { continue }
+        let filt = if sel.indices.len() == rc { ch.clone() } else { ch.apply_selection(sel) }
+        let frc = filt.row_count
+        // Align columns to tbl_schema
+        let aligned: Vec<columnar.ColumnVector> = Vec.with_capacity(tbl_schema.len())
+        for ci in 0..tbl_schema.len() {
+            let col_def = tbl_schema.columns[ci]
+            match col_map[ci].0 {
+                .Some(sci) if sci < filt.columns.len() => aligned.push(dl_w32_cast_col_vec(filt.columns[sci], col_def.ty, frc))
+                _ => {
+                    let fill_v = match hive_kv.lookup(col_map[ci].1) {
+                        .Some(hv) => dl_w32_parse_hive_val(hv, col_def.ty)
+                        .None => dl_lookup_col_default(eng, key, tbl.table_name, col_def.name, col_def.ty)
+                    }
+                    let cv = columnar.ColumnVector.with_capacity(col_def.ty, frc)
+                    if fill_v is .Null {
+                        for _ in 0..frc { cv.push_null() }
+                    } else {
+                        for _ in 0..frc { cv.push_value(fill_v) }
+                    }
+                    aligned.push(move cv)
+                }
+            }
+        }
+        out_chunks.push(columnar.DataChunk.from_columns(move aligned))
+        added_rows += frc
+    }
+    added_rows
+}
+
+priv fn dl_comp_exec_tvf(
+    mut eng: Engine,
+    req: DlCompactionReq,
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let key = dl_require_catalog_key(eng, req.cat_name)?
+    dl_verify_write_access(eng, key, req.cat_name)?
+    if dl_is_describe_or_explain_query(eng) {
+        let schema = columnar.Schema.new([
+            columnar.ColumnDef { name: "schema_name", ty: .Varchar },
+            columnar.ColumnDef { name: "table_name", ty: .Varchar },
+            columnar.ColumnDef { name: "files_processed", ty: .Int64 },
+            columnar.ColumnDef { name: "files_created", ty: .Int64 },
+        ])
+        let def_q = if req.is_rewrite { "ducklake_rewrite_data_files" } else { "ducklake_merge_adjacent_files" }
+        let qual = if req.alias.is_empty() { def_q } else { req.alias.clone() }
+        return ScanOutput {
+            scope: engine_expr.EvalScope.from_schema(schema, qual)
+            chunks: []
+            stats: QueryStats {}
+        }
+    }
+    let .Some(st) = eng.ducklakes.remove(key) else {
+        fail .Bind { message: "DuckLake catalog '${req.cat_name}' is not attached" }
+    }
+    let cur_snap = st.current_snapshot
+    let target_tables: Vec<ducklake.LakeTable> = []
+    match req.table_opt {
+        .Some(tn) if !tn.trim().is_empty() => {
+            let eff_tn = match req.schema_opt {
+                .Some(sc) if !sc.trim().is_empty() && !tn.contains(".") => "${sc.trim()}.${tn.trim()}"
+                _ => tn.trim()
+            }
+            let .Some(t) = st.find_table(eff_tn, cur_snap) else {
+                eng.ducklakes.insert(key, move st)
+                fail .Bind { message: "DuckLake table '$tn' not found in catalog '${req.cat_name}'" }
+            }
+            target_tables.push(move t)
+        }
+        _ => {
+            for t in st.tables {
+                if !(t.begin_snapshot <= cur_snap && (t.end_snapshot < 0 || cur_snap < t.end_snapshot)) { continue }
+                if req.schema_opt is .Some(sc) && !sc.trim().is_empty() && uri_lower(t.schema_name) != uri_lower(sc.trim()) {
+                    continue
+                }
+                target_tables.push(t.clone())
+            }
+        }
+    }
+    let c_sc = columnar.ColumnVector.with_capacity(.Varchar, 8)
+    let c_tb = columnar.ColumnVector.with_capacity(.Varchar, 8)
+    let c_pr = columnar.ColumnVector.with_capacity(.Int64, 8)
+    let c_cr = columnar.ColumnVector.with_capacity(.Int64, 8)
+    let any_mutated = false
+    let comp_codec = dl_comp_compression_name(eng, key)
+    let rg_size = dl_comp_row_group_size(eng, key)
+    let inl_fids = w29_dl_get_inlined_fids(eng, key)
+    let tx_compacted = dl_comp_load_tx_compacted(eng, key)
+    let (is_v2_comp, cur_ver_comp) = dl_is_v2_catalog(eng, key)
+    let is_v10 = cur_ver_comp == "1.0"
+    let fork_snap = dl_comp_branch_fork_snap(eng, key)
+    let all_part_vals = dl_w32_load_file_part_vals(eng, key)
+    let sched_add: Vec<DlScheduledDelRec> = []
+    let new_part_vals: Vec<DlW32FilePartVal> = []
+    let new_file_part_ids: Vec<(i64, i64)> = []
+    let pending_rowids: Vec<(i64, Vec<i64>)> = []
+    let pending_rowsnaps: Vec<(i64, Vec<i64>)> = []
+    let removed_merged_fids: Set<i64> = Set.new()
+    let now_us = dl_wall_now_us()
+    dl_sync_global_next_fid_before(eng, key, mut st)
+
+    for tbl in target_tables {
+        if req.max_files_opt == .Some(0) { continue }
+        let cur = st.current_snapshot
+        let base_rid_map = dl_w32_build_file_row_id_starts(st, tbl.table_id)
+        let del_counts_by_df: Map<i64, u64> = Map.new()
+        let active_del_idxs: Vec<u64> = []
+        for di in 0..st.delete_files.len() {
+            let dlf = st.delete_files[di]
+            if dlf.table_id == tbl.table_id && dlf.begin_snapshot <= cur && (dlf.end_snapshot < 0 || cur < dlf.end_snapshot) {
+                active_del_idxs.push(di)
+                let prev = del_counts_by_df.lookup(dlf.data_file_id) ?? 0
+                del_counts_by_df.insert(dlf.data_file_id, prev + dlf.delete_count)
+            }
+        }
+        let eff_target = req.target_size_opt ?? dl_effective_target_file_size(eng, key, tbl.schema_name, tbl.table_name)
+        let eff_max_sz = req.max_file_size_opt ?? eff_target
+        let pspec_opt = dl_w32_active_part_spec(eng, key, tbl.table_id)
+
+        // Group eligible candidate files by (schema_version, partition_key)
+        let group_order: Vec<str> = []
+        let groups: Map<str, Vec<DlCompCand>> = Map.new()
+        for fi in 0..st.data_files.len() {
+            let df = st.data_files[fi]
+            if df.table_id != tbl.table_id { continue }
+            if !(df.begin_snapshot <= cur && (df.end_snapshot < 0 || cur < df.end_snapshot)) { continue }
+            if inl_fids.contains(df.file_id) { continue }
+            if tx_compacted.contains(df.file_id) { continue }
+            if fork_snap >= 0 && df.begin_snapshot <= fork_snap { continue }
+            if req.older_than_us is .Some(ot) {
+                if dl_w32_snap_ts_us(st, df.begin_snapshot) >= ot { continue }
+            }
+            if req.newer_than_us is .Some(nt) {
+                if dl_w32_snap_ts_us(st, df.begin_snapshot) <= nt { continue }
+            }
+            let dcnt = del_counts_by_df.lookup(df.file_id) ?? 0
+            let eff_sz: u64 = df.file_size_bytes
+            if req.is_rewrite {
+                if dcnt == 0 { continue }
+                let ratio = if df.record_count > 0 { dcnt.to_f64() / df.record_count.to_f64() } else { 1.0 }
+                if ratio < req.delete_threshold { continue }
+                let rem_ratio = if ratio >= 1.0 { 0.0 } else { 1.0 - ratio }
+                eff_sz = (df.file_size_bytes.to_f64() * rem_ratio).to_u64()
+            } else {
+                if dcnt > 0 { continue }
+                if df.file_size_bytes >= eff_max_sz { continue }
+            }
+            let hive_sub = dl_comp_extract_hive_subpath(df.path, tbl.rel_path)
+            let pvs: Vec<(i64, str)> = []
+            let pv_key_parts: Vec<str> = []
+            for fpv in all_part_vals {
+                if fpv.data_file_id == df.file_id && fpv.table_id == tbl.table_id {
+                    pvs.push((fpv.partition_key_index, fpv.partition_value.clone()))
+                    pv_key_parts.push("${fpv.partition_key_index}=${fpv.partition_value}")
+                }
+            }
+            let incompat_sv: i64 = match eng.settings.lookup("ducklake.schema_incompat_sv:$key:${tbl.table_id}") {
+                .Some(svs) => (try std.num.parse_i64(svs.trim())).ok() ?? 0i64
+                .None => 0i64
+            }
+            let file_sv = dl_comp_snap_schema_ver(st, df.begin_snapshot)
+            let sv_key = if req.is_rewrite || is_v10 || (incompat_sv > 0 && file_sv < incompat_sv) { file_sv } else { 0i64 }
+            let gkey = "sv=$sv_key|h=$hive_sub|p=${std.text.join(pv_key_parts, ",")}"
+            let pid_opt: Option<i64> = match pspec_opt {
+                .Some(ps) if !pvs.is_empty() || !hive_sub.is_empty() => .Some(ps.partition_id)
+                _ => .None
+            }
+            let cand = DlCompCand {
+                df_idx: fi
+                file_id: df.file_id
+                eff_size: eff_sz
+                group_key: gkey.clone()
+                hive_subpath: move hive_sub
+                part_id_opt: pid_opt
+                part_vals: move pvs
+            }
+            if groups.remove(gkey) is .Some(glist) {
+                glist.push(move cand)
+                groups.insert(move gkey, move glist)
+            } else {
+                group_order.push(gkey.clone())
+                groups.insert(move gkey, [move cand])
+            }
+        }
+
+        // Greedy target_file_size bin-packing across each group
+        let batches: Vec<Vec<DlCompCand>> = []
+        let compacted_batches: u64 = 0
+        for gkey in group_order {
+            if req.max_files_opt is .Some(mf) && compacted_batches >= mf { break }
+            let .Some(cands) = groups.get_view(gkey) else { continue }
+            if !req.is_rewrite && cands.len() < 2 { continue }
+            let start_i: u64 = 0
+            while start_i < cands.len() {
+                if req.max_files_opt is .Some(mf) && compacted_batches >= mf { break }
+                let cur_sz: u64 = 0
+                let end_i = start_i
+                while end_i < cands.len() {
+                    let fsz = cands[end_i].eff_size
+                    let cur_diff = dl_comp_abs_diff(cur_sz, eff_target)
+                    let nxt_diff = dl_comp_abs_diff(cur_sz + fsz, eff_target)
+                    if cur_sz > 0 && nxt_diff >= cur_diff {
+                        break
+                    }
+                    cur_sz += fsz
+                    end_i += 1
+                }
+                if end_i == start_i {
+                    end_i = start_i + 1
+                }
+                let cnt = end_i - start_i
+                if !req.is_rewrite && cnt <= 1 {
+                    start_i += 1
+                    continue
+                }
+                let batch: Vec<DlCompCand> = Vec.with_capacity(cnt)
+                for k in start_i..end_i {
+                    batch.push(cands[k].clone())
+                }
+                batches.push(move batch)
+                compacted_batches += 1
+                start_i = end_i
+            }
+        }
+        if batches.is_empty() { continue }
+
+        let tbl_schema = tbl.schema()
+        let new_snap = st.current_snapshot + 1
+        let tbl_mutated = false
+        for batch in batches {
+            let all_chunks: Vec<columnar.DataChunk> = []
+            let all_rids: Vec<i64> = []
+            let all_snaps: Vec<i64> = []
+            let total_rows: u64 = 0
+            let batch_fids: Set<i64> = Set.new()
+            let hive_sub = batch[0].hive_subpath.clone()
+            let part_id_opt = batch[0].part_id_opt
+            let part_vals = batch[0].part_vals.clone()
+            let earliest_begin: i64 = st.data_files[batch[0].df_idx].begin_snapshot
+            let latest_begin: i64 = earliest_begin
+            for cand in batch {
+                let df = st.data_files[cand.df_idx]
+                if df.begin_snapshot < earliest_begin { earliest_begin = df.begin_snapshot }
+                if df.begin_snapshot > latest_begin { latest_begin = df.begin_snapshot }
+                let _ = batch_fids.insert(df.file_id)
+                let read_r = try dl_comp_read_source_chunks(
+                    eng, st, key, tbl, df, cur, req.is_rewrite, base_rid_map,
+                    mut all_chunks, mut all_rids, mut all_snaps,
+                )
+                match read_r {
+                    .Ok(n_r) => total_rows += n_r
+                    .Err(e) => {
+                        eng.ducklakes.insert(key, move st)
+                        fail e
+                    }
+                }
+            }
+            for cand in batch {
+                st.data_files[cand.df_idx].end_snapshot = new_snap
+                let df = st.data_files[cand.df_idx]
+                let _ = tx_compacted.insert(df.file_id)
+                if !req.is_rewrite {
+                    let _ = removed_merged_fids.insert(df.file_id)
+                    sched_add.push(DlScheduledDelRec {
+                        data_file_id: df.file_id
+                        path: df.path.clone()
+                        path_is_relative: df.path_is_relative
+                        schedule_start_us: now_us
+                        file_size_bytes: if is_v2_comp { .Some(df.file_size_bytes.to_i64()) } else { .None }
+                    })
+                }
+            }
+            if req.is_rewrite {
+                for di in active_del_idxs {
+                    if batch_fids.contains(st.delete_files[di].data_file_id) {
+                        st.delete_files[di].end_snapshot = new_snap
+                    }
+                }
+            }
+            // Write output Parquet file(s) with target_file_size rotation when needed
+            let created_cnt: i64 = 0
+            if total_rows > 0 {
+                let est_row_bytes: u64 = if total_rows > 0 {
+                    let src_bytes: u64 = 0
+                    for cand in batch { src_bytes += cand.eff_size }
+                    let rb = src_bytes / total_rows
+                    if rb > 0 { rb } else { 16u64 }
+                } else {
+                    16u64
+                }
+                let rotate = total_rows > rg_size && (total_rows * est_row_bytes) > eff_target && eff_target > 0 && eff_target < 10485760u64
+                let rows_per_file: u64 = if rotate {
+                    let rgs_per_file = eff_target / (rg_size * est_row_bytes)
+                    let eff_rgs = if rgs_per_file >= 2 { rgs_per_file } else { 2u64 }
+                    rg_size * eff_rgs
+                } else {
+                    total_rows
+                }
+                let row_pos: u64 = 0
+                while row_pos < total_rows {
+                    let take_r = if row_pos + rows_per_file <= total_rows { rows_per_file } else { total_rows - row_pos }
+                    let (out_chunks, out_rids): (Vec<columnar.DataChunk>, Vec<i64>) = if row_pos == 0 && take_r == total_rows {
+                        (all_chunks.clone(), all_rids.clone())
+                    } else {
+                        let (sliced_ch, sliced_rids) = dl_comp_slice_rows(tbl_schema, all_chunks.view_of(), all_rids.view_of(), row_pos, take_r)
+                        ([move sliced_ch], move sliced_rids)
+                    }
+                    let pq_bytes = try {
+                        dl_comp_write_pq(tbl_schema, out_chunks.view_of(), comp_codec, rg_size)?
+                    } catch {
+                        e => {
+                            eng.ducklakes.insert(key, move st)
+                            fail .Format(e)
+                        }
+                    }
+                    let fid = st.next_file_id
+                    st.next_file_id += 1
+                    let prefix_name = if req.is_rewrite { "rewritten" } else { "compacted" }
+                    let tbl_dir = ducklake.trim_slash(tbl.rel_path)
+                    let rel_path = if hive_sub.is_empty() {
+                        "$tbl_dir/${prefix_name}_${fid}.parquet"
+                    } else {
+                        "$tbl_dir/$hive_sub/${prefix_name}_${fid}.parquet"
+                    }
+                    let out_uri = st.resolve_data_uri(rel_path, true)
+                    let _ = try {
+                        eng.cache.put(out_uri, pq_bytes.view_of())?
+                    } catch {
+                        e => {
+                            eng.ducklakes.insert(key, move st)
+                            fail .Vfs(e)
+                        }
+                    }
+                    let fsz = dl_parquet_footer_size_from_bytes(pq_bytes.view_of())
+                    let fstats: Vec<ducklake.FileColStat> = match (try formats.read_parquet_footer(eng.cache, out_uri)).ok() {
+                        .Some((ft, _, _)) => dl_w32_extract_file_stats(ft, tbl, dl_w32_extract_hive_kv(out_uri))
+                        .None => []
+                    }
+                    st.data_files.push(ducklake.DataFile {
+                        file_id: fid
+                        table_id: tbl.table_id
+                        begin_snapshot: if req.is_rewrite { new_snap } else { earliest_begin }
+                        end_snapshot: -1
+                        path: move rel_path
+                        path_is_relative: true
+                        record_count: take_r
+                        file_size_bytes: pq_bytes.len()
+                        footer_size: fsz
+                        stats: move fstats
+                    })
+                    let _ = tx_compacted.insert(fid)
+                    pending_rowids.push((fid, move out_rids))
+                    if !req.is_rewrite && earliest_begin < latest_begin && row_pos < all_snaps.len() {
+                        let out_snaps: Vec<i64> = Vec.with_capacity(take_r)
+                        let s_end = if row_pos + take_r <= all_snaps.len() { row_pos + take_r } else { all_snaps.len() }
+                        for si in row_pos..s_end { out_snaps.push(all_snaps[si]) }
+                        pending_rowsnaps.push((fid, move out_snaps))
+                    }
+                    if part_id_opt is .Some(pid) {
+                        new_file_part_ids.push((fid, pid))
+                    }
+                    for pv in part_vals {
+                        new_part_vals.push(DlW32FilePartVal {
+                            data_file_id: fid
+                            table_id: tbl.table_id
+                            partition_key_index: pv.0
+                            partition_value: pv.1.clone()
+                        })
+                    }
+                    created_cnt += 1
+                    row_pos += take_r
+                }
+            }
+            c_sc.push_str(tbl.schema_name.clone())
+            c_tb.push_str(tbl.table_name.clone())
+            c_pr.push_i64(batch.len().to_i64())
+            c_cr.push_i64(created_cnt)
+            tbl_mutated = true
+        }
+        if tbl_mutated {
+            let ch_tag = if req.is_rewrite { "rewrite_delete:${tbl.table_id}" } else { "merge_adjacent:${tbl.table_id}" }
+            st.current_snapshot = new_snap
+            st.snapshots.push(ducklake.Snapshot {
+                snapshot_id: new_snap
+                timestamp_ns: dl_wall_now_ns()
+                schema_version: st.schema_version
+                changes: move ch_tag
+            })
+            dl_consume_pending_commit(mut eng, key, new_snap)
+            any_mutated = true
+        }
+    }
+    if any_mutated {
+        if !removed_merged_fids.is_empty() {
+            let kept_dfs: Vec<ducklake.DataFile> = Vec.with_capacity(st.data_files.len())
+            for df in st.data_files {
+                if !removed_merged_fids.contains(df.file_id) {
+                    kept_dfs.push(df.clone())
+                }
+            }
+            st.data_files = move kept_dfs
+        }
+        dl_sync_global_next_fid_after(mut eng, key, st)
+        let pers_r = try dl_persist_and_sync(eng, key, st)
+        eng.ducklakes.insert(key.clone(), move st)
+        match pers_r {
+            .Ok(_) => {}
+            .Err(e) => fail e
+        }
+        for pr in pending_rowids {
+            dl_comp_save_file_rowids(mut eng, key, pr.0, pr.1.view_of())
+        }
+        for ps in pending_rowsnaps {
+            dl_comp_save_file_rowsnaps(mut eng, key, ps.0, ps.1.view_of())
+        }
+        if !new_part_vals.is_empty() {
+            let cur_pvs = dl_w32_load_file_part_vals(eng, key)
+            for npv in new_part_vals { cur_pvs.push(npv.clone()) }
+            dl_w32_save_file_part_vals(mut eng, key, cur_pvs.view_of())
+        }
+        if !sched_add.is_empty() {
+            let cur_sched = dl_load_scheduled_dels(eng, key)
+            let seen_s: Set<i64> = Set.new()
+            for cs in cur_sched { let _ = seen_s.insert(cs.data_file_id) }
+            for sa in sched_add {
+                if seen_s.insert(sa.data_file_id) {
+                    cur_sched.push(sa.clone())
+                }
+            }
+            dl_save_scheduled_dels(mut eng, key, cur_sched.view_of())
+        }
+        dl_comp_save_tx_compacted(mut eng, key, tx_compacted)
+        w26_sync_ducklake_metadata_tables(mut eng, key)
+    } else {
+        eng.ducklakes.insert(key, move st)
+    }
+    let schema = columnar.Schema.new([
+        columnar.ColumnDef { name: "schema_name", ty: .Varchar },
+        columnar.ColumnDef { name: "table_name", ty: .Varchar },
+        columnar.ColumnDef { name: "files_processed", ty: .Int64 },
+        columnar.ColumnDef { name: "files_created", ty: .Int64 },
+    ])
+    let def_q = if req.is_rewrite { "ducklake_rewrite_data_files" } else { "ducklake_merge_adjacent_files" }
+    let qual = if req.alias.is_empty() { def_q } else { req.alias.clone() }
+    let ch = columnar.DataChunk.from_columns([move c_sc, move c_tb, move c_pr, move c_cr])
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(schema, qual)
+        chunks: chunkify(ch)
+        stats: QueryStats {}
+    }
+}
