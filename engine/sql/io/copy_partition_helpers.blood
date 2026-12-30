@@ -1,0 +1,590 @@
+namespace duckblood.engine
+
+/// Write bytes to `target`, treating `/dev/null` as a character-device discard sink.
+priv fn copy_write_target_bytes(
+    cache: s3fifo.ObjectCache,
+    target: str,
+    bytes: [u8],
+) needs { s3fifo.ObjectStore, std.sys.Clock } fails { engine_core.Error } {
+    if target == "/dev/null" {
+        return ()
+    }
+    let _ = try { cache.put(target, bytes)? } catch { e => fail .Vfs(e) }
+}
+
+/// Evaluate a string COPY option (`FILENAME_PATTERN` / `FILE_EXTENSION`) when supplied
+/// as a SQL expression (e.g. `TIMESTAMPTZ '2024-01-01 00:00:00+00'`) using session settings.
+priv fn eval_copy_str_opt_expr(eng: Engine, raw: str) -> str {
+    let tr = raw.trim()
+    if tr.is_empty() { return raw.clone() }
+    let up = sqlparser.to_upper_ascii(tr)
+    let looks_expr = (tr.starts_with("(") && tr.ends_with(")"))
+        || up.starts_with("TIMESTAMPTZ ")
+        || up.starts_with("TIMESTAMP ")
+        || up.starts_with("DATE ")
+        || up.starts_with("TIME ")
+        || up.starts_with("CAST(")
+    if !looks_expr { return raw.clone() }
+    let inner = if tr.starts_with("(") && tr.ends_with(")") && tr.len() >= 2 {
+        let iv: view str = tr[1..(tr.len() - 1)]
+        iv.to_owned().trim()
+    } else {
+        tr.clone()
+    }
+    let .Some((arena, cast_eid)) = (try sqlparser.parse_expr_sql("CAST(($inner) AS VARCHAR)")).ok() else {
+        return raw.clone()
+    }
+    let dummy_col = columnar.ColumnVector.from_i64([1])
+    let dummy_schema = columnar.Schema.new([columnar.ColumnDef { name: "_c", ty: .Int64 }])
+    let dummy_chunk = columnar.DataChunk.from_columns([move dummy_col])
+    let scope = engine_expr.EvalScope.from_schema(dummy_schema, "")
+    let sq = engine_expr.SubqueryCache { settings: eng.settings.clone() }
+    match (try engine_expr.eval_expr_chunk_full(arena, cast_eid, scope, dummy_chunk, Map.new(), sq)) {
+        .Ok(col) => {
+            if col.len > 0 {
+                match col.get_value(0) {
+                    .Varchar(s) => s
+                    .Null => raw.clone()
+                    other => other.to_display_str()
+                }
+            } else {
+                raw.clone()
+            }
+        }
+        .Err(_) => raw.clone()
+    }
+}
+
+/// Reject multi-expression or ORDER-BY-modifier `PARTITION_PATH` values like `(a, b)` or `(a DESC)`.
+priv fn validate_partition_path_opt(raw: str) fails { engine_core.Error } {
+    let tr = raw.trim()
+    if tr.is_empty() {
+        fail .Bind { message: "Binder Error: PARTITION_PATH expects an expression" }
+    }
+    if !(tr.starts_with("(") && tr.ends_with(")") && tr.len() >= 2) {
+        return ()
+    }
+    let inner_v: view str = tr[1..(tr.len() - 1)]
+    let inner = inner_v.to_owned().trim()
+    if inner.is_empty() {
+        fail .Bind { message: "Binder Error: PARTITION_PATH expects a single expression" }
+    }
+    let b: [u8] = inner
+    let depth: i64 = 0
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if in_sq {
+            if c == '\'' { in_sq = false }
+        } else if in_dq {
+            if c == '"' { in_dq = false }
+        } else if c == '\'' {
+            in_sq = true
+        } else if c == '"' {
+            in_dq = true
+        } else if c == '(' || c == '[' || c == '{' {
+            depth += 1
+        } else if c == ')' || c == ']' || c == '}' {
+            depth -= 1
+        } else if c == ',' && depth == 0 {
+            fail .Bind { message: "Binder Error: PARTITION_PATH expects a single expression" }
+        }
+        i += 1
+    }
+    let up = sqlparser.to_upper_ascii(inner)
+    if up.ends_with(" ASC") || up.ends_with(" DESC")
+        || up.ends_with(" NULLS FIRST") || up.ends_with(" NULLS LAST")
+    {
+        fail .Bind { message: "Binder Error: PARTITION_PATH expects a single expression" }
+    }
+}
+
+/// Reject qualified column references (e.g. `sales.region`, `p.x`) inside `PARTITION_PATH`.
+priv fn validate_partition_path_ast(arena: sqlparser.AstArena) fails { engine_core.Error } {
+    for e in arena.exprs {
+        if e is .ColumnRef { table, name } && !table.is_empty() {
+            fail .Bind {
+                message: "Binder Error: Column \"${table}.${name}\" referenced in PARTITION_PATH is not a PARTITION_BY column"
+            }
+        }
+    }
+}
+
+/// Split unpartitioned chunks into file batches matching DuckDB's `ROW_GROUPS_PER_FILE` semantics:
+/// accumulate chunks until the current row group reaches `rg_cap`, then count 1 row group;
+/// flush a file once `row_groups_per_file` row groups have been filled.
+priv fn split_chunks_by_row_groups(
+    move eff_chunks: Vec<columnar.DataChunk>,
+    rg_cap: u64,
+    row_groups_per_file: u64,
+) -> Vec<(Vec<columnar.DataChunk>, u64)> {
+    let cap = if rg_cap > 0 { rg_cap } else { 122880 }
+    let out: Vec<(Vec<columnar.DataChunk>, u64)> = []
+    let cur_b: Vec<columnar.DataChunk> = []
+    let cur_r: u64 = 0
+    let cur_rg_rows: u64 = 0
+    let cur_rgs: u64 = 0
+    for ch in move eff_chunks {
+        let rc = ch.row_count
+        cur_r += rc
+        cur_rg_rows += rc
+        cur_b.push(move ch)
+        if cur_rg_rows >= cap {
+            cur_rgs += 1
+            cur_rg_rows = 0
+            if cur_rgs >= row_groups_per_file {
+                out.push((move cur_b, cur_r))
+                cur_b = []
+                cur_r = 0
+                cur_rgs = 0
+            }
+        }
+    }
+    if !cur_b.is_empty() {
+        out.push((move cur_b, cur_r))
+    }
+    out
+}
+
+/// Compute effective row batch size for partitioned `ROW_GROUPS_PER_FILE` (vector-aligned 2048 step).
+priv fn compute_partitioned_rg_rows_limit(rg_cap_in: u64, row_groups_per_file: u64) -> u64 {
+    if row_groups_per_file == 0 { return 0 }
+    let rg_cap = if rg_cap_in > 0 { rg_cap_in } else { 122880 }
+    let aligned = if rg_cap <= 2048 {
+        2048
+    } else {
+        ((rg_cap + 2047) / 2048) * 2048
+    }
+    if aligned > 1_000_000_000_000u64 / row_groups_per_file {
+        1_000_000_000_000u64
+    } else {
+        aligned * row_groups_per_file
+    }
+}
+
+/// Format `partition_keys` column value for `RETURN_STATS` (JSON object in CTE mode, DuckDB map otherwise).
+priv fn format_partition_keys_stat(
+    names: [str],
+    vals: [columnar.Value],
+    as_json: bool,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0..names.len() {
+        if i > 0 {
+            out.push_str(if as_json { "," } else { ", " })
+        }
+        if as_json {
+            out.push_str(std.json.encode(names[i]))
+            out.push_byte(':')
+            if vals[i] is .Null {
+                out.push_str("null")
+            } else {
+                out.push_str(std.json.encode(vals[i].to_display_str()))
+            }
+        } else {
+            out.push_str(format_duckdb_map_scalar_str(names[i]))
+            out.push_byte('=')
+            if vals[i] is .Null {
+                out.push_str("NULL")
+            } else {
+                out.push_str(format_duckdb_map_scalar_str(vals[i].to_display_str()))
+            }
+        }
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+/// Estimate DuckDB in-memory row width (bytes) of a single written value for `ROW_GROUP_SIZE_BYTES`.
+priv fn estimate_written_val_bytes(v: columnar.Value, sql_ty_up: str, depth: u32) -> u64 {
+    if depth > 6u32 { return 16 }
+    if v is .Null {
+        if sql_ty_up == "BOOLEAN" || sql_ty_up == "TINYINT" || sql_ty_up == "UTINYINT" { return 1 }
+        if sql_ty_up == "SMALLINT" || sql_ty_up == "USMALLINT" { return 2 }
+        if sql_ty_up == "INTEGER" || sql_ty_up == "INT" || sql_ty_up == "INT4"
+            || sql_ty_up == "UINTEGER" || sql_ty_up == "FLOAT" || sql_ty_up == "DATE"
+        {
+            return 4
+        }
+        if sql_ty_up == "BIGINT" || sql_ty_up == "INT8" || sql_ty_up == "UBIGINT"
+            || sql_ty_up == "DOUBLE" || sql_ty_up == "TIMESTAMP" || sql_ty_up == "TIMESTAMPTZ"
+            || sql_ty_up == "TIME"
+        {
+            return 8
+        }
+        return 16
+    }
+    match v {
+        .Null => 8
+        .Bool(_) => 1
+        .Date(_) => 4
+        .Int64(_) => {
+            if sql_ty_up == "TINYINT" || sql_ty_up == "UTINYINT" { 1 }
+            else if sql_ty_up == "SMALLINT" || sql_ty_up == "USMALLINT" { 2 }
+            else if sql_ty_up == "INTEGER" || sql_ty_up == "INT" || sql_ty_up == "INT4" || sql_ty_up == "UINTEGER" { 4 }
+            else { 8 }
+        }
+        .Float64(_) => if sql_ty_up == "FLOAT" || sql_ty_up == "FLOAT4" || sql_ty_up == "REAL" { 4 } else { 8 }
+        .Timestamp(_) => 8
+        .Blob(bs) => if bs.len() <= 12 { 16 } else { 16 + bs.len() }
+        .Varchar(s) => estimate_written_varchar_bytes(s, sql_ty_up, depth)
+    }
+}
+
+priv fn estimate_written_varchar_bytes(s: str, sql_ty_up: str, depth: u32) -> u64 {
+    if sql_ty_up.starts_with("STRUCT(") {
+        let fields = parse_shred_struct_fields(sql_ty_up)
+        let tr = s.trim()
+        if !fields.is_empty() && tr.len() >= 2 && tr.starts_with("{") && tr.ends_with("}") {
+            let inner = tr[1..(tr.len() - 1)].trim()
+            let parts = split_duckdb_top_level(inner, ',')
+            let sum: u64 = 0
+            for fi in 0..fields.len() {
+                let ftu = sqlparser.to_upper_ascii(fields[fi].1.trim())
+                if fi < parts.len() {
+                    if find_top_level_sep(parts[fi], ':') is .Some(cp) {
+                        let vs = parts[fi][(cp + 1)..parts[fi].len()].trim()
+                        let vu = sqlparser.to_upper_ascii(vs)
+                        if vu == "NULL" {
+                            sum += estimate_written_val_bytes(.Null, ftu, depth + 1u32)
+                        } else {
+                            let clean = unquote_duckdb_struct_key(vs)
+                            sum += estimate_written_val_bytes(.Varchar(clean), ftu, depth + 1u32)
+                        }
+                    } else {
+                        sum += estimate_written_val_bytes(.Null, ftu, depth + 1u32)
+                    }
+                } else {
+                    sum += estimate_written_val_bytes(.Null, ftu, depth + 1u32)
+                }
+            }
+            return sum
+        }
+    }
+    if sql_ty_up.ends_with("[]") || sql_ty_up.starts_with("LIST(") {
+        let ety = sqlparser.to_upper_ascii(extract_nested_list_elem_sql_type(sql_ty_up))
+        let tr = s.trim()
+        if tr.len() >= 2 && tr.starts_with("[") && tr.ends_with("]") {
+            let inner = tr[1..(tr.len() - 1)].trim()
+            let sum: u64 = 16
+            if !inner.is_empty() {
+                let els = split_duckdb_top_level(inner, ',')
+                for el in els {
+                    let et = el.trim()
+                    if sqlparser.to_upper_ascii(et) == "NULL" {
+                        sum += estimate_written_val_bytes(.Null, ety, depth + 1u32)
+                    } else {
+                        sum += estimate_written_val_bytes(.Varchar(unquote_duckdb_struct_key(et)), ety, depth + 1u32)
+                    }
+                }
+            }
+            return sum
+        }
+    }
+    if sql_ty_up.ends_with("]") && !sql_ty_up.ends_with("[]") {
+        let ety = sqlparser.to_upper_ascii(extract_nested_list_elem_sql_type(sql_ty_up))
+        let tr = s.trim()
+        if tr.len() >= 2 && tr.starts_with("[") && tr.ends_with("]") {
+            let inner = tr[1..(tr.len() - 1)].trim()
+            let sum: u64 = 0
+            if !inner.is_empty() {
+                let els = split_duckdb_top_level(inner, ',')
+                for el in els {
+                    let et = el.trim()
+                    if sqlparser.to_upper_ascii(et) == "NULL" {
+                        sum += estimate_written_val_bytes(.Null, ety, depth + 1u32)
+                    } else {
+                        sum += estimate_written_val_bytes(.Varchar(unquote_duckdb_struct_key(et)), ety, depth + 1u32)
+                    }
+                }
+            }
+            return sum
+        }
+    }
+    if sql_ty_up == "BOOLEAN" || sql_ty_up == "TINYINT" || sql_ty_up == "UTINYINT" {
+        return 1
+    }
+    if sql_ty_up == "SMALLINT" || sql_ty_up == "USMALLINT" {
+        return 2
+    }
+    if sql_ty_up == "INTEGER" || sql_ty_up == "INT" || sql_ty_up == "INT4"
+        || sql_ty_up == "UINTEGER" || sql_ty_up == "FLOAT" || sql_ty_up == "FLOAT4"
+        || sql_ty_up == "REAL" || sql_ty_up == "DATE"
+    {
+        return 4
+    }
+    if sql_ty_up == "BIGINT" || sql_ty_up == "INT8" || sql_ty_up == "UBIGINT"
+        || sql_ty_up == "DOUBLE" || sql_ty_up == "FLOAT8" || sql_ty_up == "TIMESTAMP"
+        || sql_ty_up == "TIMESTAMPTZ" || sql_ty_up == "TIME"
+    {
+        return 8
+    }
+    if sql_ty_up == "HUGEINT" || sql_ty_up == "UHUGEINT" || sql_ty_up == "UUID" || sql_ty_up == "INTERVAL" {
+        return 16
+    }
+    if depth > 0u32 && (sql_ty_up == "VARCHAR" || sql_ty_up.is_empty()) {
+        let tr = s.trim()
+        if tr.len() >= 2 && tr.starts_with("[") && tr.ends_with("]") {
+            let inner = tr[1..(tr.len() - 1)].trim()
+            let sum: u64 = 16
+            if !inner.is_empty() {
+                let els = split_duckdb_top_level(inner, ',')
+                for el in els {
+                    let et = el.trim()
+                    if et.starts_with("'") || et.starts_with("\"") {
+                        let cl = unquote_duckdb_struct_key(et)
+                        sum += if cl.len() <= 12 { 16 } else { 16 + cl.len() }
+                    } else {
+                        sum += 8
+                    }
+                }
+            }
+            return sum
+        }
+    }
+    if s.len() <= 12 { 16 } else { 16 + s.len() }
+}
+
+/// Emit `PhysicalOperator` `FlushBatch` debug log entries for partitioned Parquet writes
+/// matching DuckDB's `ROW_GROUP_SIZE_BYTES` and `ROW_GROUP_SIZE` batching contract.
+priv fn emit_partitioned_flush_batch_logs(
+    eng: Engine,
+    sub_schema: columnar.Schema,
+    batch_rows: [Vec<columnar.Value>],
+    excl: Set<u64>,
+    full_schema: columnar.Schema,
+    rg_rows_cap: u64,
+    rg_size_bytes: u64,
+    mut out_logs: Vec<LogEntry>,
+) {
+    if !eng.logging_enabled || batch_rows.is_empty() { return () }
+    let full_types = resolve_copy_sql_col_types(eng, full_schema)
+    let keep_idxs: Vec<u64> = []
+    let keep_types: Vec<str> = []
+    for ci in 0..full_schema.len() {
+        if !excl.contains(ci) {
+            keep_idxs.push(ci)
+            let tu = if ci < full_types.len() { sqlparser.to_upper_ascii(full_types[ci]) } else { "" }
+            keep_types.push(move tu)
+        }
+    }
+    let _ = sub_schema
+    let row_lim = if rg_rows_cap > 0 { rg_rows_cap } else { 122880 }
+    let acc_rows: u64 = 0
+    let acc_bytes: u64 = 0
+    for r in 0..batch_rows.len() {
+        let row_b: u64 = 0
+        for ki in 0..keep_idxs.len() {
+            let ci = keep_idxs[ki]
+            if ci < batch_rows[r].len() {
+                row_b += estimate_written_val_bytes(batch_rows[r][ci], keep_types[ki], 0u32)
+            }
+        }
+        acc_rows += 1
+        acc_bytes += row_b
+        if rg_size_bytes > 0 && acc_bytes >= rg_size_bytes {
+            out_logs.push(LogEntry {
+                log_type: "PhysicalOperator"
+                log_level: "DEBUG"
+                message: "FlushBatch rows=$acc_rows size=$acc_bytes reason=BATCH_SIZE_BYTES"
+            })
+            acc_rows = 0
+            acc_bytes = 0
+        } else if acc_rows >= row_lim {
+            out_logs.push(LogEntry {
+                log_type: "PhysicalOperator"
+                log_level: "DEBUG"
+                message: "FlushBatch rows=$acc_rows size=$acc_bytes reason=BATCH_SIZE"
+            })
+            acc_rows = 0
+            acc_bytes = 0
+        }
+    }
+    if acc_rows > 0 {
+        out_logs.push(LogEntry {
+            log_type: "PhysicalOperator"
+            log_level: "DEBUG"
+            message: "FlushBatch rows=$acc_rows size=$acc_bytes reason=FORCED_FLUSH"
+        })
+    }
+}
+
+/// Split one partition's rows into shards respecting `ORDER_BY` flush runs,
+/// `PER_THREAD_OUTPUT`, and `partitioned_write_max_open_files` reopen boundaries.
+priv fn build_partition_group_shards(
+    eng: Engine,
+    schema: columnar.Schema,
+    grows_view: [Vec<columnar.Value>],
+    order_by_parsed: Option<(sqlparser.AstArena, Vec<sqlparser.OrderItem>)>,
+    per_thread_output: bool,
+    eff_threads: u64,
+    pw_flush_thresh: u64,
+    pw_max_open: u64,
+    num_groups: u64,
+    has_explicit_rotation: bool,
+) -> Vec<Vec<Vec<columnar.Value>>> fails { engine_core.Error } {
+    let has_order_by = order_by_parsed.is_some()
+    let shards: Vec<Vec<Vec<columnar.Value>>> = []
+    if has_order_by && pw_flush_thresh > 0 && !has_explicit_rotation && grows_view.len() > pw_flush_thresh {
+        let run_step = std.num.max(pw_flush_thresh, 2048)
+        let roff: u64 = 0
+        while roff < grows_view.len() {
+            let rtake = std.num.min(run_step, grows_view.len() - roff)
+            let run_in: Vec<Vec<columnar.Value>> = Vec.with_capacity(rtake)
+            for k in roff..(roff + rtake) { run_in.push(grows_view[k].clone()) }
+            let run_sorted = match order_by_parsed {
+                .Some((ob_arena, ob_items)) => sort_copy_rows_by_order(eng, schema, run_in.view_of(), ob_arena, ob_items.view_of())?
+                .None => move run_in
+            }
+            shards.push(move run_sorted)
+            roff += rtake
+        }
+        return shards
+    }
+    let grows: Vec<Vec<columnar.Value>> = if order_by_parsed is .Some((ob_arena, ob_items)) {
+        sort_copy_rows_by_order(eng, schema, grows_view, ob_arena, ob_items.view_of())?
+    } else {
+        grows_view.to_vec()
+    }
+    if per_thread_output && eff_threads > 1 && grows.len() >= 2048 {
+        let nshards = std.num.min(eff_threads, (grows.len() + 2047) / 2048)
+        let per_s = (grows.len() + nshards - 1) / nshards
+        let soff: u64 = 0
+        while soff < grows.len() {
+            let stake = std.num.min(per_s, grows.len() - soff)
+            let sh: Vec<Vec<columnar.Value>> = Vec.with_capacity(stake)
+            for k in soff..(soff + stake) { sh.push(grows[k].clone()) }
+            shards.push(move sh)
+            soff += stake
+        }
+        return shards
+    }
+    if !has_order_by && pw_max_open > 0 && num_groups > pw_max_open
+        && pw_flush_thresh > 0 && !has_explicit_rotation && grows.len() > pw_flush_thresh
+    {
+        let reopen_step = std.num.max(pw_flush_thresh, (grows.len() + 3) / 4)
+        let roff: u64 = 0
+        while roff < grows.len() {
+            let rtake = std.num.min(reopen_step, grows.len() - roff)
+            let sh: Vec<Vec<columnar.Value>> = Vec.with_capacity(rtake)
+            for k in roff..(roff + rtake) { sh.push(grows[k].clone()) }
+            shards.push(move sh)
+            roff += rtake
+        }
+        return shards
+    }
+    shards.push(move grows)
+    shards
+}
+
+/// Handle `COPY (FORMAT BLOB)` when multi-file / directory / expression options or `/dev/null` are used.
+priv fn exec_copy_to_blob_dir_or_devnull(
+    eng: Engine,
+    qres: QueryResult,
+    target: str,
+    compression: str,
+    options: [(str, str)],
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    if qres.schema.len() != 1 || !(qres.schema.columns[0].ty is .Blob) {
+        fail .Bind { message: "Binder Error: \"COPY (FORMAT BLOB)\" only supports a single BLOB column" }
+    }
+    let rows = qres.row_count()
+    let comp = detect_target_compression(target, compression)
+    let saw_comp = false
+    let ret_files = false
+    let ret_col_types = false
+    let per_thread = false
+    let file_sz: u64 = 0
+    let fname_pat = "data_{i}"
+    let fext_override = ""
+    for opt in options {
+        let k = sqlparser.to_upper_ascii(opt.0.trim())
+        let v = opt.1
+        if k == "COMPRESSION" {
+            saw_comp = true
+            comp = validate_copy_compression_name("BLOB", v)?
+        } else if k == "RETURN_FILES" {
+            ret_files = parse_copy_bool_opt("return_files", v, true)?
+        } else if k == "RETURN_COLUMN_TYPES" {
+            ret_col_types = parse_copy_bool_opt("return_column_types", v, false)?
+        } else if k == "RETURN_STATS" {
+            if parse_copy_bool_opt("return_stats", v, true)? {
+                fail .Bind { message: "Not implemented Error: RETURN_STATS is not supported for format BLOB" }
+            }
+        } else if k == "PER_THREAD_OUTPUT" {
+            per_thread = parse_copy_bool_opt("per_thread_output", v, true)?
+        } else if k == "FILE_SIZE_BYTES" {
+            file_sz = parse_copy_size_bytes(v)
+        } else if k == "FILENAME_PATTERN" {
+            if v == "true" {
+                fail .Bind { message: "Binder Error: FILENAME_PATTERN requires a string argument" }
+            }
+            fname_pat = eval_copy_str_opt_expr(eng, v)
+        } else if k == "FILE_EXTENSION" {
+            fext_override = eval_copy_str_opt_expr(eng, v)
+        } else if k == "FORMAT" || k == "AUTO_DETECT" || k == "OVERWRITE"
+            || k == "OVERWRITE_OR_IGNORE" || k == "APPEND" || k == "USE_TMP_FILE"
+            || k == "WRITE_EMPTY_FILE" || k == "PARTITION_BY"
+        {
+            // accepted standard COPY option
+        } else {
+            fail .Bind { message: "Binder Error: Unrecognized option for COPY (FORMAT BLOB): ${opt.0}" }
+        }
+    }
+    if !saw_comp && !compression.trim().is_empty() {
+        let cu = sqlparser.to_upper_ascii(compression.trim())
+        if cu != "ZSTD" && cu != "AUTO" && cu != "INFER" {
+            comp = validate_copy_compression_name("BLOB", compression)?
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    for ch in qres.chunks {
+        if ch.columns.is_empty() { continue }
+        let col0 = ch.columns[0]
+        for r in 0..ch.row_count {
+            match col0.get_value(r) {
+                .Blob(bs) => buf.push_bytes(bs.view_of())
+                .Varchar(s) => buf.push_str(s)
+                .Null => {}
+                other => buf.push_str(other.to_display_str())
+            }
+        }
+    }
+    let raw_bytes = std.bytes.Bytes.into_vec(move buf)
+    let final_b = if comp == "none" || comp.is_empty() || comp == "uncompressed" || comp == "auto" || comp == "infer" {
+        raw_bytes
+    } else {
+        compress_copy_payload_frames(raw_bytes.view_of(), comp)
+    }
+    let out_path = if per_thread || file_sz > 0 {
+        let base_dir = target.trim()
+        while base_dir.len() > 1 && base_dir.ends_with("/") {
+            let bv: view str = base_dir[0..(base_dir.len() - 1)]
+            base_dir = bv.to_owned()
+        }
+        let eff_ext = if !fext_override.is_empty() { fext_override } else { "blob" }
+        let fname = format_copy_filename(fname_pat, 0, eff_ext, std.sys.Clock.now())
+        "$base_dir/$fname"
+    } else {
+        target.clone()
+    }
+    let fsize = final_b.len()
+    copy_write_target_bytes(eng.cache, out_path, final_b.view_of())?
+    let wfiles: Vec<WrittenCopyFileInfo> = [WrittenCopyFileInfo {
+        path: move out_path
+        row_count: rows
+        file_size_bytes: fsize
+        footer_size_bytes: 0
+        col_stats_str: "{}"
+        part_keys_opt: .None
+        extra_info_opt: .None
+    }]
+    build_copy_return_result(eng, rows, wfiles.view_of(), ret_files, false, ret_col_types, qres.schema)
+}
