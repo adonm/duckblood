@@ -1,135 +1,100 @@
-# DuckBlood Roadmap (Waves 34–50+)
+# DuckBlood Roadmap (Waves 37–50+)
 
-DuckBlood is a 100% pure-Blood (`v0.0.25+`), zero-`unsafe`, zero-FFI vectorized SQL OLAP, geospatial (`gpio` / GDAL / GeoParquet 2.0 / COG Raster / MVT), full-text & vector/graph search, and cloud-native lakehouse engine.
+DuckBlood is a **100% pure-Blood (`v0.0.26`), zero-`unsafe`, zero-FFI** vectorized SQL OLAP, geospatial (`gpio` / GDAL / GeoParquet 2.0 / COG Raster / MVT), full-text & vector/graph search, and cloud-native lakehouse engine.
 
-- **Near-Term (Waves 34–37):** Achieve full **DuckDB 2.0 SQL parity** (≥96% runnable across all 19 upstream SLT suites, 0 crashes, 0 timeouts), complete the **12-layer acyclic engine DAG** (0 files >1,500 LOC, 0 `bandage` waivers), and hit **≤1.0× steady-state single-node performance parity** vs DuckDB 2.0.1 C++.
-- **10× Horizon (Waves 38–50+):** Surpass DuckDB single-node by **2×–5×** (compressed execution, branchless SIMD, `io_uring` swizzled buffer pool, 2-tier JIT, WCOJ, DBSP IVM), unify **multi-modal analytics** (DiskANN/hybrid vector, `SQL:PGQ` graph, 3D/H3/S2/COG/MVT geo, pure-Blood AI/GGUF/ONNX & WASM UDFs, sub-second streaming HTAP), and scale **10×–100×** across **polyglot/BI ecosystems** (Arrow C-ABI, ADBC 1.1, PGWire v3, Flight SQL, Python/Rust/Go/Node/WASM32), **64-node distributed cloud clusters** (TPC-H SF10000 / ClickBench 1B), **unified Iceberg/DuckLake/Delta control plane**, **formal reliability** (VOPR, Elle, TLA+, 24/7 SQLancer), and a **20-agent autonomous Swarm OS**.
+- **Near-Term (Wave 37 — Parity & Blood Alignment):** Push DuckDB 2.0 conformance to **≥8,800 / 11,769 PASS (≥90% runnable, ≥93% assertions, 0 crashes, 0 timeouts)**, complete **Blood `v0.0.26` capability/service/linear/arena/kernel alignment**, break up the remaining package-level monoliths (`engine/sql` 370k LOC, `engine/expr` 124k LOC) along capability boundaries, and establish audited **steady-state single-node parity (`≤1.0×` vs DuckDB 2.0.1 C++)** via `blood bench`, `blood profile`, and `xtask bench-gate`.
+- **10× Horizon (Waves 38–50+):** Surpass DuckDB single-node by **2×–5×** (compressed execution, branchless SIMD, `io_uring` swizzled buffer pool, 2-tier JIT, WCOJ, DBSP IVM), unify **multi-modal analytics** (DiskANN/hybrid vector, `SQL:PGQ` graph, 3D/H3/S2/COG/MVT geo, pure-Blood AI/GGUF/ONNX & WASM UDFs, sub-second streaming HTAP), and scale **10×–100×** across **polyglot/BI ecosystems** (Arrow C-ABI, ADBC 1.1, PGWire v3, Flight SQL, Python/Rust/Go/Node/WASM32), **64-node distributed cloud clusters** (TPC-H SF10000 / ClickBench 1B), **unified Iceberg/DuckLake/Delta control plane**, **formal reliability** (`pkg/verify` `Model`/`linearizable`, VOPR, Elle, TLA+, 24/7 SQLancer), and a **20-agent autonomous Swarm OS**.
 
 ---
 
-## Ground-Truth Baseline (Wave 33 Complete — `51259c3` / `87640f0`)
+## Ground-Truth Baseline (Wave 36 Complete — `a213ce9` / `8464e15`)
 
 All figures below are machine-verified from [baselines/wave-history.json](baselines/wave-history.json), [baselines/arch-ratchet.json](baselines/arch-ratchet.json), and [baselines/slt/](baselines/slt/).
 
 ### Multi-Wave Conformance Trajectory
 
-| Wave | Blood | All 19 Suites Pass / Total | Assertion Pass % | Runnable File % | `core-sql` | `core-optimizer` | Timeouts | Crashes |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **W23** | `0.0.23` | — | 95.95% (core) | — | 4,222 / 6,156 | — | 8 | 0 |
-| **W28** | `0.0.24` | 5,960 / 11,769 | 86.48% | — | 4,569 / 6,156 | 244 / 482 | 4 | 0 |
-| **W29** | `0.0.24` | 6,239 / 11,769 | 86.89% | — | 4,713 / 6,156 | 298 / 482 | 0 | 0 |
-| **W30** | `0.0.25` | 6,273 / 11,769 | 87.25% | — | 4,728 / 6,156 | — | 2 | 0 |
-| **W32** | `0.0.25` | 6,413 / 11,769 | 88.30% | — | 4,790 / 6,156 | 306 / 482 | 2 | 0 |
-| **W33 (`51259c3`)** | `0.0.25` | **6,658 / 11,769** | **89.06%** | **67.03%** | **4,837 / 6,156** | **401 / 482** | **8** | **0** |
+| Wave | Blood | All 19 Suites Pass / Total | Assertion Pass % | Runnable File % | `core-sql` | `core-optimizer` | `ducklake` | Timeouts | Crashes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **W23** | `0.0.23` | — | 95.95% (core) | — | 4,222 / 6,156 | — | — | 8 | 0 |
+| **W28** | `0.0.24` | 5,960 / 11,769 | 86.48% | — | 4,569 / 6,156 | 244 / 482 | — | 4 | 0 |
+| **W29** | `0.0.24` | 6,239 / 11,769 | 86.89% | — | 4,713 / 6,156 | 298 / 482 | — | 0 | 0 |
+| **W30** | `0.0.25` | 6,273 / 11,769 | 87.25% | — | 4,728 / 6,156 | — | — | 2 | 0 |
+| **W32** | `0.0.25` | 6,413 / 11,769 | 88.30% | — | 4,790 / 6,156 | 306 / 482 | — | 2 | 0 |
+| **W33 (`51259c3`)** | `0.0.25` | 6,658 / 11,769 | 89.06% | 67.03% | 4,861 / 6,156 | 401 / 482 | 312 / 2,247 | 8 | 0 |
+| **W35 (`2282f13`)** | `0.0.26` | 7,021 / 11,769 | 90.34% | 69.37% | 5,060 / 6,156 | 472 / 482 | 320 / 2,247 | 1 | 0 |
+| **W36 (`a213ce9`)** | `0.0.26` | **7,447 / 11,769** | **91.51%** | **73.58%** | **5,265 / 6,156** | **477 / 482** | **492 / 2,247** | **0** | **0** |
 
-### Per-Suite Ground Truth at Wave 33 (`51259c3`)
+### Per-Suite Ground Truth at Wave 36 (`8464e15`)
 
-| Suite | Pass | Total | Skip | Timeout | Assert % | Status / Primary Remaining Gap |
-|---|---:|---:|---:|---:|---:|---|
-| `core-geoparquet` | 9 | 9 | 0 | 0 | 100.0% | **100% Closed** |
-| `spatial` | 159 | 159 | 0 | 0 | 100.0% | **100% Closed** |
-| `excel` | 18 | 18 | 0 | 0 | 100.0% | **100% Closed** |
-| `inet` | 12 | 12 | 0 | 0 | 100.0% | **100% Closed** |
-| `fts` | 33 | 35 | 2 | 0 | 100.0% | 2 skips (`noalternativeverify` typo) → **35/35 in W34** |
-| `vss` | 16 | 17 | 0 | 0 | 99.7% | 1 fail (`setseed(0.1337)` draw order) → **17/17 in W34** |
-| `sqlite` | 86 | 93 | 7 | 0 | 99.9% | 100% runnable (7 skips: attach/storage options) |
-| `core-fuzzer` | 260 | 280 | 5 | 0 | 94.8% | 15 edge cases |
-| `core-issues` | 233 | 252 | 6 | 0 | 95.3% | 13 edge cases |
-| `core-optimizer` | 401 | 482 | 1 | 0 | 92.3% | +95 in W33; 80 remaining (statistics/plan passes) |
-| `core-parquet` | 106 | 136 | 4 | 0 | 89.2% | +39 in W33; 26 remaining (encryption/geo/metadata/row_id) |
-| `core-sql` | 4,837 | 6,156 | 246 | 8 | 97.1% | 1,065 fails + 8 timeouts (ICU/TZ, `AggState`, PIVOT, catalog, spill) |
-| `core-extension` | 44 | 81 | 19 | 0 | 85.4% | Extension loading/metadata/http |
-| `delta` | 42 | 118 | 28 | 0 | 76.2% | +21 in W33; V2 checkpoints, deletion vectors, DDL/writes |
-| `httpfs` | 53 | 122 | 56 | 0 | 78.4% | 56 skips unlockable via local `s3sim` + HTTP range harness |
-| `aws` | 12 | 58 | 36 | 0 | 72.0% | 36 skips unlockable via local `s3sim` + STS/IMDS mock |
-| `postgres` | 11 | 56 | 45 | 0 | 95.5% | 45 skips unlockable via live local PostgreSQL harness |
-| `iceberg` | 177 | 1,661 | 1,280 | 0 | 71.1% | 1,280 skips: `CATALOG_TEST_CONFIG_SETUP` mock unlocks 624+ immediately |
-| `ducklake` | 149 | 1,985 | 101 | 0 | 57.6% | Authoritative SQL catalog + multi-version migrations + compaction |
+| Suite | Pass | Total | Skip | Fail | Timeout | Assert % | Runnable % | Status / Primary Remaining Gap |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `core-geoparquet` | 9 | 9 | 0 | 0 | 0 | 100.00% | **100.00%** | Closed |
+| `spatial` | 159 | 159 | 0 | 0 | 0 | 100.00% | **100.00%** | Closed |
+| `excel` | 36 | 36 | 0 | 0 | 0 | 100.00% | **100.00%** | Closed |
+| `fts` | 35 | 35 | 0 | 0 | 0 | 100.00% | **100.00%** | Closed |
+| `vss` | 17 | 17 | 0 | 0 | 0 | 100.00% | **100.00%** | Closed |
+| `inet` | 12 | 12 | 0 | 0 | 0 | 100.00% | **100.00%** | Closed |
+| `core-optimizer` | 477 | 482 | 5 | 0 | 0 | 100.00% | **100.00%** | Closed (all runnable pass; 5 skip) |
+| `sqlite` | 87 | 136 | 49 | 0 | 0 | 100.00% | **100.00%** | All runnable pass (49 skip: attach/storage opts) |
+| `postgres` | 11 | 239 | 228 | 0 | 0 | 100.00% | **100.00%** | All runnable pass (228 skip: live PG harness) |
+| `delta` | 73 | 118 | 44 | 1 | 0 | 99.96% | 98.65% | 1 fail (`inlined/variant`), 44 skip |
+| `core-parquet` | 127 | 136 | 0 | 9 | 0 | 94.99% | 93.38% | 9 fails: variant (6), extract pushdown, long string stats, compression |
+| `core-issues` | 232 | 252 | 0 | 20 | 0 | 97.42% | 92.06% | 20 fails: general (15), rigger (3), monetdb (2) |
+| `core-fuzzer` | 254 | 280 | 0 | 26 | 0 | 96.23% | 90.71% | 26 fails: pedro (12), duckfuzz (7), sqlsmith (6), columns (1) |
+| `core-sql` | 5,265 | 6,156 | 39 | 852 | 0 | 97.80% | 86.07% | `copy/parquet` (48), `sql_export` (41), `copy/csv` (23), `optimizer` (23), `parser` (22), `attach` (19), `agg` (18), `logging` (18) |
+| `core-extension` | 23 | 44 | 11 | 10 | 0 | 75.55% | 69.70% | Extension metadata/install/HTTP |
+| `aws` | 20 | 93 | 51 | 22 | 0 | 61.45% | 47.62% | 51 skips unlockable via `--enable-s3sim` + STS/IMDS mock |
+| `httpfs` | 34 | 116 | 43 | 39 | 0 | 84.09% | 46.58% | 43 skips unlockable via `--enable-s3sim` + HTTP range harness |
+| `iceberg` | 84 | 1,202 | 960 | 158 | 0 | 76.47% | 34.71% | 960 skips (`--iceberg-mock` unlock), 158 fails (`native_catalog` 76, setup 25, scans 23) |
+| `ducklake` | 492 | 2,247 | 218 | 1,537 | 0 | 80.83% | 24.25% | `branches` (579), `rest` (109), `migration` (75), `stats` (65), `data_inlining` (59), `add_files` (53), `compaction` (52) |
+| **TOTAL (All 19)** | **7,447** | **11,769** | **1,648** | **2,674** | **0** | **91.51%** | **73.58%** | **0 crashes, 0 timeouts, 9/19 suites at 100% runnable** |
 
-### Architectural Health Audit (Wave 33 Baseline)
+### Architectural Health & Blood `v0.0.26` Alignment Scorecard (Wave 36)
 
-- **Codebase size:** `446,856` LOC across `272` `.blood` files; **`39` legacy monoliths** (>1,500 LOC) account for `328,563` LOC (**73.5%** of codebase; `engine/sql` alone is `229k` LOC).
-- **Root DAG poisoning:** `engine/runtime/error.blood` holds 11 extension variants forcing `engine/runtime` to depend on **16 crates**, transitively poisoning `engine/expr` and `engine/sql`.
-- **Unwired Wave 30 infrastructure:** `90` `bandage` `unused-export` warnings (`engine/types`, `PlanArena`, `StatisticsPropagator`, `PhysicalPlanner`, `explain_render`, `MorselDispatcher`, `MemoryPool`, `SpillWriter`, `SqliteCatalogHandle`), `2,929` `bandage` baseline hits, `615` functions >25 complexity, `6.4%` duplication.
-- **Verification & benchmark gaps:** `bench-versus` measures cold CLI startup (~35–45 ms), masking true steady-state engine throughput; `blood-slot.sh` previously serialized light `xtask`/VM builds behind 16 GiB heavy builds.
-
----
-
-# Part I: Near-Term Execution Plan (Waves 34–37 — DuckDB 2.0 Parity & Single-Node Parity)
-
-```mermaid
-flowchart LR
-    W34["W34: Velocity Detox, 0 Timeouts,\nFTS/VSS 100%, Arena Wiring"] --> W35["W35: Native StringView/Decimal,\nReal Zstd Spill, Parquet/Delta/Iceberg"]
-    W35 --> W36["W36: DuckLake Authoritative SQL,\nPersistent .db/WAL/MVCC/ART"]
-    W36 --> W37["W37: Complete 12-Layer DAG (0 >1500 LOC),\nSingle-Node <=1.0x Perf Parity"]
-```
-
-## Wave 34 — Velocity Infrastructure, Root DAG Detox, Zero Timeouts & Arena Wiring (In Progress)
-
-*Theme: Unblock 2–3× faster builds & verification, detox the bottom of the DAG, kill all 8 `core-sql` timeouts, close FTS/VSS to 100%, unlock local SLT harnesses, and wire Wave 30's `TypeArena`/`PlanArena`/`MorselDispatcher` into production.*
-
-| Track | Branch / Owned Files | Deliverables |
-|---|---|---|
-| **W34-V1 — Velocity & Repo-Tracked Verification** | `wave34/integration` (`b0cff58` **LANDED**): `scripts/blood-slot.sh`, `scripts/verify/*`, `baselines/*` | 3-tier `blood-slot.sh` (unlocked light, 2-slot medium, exclusive 8-thread heavy); versioned `verify-rolling.sh`, `verify-baselines.py`, `verify-postgres.sh`, `bench-parity.py`; seeded `baselines/wave-history.json`, `baselines/arch-ratchet.json`, and 19 v2 `baselines/slt/*.json`. |
-| **W34-V2 — DAG Root Detox & `bandage.toml`** | `wave34/runtime-detox`: `engine/runtime/*`, `engine/sql/geoio_bridge.blood`, `bandage.toml`, extension error call sites | Replace 11 extension variants on `engine_core.Error` with generic `Ext { ext, message }`; move `geoio_bridge.blood` out of `engine/runtime` into `engine/sql`; prune `engine/runtime/package.blood` from **16 → ~4–5 core deps**; harden `bandage.toml` layer governance. |
-| **W34-T1 — Zero Timeouts, Compact `AggState` & `MorselDispatcher`** | `wave34/timeouts-morsel`: `engine/core/morsel.blood`, `engine/expr/{agg_core,agg_state}.blood`, `engine/sql/{exec_agg*,exec_perf_w23,kernels_w24*}.blood` | Unblock `FastGroupTable` under `memory_limit` with fast byte-budget checks; compact `AggState` & remove per-row `to_upper_ascii` / O(N²) loops; incremental hash index for recursive CTE `USING KEY`; wire `MorselDispatcher` replacing static chunk ranges. Eliminates all **8 `core-sql` timeouts**. |
-| **W34-T2 — Wire `engine/types` (`TypeArena`, `Decimal128`, `cast_rules`)** | `wave34/type-arena`: `engine/types/*`, `engine/expr/{types_w23,datum_vec,expr_vec,type_arena_bridge}.blood` | Wire canonical `TypeArena`/`Decimal128`/`cast_rules`/`TypeCatalog` into `engine/expr/types_w23.blood`, pushing `types_w23.blood` below 1,500 LOC and eliminating internal `engine/types` duplication. |
-| **W34-T3 — Pure-Blood IANA TZ, UCA Collations & `PIVOT`/`UNPIVOT`** | `wave34/icu-parser`: `engine/expr/{tz_time,tz_iana_db}.blood`, `engine/types/collation.blood`, `engine/sql/{reconstruct_sql_w33,pivot_rewrite}.blood` | Full pure-Blood IANA timezone DB (~400–638 zones + `pg_timezone_names()`), UCA/ICU collations (`NOCASE`/`NOACCENT`/`NFC`/locale sort keys), and `PIVOT`/`UNPIVOT` multi-agg/alias/`INCLUDE NULLS` fixes. |
-| **W34-T4 — Wire `PlanArena` → `StatsProp` → `PhysPlanner` → `explain_render`** | `wave34/plan-arena`: `engine/sql/{plan_arena,stats_prop,phys_plan,phys_planner,explain_render,opt_pass,planner}.blood` | Connect Wave 30B's 4,500 LOC canonical planner pipeline end-to-end into `EXPLAIN (SQL)` and canonical EXPLAIN/optimizer flows, eliminating unused-export dead weight. |
-| **W34-T5 — FTS 35/35, VSS 17/17, Harness Unlocks & `xtask bench-gate`** | `wave34/harness-fts-vss`: `adapters/slt/*`, `tools/xtask/{ext_sweep,bench_gate,main}.blood`, `engine/sql/exec_select_helpers_w33.blood` | Whitelist `noalternativeverify` (**FTS 35/35**); exact DuckDB `setseed()`/`random()` draw order (**VSS 17/17**); generalize `CATALOG_TEST_CONFIG_SETUP` mock unlock (624+ Iceberg tests) + opt-in local S3Sim/PG switches; add in-session steady-state `xtask bench-gate` (eliminating CLI startup bias). |
-
-**Wave 34 Exit Gate:** **0 timeouts**, **0 crashes**, **FTS 35/35 (100%)**, **VSS 17/17 (100%)**, `core-sql` **≥5,150/6,156**, `core-optimizer` **≥435/482**, `engine/runtime` ≤5 deps, `xtask bench-gate` producing steady-state ABBA baselines, `bandage` + `arch-check` 0 errors, unused exports reduced from 90 → <45.
+| Dimension | Wave 33 | Wave 36 (`8464e15`) | Wave 37 Target |
+|---|---:|---:|---:|
+| **Workspace packages** | 10 | **17 Blood pkgs + Go driver** | ≥21 (split `engine/sql` & `engine/expr` along cap/format boundaries) |
+| **Codebase size** | 446,856 LOC / 272 files | **567,015 LOC / 819 files** | Controlled growth; shrink duplicated glue |
+| **File monoliths (`>1,200` LOC)** | 39 (>1,500 LOC) | **0** (all ≤1,200 LOC!) | **0** (hold 1,200 LOC cap) |
+| **Package monoliths** | `engine/sql` 229k, `engine/expr` 90k | `engine/sql` 370k (484f), `engine/expr` 124k (166f) | Extract `engine/storage`, `engine/catalog`, `engine/exec`, pure `engine/expr` |
+| **Pure `caps: []` packages** | 0 | **4** (`types`, `fts`, `plan`, `opt`) | **≥7** (add `core`, pure `expr`, pure codecs) |
+| **Packages with unset `caps`** | 10 | **3** (`app`, `slt_cli`, `capi`) | **0** (explicit `caps` on every package) |
+| **`bandage` errors / warnings** | 0 / 322 (90 unused exports) | **0 / 390** (29 unused exports, 9 dup fns, 351 dupes, 1 unused field) | **0 / ≤250** (**0** unused exports, **0** dup fns, **0** stale baseline hits) |
+| **`bandage` baseline hits / stale / >25 complexity** | 2,929 / — / 615 | **2,959 / 166 stale / 873** | **≤2,600 / 0 stale / ≤750** |
+| **Blood services / linear types / `errdefer` files** | 1 / 0 / 0 | **3 services / 9 linear / 1 `errdefer`** | **≥7 services / ≥15 linear / ≥25 `errdefer`** |
+| **Blood `0.0.26` perf primitives** (`Arena` / `SoA` / `CachePadded` / `std.simd` / `// Kernel:`) | 0 / 0 / 0 / 2 / 0 | **0 / 0 / 0 / 2 / 0** | **≥5 Arena / ≥2 SoA / ≥4 CachePadded / ≥8 SIMD / ≥8 `// Kernel:`** |
+| **Blood-native benches & budgets** (`bench_*` files / `@budget` files / `pkg/verify` files) | 0 / 0 / 2 | **2 / 12 / 13** | **≥8 bench / ≥25 `@budget` / ≥22 `pkg/verify` (incl. `Model` + `linearizable`)** |
+| **Hermetic tests** (test files with raw `/tmp/`) | ~40 | **12** | **0** (100% `MemFs` / `TempDir` / `Clock.Test`) |
+| **`blood-lint.json` `lexicon`** | `false` | `false` | Audited & enabled (`true`) on leaf/public packages |
 
 ---
 
-## Wave 35 — Native `StringViewCol`, Streaming Zstd Spill, Iceberg/Delta/Parquet & Monolith Split I (6 Parallel Tracks)
+# Part I: Near-Term Execution Plan (Waves 34–37 — Completed & Active)
 
-*Theme: Replace per-row heap `Vec<str>` and RAM-buffered spill with real vectorized memory/spill execution, unlock Iceberg/Delta/Parquet/HTTPFS/AWS/Postgres local suites, and begin systematic monolith extraction.*
+## Completed Milestones (Waves A, 34, 35 & 36)
 
-| Track | Disjoint Ownership | Deliverables |
-|---|---|---|
-| **35A — Native `StringViewCol` & `Decimal128` Vectors** | `blood-data/pkg/columnar/*`, `engine/expr/{strict_types,expr_vec,datum_vec}.blood` | 16-byte German `StringView` + `StringArena` and unboxed `i128` `Decimal128` columns wired through filter, hash-join, hash-agg, and sort hot loops (retiring JSON-in-`Varchar` type erasure in `strict_types.blood`). |
-| **35B — Cooperative `MemoryPool` & Real Streaming Zstd Spill** | `engine/core/{mem_pool,spill}.blood`, `engine/exec/{hash_join_spill,hash_agg_radix,sort_external}.blood` | Wire `MemoryPool` arbitration across hash join, hash agg, and external sort; stream compressed Zstd/LZ4 temp runs to disk under tight `MEMORY_LIMIT` (verified by `verify_external` + `force_spill`). |
-| **35C — Iceberg Native Catalog M2 & Local Mock Sweep** | `blood-data/pkg/iceberg/*`, `engine/sql/iceberg_catalog_bind.blood`, `adapters/slt/slt_iceberg_w33.blood` | Full Iceberg REST v2/v3 catalog ops, partition transforms (`bucket`/`truncate`/`day`/`hour`), Puffin deletion vectors, time-travel & DML (`→ ≥750/1,661` Iceberg passing with local mock catalog). |
-| **35D — Parquet v2/Variant/Encryption & Delta V2 Parity** | `blood-data/pkg/formats/*`, `blood-data/pkg/delta/*`, `engine/sql/{io_w23,parquet_variant*,delta_scan*}.blood` | Close `core-parquet` to **≥128/136** (shredded Variant pushdown, `row_id`, modular encryption, multi-file hive/union-by-name); Delta V2 checkpoints, deletion vectors, column mapping, DDL/writes (`→ ≥90/118`). |
-| **35E — Live Postgres, `s3sim` HTTPFS/AWS & `SecretManager`/`VfsRouter`** | `engine/secrets/*`, `engine/vfs/*`, `app/{host_vfs,s3sim_server,http_range_server}.blood`, `engine/sql/postgres_*.blood` | Promote live local PG + `s3sim` into standard `ext-sweep`; typed `SecretManager` + `VfsRouter` (S3/GCS/R2/HF retries, ETag freshness, STS/IMDS mock) pushing `postgres` **≥48/56**, `httpfs` **≥100/122**, `aws` **≥45/58**. |
-| **35F — Monolith Strangler Split I (`engine/catalog`, `engine/binder`, `engine/opt`)** | NEW `engine/{catalog,binder,opt}/package.blood`, extract from `catalog_tvfs`, `opt_w23`, `exec_explain` | Extract first three clean engine packages from legacy monoliths; shrink total legacy monolith LOC by **≥60,000 LOC** and drop `bandage` unused exports to `<15`. |
-
-**Wave 35 Exit Gate:** All-19 passes **≥8,200 / 11,769** (**≥84% runnable**), `core-sql` **≥5,550/6,156**, `core-parquet` **≥128/136**, `iceberg` **≥750**, `delta` **≥90**, larger-than-RAM external sort/agg/join verified under tight `MEMORY_LIMIT`, and `xtask bench-gate` showing **1.5×–2.5×** speedup over Wave 33.
+- **Wave A (Blood Ethos Alignment — `dca18b7`):** Upgraded to Blood `0.0.26`, decomposed all **39 legacy monoliths** under the **1,200 LOC** cap (**0 legacy monoliths**), retired shell/Python verification scripts in favor of pure-Blood `tools/xtask` + native Blood RAM-aware scheduling, wired `blood-lint.json`, added `pkg/verify` + `@budget` + `blood bench` seeds, and enforced `engine/{types,fts,plan,opt}` as `caps: []` pure packages.
+- **Waves 34–35 (`2282f13`, `5522d01`):** Detoxed `engine/runtime` from 16 → **5 deps**; closed `fts` (35/35), `vss` (17/17), `excel` (36/36), `spatial` (159/159), `core-geoparquet` (9/9), `inet` (12/12); wired German `StringViewCol` and unboxed `Decimal128Col` into expression, agg, join, and kernel pipelines; wired `MemoryPool` + linear `SpillWriter`/`SpillReader` streaming LZ4/Zstd spill; reached **7,021 / 11,769 PASS**.
+- **Wave 36 (`a213ce9` / `8464e15`, 8 parallel tracks):** Eliminated the last timeout (**0 timeouts, 0 crashes** across all 19 suites); closed `core-optimizer` to **477/482 (100% runnable)**; landed binary `.db` RowGroup + codecs, framed CRC WAL, row-version MVCC undo chains, persistent arena ART, 64-ary `WindowSegmentTree`, and copy/CSV/JSON/Parquet/Iceberg/Delta/DuckLake conformance gains (**+426 PASS → 7,447 / 11,769**, `core-sql` **+205 → 5,265/6,156**, `ducklake` **+172 → 492/2,247**).
 
 ---
 
-## Wave 36 — DuckLake Authoritative SQL Engine, Persistent `.db`/WAL/MVCC/ART & Monolith Split II (6 Parallel Tracks)
+## Wave 37 (Active) — DuckDB 2.0 Conformance Push, Blood `v0.0.26` Alignment & Package Extraction (8 Parallel Tracks)
 
-*Theme: Conquer DuckLake (the largest remaining conformance block at 1,985 tests), land real persistent `.db`/WAL/MVCC/ART storage, and retire the bulk of legacy monoliths.*
+*Theme: Drive conformance past 8,800 / 11,769 (≥90% runnable), burn down skips, and execute a deep Blood `v0.0.26` architectural alignment across capabilities, services, linear lifecycles, package extraction, SIMD/Arena/SoA primitives, and `pkg/verify` model checking.*
 
-| Track | Disjoint Ownership | Deliverables |
+| Track | Disjoint Ownership | Deliverables & Targets |
 |---|---|---|
-| **36A — DuckLake Authoritative SQL Catalog & Multi-Version Migrations** | `blood-data/pkg/ducklake/*`, `engine/sql/ducklake_bind.blood`, `app/pg_ducklake.blood` | Authoritative SQL `CatalogConn` (Memory/`bsqlite`/DuckDB/PG), v0.1–v2.0 schema migrations, transactional snapshots, time-travel, schema evolution, partitioning, inlined tables, and stats pruning (`→ ≥1,400/1,985`). |
-| **36B — DuckLake Compaction, Maintenance & Smithy REST** | `blood-data/pkg/ducklake/{maintenance,compaction,rest/*}.blood` | Merge-adjacent files, rewrite-delete thresholds, orphan cleanup/GC, expire snapshots, and Smithy REST client/server with group commit (`→ ≥1,750/1,985` combined with 36A). |
-| **36C — Persistent `.db` RowGroups, Framed CRC WAL & Columnar Codecs** | NEW `engine/storage/{db_file,wal,row_group,codecs}.blood`, `engine/sql/storage_w23.blood` | Persistent `.db` v1.5/2.0 `RowGroupMeta` + delete masks, real framed CRC `.wal` replay/checkpoint/truncation, and BtrBlocks + ALP + FSST + Bitpack/RLE/Roaring compression. |
-| **36D — Row-Version MVCC & Persistent Arena ART** | `engine/storage/{mvcc,tx_manager,art,constraints}.blood` | Neumann-Kemper row-version MVCC + undo chains (deleting full-DB snapshot cloning on `BEGIN`), deferred PK/UQ/FK checks, and persistent arena ART wired to planner `INDEX_SCAN`. |
-| **36E — Push-Based Morsel Pipelines, Windows & `MATCH_RECOGNIZE`** | NEW `engine/exec/{pipeline,window_seg,match_nfa,asof,ie_join}.blood` | Push-based `Source → Op* → Sink` pipeline DAG over `MorselDispatcher`; 64-ary `WindowSegmentTree`/DABA; NFA `MATCH_RECOGNIZE`; vectorized IEJoin & radix ASOF join. |
-| **36F — Monolith Strangler Split II (`engine/phys`, `engine/exec`, `engine/ext/*`)** | NEW `engine/{phys,exec,ext/*}/package.blood`, extract from `exec_opt_storage`, `dml_ext`, `ext_exec`, `exec_stmt`, `exec_select`, `exec` | Extract remaining execution/DML/extension monoliths into strict 12-layer DAG packages, leaving `<10` monoliths and halving incremental `blood check` times. |
+| **37A — DuckLake Branching, REST & Migrations** | `engine/sql/ducklake/{branch*,rest*,migration*}`, `blood-data/pkg/ducklake/*` | Close commit-conflict validation, branch isolation/cherry-pick/merge semantics, schema migration ordering (`branches` 579, `rest` 109, `migration` 75). Target: **DuckLake +500 files**. |
+| **37B — DuckLake DML, Stats, Inlining & Compaction** | `engine/sql/ducklake/{inlin*,stats*,compact*,add_files*,partition*}` | Close `stats` (65), `data_inlining` (59), `add_files` (53), `compaction` (52), `alter` (37), `partitioning` (37), transactions/deletes. Target: **DuckLake +250 files** (combined **≥1,250 / 2,247**). |
+| **37C — Core SQL I/O, Export, Attach & Catalog** | `engine/sql/{io,export_import,storage_exec,catalog_tvf,scan}/*` | Close `copy/parquet` (48), `sql_export` (41), `copy/csv` (23), `attach` (19), `logging` (18), catalog errors. Target: **Core SQL +220 files**. |
+| **37D — Core SQL Expressions, Parser, Types & Optimizer Tail** | `engine/expr/{eval,builtins,tz,strict}/*`, `engine/sql/{select,agg,sql_opt}/*` | Close `optimizer` (23), `parser` (22), `aggregate` (18), `function/list` (17), `cte` (16), `function/timestamp` (16), `types/struct` (16). Target: **Core SQL +230 files** (combined **≥5,700 / 6,156**). |
+| **37E — Iceberg, Parquet/Variant, Delta, Fuzzer & Issues Tail** | `engine/sql/{iceberg,parquet,delta}/*`, `engine/expr/eval/*` | Iceberg `native_catalog`/scans/partitioning (**≥200 / 1,202**); Parquet variant stats/pushdown & encryption (**≥134 / 136**); last Delta fail (**74 / 74 runnable**); `core-fuzzer` **≥272 / 280**; `core-issues` **≥245 / 252**. |
+| **37F — Harness & Skip Burn-Down** | `adapters/slt/*`, `tools/xtask/ext_sweep.blood`, `app/{s3sim*,pg_*}` | Enable `--iceberg-mock`, `--enable-s3sim`, `--live-pg`, and local DuckLake REST harness in standard `ext-sweep`; refresh v2 skipped-file baselines. Target: **skips 1,648 → ≤1,000**, **runnable ≥88–90%**. |
+| **37G — Blood `v0.0.26` Capability, Service, Linear & Package Alignment** | `package.blood` manifests, `bandage.toml`, `blood-lint.json`, `engine/{core,runtime,expr,sql}` boundaries, 12 `/tmp/` test files | 1) Explicit `caps` on `app`, `adapters/slt_cli`, `bindings/capi` (**0 unset**); 2) Detox `engine/core` to `caps: []` and split shared `engine_core` namespace from `engine/runtime`; 3) Decouple pure expression kernels in `engine/expr` from `.Fs`/`iceberg`/`geo` and extract initial capability-bounded sub-packages (`engine/storage`, `engine/catalog`, `engine/exec`); 4) Promote `CatalogConn`, `SecretStore`, `VfsRouter`, `WalStore` to `pub shareable service` with `Service.Impl` layers; 5) Linear `MemoryReservation`, `TxGuard`, `WalWriter`, `DbFileHandle` with `defer`/`errdefer`; 6) Replace `/tmp/` in all 12 test files with `MemFs`/`TempDir`; 7) Burn down `bandage` duplicate functions (**9 → 0**), unused exports (**29 → 0**), stale baseline hits (**166 → 0**), warnings (**390 → ≤250**), and run `lexicon: true` audit. |
+| **37H — Blood-Native Perf, Profiling & Verification Gate** | `*_bench.blood`, `*_verify_tests.blood`, `engine/sql/{kernels,agg,join,storage}`, `tools/xtask/{bench_gate,sqlancer,verify_*}`, `BENCHMARKS.md` | 1) Adopt `provide { std.mem.Arena }` in parser/binder/EXPLAIN scratch, `CachePadded<T>` on `MorselDispatcher`/`MemoryPool` atomics, `@derive(std.SoA)` on hot operator state, and `std.simd.*` (two-`u8x32` + `boolx32.bitmask()`) with 3-line `// Kernel:`/`Reference:`/`Test:` headers; 2) Add `pub fn bench_*` suites + `@budget(max_heap_allocs: 0)` wrappers across hot operators and gate via `blood bench --save/--compare` & `blood profile --alloc/--static/--prove/--against`; 3) Add `pkg/verify` `Model<S, A>` + `linearizable` + `breaks` mutation tests for MVCC/ART/S3-FIFO/WAL; 4) Run `VerifyModes` matrix + `blood build --opt 3 --lto thin --pgo` steady-state parity report (`BENCHMARKS.md`). |
 
-**Wave 36 Exit Gate:** `ducklake` **≥1,750/1,985**, `core-sql` **≥5,800/6,156**, `core-optimizer` **≥465/482**; crash-recovery VOPR passing on `.db`/WAL/MVCC/ART; zero snapshot-cloning overhead on `BEGIN`.
-
----
-
-## Wave 37 — Complete 12-Layer DAG, DuckDB 2.0 Parity & Single-Node Performance Parity (6 Parallel Tracks)
-
-*Theme: Close the final DuckDB 2.0 conformance tail, achieve 0 files >1,500 LOC & 0 `bandage` waivers, and lock in ≤1.0× steady-state single-node parity vs DuckDB 2.0.1 C++.*
-
-| Track | Disjoint Ownership | Deliverables |
-|---|---|---|
-| **37A — Zero Monoliths & 12-Layer DAG Completion** | `engine/*`, `bandage.toml`, `tools/xtask/arch_check.blood` | Retire all remaining files >1,500 LOC (**0 legacy monoliths**), delete all `bandage-baseline.json` waivers (**0 warnings, 0 unused exports, 0 duplicate functions**), and freeze the 5 Horizon A↔B SPI packages (`engine/{catalog,vfs,secrets,exec/exchange_spi,plan/policy_spi}`). |
-| **37B — Single-Node Hot-Kernel & LLVM Autovectorization** | `engine/col/*`, `engine/exec/{agg,join,sort,window}_kernels.blood` | Profile-guided kernel polish: pre-sized `mut [T]` slices, `@inline(always)` inner loops, branchless radix hash join/agg/top-N, S3-FIFO decoded page cache + NVMe v2 ring. Hit **≤1.0×** vs DuckDB 2.0.1 on TPC-H SF1/10, ClickBench 10M, and H2O 10M. |
-| **37C — Core SQL, Optimizer, Fuzzer & Issues Final Tail** | `engine/{types,binder,opt,phys}/*` | Close remaining `core-sql` (**≥99.5% assert / ≥5,950+ pass**), `core-optimizer` (**≥98.5%**), `core-fuzzer` (**≥98%**), `core-issues` (**≥98%**). |
-| **37D — Lakehouse & Extension Final Parity** | `engine/ext/{ducklake,iceberg,delta,parquet,postgres,httpfs,aws,sqlite}/*` | Push `ducklake` **>1,850/1,985**, `iceberg` **>950**, `delta` **≥108/118**, `core-parquet` **≥132/136**, `postgres`/`sqlite`/`httpfs`/`aws`/`spatial`/`fts`/`vss`/`excel`/`inet` **95%–100%**. |
-| **37E — Full `VerifyModes` Matrix, SQLancer & Corrupt-File Fuzzer** | `tools/xtask/{verify_matrix,sqlancer,fuzz_corrupt,vopr_sim}.blood` | Clean sweep under `verify_parallelism`, `verify_external`, `verify_serializer`, `force_spill`, `weak_hash_tags`; 500k+ SQLancer queries & `std.Tape` corrupt `.db`/Parquet/WAL fuzzing with 0 crashes/wrong results. |
-| **37F — Audited Parity Benchmarks & v1.0 Release Prep** | `BENCHMARKS.md`, `ARCHITECTURE.md`, `baselines/v1.0-parity.json` | Publish A/A-calibrated, SHA-256-verified steady-state `xtask bench-gate` report (TPC-H SF1/10, ClickBench 10M, H2O 10M, GeoBench, `s3sim`) proving single-node parity vs DuckDB 2.0.1. |
-
-**Wave 37 Parity Gate (Entry to 10× Horizon):** **≥96% runnable** across all 19 SLT suites, **0 crashes, 0 timeouts**, **0 files >1,500 LOC**, **0 `bandage` waivers**, **≤1.0×** steady-state single-node parity vs DuckDB 2.0.1 C++, and frozen Horizon A↔B SPI boundaries.
+**Wave 37 Exit Gate (Entry to 10× Horizon):** **≥8,800 / 11,769 PASS**, **≥90% runnable**, **≥93% assertions**, **0 regressions, 0 crashes, 0 timeouts**, `ducklake` **≥1,250 / 2,247**, `core-sql` **≥5,700 / 6,156**, `iceberg` **≥200 / 1,202**, `core-parquet` **≥134 / 136**, **0 files >1,200 LOC**, **0 unset-`caps` packages**, **0 `bandage` errors / 0 duplicate functions / 0 unused exports / 0 `/tmp/` test leaks**, and audited steady-state parity baseline vs DuckDB 2.0.1 C++.
 
 ---
 
@@ -138,7 +103,17 @@ flowchart LR
 Waves 38–50+ run two strictly decoupled hemispheres in parallel under `bandage.toml` governance, scaling to **10–20 concurrent zero-conflict tracks per wave**:
 - **Horizon A (Engine & Multi-Modal):** `engine/{core..storage,buffer,jit,wcoj,ivm,autonomy,tiering,hwaccel,gpu_exec,ext/*}`, `blood-data`, `blood-geo`, `blood-bm25`, `blood-hnsw`, `blood-ml`, `blood-wasm`.
 - **Horizon B (Ecosystem, Cloud Distributed, Control Plane, Formal Reliability & Swarm OS):** `adapters/*`, `bindings/*`, `services/*`, `cluster/*`, `controlplane/*`, `security/*`, `sim/*`, `integrations/*`, `thorn/*`, `tools/xtask/*`, `baselines/*`, `waves/*`.
-- **Frozen SPI Seam:** Horizon B calls Horizon A exclusively through `engine/{catalog,vfs,secrets,exec/exchange_spi,plan/policy_spi}` (`package-cycle = error`, `boundary-violation = error`).
+- **Frozen SPI Seam:** Horizon B calls Horizon A exclusively through capability-typed service packages (`engine/{catalog,vfs,secrets,exec/exchange_spi,plan/policy_spi}` with `package-cycle = error`, `boundary-violation = error`, and least-privilege `caps`).
+
+### Blood `v0.0.26` Ready-Now Primitives vs Future Compiler Co-Design
+
+| Category | Already Available in Blood `v0.0.26` (Adopt in W37–W39) | Genuine Blood Compiler / Stdlib Co-Design (W38–W48) |
+|---|---|---|
+| **I/O & Storage** | `std.sys.Uring.open` (with `std.sys.Poll` fallback), `std.sys.caps_snapshot()`, `std.os.SyncMode.{Stable, Ordered}`, `std.sys.Fs.{mmap_ro_os, mmap_ro_fd, mmap_shm_ro_fd}` | `io_uring` `O_DIRECT` + `READ_FIXED`/`WRITE_FIXED`/`SQPOLL` registered buffers; NUMA-bound `AlignedPool` & `std.cpu.topology()` |
+| **Memory & Layout** | `provide { std.mem.Arena }`, `linear struct` + `defer`/`errdefer`, `@derive(std.SoA)`, `std.sync.CachePadded<T>`, `@align(128)`, `std.mem.take`/`replace`, `Bytes.write_spare` | Custom allocator/hugepage NUMA pools for swizzled buffer pool |
+| **SIMD & Codegen** | `std.simd.*` (`x86-64-v3` AVX2, NEON, WASM SIMD128; two-`u8x32` + `boolx32.bitmask()`), `@inline(always)`, `@cold`, `@overflow(wrap)`, `--opt 3 --lto thin --pgo` | AVX-512 `vpcompress`/`gather`/`scatter`/`vpermb`, `@multiversion` runtime ISA dispatch, Tier-1/2 pipeline JIT (`dev_x64`/`dev_arm64` / ORC-JIT), `pkg/gpu` compute |
+| **Concurrency & WASM** | `std.tasks.{PoolTasks, Tasks.Deterministic, SimClock, scope(max_concurrency=N), par_for_chunks_mut, par_map_dynamic}`, `std.sync.{Atomic, Mutex, Shared, Channel, WaitFlag}`; WASM32 cooperative tasks (`width() == 1`) + SIMD128 | WASM32 multi-threaded workers / `SharedArrayBuffer` when WASI/browser threads land |
+| **Verification & Governance** | `blood test --engine vm`/`--fuzz`/`--replay`/`--trace`/`--guard`/`--asan`/`--tsan`, `pkg/verify` (`property`, `compare`, `spec`/`Model<S,A>`, `explore`, `liveness`, `conform`, `linearizable`, `breaks`), `@budget`, `blood bench`, `blood profile` (`--lines`/`--alloc`/`--heap-live`/`--static`/`--prove`/`--asm`/`--against`/`--save`/`--compare`), `bandage 0.2.0` (`audit`), `blood-lint.json` (`lexicon`) | Hardware PMU counters in `std.perf` (`--hw` expansion across CI runners) |
 
 ### 10× North-Star Progression (Wave 37 → Wave 50)
 
@@ -148,139 +123,134 @@ Waves 38–50+ run two strictly decoupled hemispheres in parallel under `bandage
 | **Compute Scale** | 1 node (16 cores) | 1 node + NUMA (128 cores) | 16-node elastic + WASM browser | **64+ nodes (1,024+ vCPUs)** | **64× cores** |
 | **Verified Dataset Scale** | TPC-H SF10–100 | SF100 / ClickBench 100M | TPC-H SF1000 / 10M vectors / 100M edges | **TPC-H SF10000 (10 TB), ClickBench 1B** | **10–100× data** |
 | **Concurrent Clients** | ~100 local IPC | 2,000 PGWire + ADBC | 5,000 Flight SQL + PGWire + MVT | **10,000+ multi-tenant sessions** | **100× sessions** |
-| **Verification Depth** | 10k SQLancer | 50k SQLancer + Elle SI/SER | 100k SQLancer + 50k VOPR hrs | **250k+ SQLancer/nt, 1B fuzz/wk, 250k VOPR hrs, TLA+** | **25× rigor** |
-| **Autonomous Swarm** | 5–6 tracks/wave | 10-agent scheduler + merge train | 15-agent self-bisecting train | **20-agent autonomous hill-climbing OS** | **10× velocity** |
-| **OCI / Binary Footprint** | ~20 MiB Linux | ≤18 MiB multi-arch distroless | ≤6 MiB gz WASM32 + ≤22 MiB OCI | **≤25 MiB SLSA L3 zero-C++ OCI** | **~15× leaner** |
+| **Verification Depth** | 10k SQLancer + `pkg/verify` | 50k SQLancer + Elle SI/SER | 100k SQLancer + 50k VOPR hrs | **250k+ SQLancer/nt, 1B fuzz/wk, 250k VOPR hrs, TLA+** | **25× rigor** |
+| **Autonomous Swarm** | 6–8 tracks/wave | 10-agent scheduler + merge train | 15-agent self-bisecting train | **20-agent autonomous hill-climbing OS** | **3× velocity** |
+| **OCI / Binary Footprint** | ~20–35 MiB Linux | ≤18 MiB multi-arch distroless | ≤6 MiB gz WASM32 + ≤22 MiB OCI | **≤25 MiB SLSA L3 zero-C++ OCI** | **~15× leaner** |
 
 ---
 
 ## Wave 38 — Compressed-Domain Execution, Branchless SIMD & Zero-Copy Arrow/ADBC/OCI
 
-*Theme: Never decompress vectors unnecessarily, go branchless with AVX-512/NEON/SVE, and ship the zero-copy Arrow C-ABI + ADBC 1.1 + distroless OCI + 10-agent Swarm OS v1 substrate.*
+*Theme: Never decompress vectors unnecessarily, go branchless with `std.simd` (AVX2/NEON now, AVX-512/SVE co-design), and ship zero-copy Arrow C-ABI + ADBC 1.1 + distroless OCI + 10-agent Swarm OS v1.*
 
 - **Horizon A (Engine — 7 tracks):**
-  - `38A` Compressed `ColumnVector` ABI (`Bitpack`/`RLE`/`Dict`/`FSST2`/`ALP`/`ALPRD` + 64-bit `SelectionMask` + late materialization).
-  - `38B` Compressed-domain filter, prefix/regex, and dictionary/RLE aggregation kernels (`≥35 GB/s/core`).
-  - `38C` Branchless AVX-512 / NEON / SVE kernels (`vpcompress`, SwissTable 64B probe, SIMD `wyhash`, `@multiversion` dispatch).
+  - `38A` Compressed `ColumnVector` ABI (`Bitpack`/`RLE`/`Dict`/`FSST2`/`ALP`/`ALPRD` + 64-bit `SelectionMask` + late materialization, `@derive(std.SoA)` metadata).
+  - `38B` Compressed-domain filter, prefix/regex, and dictionary/RLE aggregation kernels (`≥35 GB/s/core`, each carrying `// Kernel:`/`Reference:`/`Test:` headers & `@budget(max_heap_allocs: 0)`).
+  - `38C` Branchless `std.simd` kernels (two-`u8x32` + `boolx32.bitmask()`, SwissTable 64B probe, SIMD `wyhash`; AVX-512 `vpcompress` / `@multiversion` dispatch as co-design lands).
   - `38D` FSST2 & ALP/ALPRD streaming codecs + `38E` split-block SIMD Bloom & learned correlated zonemaps.
-  - `38F` Encoding-propagating late-materialization optimizer + `38G` PMU micro-bench gate (`cycles`/`branch-misses`/`GB/s`).
+  - `38F` Encoding-propagating late-materialization optimizer + `38G` `blood bench` + `blood profile --static/--prove/--hw` micro-bench gate.
 - **Horizon B (Platform — 5 tracks):**
   - `38H` Zero-copy Arrow C Data/Stream ABI (`adapters/arrow_abi`) + `38I` native **ADBC 1.1** cdylib driver (`bindings/adbc`).
   - `38J` Drop-in DuckDB/SQLite CLI REPL, formatters & live progress (`app/cli_*`).
   - `38K` Hermetic multi-arch (`amd64`/`arm64`) **≤18 MiB distroless OCI** with SLSA L2 provenance (`thorn/image.js`).
   - `38L` **Swarm OS v1**: `baselines/schema.json`, `waves/wave-NN.json` disjoint-lease DAG scheduler & shared Git/Thorn worktree pool (`tools/xtask/wave_sched.blood`).
-- **Blood Co-Design:** `std/simd` (`vpcompress`/`gather`/`scatter`/`vpermb`), `@multiversion` ISA dispatch, `std/perf` PMU service.
 - **Exit Gate:** **≥2.0×** faster than DuckDB 2.0.1 on ClickBench 10M & TPC-H SF10 scan/filter/agg; 100% Apache Arrow `adbc_validation` (0 bytes copied); ≤18 MiB reproducible OCI; 10 conflict-free worktrees provisioned in <5s.
 
 ---
 
 ## Wave 39 — `io_uring` Swizzled Buffer Pool, Vortex/Lance/BtrBlocks2, PGWire v3 & Polyglot Drivers
 
-*Theme: Saturate PCIe Gen4/5 NVMe with zero page-cache copies, adopt post-Parquet formats, and unlock the entire BI & polyglot application ecosystem.*
+*Theme: Saturate PCIe Gen4/5 NVMe via `std.sys.Uring` (with `std.sys.Poll` fallback), adopt post-Parquet formats, and unlock the entire BI & polyglot application ecosystem.*
 
 - **Horizon A (Engine — 7 tracks):**
-  - `39A` Zero-`unsafe` LeanStore/Umbra swizzled buffer pool (`engine/buffer`: 64-bit tagged `PageRef`, optimistic `VersionLock`, `@prove`-checked slot bounds).
-  - `39B` `io_uring` `O_DIRECT` async NVMe engine (`READ_FIXED`/`WRITE_FIXED`/`SQPOLL` + `SimNvme` VOPR fault injector).
+  - `39A` Zero-`unsafe` LeanStore/Umbra swizzled buffer pool (`engine/buffer`: 64-bit tagged `PageRef`, optimistic `VersionLock`, `CachePadded` epoch counters, linear `PageGuard`, `blood profile --prove`-checked slot bounds).
+  - `39B` Async NVMe engine built on `std.sys.Uring.open` + `std.sys.Poll` fallback + `std.sys.caps_snapshot()` + `std.os.SyncMode.{Stable, Ordered}` (adopting `O_DIRECT`/`READ_FIXED`/`SQPOLL` as Blood extends `Uring`) + `SimNvme` VOPR fault injector.
   - `39C` BtrBlocks2 cascading `.db` v2.1 format + `39D` native **Vortex** reader/writer + `39E` native **Lance v2** & **Parquet v3** reader/writer.
-  - `39F` NUMA-aware morsel scheduler & L3-local work stealing + `39G` `O_DIRECT` async spill v2 & storage crash VOPR.
+  - `39F` NUMA-aware morsel scheduler & L3-local work stealing + `39G` async linear spill v2 & storage crash `pkg/verify` VOPR.
 - **Horizon B (Platform — 5 tracks):**
   - `39H` Pure-Blood **PostgreSQL Wire Protocol v3** server (`--serve-pg :5432`: Extended Query, portals, `COPY IN/OUT` binary, SCRAM-SHA-256 + TLS 1.3, `pg_catalog` introspection).
   - `39I` Native **Python wheel** (`duckblood` DB-API 2.0 + zero-copy PyArrow/Polars/Pandas replacement scans).
   - `39J` Native **Rust** (`duckblood-rs` + `arrow-rs`), **Go** (embedded C-ABI + ADBC), and **Node/Bun N-API** bindings.
   - `39K` Live BI compatibility CI (`psql`, `psycopg3`, `pgjdbc`, `psqlODBC`, Superset, Metabase, Grafana, Tableau traces).
-  - `39L` Overnight `xtask sqlancer` daemon (**≥50k queries/night** across TLP/NoREC/DQP/CERT/PQS + delta-shrinking).
-- **Blood Co-Design:** `std/sys/uring` block/file `READ_FIXED`/`O_DIRECT`; `std/mem` 4KB/2MB NUMA-bound `AlignedPool`; `std/cpu.topology()`.
+  - `39L` Overnight `xtask sqlancer` daemon (**≥50k queries/night** across TLP/NoREC/DQP/CERT/PQS + `std.Tape` delta-shrinking).
 - **Exit Gate:** **≥12 GB/s** single-NVMe scan; **≥2.5×** faster out-of-core TPC-H SF100 (16 GB cap); ≥92% multi-socket NUMA scaling; ≥2,000 concurrent PGWire sessions at <150 MiB RSS; 100% BI smoke matrix; 7 green overnight SQLancer runs.
 
 ---
 
 ## Wave 40 — 2-Tier Adaptive JIT, WCOJ, DBSP IVM, Arrow Flight SQL, WASM32 Browser & VOPR + Elle
 
-*Theme: Break 2×–5× single-node superiority over DuckDB C++, launch Arrow Flight SQL & zero-install WASM32 browser analytics, and prove transactional correctness with VOPR + Elle.*
+*Theme: Break 2×–5× single-node superiority over DuckDB C++, launch Arrow Flight SQL & zero-install WASM32 browser analytics, and prove transactional correctness with `pkg/verify` VOPR + Elle.*
 
 - **Horizon A (Engine — 8 tracks):**
-  - `40A` Tier-1 baseline pipeline JIT (`engine/jit/tier1` via `dev_x64`/`dev_arm64`, **<0.8 ms** compile latency) + `40B` async Tier-2 LLVM ORC-JIT with morsel-boundary OSR.
+  - `40A` Tier-1 baseline pipeline JIT (`engine/jit/tier1`, **<0.8 ms** compile latency) + `40B` async Tier-2 LLVM ORC-JIT with morsel-boundary OSR (Blood co-design).
   - `40C` Runtime cardinality feedback & mid-query plan re-optimization (dynamic join reorder & broadcast↔partitioned switch).
   - `40D` **WCOJ / Free Join** (`engine/wcoj`) for cyclic/triangle/clique queries (10×–100× over binary joins).
   - `40E` Cost-based persistent secondary indexes (covering/partial/expression ART) + `40F` **DBSP Incremental Materialized Views (`engine/ivm`)** (<5 ms refresh on 10k-row deltas).
   - `40G` Fused regex/JSON/expression JIT + `40H` TPC-H SF100 / ClickBench 100M / JOB / LSQB proof suite.
 - **Horizon B (Platform — 6 tracks):**
-  - `40I` Pure-Blood HTTP/2 + QUIC & **Arrow Flight / Flight SQL 1.1** server/client (`adapters/flight*`, `services/flight_srv`).
-  - `40J` **WASM32/WASI browser engine** (`bindings/wasm`: ≤6 MiB gz, OPFS + HTTP Range Parquet/DuckLake/GeoParquet in-browser!).
-  - `40K` Modern Data Stack adapters: **`dbt-duckblood`**, **SQLMesh**, Jupyter/Marimo magics, and **VS Code / OpenCode SQL LSP & live profiler UI**.
-  - `40L` **VOPR Deterministic Simulator + Elle SI/SER Checker** (`sim/{vopr,elle,nemesis}`: single-seed crash/torn-write/OOM/skew fault injection for MVCC, WAL, ART, DuckLake).
-- **Blood Co-Design:** Capability-gated `pkg/jit` (W^X sealed in stdlib + `Jit.Sim` BIR VM fallback), BIR SIMD ops, `pkg/{h2,quic}`, WASM32 OPFS/WASI target.
-- **Exit Gate:** **≥2.0×–5.0×** geomean faster than DuckDB 2.0.1 on TPC-H SF100, ClickBench 100M, JOB, and ≥15× on LSQB; Flight SQL streaming ≥4 GB/s loopback; WASM32 runs 10M-row HTTP-Range Parquet in Chrome/Firefox; 0 Elle anomalies across 10k VOPR seeds.
+  - `40I` Pure-Blood **Arrow Flight SQL** (`adapters/flight_sql`, gRPC + HTTP/2 streaming, prepared statements, partitioned tickets).
+  - `40J` **WASM32 Browser + WASI target** (`bindings/wasm`: ≤6 MiB gzipped, SIMD128, OPFS persistent storage, HTTP Range `ObjectCache`, designed for Blood's single-threaded cooperative `Tasks` with `width() == 1` + non-blocking `try_recv`).
+  - `40K` `dbt-duckblood` & `sqlmesh` adapters + `40L` `duckblood lsp` (SQL language server + interactive EXPLAIN flamegraph).
+  - `40M` **VOPR + Jepsen Elle** (`sim/vopr`, `sim/elle` built on `std.tasks.Tasks.Deterministic`, `SimClock`, and `pkg/verify` `linearizable` / `Model<S, A>` verifying Snapshot Isolation / Serializable MVCC, WAL crashes, and DuckLake CAS commits).
+  - `40N` **Swarm OS v2**: speculative rolling merge train + automated `xtask bench-gate` bisect/revert + `bandage audit` CI enforcement.
+- **Exit Gate:** **2×–5× faster** than DuckDB 2.0.1 across TPC-H SF100, ClickBench 100M, JOB, and LSQB; ≥10 GB/s Flight SQL streaming; WASM32 <6 MiB gz running 1M-row Parquet in Chrome/Firefox/Safari; **10,000+ VOPR hours & 0 Elle anomalies**.
 
 ---
 
 ## Wave 41 — DiskANN & Hybrid Vector Search + Distributed Shuffle Prototype
 
-*Theme: Billion-scale SSD vector + hybrid BM25/SPLADE search inside ACID MVCC, paired with the first distributed coordinator/worker morsel shuffle over QUIC & Arrow Flight.*
+*Theme: Scale vector search to 10M+ embeddings on NVMe and prove 4–16 node distributed query execution over pure-Blood QUIC/Arrow exchange.*
 
-- **Horizon A (Engine — 7 tracks):** DiskANN (Vamana) SSD graph on `engine/buffer` (`io_uring`), IVF-PQ / RaBitQ / 1-bit binary-quantized SIMD HNSW (`vpopcnt`/VNNI), cost-based filtered vector planner (pre/post/ACORN), sparse SPLADE + native BM25/dense RRF hybrid fusion, FreshDiskANN live MVCC delta compaction, Lance embedding zero-copy, and BigANN-10M / BEIR benchmark suite.
-- **Horizon B (Cloud — 4 tracks):** Distributed fragment planner & coordinator/worker protocol (`cluster/{proto,scheduler}`, `services/{coordinator,worker}`), QUIC / Arrow Flight hash/range/broadcast distributed shuffle (`cluster/shuffle`), stateless worker execution over `exchange_spi`, and distributed VOPR network-partition simulator.
-- **Blood Co-Design:** `std/simd` `vpopcntq` / `vpshufb` PQ LUTs / `f16`/`bf16` FMA; `pkg/kmeans` SIMD codebook training.
-- **Exit Gate:** **10M 768-d vectors <8 ms p99 @ ≥95% recall@10 in <4 GB RAM**; 100% `vss`/`fts` suites; 4-node distributed TPC-H SF100 end-to-end with 100% SHA-256 parity vs single-node.
+- **Horizon A (Multi-Modal — 5 tracks):** DiskANN Vamana SSD graph + PQ/SQ8/Binary quantization (`blood-hnsw`), pre/post/ACORN filtered ANN, Reciprocal Rank Fusion (RRF) hybrid BM25 + dense + sparse vector search, and cost-based `VECTOR_INDEX_SCAN`.
+- **Horizon B (Distributed — 5 tracks):** `engine/exec/exchange_spi` pure-Blood **QUIC/HTTP3 Arrow shuffle**, Coordinator + Worker (`cluster/coord`, `cluster/worker`) stage scheduler with adaptive broadcast vs hash-partitioned exchange, dynamic stage-level fault retry, and 4–16 node TPC-H SF1000 smoke cluster.
+- **Exit Gate:** **≥95% Recall@10** at **<10 ms p99** on 10M 768-d vectors (<4 GiB RAM); 16-node cluster achieves **≥12× linear scaling** on TPC-H SF1000 with **0 wrong results** under killed-worker fault injection.
 
 ---
 
 ## Wave 42 — Native Graph Analytics (`SQL:PGQ`) + Cooperative S3-FIFO Cache Ring & Elastic Autoscaling
 
-*Theme: First-class `SQL:2023` Property Graph Queries over delta-CSR + WCOJ, paired with multi-node consistent-hashed NVMe cache rings and elastic fault-tolerant workers.*
+*Theme: Make graph queries first-class SQL over CSR storage and turn a cluster's NVMe/RAM into one coherent, consistent-hashed S3-FIFO object cache.*
 
-- **Horizon A (Engine — 6 tracks):** `SQL/PGQ` parser/binder (`CREATE PROPERTY GRAPH`, `GRAPH_TABLE`, `MATCH`, `ANY/ALL SHORTEST`, quantified path patterns), delta-CSR persistent graph storage over `engine/buffer`, 512-lane SIMD multi-source BFS & QPP automaton, WCOJ cyclic pattern lowering, NUMA-parallel graph TVFs (`pagerank`, `wcc`, `scc`, `louvain`, `k_core`, `triangle_count`), and LDBC SNB / DuckPGQ benchmark suite.
-- **Horizon B (Cloud — 5 tracks):** Consistent-hashed cooperative **S3-FIFO + NVMe object cache ring** across workers (`cluster/cache_ring` cutting S3 egress ≥85%), stage-level fault-tolerant retries & speculative straggler execution (`cluster/fault`), Kubernetes/elastic 1→16 node autoscaler (`cluster/autoscaler`), and **Swarm OS v2** (15-agent speculative rolling merge train + auto-bisect).
-- **Exit Gate:** 100% DuckPGQ/SQL:PGQ conformance; LDBC SNB ≥2× faster than DuckPGQ; **TPC-H SF1000 (1 TB)** on 16 nodes with ≥85% warm cache-ring S3 reduction and transparent single-worker kill recovery.
+- **Horizon A (Graph — 4 tracks):** Compressed Sparse Row (`CSR`) columnar graph store + `SQL:PGQ` (`CREATE PROPERTY GRAPH`, `GRAPH_TABLE (MATCH ...)`, shortest-path BFS/Dijkstra, PageRank, Louvain, WCC/SCC) integrated with WCOJ.
+- **Horizon B (Cloud Cluster — 5 tracks):** Rendezvous-hashed **cooperative S3-FIFO cache ring** (1-hop peer fetch over QUIC eliminating duplicate S3 GETs), locality-aware morsel routing, K8s/Nomad elastic worker autoscaling, and 16-node ClickBench 1B / TPC-H SF1000 benchmark gate.
+- **Exit Gate:** **≥5× faster** than Neo4j/Kuzu on LDBC SNB SF100; **≥85% S3 GET reduction** across 16-node warm cache ring; zero query failures across live worker scale-up/scale-down.
 
 ---
 
 ## Wave 43 — Next-Gen Geospatial (3D/Z/M, H3/S2, COG Raster, Live MVT/PMTiles) + Unified Lakehouse Control Plane I
 
-*Theme: Pure-Blood replacement for PostGIS + GDAL + Rasterio + Martin tile server, paired with a standalone multi-engine Iceberg REST V3/V4 & DuckLake v2+ catalog server.*
+*Theme: Unify 3D vector, raster, tile serving, and geospatial lakehouse indexing alongside a pure-Blood multi-engine Catalog Server.*
 
-- **Horizon A (Engine — 7 tracks):** Full ISO 3D/Z/M/ZM + TIN + PROJ v9 datum grids, pure-Blood **H3 v4 & S2** spatial join pushdown (≥10× faster 100M spatial joins), **COG tiled SIMD raster algebra** (`engine/ext/raster`: `ST_MapAlgebra`, `ST_Slope`, `ST_ZonalStats` at ≥8 GB/s), **live SQL-to-MVT / PMTiles v3 streaming tile server** (`adapters/mvt`, ≥15k tiles/s), **zero-copy GeoArrow** + FlatGeobuf/Zarr v3/NetCDF4, persistent Hilbert R-Tree + Karney SIMD, and PostGIS/GDAL differential suite.
-- **Horizon B (Lakehouse Control Plane — 5 tracks):** Standalone pure-Blood **`services/catalog_srv`** serving **Iceberg REST (V3/V4)** + **DuckLake v2+ Smithy/SQL/REST** (zero-copy branching/tagging, multi-table ACID CAS transactions, credential vending), verified cross-engine with Apache Spark, Trino, and DuckDB clients.
-- **Exit Gate:** 100% PostGIS/GDAL vector+3D+raster diff suite; ≥15k tiles/s live MVT; Spark + Trino + DuckDB + DuckBlood concurrently reading/writing the same `catalog_srv` branch with 0 Elle anomalies.
+- **Horizon A (Spatial — 5 tracks):** Full 3D/Z/M geometry & geodesic `GEOGRAPHY`, native **H3** + **S2** hierarchical indexing, Cloud-Optimized GeoTIFF (**COG**) out-of-core raster algebra (`ST_Raster*`), live **MVT** & **PMTiles v3** tile server (`--serve-tiles`), and **GeoParquet 2.0 + Iceberg v3 Geometry** full pushdown.
+- **Horizon B (Control Plane — 5 tracks):** Pure-Blood **Unified Catalog Server (`controlplane/catalog_srv`)** speaking **Iceberg REST v2/v3**, **DuckLake REST**, and **Unity/Delta REST** simultaneously over pluggable Postgres/SQLite/Raft metadata, with atomic multi-table transactions and branch/tag zero-copy cloning.
+- **Exit Gate:** Sub-15 ms p99 live MVT tile serving over 100M+ GeoParquet/COG features; unified catalog passes official Iceberg REST TCK + DuckLake REST + Delta UniForm interoperability suites.
 
 ---
 
 ## Wave 44 — In-Engine Pure-Blood AI/ML (GGUF/ONNX) & Sandboxed WASM UDFs + Delta 4.0 UniForm & Federation
 
-*Theme: Run quantized embeddings/LLMs/ONNX & portable zero-C++ WASM 2.0/WASI extensions inside SQL pipelines, and federate across every major enterprise lakehouse catalog.*
+*Theme: Run local embeddings, LLM/ONNX inference, and polyglot WASM UDFs inside SQL pipelines with zero Python/C++ runtime, while federating across external lakehouses and databases.*
 
-- **Horizon A (Engine — 7 tracks):** Pure-Blood quantized tensor & **GGUF** runner (`blood-ml/pkg/tensor`: Q4_K/Q8_0/F16 FlashAttention-2 CPU), pure-Blood **ONNX** runtime (`blood-ml/pkg/onnx`), vectorized AI SQL operators (`AI_EMBED`, `AI_CLASSIFY`, `AI_SUMMARIZE`, `AI_EXTRACT`, `AI_RERANK`, `AI_PREDICT` with KV-prefix & semantic cache), optional **`pkg/gpu`** Vulkan/Metal/WebGPU compute backend, zero-`unsafe` **WASM 2.0 + WASI Preview 2** runtime (`blood-wasm`), vectorized Arrow-ABI `CREATE FUNCTION ... LANGUAGE WASM` & `LOAD EXTENSION '*.wasm'`, and 100% WebAssembly spec + logit-parity suite.
-- **Horizon B (Lakehouse Federation — 4 tracks):** **Delta 4.0 UniForm & Liquid Clustering** bidirectional catalog sync (`controlplane/delta_uniform`), federation connectors for **Apache Polaris, Unity Catalog, AWS Glue / S3 Tables, BigLake**, and **autonomous background lakehouse compactor/vacuum/Z-order/manifest-rewriter** (`controlplane/compactor`).
-- **Blood Co-Design:** `pkg/blas` SIMD-tiled GEMM (VNNI/AMX/NEON/SME), `pkg/gpu` + `pkg/shader` Vulkan/Metal compute drivers, sandboxed `pkg/jit` profile.
-- **Exit Gate:** 100% WASM 2.0 spec (vectorized WASM UDF ≤1.1× native); `AI_EMBED` ≥80% llama.cpp CPU (≥3× GPU); single-SQL RAG (`AI_EMBED` + `HYBRID_SEARCH` + `AI_RERANK` + `AI_SUMMARIZE`); live federation across Iceberg/DuckLake/Delta/Polaris/Unity/Glue.
+- **Horizon A (AI & Extensibility — 5 tracks):** Pure-Blood quantized **GGUF / ONNX** tensor runtime (`blood-ml`: `AI_EMBED()`, `AI_CLASSIFY()`, `AI_EXTRACT()`, `AI_COMPLETE()` batched per vector chunk) + pure-Blood **sandboxed WASM UDF/UDAF/TVF runtime (`blood-wasm`)** with deterministic fuel & memory caps.
+- **Horizon B (Federation & Ecosystem — 5 tracks):** **Delta Lake 4.0** full R/W + **UniForm** cross-metadata sync (Iceberg ↔ Delta ↔ DuckLake), live zero-copy federation pushdown (PostgreSQL, MySQL, ClickHouse, BigQuery, Snowflake), and production-ready PyPI/npm/crates.io/Go/Homebrew distribution channels.
+- **Exit Gate:** Batched `AI_EMBED` + DiskANN hybrid SQL pipeline at **≥1,000 docs/sec/node** with zero external processes; WASM UDFs run untrusted Rust/C/TS code at ≥50% native speed with provable memory/fuel isolation; 100% UniForm cross-reader parity.
 
 ---
 
 ## Wave 45 — Continuous Streaming & Sub-Second OLAP HTAP Unification + Multi-Tenant Governance I
 
-*Theme: Replace separate Kafka-Connect/Debezium/Flink pipelines with native sub-second streaming HTAP into live DuckLake/Iceberg tables, secured by enterprise RLS/CLS and KMS encryption.*
+*Theme: Bridge real-time streaming ingestion (Kafka/Redpanda/CDC) directly into DBSP materialized views and lakehouse tables with sub-second freshness and enterprise RBAC/audit.*
 
-- **Horizon A (Streaming HTAP — 7 tracks):** Pure-Blood Kafka/Redpanda & NATS JetStream connectors, native Postgres `pgoutput` / MySQL binlog CDC into DBSP Z-sets, hot/cold MVCC HTAP delta-merge storage, continuous streaming SQL (`TUMBLE`/`HOP`/`SESSION`, watermarks, `CREATE STREAMING TABLE`), epoch-barrier DBSP state checkpointing, sub-second DuckLake inlined streaming compaction, and 22-query Nexmark + exactly-once VOPR chaos suite.
-- **Horizon B (Security & Governance — 5 tracks):** `security/{rls_cls,masking,kms,oidc,audit}` enforcing **Row/Column-Level Security (RLS/CLS)** & dynamic masking via `policy_spi`, OAuth2/OIDC/SigV4/STS auth, envelope-KMS encrypted Parquet/WAL/spill-at-rest, and streaming tamper-evident audit logs.
-- **Exit Gate:** **≥1.5M events/s/node**, **<250 ms p99** event-to-SQL freshness, 22/22 Nexmark, 0 duplicate/lost records under VOPR kill-9; 100% RLS/CLS/KMS enforcement verified across PGWire, Flight SQL, and `catalog_srv`.
+- **Horizon A (Streaming HTAP — 5 tracks):** Pure-Blood **Kafka/Redpanda wire + Debezium/PG Logical CDC** connectors, append-only Delta/WAL micro-batch lakehouse writer with **<500 ms end-to-end query freshness**, continuous **DBSP streaming views**, and exactly-once watermark checkpoints.
+- **Horizon B (Security & Governance — 4 tracks):** Row-Level Security (**RLS**), column masking, fine-grained **RBAC/ABAC** (`security/policy`), envelope encryption with KMS/Vault integration (`security/kms`, auditing/hardening TLS/crypto stack), and tamper-evident SQL audit logs.
+- **Exit Gate:** **≥1M events/sec/node** ingested & queryable in <500 ms with exactly-once recovery under VOPR broker/worker crashes; 100% RLS/masking policy enforcement verified across SQL, Flight SQL, PGWire, and Catalog APIs.
 
 ---
 
 ## Wave 46 — Autonomous Physical Design & Workload-Driven Self-Tuning
 
-*Theme: Zero-DBA self-optimizing engine that observes live workloads and automatically evolves clustering, indexes, codecs, and plans with provable zero-regression guards.*
+*Theme: Eliminate manual database tuning — the engine continuously observes query plans and autonomously optimizes sort orders, Z-order/Hilbert clustering, compaction, stats, and materialized views.*
 
-- **Tracks (6 parallel):** Online zero-alloc query digest & residual telemetry (`engine/autonomy/telemetry`), automatic multi-column **Hilbert/Z-order clustering**, budget-constrained **auto-indexing advisor** (ART/Bloom/zonemap/DiskANN/CSR), adaptive hot-segment codec promotion (`BtrBlocks2`/`FSST2`/`ALP`), persistent learned cardinality store + canary plan-regression guard with automatic rollback, and 72-hour shifting-workload replay benchmark.
-- **Blood Co-Design:** `std/tasks` `TaskPriority.Background` QoS lanes yielding immediately to foreground morsels.
-- **Exit Gate:** **≥2.0×** automatic latency reduction on cold unindexed shifting workloads within 10 minutes; **<3% CPU / <5% I/O** foreground overhead; **0 p95 regressions** across 72h drift soak.
+- **Horizon A/B Tracks (6 parallel):** Telemetry-driven `engine/autonomy` advisor; autonomous background **Hilbert/Z-order clustering & small-file compaction** for DuckLake/Iceberg/Delta; automatic **learned multi-column statistics & secondary ART index** lifecycle; automatic **DBSP materialized view** recommendation & maintenance; self-tuning memory/spill/cache ratios.
+- **Exit Gate:** Autonomous optimization cuts p95 latency **≥3×** and S3 scan bytes **≥70%** on shifting TPC-H + ClickBench + Geo workloads with zero DBA intervention and bounded (<10%) background CPU budget.
 
 ---
 
 ## Wave 47 — Autonomous Hot/Warm/Cold Multi-Tier Storage & Adaptive QUIC Cloud Data Plane
 
-*Theme: Unify RAM, local NVMe, and S3/R2/GCS/Azure into one self-tiering, QUIC-accelerated analytical hierarchy scaling seamlessly from 1 laptop to 64 cloud nodes.*
+*Theme: Seamless NVMe → Local Cluster Cache Ring → S3/R2/GCS/Azure object storage tiering with predictive prefetching and cross-AZ egress minimization.*
 
-- **Tracks (6 parallel):** Hot/warm/cold S3-FIFO + NVMe↔S3 automatic tiering policy (`engine/tiering`), AnyBlob-class AIMD adaptive concurrency + p95 tail-hedging over HTTP/3 QUIC, predictive prefetching from `PhysPlan` lookahead, cross-AZ bandwidth-aware distributed scan placement (`cluster/scheduler`), zero-copy Parquet/Vortex range-coalesced remote scan pushdown, and `s3sim` + live S3/R2/GCS 10 TB cold/warm soak.
+- **Horizon A/B Tracks (6 parallel):** `engine/tiering` policy engine (age/heat-based hot NVMe ↔ warm ring ↔ cold Glacier/Parquet/Vortex lifecycle), predictive sequential/partition prefetching over adaptive **QUIC** multipath streams, cross-AZ topology-aware cache routing, and zero-downtime compaction/GC across 10 TB+ tables.
 - **Exit Gate:** **≥90% warm cache-ring S3 request reduction**; **≥25 GB/s** aggregate 16-node S3 scan throughput; sub-second cold-start query time on 10 TB partitioned lakehouse tables.
 
 ---

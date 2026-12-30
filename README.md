@@ -2,9 +2,11 @@
 
 A vectorized columnar SQL OLAP & geospatial engine written **100% in [Blood](https://github.com/anomalyco/blood)** — combining DuckDB-style vectorized query execution (`DataChunk`, SIMD/SWAR kernels, morsel parallelism, Parquet/CSV/JSON/Arrow IPC), **compile-time embedded pure-Blood extensions** (**GeoParquet 2.0 / 1.1 / `parquet-geo-only` + `geoparquet.io` (`gpio`) CLI**, **native GDAL/GIS Tier 1 R/W drivers**, **CRS `ST_Transform`**, BM25 FTS, Apache Iceberg v2, DuckLake + PostgreSQL, AWS SigV4/S3/S3 Tables — zero C++ and zero dynamic `dlopen` plugins!), and a **[`pgvs3`](https://github.com/adonm/pgvs3)-inspired object caching data plane** (sharded S3-FIFO scan-resistant block cache, aligned range-chunk coalescing, singleflight `HEAD`/fill deduplication, cached Parquet footers & dictionaries, and zero-extraction archive virtual folders).
 
-> **Status (`0.26.0`, Blood `v0.0.25`, Thorn):** 11-member **100% pure-Blood** workspace (`engine/{core,expr,sql}`, `adapters/{quack,chargewire,slt,sqlite_ext,bench}`, `app`, `bindings/capi` + `bindings/go`) backed by Blood `v0.0.25`'s official built-in packages (`bsqlite`, `decimal`, `sketch`, `time`, `pg`, `http`, `csv`, `arrow`, `snappy`, `lz4`, `bitmap`, `xml`, `regex`, `verify`) and **8 Apache-2.0 `blood-*` ecosystem repos** (3 domain monorepos: `blood-data`, `blood-geo`, `blood-sql`; 5 leaf primitives: `blood-inet`, `blood-aws`, `blood-hnsw`, `blood-bm25`, `blood-xlsx`) — zero Python, zero C++/FFI — featuring a **pure-Blood dual-protocol HTTP/1.1 server (`--serve`) speaking BOTH [Chargewire 1.0](https://github.com/gizmodata/chargewire) AND [DuckDB Quack v3](https://github.com/duckdb/duckdb-quack)** on the same port, verified live end-to-end against **official `duckdb v2.0.1` (`LOAD quack; ATTACH 'quack:...'`)**, **official `libadbc_driver_chargewire.so v2.5.2` + Python ADBC (89/89 + Go 35+)**, and **official `chargewire-conformance 2.7.1`** (**138/138 executable tests = 100%**)! **0** lint findings; **27/27 = 100%** built-in conformance; **124/124 = 100%** built-in SQLLogicTest assertions across 8 suites; **161/161 = 100%** pure-Blood differential conformance vs **official DuckDB v2.0.1** + **`gpio` 1.8.0**; **135,816 / 141,553 (95.95%)** real assertions passing across **ALL 82 official upstream `duckdb/duckdb/test/sql/` categories (6,156 `.test` files)** — **4,222 whole upstream files passing 100%** (**+245 files / +1,217 asserts** over `0.25.0`, **0 regressions**, **0 crashes**, **8 timeouts** down from 23, plus **1.48×** CSR shared-sort Window, **1.47×** dense i64 HashAgg, **1.22×** Top-N, **1.11×** selective/perfect HashJoin, and full binary `.db` segment/stats corruption validation); live **pure-Go `CGO_ENABLED=0` `database/sql` + binary `Appender`** tests passing (4/4); **zero-`unsafe` 29-export C-ABI v2 `libduckblood.so` + `duckblood.h`** cdylib. Compiles to a **~38 MiB** native ELF on Linux `x86_64` linked **solely against `libc.so.6` + `libm.so.6`** (**~2× smaller** than official DuckDB v2.0.1's 74.50 MiB core binary).
+> **Status (Wave 36 — `8464e15`, Blood `v0.0.26`, `bandage v0.2.0`, Thorn):** 17-package **100% pure-Blood** workspace (`engine/{types,core,runtime,fts,expr,plan,opt,sql}`, `adapters/{sqlite_ext,slt,slt_cli,bench,quack,chargewire}`, `app`, `bindings/capi`, `tools/xtask` + pure-Go `bindings/go`) backed by Blood `v0.0.26`'s official built-in packages (`bsqlite`, `decimal`, `sketch`, `time`, `uint`, `pg`, `http`, `csv`, `arrow`, `snappy`, `lz4`, `bitmap`, `xml`, `regex`, `verify`) and **8 Apache-2.0 `blood-*` ecosystem repos** — zero `unsafe`, zero Python, zero C++/FFI.
+>
+> **Machine-Verified Wave 36 Conformance (`baselines/wave-history.json`):** **7,447 / 11,769 PASS** across all **19 upstream DuckDB core & extension SLT suites** (**91.51% assertions**, **73.58% runnable**, **0 crashes**, **0 timeouts**), including **5,265 / 6,156 `core-sql` (97.80% assertions)**, **477 / 482 `core-optimizer` (100% runnable)**, **127 / 136 `core-parquet`**, **492 / 2,247 `ducklake`**, **73 / 74 runnable `delta`**, and **9 of 19 suites at 100% runnable** (`spatial` 159/159, `core-geoparquet` 9/9, `excel` 36/36, `fts` 35/35, `vss` 17/17, `inet` 12/12, `core-optimizer` 477/477, `sqlite` 87/87, `postgres` 11/11). Also verified: **0** lint findings, **0** `bandage` / `arch-check` errors (**0** non-test files >1,200 LOC), dual-protocol **Chargewire 1.0 + DuckDB Quack v3** server (`--serve`), pure-Go `CGO_ENABLED=0` `database/sql` + binary `Appender`, and zero-`unsafe` C-ABI v2 `libduckblood.so`. Links **solely against `libc.so.6` + `libm.so.6`**.
 
-> **Pre-alpha note:** Blood itself is pre-1.0 (`v0.0.23`), and Blood's `std.crypto` / `pkg/tls` / `pkg/http` / `pkg/pg` stack is unaudited. Treat DuckBlood as an experimental analytical/geospatial engine and object-caching benchmark platform, not a production database.
+> **Pre-alpha note:** Blood itself is pre-1.0 (`v0.0.26`), and Blood's `std.crypto` / `pkg/tls` / `pkg/http` / `pkg/pg` stack is unaudited. Treat DuckBlood as an experimental analytical/geospatial engine and object-caching platform, not a production database.
 
 ## Compile-Time Embedded Extensions (Max Performance, Smallest Binary)
 
@@ -58,24 +60,31 @@ Measured on Linux `x86_64` (Intel Core Ultra X7 358H, Blood `v0.0.25`, official 
 | **FTS BM25 + Roaring search (5K docs, conjunctive top-10)** | **13.78 µs/query** (72.5K QPS) | — | Positional + Roaring intersection |
 | **Hardware SIMD reduction (1M × 20)** | **`i64` 35.3 GiB/s · `f64x4` 36.5 GiB/s** | — | Native AVX2 `std.simd` |
 
-See [`BENCHMARKS.md`](BENCHMARKS.md) for full reproduction steps, live `floci` AWS S3 + S3 Tables verification, and live PostgreSQL 19 DuckLake results, and [`ROADMAP.md`](ROADMAP.md) for the Wave 23–25 conformance, adaptive execution, and lakehouse roadmap.
+See [`BENCHMARKS.md`](BENCHMARKS.md) for full reproduction steps, live `floci` AWS S3 + S3 Tables verification, and live PostgreSQL 19 DuckLake results, and [`ROADMAP.md`](ROADMAP.md) for the Wave 37–50+ conformance, Blood `v0.0.26` alignment, and 10× horizon roadmap.
 
 ## Quickstart
 
-Requires **[Blood](https://github.com/anomalyco/blood)** `0.0.23+` and **Clang 16+ / LLD**:
+Requires **[Blood](https://github.com/anomalyco/blood)** `0.0.26` (pinned in `workspace.blood`), **`bandage` `0.2.0`**, **`just`**, and **Clang 16+ / LLD** (or run `thorn shell` via `project.js`):
 
 ```sh
-# Fetch locked Blood packages (csv, snappy, arrow, bitmap, http, pg, bsqlite, xml, lz4, regex)
+# Fetch locked Blood packages
 blood pkg fetch
 
-# Verify types, 0 lint findings, and workspace tests
-blood check --all-errors
-blood lint engine adapters app bindings/capi
-blood test
+# Fast Blood-way inner loop (VM lane for pure tests, single cohorted run)
+just test                                    # pure/fast workspace tests (BLOOD_TEST_VM=1)
+just test-vm                                 # pure caps:[] leaf packages on VM (--engine vm)
 
-# Build the ~26 MiB all-in-one native binary & C-ABI v2 shared library
-mkdir -p .tmp && blood build duckblood.main -o .tmp/duckblood
+# Full static & architecture gate (once at end)
+just check && just lint && just arch         # blood check + 0 lint findings + bandage + xtask arch-check
+
+# Build the all-in-one native binary & C-ABI v2 shared library (isolated warm receipts under .tmp/build/)
+just build                                   # release binary (.tmp/duckblood)
 blood build duckblood.capi.duckblood_version --emit cdylib -o .tmp/libduckblood.so
+
+# Blood-native microbenchmarks, profiling, and 19-suite upstream SLT sweeps
+just bench-blood                             # blood bench (--save / --compare)
+just profile-blood                           # blood profile (--lines / --alloc / --static / --against)
+just ext-sweep core-optimizer,spatial,fts    # pure-Blood xtask ext-sweep against baselines/slt/
 
 # Run the dual-protocol Chargewire 1.0 + DuckDB Quack v3 server!
 .tmp/duckblood --serve 127.0.0.1:9494 --username chargewire --password secret --token secret
@@ -149,22 +158,31 @@ ln -sf "$(pwd)/.tmp/duckblood" .tmp/ogr2ogr   # BusyBox-style argv[0] multi-call
 "
 ```
 
-## Workspace Layout (10 Internal Packages + 8 External Ecosystem Repos)
+## Workspace Layout (17 Internal Blood Packages + Go Driver + 8 External Repos)
 
-### Internal Workspace (`workspace.blood`: `engine/*`, `adapters/*`, `app`, `bindings/*`)
+### Internal Workspace (`workspace.blood`: `engine/*`, `adapters/*`, `app`, `bindings/*`, `tools/*`)
 
-| Path | Package | Namespace | Role |
+| Path | Package | Caps | Role |
 |---|---|---|---|
-| `engine/core` | `duckblood_engine_core` | `engine_core` | Engine types, error hierarchy, settings metadata, spill manager, geoio bridge |
-| `engine/expr` | `duckblood_engine_expr` | `engine_expr` | Scalar/aggregate/window expression evaluators, strict SQL types, timezone/date math, extended built-ins |
-| `engine/sql` | `duckblood_engine` | `duckblood.engine` | Optimizer, planner, catalog, TVFs, vectorized operators (HashJoin, STR R-Tree Spatial Join, HashAggregate, Window, `MATCH_RECOGNIZE`, `MERGE`/triggers), `service HostExt` |
-| `adapters/quack` | `duckblood_quack` | `duckblood.quack` | DuckDB Quack v3 RPC protocol adapter over `duckblood_engine` |
-| `adapters/chargewire` | `duckblood_chargewire` | `duckblood.chargewire` | Chargewire 1.0 HTTP/Arrow IPC SQL & ADBC server adapter over `duckblood_engine` |
-| `adapters/slt` | `duckblood_slt` | `duckblood.slt` | Upstream DuckDB SQLLogicTest runner wired to `duckblood_engine` |
-| `adapters/sqlite_ext` | `duckblood_sqlite_ext` | `duckblood.sqlite_ext` | Pure-Blood SQLite3 (`bsqlite`) table scanner & writer extension |
-| `adapters/bench` | `duckblood_bench` | `duckblood.bench` | 27-case conformance scoreboard + 10-workload Speed-of-Light benchmark suite |
-| `app/` | `duckblood` | `duckblood` | `LiveObjectStore` (`std.sys.Fs` + SigV4 `pkg/http` + NVMe `disk_cache.blood`), `LiveHostExt` (S3 Tables + `pkg/pg` PostgreSQL DuckLake), dual-protocol `--serve`, SQL CLI, `duckblood geo` (`gpio`) CLI, GDAL/OGR multi-call CLI (`gdal_cli.blood`), HTTP/1.1 Range server, paired benchmarks & conformance harnesses |
-| `bindings/capi` | `duckblood_capi` | `duckblood.capi` | Zero-`unsafe` C-ABI v2 shared library (`libduckblood.so` + `duckblood.h`) |
+| `engine/types` | `duckblood_engine_types` | `[]` (pure) | Interned `TypeArena`, `Decimal128`, `cast_rules`, `TypeCatalog`, collations |
+| `engine/fts` | `duckblood_engine_fts` | `[]` (pure) | Pure BM25 tokenization, stemming, stopwords, and regex query matching |
+| `engine/plan` | `duckblood_engine_plan` | `[]` (pure) | Flat `PlanArena`, `LogicalOp`, `StatsProp`, `PhysPlan`, `explain_render` |
+| `engine/opt` | `duckblood_engine_opt` | `[]` (pure) | Pure logical optimizer passes, `OptPassId`, rewrite rules |
+| `engine/core` | `duckblood_engine_core` | host* | Engine errors, settings metadata, `VerifyModes`/shortcuts, `MemoryPool`, `MorselDispatcher` |
+| `engine/runtime` | `duckblood_engine_runtime` | host | Detoxed runtime (5 deps): linear `SpillWriter`/`SpillReader`, object-store & cache helpers |
+| `engine/expr` | `duckblood_engine_expr` | host* | Vectorized expression evaluation, `StringViewCol`/`Decimal128Col`, scalar/agg/window kernels, TZ/ICU |
+| `engine/sql` | `duckblood_engine` | host | Binder, planner, vectorized operators, `.db`/WAL/MVCC/ART storage, catalog TVFs, lakehouse & embedded extensions |
+| `adapters/sqlite_ext` | `duckblood_sqlite_ext` | host | Sole `bsqlite` boundary (`bandage.toml` `only_from`), linear `SqliteCatalogHandle`, GeoPackage `.gpkg` |
+| `adapters/slt` | `duckblood_slt` | host | Pure-Blood SQLLogicTest runner & multi-connection MVCC upstream harness |
+| `adapters/slt_cli` | `duckblood_slt_cli` | host | Thin fast-build SLT binary (`duckblood.slt.main`) |
+| `adapters/quack` | `duckblood_quack` | host | Pure-Blood DuckDB Quack v3 binary wire protocol server adapter |
+| `adapters/chargewire` | `duckblood_chargewire` | host | Pure-Blood Chargewire 1.0 Arrow IPC protocol server adapter |
+| `adapters/bench` | `duckblood_bench` | host | Offline conformance scoreboard + 10-workload Speed-of-Light benchmark suite |
+| `app/` | `duckblood` | host | CLI/REPL, `LiveObjectStore` (S3/HTTP/NVMe), `LiveHostExt`, `ProtoRouter`, `--serve`, `duckblood geo` (`gpio`), GDAL/OGR multi-call CLI, `s3sim` |
+| `bindings/capi` (+ `bindings/go`) | `duckblood_capi` | FFI + host | Zero-`unsafe` C-ABI v2 shared library (`libduckblood.so` + `duckblood.h`) & pure-Go `CGO_ENABLED=0` `database/sql` driver |
+| `tools/xtask` | `duckblood_xtask` | std-only host | Pure-Blood workspace task runner (`arch-check`, `ext-sweep`, `slt-sweep`, `sqlancer`, `bench-gate`, `verify-*`, `ecosystem`) |
+
+*\*Wave 37 tightens `engine/core` and pure `engine/expr` kernels to `caps: []` and adds explicit `caps` manifests to `app`, `adapters/slt_cli`, and `bindings/capi`.*
 
 ### External Pure-Blood Ecosystem (3 Monorepos + 5 Standalone Leaf Primitives)
 
@@ -183,8 +201,11 @@ Cross-repo maintenance (status, verification, and Blood toolchain bumps across a
 
 ## Documentation
 
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — system invariants, S3-FIFO & coalescing design, embedded extensions & Tier 1 GIS drivers architecture, and pure-Blood capability boundaries.
-- [`BENCHMARKS.md`](BENCHMARKS.md) — measured Speed-of-Light, paired DuckDB v2.0.1 + `gpio` 1.8.0 benchmarks, live `floci` AWS S3/S3 Tables, and live PostgreSQL 19 DuckLake results.
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — Wave 36 system invariants, 17-package Blood `v0.0.26` capability/service/linear model, `bandage` & `arch-check` governance, and subsystem architecture.
+- [`ROADMAP.md`](ROADMAP.md) — Wave 36 verified baseline, Blood alignment scorecard, active Wave 37 tracks, and the Wave 38–50+ 10× Horizon roadmap.
+- [`BENCHMARKS.md`](BENCHMARKS.md) — Blood-native benchmarking/profiling workflows, historical paired DuckDB v2.0.1 + `gpio` 1.8.0 benchmarks, and Wave 36 19-suite conformance results.
+- [`docs/blood-notes.md`](docs/blood-notes.md) — Blood `v0.0.26` engineering guide (capabilities, services, linear handles, `Arena`/`SoA`/`SIMD`, `pkg/verify`, and gotchas).
+- [`AGENTS.md`](AGENTS.md) — contributor/agent workflow, Blood-way test/lint/arch gates, and code quality standards.
 
 ## License
 

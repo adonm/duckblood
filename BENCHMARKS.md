@@ -1,18 +1,28 @@
-# DuckBlood Benchmarks
+# DuckBlood Benchmarks & Conformance
 
-Measured on **Intel Core Ultra X7 358H** (16 cores, Linux `x86_64`), **Blood `0.0.19`**, official **DuckDB `v2.0.1 (Cyanoptera)`**, and **`geoparquet-io` (`gpio`) `v1.8.0`**.
+- **Historical microbenchmarks (Sections 1–3):** Measured on **Intel Core Ultra X7 358H** (16 cores, Linux `x86_64`) against official **DuckDB `v2.0.1 (Cyanoptera)`** and **`geoparquet-io` (`gpio`) `v1.8.0`** (preserved from `v0.3`–`v0.8` runs; Wave 37 refreshes steady-state OLAP parity via `blood bench`, `blood profile`, and `xtask bench-gate`).
+- **Conformance scoreboard (Section 4):** Machine-verified **Wave 36 (`a213ce9` / `8464e15`, Blood `v0.0.26`)** results from [`baselines/wave-history.json`](baselines/wave-history.json) and [`baselines/slt/`](baselines/slt/).
 
-## How to Reproduce
+## How to Reproduce (Blood `v0.0.26`)
 
 ```sh
-# Build the all-in-one 11.40 MiB binary (GeoParquet 2.0/1.1 + GDAL/OGR CLI + MVT + R-Tree Joins + CRS + FTS + Iceberg v2 + DuckLake + Postgres + AWS S3/S3 Tables + NVMe Disk Cache + Pure-Blood HTTP Range Bench/Conformance)
-mkdir -p .tmp && blood build duckblood.main -o .tmp/duckblood
+# Build optimized native binary (separated output dirs preserve Blood warm build receipts)
+just build                                       # release build (.tmp/duckblood)
+blood build duckblood.main --opt 3 --lto thin -o .tmp/build/opt3-thin/duckblood
+
+# Blood-native microbenchmarks & compiler-integrated profiling
+just bench-blood                                 # blood bench (--save TAG / --compare TAG)
+just profile-blood                               # blood profile (--lines / --alloc / --static / --prove / --against)
+
+# Built-in Speed-of-Light, object-cache, and paired DuckDB/gpio harnesses
 .tmp/duckblood --conformance
 .tmp/duckblood --bench
-
-# 100% Pure-Blood paired benchmarks (with built-in HTTP/1.1 Range server) & 134-test differential conformance vs DuckDB 2.0.1 + gpio 1.8.0
 .tmp/duckblood --bench-vs-duckdb
 .tmp/duckblood --conformance-vs-duckdb
+just bench-versus                                # pinned-core interleaved A/B + DuckDB benchmark
+
+# Full 19-suite upstream DuckDB core & extension SLT sweep against tracked baselines
+just ext-sweep all
 ```
 
 ---
@@ -121,59 +131,35 @@ DuckBlood completes the 5-query HTTP session **3.32× faster** with **5× fewer 
 
 ---
 
-## 4. Differential Conformance & Live Service Verification
+## 4. Conformance & Live Service Verification (Wave 36 — `8464e15`)
 
-- **Pure-Blood Differential Conformance (`.tmp/duckblood --conformance-vs-duckdb`)**: **161/161 (100.0%)** against official **DuckDB v2.0.1** (`spatial`/GDAL/PROJ, `iceberg`, `ducklake`) and **`gpio` 1.8.0** (including Parquet Split Block Bloom Filters verified by DuckDB `parquet_metadata()`, `GEOPARQUET_VERSION 'NONE'`, `EPSG:6933`/`2154`/`3413` vs PROJ, 21 PACE `ST_*` + 3D Z, `ARG_MIN`/`MEDIAN`/`STDDEV`/`FSUM`, window frames `ROWS BETWEEN`, `ASOF JOIN`, `PIVOT`, macros, `SET VARIABLE`, multi-file `read_parquet([...], union_by_name=true)`, Delta Lake, Excel XLSX, SQLite, H3, VSS HNSW, INET, TPC-H, RGB COG `gdalwarp`, and `-batch -list -noheader`).
-- **SQLLogicTest (`.tmp/duckblood --slt`)**: **124/124 (100.0%)** across 8 built-in DuckDB SQL suites.
-- **Official Upstream `duckdb/duckdb/test/sql/` Full 82-Category Sweep (`v0.8.0`, `.tmp/duckblood --slt-dir <duckdb>/test/sql/<cat>`)**: **97,803 / 134,660 assertions (72.6%)** across **ALL 82 official `duckdb/duckdb/test/sql/` categories (6,156 `.test` files)** — **1,729 whole upstream files passing 100%** with **0 crashes/traps/segfaults across all 6,156 files** (3 s per-file cap on heavy/scale-stress categories):
+- **All 19 Upstream DuckDB Core & Extension SLT Suites (`just ext-sweep`, Blood `v0.0.26`):** **7,447 / 11,769 PASS** (**91.51% assertions**, **73.58% runnable**, **0 crashes**, **0 timeouts**, **0 regressions vs Wave 35**). Source of truth: [`baselines/wave-history.json`](baselines/wave-history.json) and [`baselines/slt/*.json`](baselines/slt/).
 
-| Official `duckdb/test/sql/` Category | Whole Files Passed | Assertions Passed | Assertion % |
-|---|---:|---:|---:|
-| `conjunction` | **3 / 3** | 45 / 45 | **100.0%** |
-| `vector_types` | **2 / 2** | 32 / 32 | **100.0%** |
-| `transactions` (multi-connection `con1`/`con2`) | **28 / 93** | 4,957 / 5,256 | **94.3%** |
-| `delete` | 12 / 22 | 418 / 444 | **94.1%** |
-| `update` | **25 / 45** | 873 / 933 | **93.6%** |
-| `limit` | 3 / 6 | 36 / 39 | **92.3%** |
-| `merge` (`MERGE INTO ... RETURNING`) | **25 / 29** | 320 / 348 | **92.0%** |
-| `extensions` | 7 / 17 | 937 / 1,042 | **89.9%** |
-| `insert` | 9 / 14 | 180 / 201 | **89.6%** |
-| `filter` | 14 / 29 | 528 / 590 | **89.5%** |
-| `pg_catalog` (`pg_description`, `pg_timezone_names`) | 12 / 17 | 148 / 166 | **89.2%** |
-| `prepared` (incl. `EXECUTE` named args) | **22 / 45** | 887 / 1,003 | **88.4%** |
-| `returning` | 3 / 7 | 244 / 277 | **88.1%** |
-| `upsert` (`ON CONFLICT` / `INSERT OR REPLACE`) | **27 / 49** | 570 / 653 | **87.3%** |
-| `catalog` (`COMMENT ON`, `ALTER SEQUENCE`, deps) | **63 / 209** | 7,480 / 8,582 | **87.2%** |
-| `index` | **72 / 174** | 4,506 / 5,169 | **87.2%** |
-| `projection` (`COLUMNS(*)`, `* LIKE`/`EXCLUDE`, lateral aliases) | 7 / 19 | 314 / 362 | **86.7%** |
-| `trigger` (`CREATE TRIGGER`) | 2 / 30 | 1,457 / 1,689 | **86.3%** |
-| `alter` (`ALTER TABLE` DDL & constraints) | **69 / 144** | 1,632 / 1,908 | **85.5%** |
-| `export` (`EXPORT` / `IMPORT DATABASE`) | 11 / 29 | 334 / 394 | **84.8%** |
-| `setops` (`UNION`/`INTERSECT`/`EXCEPT` + `ALL`/`BY NAME`) | **16 / 30** | 481 / 582 | **82.6%** |
-| `peg_parser` (`CHECK_PEG_PARSER`) | **56 / 88** | 532 / 650 | **81.8%** |
-| `subquery` (correlated `EXISTS`/`IN`/`ANY`/`ALL`) | **62 / 129** | 2,130 / 2,623 | **81.2%** |
-| `match_recognize` (SQL:2016 row pattern matching) | 10 / 29 | 758 / 935 | **81.1%** |
-| `join` (incl. `join/mark` 98.6%) | **101 / 239** | 3,945 / 4,870 | **81.0%** |
-| `attach` (multi-DB `ATTACH`/`DETACH`/`USE`) | **27 / 113** | 1,455 / 1,832 | **79.4%** |
-| `sql_export` (`EXPLAIN (SQL)`) | **24 / 114** | 5,003 / 6,344 | **78.9%** |
-| `topn` | 12 / 30 | 478 / 606 | **78.9%** |
-| `parser` | **28 / 97** | 2,431 / 3,085 | **78.8%** |
-| `cast` (Blood `decimal` + strict casts) | **19 / 54** | 1,254 / 1,601 | **78.3%** |
-| `storage` (`STATS`, infinity/NaN stats, empty-name checks) | **206 / 706** | 10,763 / 13,767 | **78.2%** |
-| `cte` (`WITH MACRO`, correlated recursive CTEs) | **42 / 129** | 1,543 / 2,026 | **76.2%** |
-| `pragma` | 4 / 59 | 1,191 / 1,580 | **75.4%** |
-| `constraints` | **24 / 71** | 1,134 / 1,503 | **75.4%** |
-| `optimizer` | **54 / 211** | 3,479 / 4,707 | **73.9%** |
-| `table_function` (`external_resource`, `sniff_csv`) | **19 / 78** | 588 / 860 | **68.4%** |
-| `explain` (2-col `EXPLAIN`, `SQL`/`JSON`/`ANALYZE`) | 4 / 12 | 218 / 321 | **67.9%** |
-| `aggregate` (Blood `sketch` HLL/KLL/CountMin + `EXPORT_STATE`) | **60 / 254** | 3,474 / 5,183 | **67.0%** |
-| `function` (`autocomplete`, `variant`, grapheme, lambdas) | **128 / 490** | 8,892 / 13,337 | **66.7%** |
-| `types` (Blood `decimal` + `UNION`/`STRUCT`/`ARRAY`) | **146 / 613** | 7,169 / 11,952 | **60.0%** |
-| `window` (`FILL`, `ROWS`/`RANGE`/`GROUPS`) | **32 / 107** | 1,143 / 1,907 | **59.9%** |
-| `json` (`json_serialize_sql`/`json_set`/deep nesting) | **34 / 169** | 1,750 / 2,936 | **59.6%** |
-| `timezone` (Blood `time` RFC 8536/9636 IANA TZif + DST) | **5 / 26** | 370 / 830 | **44.6%** |
-| `copy` (RFC 4180 CSV + Parquet + GeoJSON + BLOB) | **92 / 743** | 5,206 / 12,133 | **42.9%** |
-| **ALL 82 Official Categories Total (6,156 files)** | **1,729 whole files** | **97,803 / 134,660** | **72.6% (0 crashes)** |
-- **Pure-Go Driver (`bindings/go`)**: **4/4 Go test suites passing** (`CGO_ENABLED=0`, live `database/sql` + PACE-compatible binary `Appender` + 100ms context cancellation against `.tmp/duckblood --serve-ipc`).
-- **AWS S3 & Amazon S3 Tables (`floci/floci:2.7.0`, SigV4 `AWS4-HMAC-SHA256`)**: End-to-end `CREATE SECRET` → S3 Parquet R/W → `glob('s3://...')` → Iceberg v2 2-snapshot write → `aws s3tables update-table-metadata-location` → `ATTACH 'arn:aws:s3tables:...' AS s3t (TYPE iceberg)` → `SELECT ... FROM s3t.sales.orders WHERE id >= 150` (**`10.27 ms`, `RGs 1/2`, `4 KiB` origin I/O**).
-- **PostgreSQL 19 DuckLake (`pkg/pg` + `floci` S3)**: Two-process persistence verified across fresh sessions (`CREATE TABLE`, `INSERT`, positional `DELETE`, `AT (VERSION => 2)` time travel).
+| Suite | Pass / Total | Skip | Fail | Timeout | Assert % | Runnable % | Delta vs W35 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `core-geoparquet` | **9 / 9** | 0 | 0 | 0 | 100.00% | **100.00%** | +0 |
+| `spatial` | **159 / 159** | 0 | 0 | 0 | 100.00% | **100.00%** | +0 |
+| `excel` | **36 / 36** | 0 | 0 | 0 | 100.00% | **100.00%** | +0 |
+| `fts` | **35 / 35** | 0 | 0 | 0 | 100.00% | **100.00%** | +0 |
+| `vss` | **17 / 17** | 0 | 0 | 0 | 100.00% | **100.00%** | +0 |
+| `inet` | **12 / 12** | 0 | 0 | 0 | 100.00% | **100.00%** | +0 |
+| `core-optimizer` | **477 / 482** | 5 | 0 | 0 | 100.00% | **100.00%** | +5 |
+| `sqlite` | **87 / 136** | 49 | 0 | 0 | 100.00% | **100.00%** | +0 |
+| `postgres` | **11 / 239** | 228 | 0 | 0 | 100.00% | **100.00%** | +0 |
+| `delta` | **73 / 118** | 44 | 1 | 0 | 99.96% | 98.65% | +9 |
+| `core-parquet` | **127 / 136** | 0 | 9 | 0 | 94.99% | 93.38% | +9 |
+| `core-issues` | **232 / 252** | 0 | 20 | 0 | 97.42% | 92.06% | +7 |
+| `core-fuzzer` | **254 / 280** | 0 | 26 | 0 | 96.23% | 90.71% | +6 |
+| `core-sql` | **5,265 / 6,156** | 39 | 852 | 0 | 97.80% | 86.07% | +205 |
+| `core-extension` | **23 / 44** | 11 | 10 | 0 | 75.55% | 69.70% | +0 |
+| `aws` | **20 / 93** | 51 | 22 | 0 | 61.45% | 47.62% | +0 |
+| `httpfs` | **34 / 116** | 43 | 39 | 0 | 84.09% | 46.58% | +1 |
+| `iceberg` | **84 / 1,202** | 960 | 158 | 0 | 76.47% | 34.71% | +12 |
+| `ducklake` | **492 / 2,247** | 218 | 1,537 | 0 | 80.83% | 24.25% | +172 |
+| **ALL 19 SUITES** | **7,447 / 11,769** | **1,648** | **2,674** | **0** | **91.51%** | **73.58%** | **+426** |
+
+- **Pure-Blood Differential Conformance (`.tmp/duckblood --conformance-vs-duckdb`):** **161/161 (100.0%)** against official **DuckDB v2.0.1** (`spatial`/GDAL/PROJ, `iceberg`, `ducklake`) and **`gpio` 1.8.0**.
+- **Built-In SQLLogicTest (`.tmp/duckblood --slt`):** **124/124 (100.0%)** across 8 built-in suites.
+- **Pure-Go Driver (`bindings/go`):** **4/4 Go test suites passing** (`CGO_ENABLED=0`, live `database/sql` + binary `Appender` + 100ms context cancellation against `.tmp/duckblood --serve-ipc`).
+- **AWS S3 & Amazon S3 Tables (`floci`, SigV4 `AWS4-HMAC-SHA256`):** End-to-end `CREATE SECRET` → S3 Parquet R/W → `glob('s3://...')` → Iceberg v2 2-snapshot write → `ATTACH 'arn:aws:s3tables:...' AS s3t (TYPE iceberg)` → selective query (**`10.27 ms`, `RGs 1/2`, `4 KiB` origin I/O**).
+- **PostgreSQL 19 DuckLake (`pkg/pg` + `floci` S3):** Two-process persistence verified across fresh sessions (`CREATE TABLE`, `INSERT`, positional `DELETE`, `AT (VERSION => 2)` time travel).
