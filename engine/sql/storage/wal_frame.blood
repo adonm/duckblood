@@ -1,0 +1,935 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave 36C: Framed Checksummed WAL Encoder, Decoder, Torn-Write Truncation,
+// and DuckDB Binary `.wal` Committed-Transaction Replay Engine.
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum WalEntryKind {
+    CreateSchema
+    CreateTable
+    DropTable
+    InsertRows
+    DeleteRows
+    UpdateRows
+    SequenceUpdate
+    CheckpointMarker
+    CommitFlush
+    AbortTx
+}
+
+pub fn wal_entry_kind_to_u8(k: WalEntryKind) -> u8 {
+    match k {
+        .CreateSchema => 1u8
+        .CreateTable => 2u8
+        .DropTable => 3u8
+        .InsertRows => 4u8
+        .DeleteRows => 5u8
+        .UpdateRows => 6u8
+        .SequenceUpdate => 7u8
+        .CheckpointMarker => 8u8
+        .CommitFlush => 100u8
+        .AbortTx => 101u8
+    }
+}
+
+pub fn wal_entry_kind_from_u8(v: u8) -> Option<WalEntryKind> {
+    match v {
+        1u8 => .Some(.CreateSchema)
+        2u8 => .Some(.CreateTable)
+        3u8 => .Some(.DropTable)
+        4u8 => .Some(.InsertRows)
+        5u8 => .Some(.DeleteRows)
+        6u8 => .Some(.UpdateRows)
+        7u8 => .Some(.SequenceUpdate)
+        8u8 => .Some(.CheckpointMarker)
+        100u8 => .Some(.CommitFlush)
+        101u8 => .Some(.AbortTx)
+        _ => .None
+    }
+}
+
+pub struct WalFrame {
+    pub seq_no: u64
+    pub kind: WalEntryKind
+    pub payload: Vec<u8>
+}
+
+pub struct WalCommittedTx {
+    pub frames: Vec<WalFrame>
+    pub end_offset: u64
+}
+
+pub struct WalDecodeResult {
+    pub committed: Vec<WalCommittedTx>
+    pub valid_end_offset: u64
+    pub had_torn_tail: bool
+    pub had_uncommitted_tail: bool
+    pub total_committed_entries: u64
+}
+
+pub const WAL_FILE_HEADER_LEN: u64 = 16u64
+pub const WAL_FRAME_OVERHEAD: u64 = 25u64
+pub const WAL_MAX_FRAME_PAYLOAD: u64 = 67_108_864u64
+
+/// Castagnoli CRC-32C (polynomial 0x82F63B78) computed in pure Blood.
+@overflow(wrap)
+pub fn wal_crc32c(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    for b in data {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8u32 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0x82F6_3B78u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+/// 64-bit frame checksum combining Castagnoli CRC-32C (low 32) and FNV-1a mix (high 32).
+@overflow(wrap)
+pub fn wal_frame_checksum(seq_no: u64, kind_byte: u8, payload: [u8]) -> u64 {
+    let buf = std.bytes.Bytes.with_capacity(9u64 + payload.len())
+    buf.push_u64_le(seq_no)
+    buf.push_byte(kind_byte)
+    buf.push_bytes(payload)
+    let raw = buf.view_of()
+    let c32 = wal_crc32c(raw)
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    for b in raw {
+        h = (h ^ b.to_u64()) * 0x0000_0100_0000_01b3u64
+    }
+    let hi = ((h ^ (h >> 32u64)) & 0xFFFF_FFFFu64) << 32u64
+    hi | c32.to_u64()
+}
+
+/// Build the 16-byte DuckBlood WAL file header: "DBWL" + version(1) + flags(0) + CRC-32C.
+pub fn wal_encode_file_header(flags: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(WAL_FILE_HEADER_LEN)
+    out.push_byte(68u8) // 'D'
+    out.push_byte(66u8) // 'B'
+    out.push_byte(87u8) // 'W'
+    out.push_byte(76u8) // 'L'
+    out.push_u32_le(1u32)
+    out.push_u32_le(flags)
+    let c = wal_crc32c(out.view_of())
+    out.push_u32_le(c)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn wal_has_duckblood_magic(data: [u8]) -> bool {
+    data.len() >= WAL_FILE_HEADER_LEN
+        && data[0] == 68u8
+        && data[1] == 66u8
+        && data[2] == 87u8
+        && data[3] == 76u8
+}
+
+/// Encode a single checksummed WAL frame: [u64 len][u64 checksum][u64 seq_no][u8 kind][payload].
+pub fn wal_encode_frame(seq_no: u64, kind: WalEntryKind, payload: [u8]) -> Vec<u8> {
+    let kb = wal_entry_kind_to_u8(kind)
+    let csum = wal_frame_checksum(seq_no, kb, payload)
+    let out = std.bytes.Bytes.with_capacity(WAL_FRAME_OVERHEAD + payload.len())
+    out.push_u64_le(payload.len())
+    out.push_u64_le(csum)
+    out.push_u64_le(seq_no)
+    out.push_byte(kb)
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode a full committed transaction batch (N data frames + trailing CommitFlush frame).
+pub fn wal_encode_tx_batch(
+    start_seq: u64,
+    frames: [(WalEntryKind, Vec<u8>)],
+    include_commit: bool,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let seq = start_seq
+    for f in frames {
+        let enc = wal_encode_frame(seq, f.0, f.1.view_of())
+        out.push_bytes(enc.view_of())
+        seq += 1u64
+    }
+    if include_commit {
+        let flush_enc = wal_encode_frame(seq, .CommitFlush, [])
+        out.push_bytes(flush_enc.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode and validate a DuckBlood framed CRC WAL stream.
+/// Committed transactions (terminated by `.CommitFlush`) must have intact CRCs and valid frame types.
+/// Trailing truncated or uncommitted bytes are discarded unless `abort_on_failure` is true.
+pub fn wal_decode_stream(
+    data: [u8],
+    abort_on_failure: bool,
+) -> WalDecodeResult fails { engine_core.Error } {
+    if data.is_empty() {
+        return WalDecodeResult {
+            committed: []
+            valid_end_offset: 0u64
+            had_torn_tail: false
+            had_uncommitted_tail: false
+            total_committed_entries: 0u64
+        }
+    }
+    if data.len() < WAL_FILE_HEADER_LEN {
+        if abort_on_failure {
+            fail .Exec { message: "Serialization Error: Failure while replaying WAL file: truncated WAL header" }
+        }
+        return WalDecodeResult {
+            committed: []
+            valid_end_offset: 0u64
+            had_torn_tail: true
+            had_uncommitted_tail: false
+            total_committed_entries: 0u64
+        }
+    }
+    if !wal_has_duckblood_magic(data) {
+        fail .Exec { message: "Data Corruption Error: Corrupt WAL file: invalid WAL header magic" }
+    }
+    let ver = w23_u32_le(data, 4u64)
+    if ver != 1u32 {
+        fail .Exec { message: "Data Corruption Error: Corrupt WAL file: unsupported WAL version $ver" }
+    }
+    let want_hcrc = w23_u32_le(data, 12u64)
+    let got_hcrc = wal_crc32c(data[0..12])
+    if want_hcrc != got_hcrc {
+        fail .Exec { message: "Data Corruption Error: Corrupt WAL file: header CRC mismatch" }
+    }
+
+    let pos: u64 = WAL_FILE_HEADER_LEN
+    let committed: Vec<WalCommittedTx> = []
+    let pending: Vec<WalFrame> = []
+    let valid_end: u64 = WAL_FILE_HEADER_LEN
+    let had_torn = false
+    let total_entries: u64 = 0u64
+
+    while pos < data.len() {
+        if pos + WAL_FRAME_OVERHEAD > data.len() {
+            had_torn = true
+            if abort_on_failure {
+                fail .Exec { message: "Serialization Error: Failure while replaying WAL file: truncated WAL frame header at offset $pos" }
+            }
+            break
+        }
+        let plen = w23_u64_le(data, pos)
+        if plen > WAL_MAX_FRAME_PAYLOAD {
+            if abort_on_failure || !committed.is_empty() {
+                fail .Exec { message: "Data Corruption Error: Corrupt WAL file: frame payload length $plen exceeds limit at offset $pos" }
+            }
+            had_torn = true
+            break
+        }
+        if pos + WAL_FRAME_OVERHEAD + plen > data.len() {
+            had_torn = true
+            if abort_on_failure {
+                fail .Exec { message: "Serialization Error: Failure while replaying WAL file: truncated WAL frame payload at offset $pos" }
+            }
+            break
+        }
+        let want_crc = w23_u64_le(data, pos + 8u64)
+        let seq_no = w23_u64_le(data, pos + 16u64)
+        let kind_b = data[pos + 24u64]
+        let p_start = pos + WAL_FRAME_OVERHEAD
+        let p_end = p_start + plen
+        let got_crc = wal_frame_checksum(seq_no, kind_b, data[p_start..p_end])
+        if want_crc != got_crc {
+            fail .Exec { message: "Data Corruption Error: Corrupt WAL file: CRC checksum mismatch at offset $pos" }
+        }
+        let .Some(kind) = wal_entry_kind_from_u8(kind_b) else {
+            fail .Exec { message: "Serialization Error: Failure while replaying WAL file: unknown WAL entry type $kind_b at offset $pos" }
+        }
+        let pvec: Vec<u8> = Vec.with_capacity(plen)
+        for bi in p_start..p_end { pvec.push(data[bi]) }
+        pos = p_end
+        if kind is .CommitFlush {
+            total_entries += pending.len() + 1u64
+            let tx_frames = std.mem.take(mut pending)
+            committed.push(WalCommittedTx { frames: move tx_frames, end_offset: pos })
+            valid_end = pos
+        } else if kind is .AbortTx {
+            pending.clear()
+            valid_end = pos
+        } else {
+            pending.push(WalFrame { seq_no, kind, payload: move pvec })
+        }
+    }
+
+    let had_uncommitted = !pending.is_empty()
+    if had_uncommitted && abort_on_failure {
+        fail .Exec { message: "Serialization Error: Failure while replaying WAL file: uncommitted trailing WAL entries" }
+    }
+    WalDecodeResult {
+        committed: move committed
+        valid_end_offset: valid_end
+        had_torn_tail: had_torn
+        had_uncommitted_tail: had_uncommitted
+        total_committed_entries: total_entries
+    }
+}
+
+/// Truncate or remove a WAL sidecar file at `${db_uri}.wal` in `ObjectStore`.
+pub fn wal_truncate_sidecar(
+    db_uri: str,
+    keep_len: u64,
+) needs { s3fifo.ObjectStore } {
+    if db_uri.is_empty() || db_uri == ":memory:" { return }
+    let wal_uri = "${db_uri}.wal"
+    if keep_len == 0u64 {
+        if (try s3fifo.ObjectStore.delete(wal_uri)).is_err() {}
+        return
+    }
+    if (try s3fifo.ObjectStore.read_all(wal_uri)).ok() is .Some(raw) {
+        if raw.len() > keep_len {
+            let trimmed: Vec<u8> = Vec.with_capacity(keep_len)
+            for i in 0..keep_len { trimmed.push(raw[i]) }
+            if (try s3fifo.ObjectStore.put(wal_uri, trimmed.view_of())).is_err() {}
+        }
+    }
+}
+
+/// Append framed bytes to `${db_uri}.wal`, creating the 16-byte header if absent.
+pub fn wal_append_sidecar(
+    db_uri: str,
+    frame_bytes: [u8],
+) needs { s3fifo.ObjectStore } fails { engine_core.Error } {
+    if db_uri.is_empty() || db_uri == ":memory:" || frame_bytes.is_empty() { return }
+    let wal_uri = "${db_uri}.wal"
+    let out = std.bytes.Bytes.new()
+    match (try s3fifo.ObjectStore.read_all(wal_uri)).ok() {
+        .Some(existing) if !existing.is_empty() => out.push_bytes(existing.view_of())
+        _ => {
+            let hdr = wal_encode_file_header(0u32)
+            out.push_bytes(hdr.view_of())
+        }
+    }
+    out.push_bytes(frame_bytes)
+    let full = std.bytes.Bytes.into_vec(move out)
+    if (try s3fifo.ObjectStore.put(wal_uri, full.view_of())).is_err() {
+        fail .Exec { message: "IO Error: Failed to write WAL file \"$wal_uri\"" }
+    }
+}
+
+// ============================================================================
+// DuckDB Binary `.wal` Stream Reader, Field-ID Validator & Committed Replayer
+// Supports both checksummed v1.x/v2.x framed WAL and legacy v0.9.x unframed WAL.
+// ============================================================================
+
+priv struct DuckWalCursor {
+    data: Vec<u8>
+    pos: u64
+    end: u64
+}
+
+priv fn dwc_u8(mut c: DuckWalCursor) -> u8 fails { engine_core.Error } {
+    if c.pos >= c.end {
+        fail .Exec { message: "Serialization Error: Failure while replaying WAL file: unexpected end of WAL entry" }
+    }
+    let b = c.data[c.pos]
+    c.pos += 1u64
+    b
+}
+
+priv fn dwc_u16(mut c: DuckWalCursor) -> u16 fails { engine_core.Error } {
+    let b0 = dwc_u8(mut c)?
+    let b1 = dwc_u8(mut c)?
+    b0.to_u16() | (b1.to_u16() << 8u16)
+}
+
+priv fn dwc_varint(mut c: DuckWalCursor) -> u64 fails { engine_core.Error } {
+    let res: u64 = 0u64
+    let sh: u64 = 0u64
+    while true {
+        let b = dwc_u8(mut c)?
+        if sh >= 64u64 {
+            fail .Exec { message: "Data Corruption Error: Corrupt WAL file: varint encoding overflow" }
+        }
+        res = res | ((b & 127u8).to_u64() << sh)
+        if (b & 128u8) == 0u8 { return res }
+        sh += 7u64
+    }
+    res
+}
+
+priv fn dwc_str(mut c: DuckWalCursor) -> str fails { engine_core.Error } {
+    let ln = dwc_varint(mut c)?
+    if ln > 16_777_216u64 || c.pos + ln > c.end {
+        fail .Exec { message: "Serialization Error: Failure while replaying WAL file: invalid string length $ln" }
+    }
+    let buf = std.bytes.Bytes.with_capacity(ln)
+    for _ in 0..ln { buf.push_byte(dwc_u8(mut c)?) }
+    (try buf.to_str()).ok() ?? ""
+}
+
+priv fn dwc_read_ltype(mut c: DuckWalCursor, depth: u32) -> u8 fails { engine_core.Error } {
+    if depth >= 16u32 { return 0u8 }
+    let tid: u8 = 0u8
+    while true {
+        let fid = dwc_u16(mut c)?
+        if fid == 65535u16 { break }
+        if fid == 100u16 {
+            tid = dwc_u8(mut c)?
+        } else if fid == 101u16 {
+            let pres = dwc_u8(mut c)?
+            if pres != 0u8 {
+                dwc_skip_extra_type_info(mut c, depth + 1u32)?
+            }
+        } else {
+            fail .Exec { message: "Serialization Error: Failure while replaying WAL file: field id mismatch ($fid)" }
+        }
+    }
+    tid
+}
+
+priv fn dwc_skip_extra_type_info(mut c: DuckWalCursor, depth: u32) fails { engine_core.Error } {
+    if depth >= 16u32 { return }
+    let ety: u8 = 0u8
+    while true {
+        let fid = dwc_u16(mut c)?
+        if fid == 65535u16 { break }
+        if fid == 100u16 { ety = dwc_u8(mut c)? }
+        else if fid == 101u16 { let _ = dwc_str(mut c)? }
+        else if fid == 102u16 {
+            let mn = dwc_varint(mut c)?
+            for _ in 0..mn {
+                while true {
+                    let mf = dwc_u16(mut c)?
+                    if mf == 65535u16 { break }
+                    let _ = dwc_str(mut c)?
+                }
+            }
+        } else if ety == 2u8 && (fid == 200u16 || fid == 201u16) {
+            let _ = dwc_u8(mut c)?
+        } else if fid == 200u16 {
+            let _ = dwc_str(mut c)?
+        } else {
+            fail .Exec { message: "Serialization Error: Failure while replaying WAL file: field id mismatch ($fid)" }
+        }
+    }
+}
+
+priv fn dwc_parse_create_table_entry(
+    mut c: DuckWalCursor,
+) -> (str, str, Vec<W23BinCol>) fails { engine_core.Error } {
+    let schema_name = "main"
+    let table_name = ""
+    let cols: Vec<W23BinCol> = []
+    while true {
+        let ef = dwc_u16(mut c)?
+        if ef == 65535u16 { break }
+        if ef != 101u16 {
+            fail .Exec { message: "Serialization Error: Failure while replaying WAL file: field id mismatch ($ef)" }
+        }
+        let pres = dwc_u8(mut c)?
+        if pres == 0u8 { continue }
+        while true {
+            let cf = dwc_u16(mut c)?
+            if cf == 65535u16 { break }
+            if cf == 100u16 { let _ = dwc_u8(mut c)? }
+            else if cf == 101u16 { let _ = dwc_str(mut c)? }
+            else if cf == 102u16 { schema_name = dwc_str(mut c)? }
+            else if cf == 104u16 || cf == 105u16 { let _ = dwc_u8(mut c)? }
+            else if cf == 106u16 { let _ = dwc_str(mut c)? }
+            else if cf == 109u16 {
+                // LogicalDependencyList
+                while true {
+                    let df = dwc_u16(mut c)?
+                    if df == 65535u16 { break }
+                    if df == 100u16 {
+                        let dn = dwc_varint(mut c)?
+                        for _ in 0..dn {
+                            while true {
+                                let ddf = dwc_u16(mut c)?
+                                if ddf == 65535u16 { break }
+                                if ddf == 100u16 {
+                                    while true {
+                                        let lf = dwc_u16(mut c)?
+                                        if lf == 65535u16 { break }
+                                        if lf == 100u16 { let _ = dwc_u8(mut c)? }
+                                        else if lf == 101u16 || lf == 102u16 { let _ = dwc_str(mut c)? }
+                                        else if lf == 103u16 {
+                                            let sn = dwc_varint(mut c)?
+                                            for _ in 0..sn { let _ = dwc_str(mut c)? }
+                                        } else {
+                                            let _ = dwc_varint(mut c)?
+                                        }
+                                    }
+                                } else if ddf == 101u16 {
+                                    let _ = dwc_str(mut c)?
+                                } else {
+                                    let _ = dwc_varint(mut c)?
+                                }
+                            }
+                        }
+                    } else {
+                        let _ = dwc_varint(mut c)?
+                    }
+                }
+            } else if cf == 111u16 {
+                // Qualified path list
+                while true {
+                    let pf = dwc_u16(mut c)?
+                    if pf == 65535u16 { break }
+                    if pf == 100u16 {
+                        let pn = dwc_varint(mut c)?
+                        for pi in 0..pn {
+                            let seg = dwc_str(mut c)?
+                            if pn >= 3u64 && pi == 1u64 && !seg.is_empty() { schema_name = seg }
+                        }
+                    } else {
+                        let _ = dwc_varint(mut c)?
+                    }
+                }
+            } else if cf == 200u16 {
+                table_name = dwc_str(mut c)?
+            } else if cf == 201u16 {
+                // ColumnList
+                while true {
+                    let clf = dwc_u16(mut c)?
+                    if clf == 65535u16 { break }
+                    if clf == 100u16 {
+                        let cn = dwc_varint(mut c)?
+                        for _ in 0..cn {
+                            let cname = ""
+                            let ctid: u8 = 0u8
+                            while true {
+                                let colf = dwc_u16(mut c)?
+                                if colf == 65535u16 { break }
+                                if colf == 100u16 { cname = dwc_str(mut c)? }
+                                else if colf == 101u16 { ctid = dwc_read_ltype(mut c, 0u32)? }
+                                else if colf == 103u16 || colf == 104u16 { let _ = dwc_u8(mut c)? }
+                                else {
+                                    fail .Exec { message: "Serialization Error: Failure while replaying WAL file: field id mismatch ($colf)" }
+                                }
+                            }
+                            cols.push(W23BinCol {
+                                name: move cname
+                                type_id: ctid
+                                type_name: w23_ltype_name(ctid)
+                            })
+                        }
+                    } else {
+                        fail .Exec { message: "Serialization Error: Failure while replaying WAL file: field id mismatch ($clf)" }
+                    }
+                }
+            } else {
+                fail .Exec { message: "Serialization Error: Failure while replaying WAL file: field id mismatch ($cf)" }
+            }
+        }
+    }
+    (move schema_name, move table_name, move cols)
+}
+
+priv fn dwc_parse_use_table_entry(mut c: DuckWalCursor) -> (str, str) fails { engine_core.Error } {
+    let schema_name = "main"
+    let table_name = ""
+    while true {
+        let ef = dwc_u16(mut c)?
+        if ef == 65535u16 { break }
+        if ef == 101u16 {
+            schema_name = dwc_str(mut c)?
+        } else if ef == 102u16 {
+            table_name = dwc_str(mut c)?
+        } else if ef == 103u16 {
+            while true {
+                let pf = dwc_u16(mut c)?
+                if pf == 65535u16 { break }
+                if pf == 100u16 {
+                    let pn = dwc_varint(mut c)?
+                    for pi in 0..pn {
+                        let s = dwc_str(mut c)?
+                        if pn == 2u64 {
+                            if pi == 0u64 { schema_name = s } else { table_name = s }
+                        } else if pn >= 3u64 {
+                            if pi == pn - 2u64 { schema_name = s }
+                            else if pi == pn - 1u64 { table_name = s }
+                        }
+                    }
+                } else {
+                    fail .Exec { message: "Serialization Error: Failure while replaying WAL file: field id mismatch ($pf)" }
+                }
+            }
+        } else {
+            fail .Exec { message: "Serialization Error: Failure while replaying WAL file: field id mismatch ($ef)" }
+        }
+    }
+    (move schema_name, move table_name)
+}
+
+priv fn dwc_parse_insert_chunk(mut c: DuckWalCursor) -> Option<columnar.DataChunk> fails { engine_core.Error } {
+    let out_chunk: Option<columnar.DataChunk> = .None
+    while true {
+        let ef = dwc_u16(mut c)?
+        if ef == 65535u16 { break }
+        if ef != 101u16 {
+            fail .Exec { message: "Serialization Error: Failure while replaying WAL file: field id mismatch ($ef)" }
+        }
+        let row_cnt: u64 = 0u64
+        let tids: Vec<u8> = []
+        let cols: Vec<columnar.ColumnVector> = []
+        while true {
+            let cf = dwc_u16(mut c)?
+            if cf == 65535u16 { break }
+            if cf == 100u16 {
+                row_cnt = dwc_varint(mut c)?
+            } else if cf == 101u16 {
+                let tn = dwc_varint(mut c)?
+                for _ in 0..tn {
+                    tids.push(dwc_read_ltype(mut c, 0u32)?)
+                }
+            } else if cf == 102u16 {
+                let vn = dwc_varint(mut c)?
+                for vi in 0..vn {
+                    let tid: u8 = if vi < tids.len() { tids[vi] } else { 13u8 }
+                    let cv = dwc_read_serialized_vector(mut c, tid, row_cnt)?
+                    cols.push(move cv)
+                }
+            } else {
+                fail .Exec { message: "Serialization Error: Failure while replaying WAL file: field id mismatch ($cf)" }
+            }
+        }
+        if !cols.is_empty() {
+            out_chunk = .Some(columnar.DataChunk.from_columns(move cols))
+        }
+    }
+    out_chunk
+}
+
+priv fn dwc_read_serialized_vector(
+    mut c: DuckWalCursor,
+    tid: u8,
+    row_cnt: u64,
+) -> columnar.ColumnVector fails { engine_core.Error } {
+    let has_nulls = false
+    let valid_bits: Vec<u8> = []
+    let raw_bytes: Vec<u8> = []
+    let strs: Vec<str> = []
+    let is_str = w23_is_string_tid(tid)
+    while true {
+        let vf = dwc_u16(mut c)?
+        if vf == 65535u16 { break }
+        if vf == 100u16 {
+            has_nulls = dwc_u8(mut c)? != 0u8
+        } else if vf == 101u16 {
+            let bl = dwc_varint(mut c)?
+            if c.pos + bl > c.end {
+                fail .Exec { message: "Serialization Error: Failure while replaying WAL file: truncated validity mask" }
+            }
+            for _ in 0..bl { valid_bits.push(dwc_u8(mut c)?) }
+        } else if vf == 102u16 {
+            if is_str {
+                let sn = dwc_varint(mut c)?
+                for _ in 0..sn { strs.push(dwc_str(mut c)?) }
+            } else {
+                let bl = dwc_varint(mut c)?
+                if c.pos + bl > c.end {
+                    fail .Exec { message: "Serialization Error: Failure while replaying WAL file: truncated vector data" }
+                }
+                for _ in 0..bl { raw_bytes.push(dwc_u8(mut c)?) }
+            }
+        } else {
+            fail .Exec { message: "Serialization Error: Failure while replaying WAL file: field id mismatch ($vf)" }
+        }
+    }
+    let lty = w23_ltype_coltype(tid)
+    let cv = columnar.ColumnVector.with_capacity(lty, row_cnt)
+    let rb = raw_bytes.view_of()
+    let esz = w23_phys_elem_size(tid)
+    for r in 0..row_cnt {
+        let is_valid = if has_nulls && !valid_bits.is_empty() {
+            let bi = r / 8u64
+            let bit = r % 8u64
+            if bi < valid_bits.len() { ((valid_bits[bi] >> bit.to_u8()) & 1u8) != 0u8 } else { true }
+        } else {
+            true
+        }
+        if !is_valid {
+            cv.push_null()
+            continue
+        }
+        if is_str {
+            if r < strs.len() { cv.push_str(strs[r].clone()) } else { cv.push_str("") }
+        } else if tid == 10u8 {
+            let bv = if r < rb.len() { rb[r] != 0u8 } else { false }
+            cv.push_bool(bv)
+        } else if tid == 22u8 && r * 4u64 + 4u64 <= rb.len() {
+            let u = w23_u32_le(rb, r * 4u64)
+            cv.push_f64(std.f32.from_bits(u).to_f64())
+        } else if tid == 23u8 && r * 8u64 + 8u64 <= rb.len() {
+            let u = w23_u64_le(rb, r * 8u64)
+            cv.push_f64(std.f64.from_bits(u))
+        } else if esz == 4u64 && r * 4u64 + 4u64 <= rb.len() {
+            cv.push_i64(w23_i32_le(rb, r * 4u64).to_i64())
+        } else if esz == 8u64 && r * 8u64 + 8u64 <= rb.len() {
+            cv.push_i64(w23_i64_le(rb, r * 8u64))
+        } else if esz == 2u64 && r * 2u64 + 2u64 <= rb.len() {
+            let u = w23_u16_le(rb, r * 2u64)
+            let v: i64 = if u >= 32768u16 { u.to_i64() - 65536i64 } else { u.to_i64() }
+            cv.push_i64(v)
+        } else if esz == 1u64 && r < rb.len() {
+            let b = rb[r]
+            let v: i64 = if b >= 128u8 { b.to_i64() - 256i64 } else { b.to_i64() }
+            cv.push_i64(v)
+        } else {
+            cv.push_i64(0i64)
+        }
+    }
+    cv
+}
+
+pub struct DuckWalReplayAction {
+    pub kind: u8 // 1 = create_table, 2 = insert_rows
+    pub schema_name: str
+    pub table_name: str
+    pub cols: Vec<W23BinCol>
+    pub chunk: Option<columnar.DataChunk>
+}
+
+/// Validate and extract committed replay actions from a DuckDB binary `.wal` sidecar.
+/// Committed frames (up to and including the last `WAL_FLUSH` frame) MUST deserialize cleanly;
+/// frames after the last `WAL_FLUSH` are treated as an uncommitted torn tail.
+pub fn wal_parse_duckdb_binary_sidecar(
+    wal_uri: str,
+    wb: [u8],
+    hdr: W23BinHeader,
+    file_total_blocks: u64,
+    tables: [W23ParsedTable],
+    abort_on_wal_failure: bool,
+) -> Vec<DuckWalReplayAction> fails { engine_core.Error } {
+    if wb.len() < 5u64 { return [] }
+    let pos: u64 = 0u64
+    let has_ver_hdr = false
+    if wb[0] == 100u8 && wb[1] == 0u8 && wb[2] == 98u8 {
+        has_ver_hdr = true
+        let p_hdr: u64 = 3u64
+        while p_hdr + 1u64 < wb.len() {
+            if wb[p_hdr] == 255u8 && wb[p_hdr + 1u64] == 255u8 {
+                pos = p_hdr + 2u64
+                break
+            }
+            p_hdr += 1u64
+        }
+    }
+    let is_framed = false
+    if pos + 16u64 <= wb.len() {
+        let fsz = w23_u64_le(wb, pos)
+        if fsz > 0u64 && fsz <= 16_777_216u64 && pos + 16u64 + fsz <= wb.len() {
+            if has_ver_hdr || (wb[pos + 16u64] == 100u8 && wb[pos + 17u64] == 0u8) {
+                is_framed = true
+            }
+        }
+    }
+    if !is_framed {
+        return wal_parse_duckdb_unframed_legacy(wb)?
+    }
+
+    // Pass 1: Collect all complete frames and locate the last WAL_FLUSH (committed boundary).
+    let frame_spans: Vec<(u64, u64)> = []
+    let last_flush_idx: Option<u64> = .None
+    let cur = pos
+    while cur + 16u64 <= wb.len() {
+        let fsz = w23_u64_le(wb, cur)
+        if fsz == 0u64 || cur + 16u64 + fsz > wb.len() {
+            if abort_on_wal_failure {
+                fail .Exec { message: "Serialization Error: Failure while replaying WAL file \"$wal_uri\": truncated WAL entry" }
+            }
+            break
+        }
+        let ps = cur + 16u64
+        let pe = ps + fsz
+        let idx = frame_spans.len()
+        frame_spans.push((ps, pe))
+        if fsz >= 5u64 && wb[ps] == 100u8 && wb[ps + 1u64] == 0u8 && wb[ps + 2u64] == 100u8
+            && wb[ps + 3u64] == 255u8 && wb[ps + 4u64] == 255u8
+        {
+            last_flush_idx = .Some(idx)
+        }
+        cur = pe
+    }
+    // If there are frames after last_flush_idx (uncommitted tail), ignore them unless abort_on_wal_failure.
+    // If there is NO flush at all, check legacy corrupt frames (which may lack a flush).
+    let check_limit: u64 = match last_flush_idx {
+        .Some(lfi) => lfi + 1u64
+        .None => frame_spans.len()
+    }
+    let eff_blocks = std.num.max(hdr.block_count, file_total_blocks)
+    let actions: Vec<DuckWalReplayAction> = []
+    let cur_schema = "main"
+    let cur_table = ""
+    let buf_vec: Vec<u8> = Vec.with_capacity(wb.len())
+    for b in wb { buf_vec.push(b) }
+
+    for fi in 0..check_limit {
+        let (ps, pe) = frame_spans[fi]
+        if ps + 3u64 > pe { continue }
+        // First field MUST be field 100 (WALType u8)
+        let f0 = w23_u16_le(wb, ps)
+        if f0 != 100u16 {
+            fail .Exec {
+                message: "Serialization Error: Failure while replaying WAL file \"$wal_uri\": field id mismatch (expected 100, got $f0)"
+            }
+        }
+        w23_validate_wal_entry_payload(wb, ps, pe, eff_blocks, tables)?
+        let wal_ty = wb[ps + 2u64]
+        if wal_ty == 100u8 {
+            continue
+        }
+        let c = DuckWalCursor { data: buf_vec.clone(), pos: ps + 3u64, end: pe }
+        if wal_ty == 1u8 {
+            let (sn, tn, cols) = dwc_parse_create_table_entry(mut c)?
+            if !tn.is_empty() {
+                actions.push(DuckWalReplayAction {
+                    kind: 1u8
+                    schema_name: move sn
+                    table_name: move tn
+                    cols: move cols
+                    chunk: .None
+                })
+            }
+        } else if wal_ty == 25u8 || wal_ty == 14u8 {
+            let (sn, tn) = dwc_parse_use_table_entry(mut c)?
+            cur_schema = move sn
+            cur_table = move tn
+        } else if wal_ty == 26u8 || wal_ty == 15u8 {
+            let ch_opt = dwc_parse_insert_chunk(mut c)?
+            if ch_opt is .Some(ch) && !cur_table.is_empty() {
+                actions.push(DuckWalReplayAction {
+                    kind: 2u8
+                    schema_name: cur_schema.clone()
+                    table_name: cur_table.clone()
+                    cols: []
+                    chunk: .Some(move ch)
+                })
+            }
+        }
+    }
+    actions
+}
+
+/// Replay unframed legacy DuckDB v0.9.x `.wal` files (e.g. `wal_test_092.db.wal`).
+priv fn wal_parse_duckdb_unframed_legacy(wb: [u8]) -> Vec<DuckWalReplayAction> fails { engine_core.Error } {
+    // First preserve legacy varint overflow detection
+    let run_hi: u64 = 0u64
+    for i in 0..wb.len() {
+        if (wb[i] & 128u8) != 0u8 {
+            run_hi += 1u64
+            if run_hi >= 10u64 {
+                fail .Exec { message: "Data Corruption Error: Corrupt WAL file: integer encoding overflow" }
+            }
+        } else {
+            run_hi = 0u64
+        }
+    }
+    let buf: Vec<u8> = Vec.with_capacity(wb.len())
+    for b in wb { buf.push(b) }
+    let c = DuckWalCursor { data: move buf, pos: 0u64, end: wb.len() }
+    let committed: Vec<DuckWalReplayAction> = []
+    let pending: Vec<DuckWalReplayAction> = []
+    let cur_schema = "main"
+    let cur_table = ""
+    while c.pos + 3u64 <= c.end {
+        let f0 = match try dwc_u16(mut c) {
+            .Ok(v) => v
+            .Err(_) => break
+        }
+        if f0 != 100u16 { break }
+        let wal_ty = match try dwc_u8(mut c) {
+            .Ok(v) => v
+            .Err(_) => break
+        }
+        if wal_ty == 100u8 {
+            // WAL_FLUSH ends with 0xFFFF
+            if (try dwc_u16(mut c)).is_ok() {
+                let batch = std.mem.take(mut pending)
+                for act in batch { committed.push(act.clone()) }
+            }
+        } else if wal_ty == 1u8 {
+            match try dwc_parse_create_table_entry(mut c) {
+                .Ok((sn, tn, cols)) => {
+                    if !tn.is_empty() {
+                        pending.push(DuckWalReplayAction {
+                            kind: 1u8
+                            schema_name: move sn
+                            table_name: move tn
+                            cols: move cols
+                            chunk: .None
+                        })
+                    }
+                }
+                .Err(_) => break
+            }
+        } else if wal_ty == 25u8 || wal_ty == 14u8 {
+            match try dwc_parse_use_table_entry(mut c) {
+                .Ok((sn, tn)) => {
+                    cur_schema = move sn
+                    cur_table = move tn
+                }
+                .Err(_) => break
+            }
+        } else if wal_ty == 26u8 || wal_ty == 15u8 {
+            match try dwc_parse_insert_chunk(mut c) {
+                .Ok(.Some(ch)) if !cur_table.is_empty() => {
+                    pending.push(DuckWalReplayAction {
+                        kind: 2u8
+                        schema_name: cur_schema.clone()
+                        table_name: cur_table.clone()
+                        cols: []
+                        chunk: .Some(move ch)
+                    })
+                }
+                _ => break
+            }
+        } else {
+            break
+        }
+    }
+    committed
+}
+
+/// Apply replayed DuckDB WAL actions (CREATE TABLE + INSERT chunks) directly into `eng`.
+pub fn wal_apply_duckdb_replay_actions(
+    mut eng: Engine,
+    alias_opt: Option<str>,
+    actions: [DuckWalReplayAction],
+) {
+    let pref = match alias_opt {
+        .Some(a) if !a.is_empty() => "${Engine.table_key(a)}."
+        _ => ""
+    }
+    for act in actions {
+        let sc_up = Engine.table_key(act.schema_name)
+        let tb_up = Engine.table_key(act.table_name)
+        let key = if sc_up.is_empty() || sc_up == "MAIN" {
+            "$pref$tb_up"
+        } else {
+            "$pref$sc_up.$tb_up"
+        }
+        if act.kind == 1u8 {
+            let defs: Vec<columnar.ColumnDef> = Vec.with_capacity(act.cols.len())
+            for bc in act.cols {
+                defs.push(columnar.ColumnDef { name: bc.name.clone(), ty: w23_ltype_coltype(bc.type_id) })
+            }
+            eng.tables.insert(
+                key.clone(),
+                TableData {
+                    name: act.table_name.clone()
+                    schema: columnar.Schema.new(move defs)
+                    chunks: []
+                },
+            )
+        } else if act.kind == 2u8 {
+            if act.chunk is .Some(ch) {
+                if eng.tables.get_cloned(key) is .Some(tbl) {
+                    tbl.chunks.push(ch.clone())
+                    eng.tables.insert(key.clone(), move tbl)
+                }
+            }
+        }
+    }
+}
