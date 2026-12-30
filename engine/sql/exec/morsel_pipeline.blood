@@ -1,0 +1,264 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Push-Based Morsel Execution Pipeline (`morsel_pipeline.blood`)
+// Source -> Operator* -> Sink pipelines scheduled over `engine_core.MorselDispatcher`
+// with dynamic mid-flight morsel splitting (`offer_split` / `try_steal`).
+// ============================================================================
+
+@derive(Copy)
+priv struct MorselPipelineConfig {
+    morsel_size: u64
+    min_split_size: u64
+    max_workers: u64
+    enable_parallel: bool
+}
+
+@derive(Copy)
+priv struct MorselPipelineStats {
+    claimed_morsels: u64
+    stolen_splits: u64
+    completed_items: u64
+}
+
+priv fn morsel_pipe_default_cfg(total_items: u64, enable_parallel: bool) -> MorselPipelineConfig needs { std.tasks.Tasks } {
+    let n_threads = std.num.min(std.num.max(std.tasks.Tasks.width(), 1u64), 16u64)
+    let target_morsels = std.num.max(n_threads * 4u64, 1u64)
+    let msz = std.num.max(total_items / target_morsels, 1u64)
+    let min_sp = std.num.max(msz / 2u64, 1u64)
+    MorselPipelineConfig {
+        morsel_size: msz
+        min_split_size: min_sp
+        max_workers: n_threads
+        enable_parallel
+    }
+}
+
+priv fn morsel_seg_out_ty(op: engine_expr.WinSegOp, arg_col: Option<columnar.ColumnVector>) -> columnar.LogicalType {
+    match op {
+        .Count | .SumI64 | .BitAnd | .BitOr | .BitXor => .Int64
+        .AvgI64 | .SumF64 | .AvgF64 | .MinF64 | .MaxF64 | .ProductF64 => .Float64
+        .BoolAnd | .BoolOr => .Bool
+        .MinI64 | .MaxI64 => match arg_col {
+            .Some(ac) => ac.ty
+            .None => .Int64
+        }
+    }
+}
+
+priv enum MorselWinWorkerOut {
+    Ok(Vec<(u64, columnar.Value)>)
+    Fallback
+}
+
+/// Push-based morsel pipeline executing a 64-ary `WindowSegmentTree` sliding-ROWS operator
+/// across CSR partitions `[0..csr.n_parts)` with mid-flight work-stealing.
+priv fn morsel_exec_seg_tree_csr_window(
+    csr: engine_expr.W23WindowCsr,
+    op: engine_expr.WinSegOp,
+    is_count_star: bool,
+    fname: str,
+    arg_col: Option<columnar.ColumnVector>,
+    s_bound: sqlparser.FrameBound,
+    e_bound: sqlparser.FrameBound,
+    s_off: u64,
+    e_off: u64,
+    use_par: bool,
+) -> (Option<columnar.ColumnVector>, MorselPipelineStats) needs {
+    std.tasks.Tasks,
+} {
+    let n_rows = csr.n_rows
+    let n_parts = csr.n_parts
+    let out_ty = morsel_seg_out_ty(op, arg_col)
+    if n_rows == 0u64 || n_parts == 0u64 {
+        let empty_stats = MorselPipelineStats {
+            claimed_morsels: 0u64
+            stolen_splits: 0u64
+            completed_items: 0u64
+        }
+        return (.Some(columnar.ColumnVector.with_capacity(out_ty, 0u64)), empty_stats)
+    }
+    let cfg = morsel_pipe_default_cfg(n_parts, use_par)
+    let n_threads = std.tasks.Tasks.width()
+    let run_par = cfg.enable_parallel && n_threads > 1u64 && n_parts >= 2u64 && n_rows >= 4096u64
+    let n_workers = if run_par { std.num.min(std.num.min(cfg.max_workers, n_parts), 16u64) } else { 1u64 }
+    let disp = engine_core.MorselDispatcher.with_min_split(n_parts, cfg.morsel_size, cfg.min_split_size)
+
+    let worker_outs: Vec<MorselWinWorkerOut> = if n_workers <= 1u64 {
+        let local: Vec<(u64, columnar.Value)> = Vec.with_capacity(n_rows)
+        let ok = true
+        while disp.next_morsel() is .Some(mr) {
+            if engine_expr.w36_eval_seg_tree_csr_partition_range(
+                csr, mr.start, mr.end, op, is_count_star, fname, arg_col, s_bound, e_bound, s_off, e_off,
+            ) is .Some(pairs) {
+                for p in move pairs { local.push(move p) }
+                disp.complete_rows(mr.len())
+            } else {
+                ok = false
+                break
+            }
+        }
+        if ok { [MorselWinWorkerOut.Ok(move local)] } else { [MorselWinWorkerOut.Fallback] }
+    } else {
+        std.tasks.run_workers(
+            n_workers,
+            { _wid =>
+                let local: Vec<(u64, columnar.Value)> = []
+                let ok = true
+                while disp.next_morsel() is .Some(mr) {
+                    let cur = mr
+                    // Process in bounded batches so skewed ranges can be split mid-flight for idle workers.
+                    let step = std.num.max(cfg.min_split_size, 1u64)
+                    while cur.start < cur.end {
+                        let sub_end = std.num.min(cur.start + step, cur.end)
+                        if engine_expr.w36_eval_seg_tree_csr_partition_range(
+                            csr, cur.start, sub_end, op, is_count_star, fname, arg_col, s_bound, e_bound, s_off, e_off,
+                        ) is .Some(pairs) {
+                            for p in move pairs { local.push(move p) }
+                            disp.complete_rows(sub_end - cur.start)
+                        } else {
+                            ok = false
+                            break
+                        }
+                        cur = engine_core.MorselRange { start: sub_end, end: cur.end }
+                        if cur.len() >= cfg.min_split_size * 2u64 {
+                            cur = disp.offer_split(cur)
+                        }
+                    }
+                    if !ok { break }
+                }
+                if ok { MorselWinWorkerOut.Ok(move local) } else { MorselWinWorkerOut.Fallback }
+            },
+        )
+    }
+
+    let snap = disp.snapshot()
+    let stats = MorselPipelineStats {
+        claimed_morsels: snap.claimed_morsels
+        stolen_splits: snap.stolen_splits
+        completed_items: snap.completed_rows
+    }
+
+    // Finalize sink: scatter worker outputs back to input row order
+    let out_vals: Vec<columnar.Value> = Vec.with_capacity(n_rows)
+    for _i in 0..n_rows { out_vals.push(.Null) }
+    for wo in move worker_outs {
+        match move wo {
+            .Ok(pairs) => {
+                for p in move pairs {
+                    out_vals[p.0] = move p.1
+                }
+            }
+            .Fallback => return (.None, stats)
+        }
+    }
+    (.Some(engine_expr.values_to_column(out_vals.view_of(), out_ty)), stats)
+}
+
+priv enum MorselChunkWorkerOut {
+    Ok(Vec<(u64, columnar.DataChunk)>)
+    Err(engine_core.Error)
+}
+
+/// Push-based `DataChunk` Source -> Filter -> Sink morsel pipeline over `engine_core.MorselDispatcher`
+/// with dynamic mid-flight splitting and deterministic chunk-order sink materialization.
+priv fn morsel_exec_chunk_filter_pipeline(
+    arena: sqlparser.AstArena,
+    where_id: sqlparser.ExprId,
+    scope: engine_expr.EvalScope,
+    chunks: [columnar.DataChunk],
+    fts_indexes: Map<str, bm25.Index>,
+    sq_cache: engine_expr.SubqueryCache,
+    use_par: bool,
+) -> (Vec<columnar.DataChunk>, MorselPipelineStats) needs {
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let n_chunks = chunks.len()
+    if n_chunks == 0u64 {
+        let empty = MorselPipelineStats {
+            claimed_morsels: 0u64
+            stolen_splits: 0u64
+            completed_items: 0u64
+        }
+        return ([], empty)
+    }
+    let cfg = morsel_pipe_default_cfg(n_chunks, use_par)
+    let n_threads = std.tasks.Tasks.width()
+    let run_par = cfg.enable_parallel && n_threads > 1u64 && n_chunks >= 2u64
+    let n_workers = if run_par { std.num.min(std.num.min(cfg.max_workers, n_chunks), 16u64) } else { 1u64 }
+    let disp = engine_core.MorselDispatcher.with_min_split(n_chunks, cfg.morsel_size, cfg.min_split_size)
+
+    let worker_outs: Vec<MorselChunkWorkerOut> = if n_workers <= 1u64 {
+        let local: Vec<(u64, columnar.DataChunk)> = Vec.with_capacity(n_chunks)
+        while disp.next_morsel() is .Some(mr) {
+            for ci in mr.start..mr.end {
+                let ch = chunks[ci]
+                let sel = eval_filter_sel_chain(arena, where_id, scope, ch, fts_indexes, sq_cache, 0u32)?
+                if !sel.is_empty() {
+                    local.push((ci, ch.apply_selection(sel)))
+                }
+            }
+            disp.complete_rows(mr.len())
+        }
+        [MorselChunkWorkerOut.Ok(move local)]
+    } else {
+        std.tasks.run_workers(
+            n_workers,
+            { _wid =>
+                let local: Vec<(u64, columnar.DataChunk)> = []
+                let err_opt: Option<engine_core.Error> = .None
+                while disp.next_morsel() is .Some(mr) {
+                    let cur = mr
+                    while cur.start < cur.end {
+                        let ci = cur.start
+                        let ch = chunks[ci]
+                        match try eval_filter_sel_chain(arena, where_id, scope, ch, fts_indexes, sq_cache, 0u32) {
+                            .Ok(sel) => {
+                                if !sel.is_empty() {
+                                    local.push((ci, ch.apply_selection(sel)))
+                                }
+                            }
+                            .Err(e) => {
+                                err_opt = .Some(move e)
+                                break
+                            }
+                        }
+                        disp.complete_rows(1u64)
+                        cur = engine_core.MorselRange { start: ci + 1u64, end: cur.end }
+                        if cur.len() >= cfg.min_split_size * 2u64 {
+                            cur = disp.offer_split(cur)
+                        }
+                    }
+                    if err_opt.is_some() { break }
+                }
+                match move err_opt {
+                    .Some(e) => MorselChunkWorkerOut.Err(move e)
+                    .None => MorselChunkWorkerOut.Ok(move local)
+                }
+            },
+        )
+    }
+
+    let snap = disp.snapshot()
+    let stats = MorselPipelineStats {
+        claimed_morsels: snap.claimed_morsels
+        stolen_splits: snap.stolen_splits
+        completed_items: snap.completed_rows
+    }
+
+    let slots: Vec<Option<columnar.DataChunk>> = Vec.with_capacity(n_chunks)
+    for _i in 0..n_chunks { slots.push(.None) }
+    for wo in move worker_outs {
+        match move wo {
+            .Err(e) => fail e
+            .Ok(pairs) => {
+                for p in move pairs { slots[p.0] = .Some(move p.1) }
+            }
+        }
+    }
+    let out: Vec<columnar.DataChunk> = []
+    for sl in move slots {
+        if sl is .Some(ch) { out.push(move ch) }
+    }
+    (move out, stats)
+}
