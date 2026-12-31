@@ -7,7 +7,7 @@ DuckBlood is a **100% pure-Blood (`v0.0.28`), zero-`unsafe`, zero-FFI** vectoriz
 
 ---
 
-## Ground-Truth Baseline (Wave 37 Complete — `e73a16a`)
+## Ground-Truth Baseline (Wave 38 Complete — `f131b9b`)
 
 All figures below are machine-verified from [baselines/wave-history.json](baselines/wave-history.json), [baselines/arch-ratchet.json](baselines/arch-ratchet.json), and [baselines/slt/](baselines/slt/).
 
@@ -23,9 +23,10 @@ All figures below are machine-verified from [baselines/wave-history.json](baseli
 | **W33 (`51259c3`)** | `0.0.25` | 6,658 / 11,769 | 89.06% | 67.03% | 4,861 / 6,156 | 401 / 482 | 312 / 2,247 | 8 | 0 |
 | **W35 (`2282f13`)** | `0.0.28` | 7,021 / 11,769 | 90.34% | 69.37% | 5,060 / 6,156 | 472 / 482 | 320 / 2,247 | 1 | 0 |
 | **W36 (`a213ce9`)** | `0.0.26` | 7,447 / 11,769 | 91.51% | 73.58% | 5,265 / 6,156 | 477 / 482 | 492 / 2,247 | 0 | 0 |
-| **W37 (`e73a16a`)** | `0.0.28` | **7,973 / 11,769** | **92.85%** | **78.78%** | **5,435 / 6,156** | **477 / 482** | **750 / 2,247** | **0** | **0** |
+| **W37 (`e73a16a`)** | `0.0.28` | 7,973 / 11,769 | 92.85% | 78.78% | 5,435 / 6,156 | 477 / 482 | 750 / 2,247 | 0 | 0 |
+| **W38 (`f131b9b`)** | `0.0.28` | **8,142 / 11,769** *(8,531 live)* | **93.66%** | **80.45%** | **5,482 / 6,156** | **477 / 482** | **849 / 2,247** | **0** | **0** |
 
-### Per-Suite Ground Truth at Wave 37 (`e73a16a`)
+### Per-Suite Ground Truth at Wave 38 (`f131b9b`)
 
 | Suite | Pass | Total | Skip | Fail | Timeout | Assert % | Runnable % | Status / Primary Remaining Gap |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
@@ -35,36 +36,36 @@ All figures below are machine-verified from [baselines/wave-history.json](baseli
 | `fts` | 35 | 35 | 0 | 0 | 0 | 100.00% | **100.00%** | Closed |
 | `vss` | 17 | 17 | 0 | 0 | 0 | 100.00% | **100.00%** | Closed |
 | `inet` | 12 | 12 | 0 | 0 | 0 | 100.00% | **100.00%** | Closed |
-| `core-fuzzer` | **280** | 280 | 0 | 0 | 0 | 100.00% | **100.00%** | Closed in W37 (+26) |
-| `core-issues` | **252** | 252 | 0 | 0 | 0 | 100.00% | **100.00%** | Closed in W37 (+20) |
+| `core-fuzzer` | **280** | 280 | 0 | 0 | 0 | 100.00% | **100.00%** | Closed |
+| `core-issues` | **252** | 252 | 0 | 0 | 0 | 100.00% | **100.00%** | Closed |
 | `core-optimizer` | 477 | 482 | 5 | 0 | 0 | 100.00% | **100.00%** | Closed (all runnable pass; 5 skip) |
-| `delta` | **74** | 118 | 44 | 0 | 0 | 100.00% | **100.00%** | All runnable pass in W37 (+1; 44 skip) |
-| `core-extension` | **33** | 44 | 11 | 0 | 0 | 100.00% | **100.00%** | All runnable pass in W37 (+10; 11 skip) |
+| `delta` | **74** | 118 | 44 | 0 | 0 | 100.00% | **100.00%** | All runnable pass (44 skip) |
+| `core-extension` | **33** | 44 | 11 | 0 | 0 | 100.00% | **100.00%** | All runnable pass (11 skip) |
 | `sqlite` | 87 | 136 | 49 | 0 | 0 | 100.00% | **100.00%** | All runnable pass (49 skip: attach/storage opts) |
 | `postgres` | 11 | 239 | 228 | 0 | 0 | 100.00% | **100.00%** | All runnable pass (228 skip: live PG harness) |
-| `core-parquet` | **134** | 136 | 0 | 2 | 0 | 99.88% | 98.53% | +7 in W37; 2 fails remaining (`parquet_long_string_stats`, `parquet_zstd`) |
-| `aws` | **39** | 93 | 51 | 3 | 0 | 84.61% | 92.86% | +19 in W37; 3 fails, 51 skips (`--enable-s3sim` + STS/IMDS mock) |
-| `core-sql` | **5,435** | 6,156 | 39 | 682 | 0 | 98.12% | 88.85% | +170 in W37; remaining tail across copy/parquet, sql_export, parser, optimizer, struct |
-| `httpfs` | **45** | 116 | 43 | 28 | 0 | 90.06% | 61.64% | +11 in W37; 43 skips (`--enable-s3sim` + HTTP range harness) |
-| `ducklake` | **750** | 2,247 | 218 | 1,279 | 0 | 83.68% | 36.96% | +258 in W37 (branches, DML, inlining, Puffin DVs, compaction) |
-| `iceberg` | **88** | 1,202 | 960 | 154 | 0 | 77.57% | 36.36% | +4 in W37; 960 skips (`--iceberg-mock` unlock), 154 fails |
-| **TOTAL (All 19)** | **7,973** | **11,769** | **1,648** | **2,148** | **0** | **92.85%** | **78.78%** | **+526 vs W36; 0 crashes, 0 timeouts, 13/19 suites at 100% runnable** |
+| `core-parquet` | **135** | 136 | 0 | 1 | 0 | 99.96% | 99.26% | +1 in W38 (pure-Blood RFC 7932 Brotli); 1 fail remaining |
+| `aws` | **39** *(53 live)* | 93 | 51 | 3 | 0 | 84.61% | 92.86% | **53/93 (+14)** with `--enable-local-harnesses` (36 skip) |
+| `core-sql` | **5,482** | 6,156 | 39 | 635 | 0 | 98.18% | 89.62% | +47 in W38; remaining tail across copy/parquet, sql_export, parser, struct |
+| `httpfs` | **45** *(103 live)* | 116 | 43 | 28 | 0 | 90.06% | 61.64% | **103/116 (+58)** with `--enable-local-harnesses` (5 skip) |
+| `ducklake` | **849** | 2,247 | 218 | 1,180 | 0 | 85.60% | 41.84% | +99 in W38 (views, comments, partitioning, DML, compaction, time travel) |
+| `iceberg` | **110** *(427 live)* | 1,202 | 960 | 132 | 0 | 81.89% | 45.45% | +22 default; **427/1,202 (+339 vs W37)** with `--enable-local-harnesses` (467 skip, 88.22% asserts) |
+| **TOTAL (All 19)** | **8,142** *(8,531 live)* | **11,769** | **1,648** | **1,979** | **0** | **93.66%** | **80.45%** | **+169 default / +558 live vs W37; 0 crashes, 0 timeouts, 13/19 suites at 100% runnable** |
 
-### Architectural Health & Blood `v0.0.28` Alignment Scorecard (Wave 37)
+### Architectural Health & Blood `v0.0.28` Alignment Scorecard (Wave 38)
 
-| Dimension | Wave 36 (`8464e15`) | Wave 37 (`e73a16a`) | Wave 38 Target |
+| Dimension | Wave 37 (`e73a16a`) | Wave 38 (`f131b9b`) | Wave 39 Target |
 |---|---:|---:|---:|
-| **Workspace packages** | 17 Blood pkgs + Go driver | **17 Blood pkgs + Go driver** | ≥21 (split `engine/sql` & `engine/expr` along cap/format boundaries) |
-| **Codebase size** | 567,015 LOC / 819 files | **595,025 LOC / 867 files** | Controlled growth; shrink duplicated glue |
+| **Workspace packages** | 17 Blood pkgs + Go driver | **19 Blood pkgs + Go driver** (added `arrow_abi`, `adbc`) | ≥22 (modularization + `engine/buffer`) |
+| **Codebase size** | 595,025 LOC / 867 files | **622,079 LOC / 914 files** | Net-negative via Post-W38 modularization |
 | **File monoliths (`>1,200` LOC)** | **0** (all ≤1,200 LOC) | **0** (all ≤1,200 LOC!) | **0** (hold 1,200 LOC cap) |
-| **Pure `caps: []` packages** | 4 (`types`, `fts`, `plan`, `opt`) | **5** (added `engine/core`!) | **≥7** (pure `expr`, pure codecs) |
-| **Packages with unset `caps`** | 3 (`app`, `slt_cli`, `capi`) | **0** (explicit `caps` everywhere!) | **0** |
-| **`bandage` errors / warnings** | 0 / 390 (29 unused exports, 9 dup fns) | **0 / 148** (**0** unused exports, **0** dup fns, **0** unused fields!) | **0 / ≤100** |
-| **`bandage` baseline hits / stale / >25 complexity** | 2,959 / 166 stale / 873 | **4,085 / 82 stale / 427** | **0 stale / ≤350** |
-| **Blood services / linear types / `errdefer` files** | 3 services / 9 linear / 1 `errdefer` | **3 services / 9 linear / 1 `errdefer`** | **≥7 services / ≥15 linear / ≥25 `errdefer`** |
-| **Blood `0.0.28` perf primitives** (`Arena` / `SoA` / `CachePadded` / `std.simd` / `// Kernel:`) | 0 / 0 / 0 / 2 / 0 | **0 / 0 / 0 / 2 / 0** | **≥5 Arena / ≥2 SoA / ≥4 CachePadded / ≥8 SIMD / ≥8 `// Kernel:`** |
-| **Blood-native benches & budgets** (`bench_*` files / `@budget` files / `pkg/verify` files) | 2 / 12 / 13 | **13 / 12 / 13** | **≥15 bench / ≥25 `@budget` / ≥22 `pkg/verify`** |
-| **Hermetic tests** (test files with raw `/tmp/`) | 12 | **8** | **0** (100% `MemFs` / `TempDir` / `Clock.Test`) |
+| **Pure `caps: []` packages** | 5 (`types`, `fts`, `plan`, `opt`, `core`) | **6** (added `adapters/arrow_abi`!) | **≥8** (pure `expr`, pure codecs) |
+| **Packages with unset `caps`** | **0** | **0** (explicit `caps` everywhere!) | **0** |
+| **`bandage` errors / warnings** | 0 / 148 | **0 / 278** (**0** unused exports, **0** unused fields) | **0 / ≤100** |
+| **`bandage` baseline hits / stale / >25 complexity** | 4,085 / 82 stale / 427 | **4,009 / 103 stale / 530** | **0 stale / ≤350** |
+| **Blood services / linear types / `errdefer` files** | 3 services / 9 linear / 1 `errdefer` | **3 services / 15 linear / 4 `errdefer`** | **≥7 services / ≥20 linear / ≥25 `errdefer`** |
+| **Blood `0.0.28` perf primitives** (`Arena` / `SoA` / `CachePadded` / `std.simd` / `// Kernel:`) | 0 / 0 / 0 / 2 / 0 | **4 / 6 / 2 / 6 / 5** | **≥8 Arena / ≥8 SoA / ≥4 CachePadded / ≥10 SIMD / ≥10 `// Kernel:`** |
+| **Blood-native benches & budgets** (`*_bench` / `@budget` / `pkg/verify`) | 10 / 12 / 12 | **13 / 25 / 16** | **≥16 bench / ≥30 `@budget` / ≥22 `pkg/verify`** |
+| **Hermetic tests** (test files with raw `/tmp/`) | 8 | **0** (100% `MemFs` / `TempDir` / `Clock.Test`!) | **0** |
 | **`blood-lint.json` `lexicon`** | `false` | `false` | Audited & enabled (`true`) on leaf/public packages |
 
 ---
@@ -77,6 +78,7 @@ All figures below are machine-verified from [baselines/wave-history.json](baseli
 - **Waves 34–35 (`2282f13`, `5522d01`):** Detoxed `engine/runtime` from 16 → **5 deps**; closed `fts` (35/35), `vss` (17/17), `excel` (36/36), `spatial` (159/159), `core-geoparquet` (9/9), `inet` (12/12); wired German `StringViewCol` and unboxed `Decimal128Col` into expression, agg, join, and kernel pipelines; wired `MemoryPool` + linear `SpillWriter`/`SpillReader` streaming LZ4/Zstd spill; reached **7,021 / 11,769 PASS**.
 - **Wave 36 (`a213ce9` / `8464e15`, 8 parallel tracks):** Eliminated the last timeout (**0 timeouts, 0 crashes** across all 19 suites); closed `core-optimizer` to **477/482 (100% runnable)**; landed binary `.db` RowGroup + codecs, framed CRC WAL, row-version MVCC undo chains, persistent arena ART, 64-ary `WindowSegmentTree`, and copy/CSV/JSON/Parquet/Iceberg/Delta/DuckLake conformance gains (**+426 PASS → 7,447 / 11,769**, `core-sql` **+205 → 5,265/6,156**, `ducklake` **+172 → 492/2,247**).
 - **Wave 37 (`e73a16a`, 8 parallel tracks + Blood `v0.0.28` / `bandage v0.3.2` / `bloody v0.3.3` alignment):** Reached **7,973 / 11,769 PASS (+526)** (**92.85% assertions**, **78.78% runnable**, **0 regressions**, **0 timeouts**, **0 crashes**); closed **4 more suites to 100% runnable** (`core-fuzzer` **280/280**, `core-issues` **252/252**, `delta` **74/74 runnable**, `core-extension` **33/33 runnable** — now **13/19 suites at 100% runnable**); pushed `ducklake` **+258 → 750/2,247**, `core-sql` **+170 → 5,435/6,156**, `aws` **+19 → 39/93**, `httpfs` **+11 → 45/116**, `core-parquet` **+7 → 134/136**, `iceberg` **+4 → 88/1,202**; landed Track 37H fused scan/filter/join/agg/Top-N + StringView perf (**1.18×–21.76×** on `bench-gate`, TPC-H RSS **−800 MiB**); tightened `engine/core` to `caps: []` (**0 unset-`caps` packages**), cleared all `bandage v0.3.2` errors / unused exports / duplicate functions, and launched the Bloody docs site.
+- **Wave 38 (`f131b9b`, Compressed Execution, SIMD, Arrow/ADBC, OCI/REPL/Swarm OS & Lakehouse Push):** Reached **8,142 / 11,769 PASS (+169 vs W37, 80.45% runnable, 93.66% assertions, 0 regressions, 0 timeouts, 0 crashes)** and **8,531 / 11,769 PASS (+558 vs W37)** with `--enable-local-harnesses` (`iceberg` **427/1,202**, `httpfs` **103/116**, `aws` **53/93**); pushed `ducklake` **+99 → 849/2,247**, `core-sql` **+47 → 5,482/6,156**, `iceberg` **+22 → 110/1,202** (Iceberg COPY v2/v3 7/7, `iceberg_scan_tasks`, DuckDB v2.0.1 Avro interop), and `core-parquet` **+1 → 135/136 (99.96% asserts, pure-Blood RFC 7932 Brotli)**; shipped compressed-domain execution (`Bitpack`/`RLE`/`Dict` + `SelectionMask` + encoding-propagating late materialization), branchless `std.simd` SwissTable/SBBF/ALP/ALPRD/FSST2 codecs, zero-`unsafe` Arrow C Data Interface (`adapters/arrow_abi`, `caps: []`) + ADBC 1.1 (`bindings/adbc`), drop-in CLI REPL, multi-arch distroless OCI + SLSA L2, Swarm OS v1 (`tools/xtask/wave_sched.blood`, `baselines/schema.json`), `terrio-blood`/`terrio-crs-blood` geo upgrade, **0** raw `/tmp/` test files, **161/161** DuckDB v2.0.1 differential conformance, **27/27** built-in conformance, and **125/125** built-in SLT.
 
 ---
 

@@ -1,6 +1,6 @@
 ---
-title: Roadmap (Waves 37–50+)
-description: Multi-wave conformance trajectory, Blood v0.0.28 alignment scorecard, active Wave 37 tracks, and the 10× horizon.
+title: Roadmap (Waves 38–50+)
+description: Multi-wave conformance trajectory, Wave 38 verified baseline, Blood v0.0.28 alignment scorecard, and the Wave 39–50+ 10× horizon.
 ---
 
 ## Multi-Wave Conformance Trajectory
@@ -12,9 +12,10 @@ description: Multi-wave conformance trajectory, Blood v0.0.28 alignment scorecar
 | **W33** | `0.0.25` | 6,658 / 11,769 | 89.06% | 67.03% | 4,861 / 6,156 | 401 / 482 | 312 / 2,247 | 8 | 0 |
 | **W35** | `0.0.26` | 7,021 / 11,769 | 90.34% | 69.37% | 5,060 / 6,156 | 472 / 482 | 320 / 2,247 | 1 | 0 |
 | **W36** | `0.0.26` | 7,447 / 11,769 | 91.51% | 73.58% | 5,265 / 6,156 | 477 / 482 | 492 / 2,247 | 0 | 0 |
-| **W37** | `0.0.28` | **7,973 / 11,769** | **92.85%** | **78.78%** | **5,435 / 6,156** | **477 / 482** | **750 / 2,247** | **0** | **0** |
+| **W37** | `0.0.28` | 7,973 / 11,769 | 92.85% | 78.78% | 5,435 / 6,156 | 477 / 482 | 750 / 2,247 | 0 | 0 |
+| **W38** | `0.0.28` | **8,142 / 11,769** *(8,531 live)* | **93.66%** | **80.45%** | **5,482 / 6,156** | **477 / 482** | **849 / 2,247** | **0** | **0** |
 
-## Active Wave 37 Tracks (Target: ≥8,800 / 11,769 PASS + Blood `v0.0.28` Alignment)
+## Completed Wave 38 Highlights & Next Priorities
 
 - **37A / 37B — DuckLake:** Branching, REST, migrations, stats, inlining, compaction, partitioning (**≥1,250 / 2,247**).
 - **37C / 37D — Core SQL:** Copy/Parquet/CSV, SQL export, attach, logging, optimizer/parser/agg/list/CTE/struct (**≥5,700 / 6,156**).

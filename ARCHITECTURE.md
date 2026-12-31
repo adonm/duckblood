@@ -25,27 +25,29 @@ DuckBlood is a **100% pure-Blood (`v0.0.28`), zero-`unsafe`, zero-FFI** vectoriz
 
 DuckBlood aligns its workspace boundaries with Blood `v0.0.28`'s capability system (`caps` / `test_caps` / `grants` in `package.blood` and `workspace.blood`), service/layer effects (`needs { S }` / `provide { L }`), and static governance (`bandage v0.3.2` + `xtask arch-check`).
 
-### Current Workspace Layout (Wave 37 — 17 Blood Packages + Go Driver, 595k LOC, 867 Files)
+### Current Workspace Layout (Wave 38 — 19 Blood Packages + Go Driver, 622k LOC, 914 Files)
 
-| Layer / Package | Package Name | Namespace(s) | Current `caps` | Role & Wave 37 Footprint |
+| Layer / Package | Package Name | Namespace(s) | Current `caps` | Role & Wave 38 Footprint |
 |---|---|---|---|---|
 | `engine/types` | `duckblood_engine_types` | `engine_types` | **`[]` (pure)** | Interned `TypeArena`, `Decimal128`, `cast_rules`, `TypeCatalog`, collations (12 files) |
 | `engine/fts` | `duckblood_engine_fts` | `engine_fts` | **`[]` (pure)** | Pure BM25 tokenization, stemming, stopwords, regex queries (9 files) |
-| `engine/plan` | `duckblood_engine_plan` | `engine_plan` | **`[]` (pure)** | Flat `PlanArena`, `LogicalOp`, `StatsProp`, `PhysPlan`, `explain_render` (11 files) |
-| `engine/opt` | `duckblood_engine_opt` | `engine_opt` | **`[]` (pure)** | Pure logical optimizer passes, `OptPassId`, rewrite rules (10 files) |
-| `engine/core` | `duckblood_engine_core` | `engine_core` | **`[]` (pure)** | Errors, settings, `VerifyModes`/shortcuts, `MemoryPool`, `MorselDispatcher` (11 files) |
+| `engine/plan` | `duckblood_engine_plan` | `engine_plan` | **`[]` (pure)** | Flat `PlanArena`, `LogicalOp`, `StatsProp`, `PhysPlan`, encoding props, `explain_render` (13 files) |
+| `engine/opt` | `duckblood_engine_opt` | `engine_opt` | **`[]` (pure)** | Pure logical optimizer passes, `OptPassId`, encoding-propagating late materialization (13 files) |
+| `engine/core` | `duckblood_engine_core` | `engine_core` | **`[]` (pure)** | Errors, settings, `VerifyModes`/shortcuts, `CachePadded` `MemoryPool` & `MorselDispatcher` (11 files) |
+| `adapters/arrow_abi` | `duckblood_arrow_abi` | `duckblood.arrow_abi` | **`[]` (pure)** | Zero-`unsafe` Apache Arrow C Data / Stream Interface descriptors & conversions (6 files) |
 | `engine/runtime` | `duckblood_engine_runtime` | `engine_core` | `[.Clock, .Fs, .Stdio, .Scheduler]` | Detoxed to **5 deps** (`core`, `s3fifo`, `columnar`, `formats`, `sqlparser`); linear `SpillWriter`/`SpillReader` (17 files) |
-| `engine/expr` | `duckblood_engine_expr` | `engine_expr` | `[.Clock, .Fs, .Stdio, .Scheduler]` | Scalar/agg/window kernels, `StringViewCol`/`Decimal128Col`, TZ/ICU, spatial/BM25/HNSW expr glue (**166 files, ~124k LOC**) |
-| `engine/sql` | `duckblood_engine` | `duckblood.engine` | `[.Clock, .Fs, .Stdio, .Scheduler]` | Binder, planner, vectorized execution, `.db`/WAL/MVCC/ART storage, catalog TVFs, lakehouse & ext glue (**484 files, ~370k LOC**) |
-| `adapters/sqlite_ext` | `duckblood_sqlite_ext` | `duckblood.sqlite_ext` | `[.Clock, .Fs, .Stdio, .Scheduler]` | Sole package allowed to import `bsqlite` (`bandage.toml` `only_from` boundary); linear `SqliteCatalogHandle` |
-| `adapters/slt` | `duckblood_slt` | `duckblood.slt` | `[.Clock, .Env, .Fs, .Stdio, .Scheduler]` | SQLLogicTest runner, multi-connection MVCC harness, extension/optimizer fixtures |
-| `adapters/slt_cli` | `duckblood_slt_cli` | `duckblood.slt` | `[.Clock, .Env, .Fs, .Random, .Stdio, .Scheduler]` | Thin fast-build SLT runner binary (`duckblood.slt.main`) |
-| `adapters/bench` | `duckblood_bench` | `duckblood.bench` | `[.Clock, .Fs, .Stdio, .Scheduler]` | Speed-of-Light & object-cache benchmark harnesses |
-| `adapters/quack` | `duckblood_quack` | `duckblood.quack` | `[.Clock, .Fs, .Stdio, .Random, .Scheduler]` | DuckDB Quack v3 binary wire protocol server |
-| `adapters/chargewire` | `duckblood_chargewire` | `duckblood.chargewire` | `[.Clock, .Fs, .Random, .Stdio, .Scheduler]` | Chargewire 1.0 Arrow IPC protocol server |
-| `app` | `duckblood` | `duckblood` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` | CLI/REPL, `duckblood geo`/`gpio`, GDAL/OGR multi-call CLI, `LiveObjectStore`, `LiveHostExt`, `ProtoRouter`, NVMe disk cache, `s3sim` |
-| `bindings/capi` (+ `bindings/go`) | `duckblood_capi` | `duckblood.capi` | `[.Clock, .Fs, .Random, .Stdio, .Scheduler]` + `ffi: ["duckblood_*"]` | Zero-`unsafe` C-ABI v2 shared library (`libduckblood`) & pure-Go `CGO_ENABLED=0` `database/sql` driver |
-| `tools/xtask` | `duckblood_xtask` | `duckblood_xtask` | `[.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]` | Pure-Blood workspace task runner (depends solely on Blood `std`: `arch-check`, `ext-sweep`, `slt-sweep`, `sqlancer`, `bench-gate`, `verify-*`, `ecosystem`) |
+| `engine/expr` | `duckblood_engine_expr` | `engine_expr` | `[.Clock, .Fs, .Stdio, .Scheduler]` | Scalar/agg/window kernels, `CompressedColumnVector`, `SelectionMask`, `StringViewCol`/`Decimal128Col`, TZ/ICU (**175 files**) |
+| `engine/sql` | `duckblood_engine` | `duckblood.engine` | `[.Clock, .Fs, .Stdio, .Scheduler]` | Binder, planner, vectorized/compressed execution, SIMD SwissTable/SBBF, ALP/FSST2/Brotli, `.db`/WAL/MVCC/ART, lakehouse (**545 files**) |
+| `adapters/sqlite_ext` | `duckblood_sqlite_ext` | `duckblood.sqlite_ext` | `[.Clock, .Fs, .Stdio, .Scheduler]` | Sole package allowed to import `bsqlite` (`bandage.toml` `only_from` boundary); linear `SqliteCatalogHandle` (6 files) |
+| `adapters/slt` | `duckblood_slt` | `duckblood.slt` | `[.Clock, .Env, .Fs, .Stdio, .Scheduler]` | SQLLogicTest runner, multi-connection MVCC harness, extension/optimizer fixtures (12 files) |
+| `adapters/slt_cli` | `duckblood_slt_cli` | `duckblood.slt` | `[.Clock, .Env, .Fs, .Random, .Stdio, .Scheduler]` | Thin fast-build SLT runner binary (`duckblood.slt.main`) (3 files) |
+| `adapters/bench` | `duckblood_bench` | `duckblood.bench` | `[.Clock, .Fs, .Stdio, .Scheduler]` | Speed-of-Light & object-cache benchmark harnesses (3 files) |
+| `adapters/quack` | `duckblood_quack` | `duckblood.quack` | `[.Clock, .Fs, .Stdio, .Random, .Scheduler]` | DuckDB Quack v3 binary wire protocol server (4 files) |
+| `adapters/chargewire` | `duckblood_chargewire` | `duckblood.chargewire` | `[.Clock, .Fs, .Random, .Stdio, .Scheduler]` | Chargewire 1.0 Arrow IPC protocol server (7 files) |
+| `app` | `duckblood` | `duckblood` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` | Drop-in CLI/REPL, `duckblood geo`/`gpio`, GDAL/OGR multi-call CLI, `LiveObjectStore`, `LiveHostExt`, `ProtoRouter`, NVMe disk cache, `s3sim` (43 files) |
+| `bindings/adbc` | `duckblood_adbc` | `duckblood.adbc` | `[.Clock, .Fs, .Random, .Stdio, .Scheduler]` + `ffi: ["Adbc*"]` | Zero-`unsafe` ADBC 1.1 driver cdylib (`libduckblood_adbc`) over `adapters/arrow_abi` (7 files) |
+| `bindings/capi` (+ `bindings/go`) | `duckblood_capi` | `duckblood.capi` | `[.Clock, .Fs, .Random, .Stdio, .Scheduler]` + `ffi: ["duckblood_*"]` | Zero-`unsafe` C-ABI v2 shared library (`libduckblood`) & pure-Go `CGO_ENABLED=0` `database/sql` driver (4 files) |
+| `tools/xtask` | `duckblood_xtask` | `duckblood_xtask` | `[.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]` | Pure-Blood workspace task runner (`arch-check`, `ext-sweep`, `slt-sweep`, `wave-sched`, `sqlancer`, `bench-gate`, `verify-*`, `ecosystem`) (23 files) |
 
 ### Automated Architectural Governance
 

@@ -1,6 +1,6 @@
 ---
 title: Architecture Overview
-description: Core invariants, 17-package Blood v0.0.28 capability workspace, and Wave 37 package extraction plan.
+description: Core invariants, 19-package Blood v0.0.28 capability workspace, and Wave 38+ package extraction plan.
 ---
 
 ## Core Architectural Invariants
@@ -11,27 +11,29 @@ description: Core invariants, 17-package Blood v0.0.28 capability workspace, and
 4. **Zero-authority immutable object caching:** Cached blocks are addressed by `(uri_hash, etag_hash, block_idx)` (`-1` for small whole files) with conditional `If-Match` / `If-None-Match` validation.
 5. **Deterministic offline & simulated verification:** Pure-Blood fakes, `http.Client.Stub`, `std.sys.MemFs`, `std.sys.Clock.Test`, `std.r#test.TempDir`, local `s3sim`, and `std.tasks.Tasks.Deterministic` + `SimClock` under `--engine vm`.
 
-## Workspace Layout (17 Blood Packages + Go Driver)
+## Workspace Layout (19 Blood Packages + Go Driver)
 
 | Package Path | Package Name | Capabilities | Role |
 |---|---|---|---|
 | `engine/types` | `duckblood_engine_types` | `[]` (pure) | Interned `TypeArena`, `Decimal128`, `cast_rules`, `TypeCatalog`, collations |
 | `engine/fts` | `duckblood_engine_fts` | `[]` (pure) | Pure BM25 tokenization, stemming, stopwords, regex matching |
-| `engine/plan` | `duckblood_engine_plan` | `[]` (pure) | Flat `PlanArena`, `LogicalOp`, `StatsProp`, `PhysPlan`, `explain_render` |
-| `engine/opt` | `duckblood_engine_opt` | `[]` (pure) | Pure logical optimizer passes, `OptPassId`, rewrite rules |
-| `engine/core` | `duckblood_engine_core` | `[]` (pure) | Errors, settings, `VerifyModes`/shortcuts, `MemoryPool`, `MorselDispatcher` |
+| `engine/plan` | `duckblood_engine_plan` | `[]` (pure) | Flat `PlanArena`, `LogicalOp`, `StatsProp`, `PhysPlan`, encoding props, `explain_render` |
+| `engine/opt` | `duckblood_engine_opt` | `[]` (pure) | Pure logical optimizer passes, `OptPassId`, late-materialization rewrites |
+| `engine/core` | `duckblood_engine_core` | `[]` (pure) | Errors, settings, `VerifyModes`/shortcuts, `CachePadded` `MemoryPool`, `MorselDispatcher` |
+| `adapters/arrow_abi` | `duckblood_arrow_abi` | `[]` (pure) | Zero-`unsafe` Apache Arrow C Data / Stream Interface descriptors & conversions |
 | `engine/runtime` | `duckblood_engine_runtime` | `[.Clock, .Fs, .Stdio, .Scheduler]` | Detoxed runtime (5 deps): linear `SpillWriter`/`SpillReader`, object-store helpers |
-| `engine/expr` | `duckblood_engine_expr` | host | Vectorized scalar/agg/window kernels, `StringViewCol`/`Decimal128Col`, TZ/ICU |
-| `engine/sql` | `duckblood_engine` | host | Binder, planner, vectorized execution, `.db`/WAL/MVCC/ART, catalog TVFs, lakehouse |
+| `engine/expr` | `duckblood_engine_expr` | host | Vectorized/compressed scalar/agg/window kernels, `SelectionMask`, `StringViewCol`/`Decimal128Col`, TZ/ICU |
+| `engine/sql` | `duckblood_engine` | host | Binder, planner, vectorized/compressed execution, SIMD SwissTable/SBBF, `.db`/WAL/MVCC/ART, lakehouse |
 | `adapters/sqlite_ext` | `duckblood_sqlite_ext` | host (sole `bsqlite`) | Isolated pure-Blood SQLite3 (`bsqlite`) boundary & linear `SqliteCatalogHandle` |
 | `adapters/slt` | `duckblood_slt` | host | Upstream DuckDB SQLLogicTest runner & multi-connection MVCC harness |
 | `adapters/slt_cli` | `duckblood_slt_cli` | explicit host | Thin fast-build SLT binary (`duckblood.slt.main`) |
 | `adapters/bench` | `duckblood_bench` | host | Conformance scoreboard & 10-workload Speed-of-Light benchmark suite |
 | `adapters/quack` | `duckblood_quack` | host | DuckDB Quack v3 binary wire protocol server |
 | `adapters/chargewire` | `duckblood_chargewire` | host | Chargewire 1.0 Arrow IPC protocol server |
-| `app` | `duckblood` | explicit host | CLI/REPL, `LiveObjectStore`, `LiveHostExt`, `--serve`, `gpio` & GDAL/OGR CLIs, `s3sim` |
+| `app` | `duckblood` | explicit host | Drop-in CLI/REPL, `LiveObjectStore`, `LiveHostExt`, `--serve`, `gpio` & GDAL/OGR CLIs, `s3sim` |
+| `bindings/adbc` | `duckblood_adbc` | explicit host + FFI | Zero-`unsafe` ADBC 1.1 driver cdylib (`libduckblood_adbc`) over `adapters/arrow_abi` |
 | `bindings/capi` | `duckblood_capi` | explicit host + FFI | Zero-`unsafe` C-ABI v2 `libduckblood.so` + pure-Go `bindings/go` |
-| `tools/xtask` | `duckblood_xtask` | `std`-only host | Pure-Blood task runner (`arch-check`, `ext-sweep`, `slt-sweep`, `sqlancer`, `bench-gate`, `ecosystem`) |
+| `tools/xtask` | `duckblood_xtask` | `std`-only host | Pure-Blood task runner (`arch-check`, `ext-sweep`, `slt-sweep`, `wave-sched`, `sqlancer`, `bench-gate`, `ecosystem`) |
 
 ## Package Extraction Target (Wave 37+)
 

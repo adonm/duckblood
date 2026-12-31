@@ -1,7 +1,7 @@
 # DuckBlood Benchmarks & Conformance
 
 - **Historical microbenchmarks (Sections 1–3):** Measured on **Intel Core Ultra X7 358H** (16 cores, Linux `x86_64`) against official **DuckDB `v2.0.1 (Cyanoptera)`** and **`geoparquet-io` (`gpio`) `v1.8.0`** (preserved from `v0.3`–`v0.8` runs; Wave 37 refreshes steady-state OLAP parity via `blood bench`, `blood profile`, and `xtask bench-gate`).
-- **Conformance scoreboard (Section 4):** Machine-verified **Wave 37 (`e73a16a`, Blood `v0.0.28`)** results from [`baselines/wave-history.json`](baselines/wave-history.json) and [`baselines/slt/`](baselines/slt/).
+- **Conformance scoreboard (Section 4):** Machine-verified **Wave 38 (`f131b9b`, Blood `v0.0.28`)** results from [`baselines/wave-history.json`](baselines/wave-history.json) and [`baselines/slt/`](baselines/slt/).
 
 ## How to Reproduce (Blood `v0.0.28`)
 
@@ -131,12 +131,12 @@ DuckBlood completes the 5-query HTTP session **3.32× faster** with **5× fewer 
 
 ---
 
-## 4. Conformance & Live Service Verification (Wave 37 — `e73a16a`)
+## 4. Conformance & Live Service Verification (Wave 38 — `f131b9b`)
 
-- **All 19 Upstream DuckDB Core & Extension SLT Suites (`just ext-sweep`, Blood `v0.0.28`):** **7,973 / 11,769 PASS** (**92.85% assertions**, **78.78% runnable**, **13 of 19 suites at 100% runnable**, **0 crashes**, **0 timeouts**, **0 regressions vs Wave 36**). Source of truth: [`baselines/wave-history.json`](baselines/wave-history.json) and [`baselines/slt/*.json`](baselines/slt/).
+- **All 19 Upstream DuckDB Core & Extension SLT Suites (`just ext-sweep`, Blood `v0.0.28`):** **8,142 / 11,769 PASS** (**93.66% assertions**, **80.45% runnable**, **13 of 19 suites at 100% runnable**, **0 crashes**, **0 timeouts**, **0 regressions vs Wave 37**). With local harnesses (`--enable-local-harnesses`): **8,531 / 11,769 PASS (+558 vs Wave 37, +389 vs default)** — `iceberg` **427/1,202** (467 skip, 88.22% asserts), `httpfs` **103/116** (5 skip), `aws` **53/93** (36 skip). Source of truth: [`baselines/wave-history.json`](baselines/wave-history.json) and [`baselines/slt/*.json`](baselines/slt/).
 - **Track 37H OLAP Perf (`xtask bench-gate`, warm ABBA, SF=1, 4 threads, cores 0–3, `605729a`):** **14/14 faster** vs Wave 36 base (`tpch_q1` **4.45×**, `tpch_q3` **21.76×**, `tpch_q6` **7.16×**, `tpch_q12` **16.28×**, `cb_str_groupby` **1.74×**, `cb_str_filter_topn` **5.14×** [0.99× DuckDB], `cb_count_distinct` **6.86×** [0.61× DuckDB], H2O **1.24×–1.70×**, Parquet **1.18×–1.63×**, TPC-H RSS **−800 MiB**).
 
-| Suite | Pass / Total | Skip | Fail | Timeout | Assert % | Runnable % | Delta vs W36 |
+| Suite | Pass / Total | Skip | Fail | Timeout | Assert % | Runnable % | Delta vs W37 |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `core-geoparquet` | **9 / 9** | 0 | 0 | 0 | 100.00% | **100.00%** | +0 |
 | `spatial` | **159 / 159** | 0 | 0 | 0 | 100.00% | **100.00%** | +0 |
@@ -144,23 +144,23 @@ DuckBlood completes the 5-query HTTP session **3.32× faster** with **5× fewer 
 | `fts` | **35 / 35** | 0 | 0 | 0 | 100.00% | **100.00%** | +0 |
 | `vss` | **17 / 17** | 0 | 0 | 0 | 100.00% | **100.00%** | +0 |
 | `inet` | **12 / 12** | 0 | 0 | 0 | 100.00% | **100.00%** | +0 |
-| `core-fuzzer` | **280 / 280** | 0 | 0 | 0 | 100.00% | **100.00%** | +26 |
-| `core-issues` | **252 / 252** | 0 | 0 | 0 | 100.00% | **100.00%** | +20 |
+| `core-fuzzer` | **280 / 280** | 0 | 0 | 0 | 100.00% | **100.00%** | +0 |
+| `core-issues` | **252 / 252** | 0 | 0 | 0 | 100.00% | **100.00%** | +0 |
 | `core-optimizer` | **477 / 482** | 5 | 0 | 0 | 100.00% | **100.00%** | +0 |
-| `delta` | **74 / 118** | 44 | 0 | 0 | 100.00% | **100.00%** | +1 |
-| `core-extension` | **33 / 44** | 11 | 0 | 0 | 100.00% | **100.00%** | +10 |
+| `delta` | **74 / 118** | 44 | 0 | 0 | 100.00% | **100.00%** | +0 |
+| `core-extension` | **33 / 44** | 11 | 0 | 0 | 100.00% | **100.00%** | +0 |
 | `sqlite` | **87 / 136** | 49 | 0 | 0 | 100.00% | **100.00%** | +0 |
 | `postgres` | **11 / 239** | 228 | 0 | 0 | 100.00% | **100.00%** | +0 |
-| `core-parquet` | **134 / 136** | 0 | 2 | 0 | 99.88% | 98.53% | +7 |
-| `aws` | **39 / 93** | 51 | 3 | 0 | 84.61% | 92.86% | +19 |
-| `core-sql` | **5,435 / 6,156** | 39 | 682 | 0 | 98.12% | 88.85% | +170 |
-| `httpfs` | **45 / 116** | 43 | 28 | 0 | 90.06% | 61.64% | +11 |
-| `ducklake` | **750 / 2,247** | 218 | 1,279 | 0 | 83.68% | 36.96% | +258 |
-| `iceberg` | **88 / 1,202** | 960 | 154 | 0 | 77.57% | 36.36% | +4 |
-| **ALL 19 SUITES** | **7,973 / 11,769** | **1,648** | **2,148** | **0** | **92.85%** | **78.78%** | **+526** |
+| `core-parquet` | **135 / 136** | 0 | 1 | 0 | 99.96% | 99.26% | +1 |
+| `aws` | **39 / 93** *(53 live)* | 51 | 3 | 0 | 84.61% | 92.86% | +0 *(+14 live)* |
+| `core-sql` | **5,482 / 6,156** | 39 | 635 | 0 | 98.18% | 89.62% | +47 |
+| `httpfs` | **45 / 116** *(103 live)* | 43 | 28 | 0 | 90.06% | 61.64% | +0 *(+58 live)* |
+| `ducklake` | **849 / 2,247** | 218 | 1,180 | 0 | 85.60% | 41.84% | +99 |
+| `iceberg` | **110 / 1,202** *(427 live)* | 960 | 132 | 0 | 81.89% | 45.45% | +22 *(+339 live)* |
+| **ALL 19 SUITES** | **8,142 / 11,769** *(8,531 live)* | **1,648** | **1,979** | **0** | **93.66%** | **80.45%** | **+169** *(+558 live)* |
 
 - **Pure-Blood Differential Conformance (`.tmp/duckblood --conformance-vs-duckdb`):** **161/161 (100.0%)** against official **DuckDB v2.0.1** (`spatial`/GDAL/PROJ, `iceberg`, `ducklake`) and **`gpio` 1.8.0**.
-- **Built-In SQLLogicTest (`.tmp/duckblood --slt`):** **124/124 (100.0%)** across 8 built-in suites.
+- **Built-In Conformance & SQLLogicTest (`.tmp/duckblood --conformance`, `--slt`):** **27/27 (100.0%)** built-in conformance and **125/125 (100.0%)** across 8 built-in SLT suites.
 - **Pure-Go Driver (`bindings/go`):** **4/4 Go test suites passing** (`CGO_ENABLED=0`, live `database/sql` + binary `Appender` + 100ms context cancellation against `.tmp/duckblood --serve-ipc`).
 - **AWS S3 & Amazon S3 Tables (`floci`, SigV4 `AWS4-HMAC-SHA256`):** End-to-end `CREATE SECRET` → S3 Parquet R/W → `glob('s3://...')` → Iceberg v2 2-snapshot write → `ATTACH 'arn:aws:s3tables:...' AS s3t (TYPE iceberg)` → selective query (**`10.27 ms`, `RGs 1/2`, `4 KiB` origin I/O**).
 - **PostgreSQL 19 DuckLake (`pkg/pg` + `floci` S3):** Two-process persistence verified across fresh sessions (`CREATE TABLE`, `INSERT`, positional `DELETE`, `AT (VERSION => 2)` time travel).
