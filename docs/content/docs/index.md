@@ -7,8 +7,8 @@ DuckBlood is a vectorized columnar SQL OLAP and geospatial engine written **100%
 
 It combines DuckDB-style vectorized execution (`DataChunk`, SIMD/SWAR kernels, morsel parallelism), **compile-time embedded extensions** (GeoParquet 2.0/1.1 + `gpio` CLI, Tier 1 GDAL/OGR drivers, CRS `ST_Transform`, BM25 FTS, HNSW VSS, DuckLake, Apache Iceberg v2, Delta Lake, SQLite, PostgreSQL, AWS SigV4/S3/S3 Tables, Chargewire 1.0 + DuckDB Quack v3), and a `pgvs3`-inspired **immutable S3-FIFO object-caching data plane**.
 
-:::note[Wave 38 Verified Status]
-**8,142 / 11,769 PASS (+169)** across all **19 upstream DuckDB core & extension SQLLogicTest suites** (**93.66% assertions**, **80.45% runnable**, **0 regressions**, **0 crashes**, **0 timeouts**) — and **8,531 / 11,769 PASS (+558 vs W37)** with local harnesses (`iceberg` **427/1,202**, `httpfs` **103/116**, `aws` **53/93**). Default highlights: **5,482 / 6,156 `core-sql` (98.18%)**, **849 / 2,247 `ducklake` (+99)**, **135 / 136 `core-parquet` (99.96%)**, **110 / 1,202 `iceberg` (+22)**, **13 of 19 suites at 100% runnable**, and **161/161** differential conformance vs DuckDB v2.0.1. Native binary links solely against `libc.so.6` and `libm.so.6`.
+:::note[Wave 39 Verified Status]
+**8,143 / 11,769 PASS (+1 vs W38, 0 regressions)** across all **19 upstream DuckDB core & extension SQLLogicTest suites** (**93.66% assertions**, **80.46% runnable**, **0 crashes**, **0 timeouts**; **8,531+** with `--enable-local-harnesses`). Default highlights: **5,482 / 6,156 `core-sql` (98.18%)**, **850 / 2,247 `ducklake` (+1)**, **135 / 136 `core-parquet` (99.96%)**, **110 / 1,202 `iceberg`**, **13 of 19 suites at 100% runnable**, **676/676** workspace tests (**21** `pkg/verify` suites, **32** `@budget` suites), and **161/161** differential conformance vs DuckDB v2.0.1. Powered by **20** pure-Blood packages (**7** `caps: []` including `engine/derive`). Native binary links solely against `libc.so.6` and `libm.so.6`.
 :::
 
 :::warning[Pre-Alpha Notice]
@@ -21,7 +21,7 @@ Blood itself is pre-1.0 (`v0.0.28`), and Blood's `std.crypto` / `pkg/tls` / `pkg
 ::card[Quickstart](./quickstart.md){icon=rocket}
 Install Blood v0.0.28, build DuckBlood, run the dual-protocol server, GDAL/gpio CLIs, and tests.
 ::card[Architecture](./architecture/index.md){icon=layers}
-19-package Blood workspace, capability boundaries, flat arenas, linear lifecycles, and extraction plan.
+20-package Blood workspace, capability boundaries, flat arenas, linear lifecycles, and extraction plan.
 ::card[Embedded Extensions](./extensions/index.md){icon=puzzle}
 Geospatial & GDAL/OGR, Lakehouse (DuckLake/Iceberg/Delta), and Chargewire + Quack protocols.
 ::card[Blood v0.0.28 Engineering Notes](./engineering/blood-notes.md){icon=code}

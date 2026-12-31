@@ -1,6 +1,6 @@
 ---
 title: Architecture Overview
-description: Core invariants, 19-package Blood v0.0.28 capability workspace, and Wave 38+ package extraction plan.
+description: Core invariants, 20-package Blood v0.0.28 capability workspace, and Wave 39+ package extraction plan.
 ---
 
 ## Core Architectural Invariants
@@ -11,10 +11,11 @@ description: Core invariants, 19-package Blood v0.0.28 capability workspace, and
 4. **Zero-authority immutable object caching:** Cached blocks are addressed by `(uri_hash, etag_hash, block_idx)` (`-1` for small whole files) with conditional `If-Match` / `If-None-Match` validation.
 5. **Deterministic offline & simulated verification:** Pure-Blood fakes, `http.Client.Stub`, `std.sys.MemFs`, `std.sys.Clock.Test`, `std.r#test.TempDir`, local `s3sim`, and `std.tasks.Tasks.Deterministic` + `SimClock` under `--engine vm`.
 
-## Workspace Layout (19 Blood Packages + Go Driver)
+## Workspace Layout (20 Blood Packages + Go Driver)
 
 | Package Path | Package Name | Capabilities | Role |
 |---|---|---|---|
+| `engine/derive` | `duckblood_engine_derive` | `[]` (pure) | Compile-time `@deriver` macros: `SqlRow`, `SqlOptions`, `LeCodec` |
 | `engine/types` | `duckblood_engine_types` | `[]` (pure) | Interned `TypeArena`, `Decimal128`, `cast_rules`, `TypeCatalog`, collations |
 | `engine/fts` | `duckblood_engine_fts` | `[]` (pure) | Pure BM25 tokenization, stemming, stopwords, regex matching |
 | `engine/plan` | `duckblood_engine_plan` | `[]` (pure) | Flat `PlanArena`, `LogicalOp`, `StatsProp`, `PhysPlan`, encoding props, `explain_render` |
