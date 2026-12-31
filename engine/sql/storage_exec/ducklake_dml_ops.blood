@@ -1,0 +1,304 @@
+namespace duckblood.engine
+
+priv struct W25DuckLakeTarget {
+    cat_key: str
+    sc_name: str
+    tbl_name: str
+    orig_name: str
+}
+
+priv struct W25DuckLakeAlterArgs {
+    target: W25DuckLakeTarget
+    action: str
+    col_name: str
+    new_name: str
+    col_type: str
+}
+
+priv fn w25_exec_ducklake_drop_table(
+    mut eng: Engine,
+    target: W25DuckLakeTarget,
+    if_exists: bool,
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    HostExt,
+} fails { engine_core.Error } {
+    let cat_key = target.cat_key
+    let sc_name = target.sc_name
+    let tbl_name = target.tbl_name
+    let orig_name = target.orig_name
+    check_db_not_read_only(eng, cat_key, false)?
+    let .Some(st) = eng.ducklakes.remove(cat_key) else {
+        fail .Exec { message: "DuckLake catalog disappeared" }
+    }
+    let sc_up = sqlparser.to_upper_ascii(sc_name)
+    let tbl_up = sqlparser.to_upper_ascii(tbl_name)
+    let found_idx: Option<u64> = .None
+    for i in 0..st.tables.len() {
+        let t = st.tables[i]
+        if sqlparser.to_upper_ascii(t.table_name) == tbl_up
+            && sqlparser.to_upper_ascii(t.schema_name) == sc_up
+            && t.begin_snapshot <= st.current_snapshot
+            && (t.end_snapshot < 0 || st.current_snapshot < t.end_snapshot)
+        {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(ti) = found_idx else {
+        eng.ducklakes.insert(cat_key.clone(), move st)
+        if if_exists {
+            return make_status_result("status", "Table $orig_name does not exist")
+        }
+        fail .Bind { message: "table '$orig_name' does not exist" }
+    }
+    let next_snap = st.current_snapshot + 1
+    let dropped_tid = st.tables[ti].table_id
+    st.tables[ti].end_snapshot = next_snap
+    if eng.tx_active {
+        // Delete uncommitted data files created for this table inside the current transaction
+        let norm_dp = st.data_path.trim()
+        while norm_dp.ends_with("/") && norm_dp.len() > 1 {
+            let nv: view str = norm_dp[0..(norm_dp.len() - 1)]
+            norm_dp = nv.to_owned()
+        }
+        for fi in 0..st.data_files.len() {
+            if st.data_files[fi].table_id == dropped_tid && st.data_files[fi].end_snapshot < 0 {
+                if st.data_files[fi].path_is_relative {
+                    let fp = "$norm_dp/${st.data_files[fi].path}"
+                    if (try s3fifo.ObjectStore.delete(fp)).is_err() {}
+                }
+                st.data_files[fi].end_snapshot = next_snap
+            }
+        }
+        for di in 0..st.delete_files.len() {
+            if st.delete_files[di].table_id == dropped_tid && st.delete_files[di].end_snapshot < 0 {
+                if st.delete_files[di].path_is_relative {
+                    let dfp = "$norm_dp/${st.delete_files[di].path}"
+                    if (try s3fifo.ObjectStore.delete(dfp)).is_err() {}
+                }
+                st.delete_files[di].end_snapshot = next_snap
+            }
+        }
+    }
+    st.current_snapshot = next_snap
+    st.schema_version += 1
+    st.snapshots.push(ducklake.Snapshot {
+        snapshot_id: next_snap
+        timestamp_ns: dl_wall_now_ns()
+        schema_version: st.schema_version
+        changes: "dropped_table:${dropped_tid}"
+    })
+    let pres = try w25_persist_ducklake_state(eng, cat_key, st)
+    eng.ducklakes.insert(cat_key.clone(), move st)
+    pres?
+    w26_sync_ducklake_metadata_tables(mut eng, cat_key)
+    make_status_result("status", "Dropped DuckLake table $orig_name")
+}
+
+priv fn w25_exec_ducklake_alter_table(
+    mut eng: Engine,
+    req: W25DuckLakeAlterArgs,
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    HostExt,
+} fails { engine_core.Error } {
+    dl_w32_exec_alter_table(mut eng, req)?
+}
+
+priv fn w26_exec_ducklake_update(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    target: W25DuckLakeTarget,
+    alias: str,
+    assignments: [(str, sqlparser.ExprId)],
+    where_expr: Option<sqlparser.ExprId>,
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    let cat_key = target.cat_key
+    let sc_name = target.sc_name
+    let tbl_name = target.tbl_name
+    let eff_tbl = if sqlparser.to_upper_ascii(sc_name) == "MAIN" {
+        tbl_name.clone()
+    } else {
+        "$sc_name.$tbl_name"
+    }
+    check_db_not_read_only(eng, cat_key, false)?
+    let .Some(st) = eng.ducklakes.remove(cat_key) else {
+        fail .Exec { message: "DuckLake catalog disappeared" }
+    }
+    let snap = st.current_snapshot
+    let .Some(tbl) = st.find_table(eff_tbl, snap) else {
+        eng.ducklakes.insert(cat_key.clone(), move st)
+        fail .Bind { message: "DuckLake table '${target.orig_name}' does not exist" }
+    }
+    let schema = tbl.schema()
+    let qual = if alias.is_empty() { tbl_name.clone() } else { alias.clone() }
+    let scope = engine_expr.EvalScope.from_schema(schema, qual)
+    let pending_del: Vec<(i64, Vec<u64>)> = []
+    let updated_rows: Vec<Vec<columnar.Value>> = []
+    let total_updated: u64 = 0
+
+    for df in st.data_files {
+        if df.table_id != tbl.table_id { continue }
+        if df.begin_snapshot > snap || (df.end_snapshot >= 0 && df.end_snapshot <= snap) {
+            continue
+        }
+        let already = dl_inl_read_all_delete_positions(eng, st, cat_key, tbl.table_id, df.file_id, snap)
+        let df_uri = st.resolve_data_uri(df.path, df.path_is_relative)
+        let pq = try {
+            formats.read_parquet_ranged(eng.cache, df_uri, [], [])?
+        } catch {
+            e => {
+                eng.ducklakes.insert(cat_key.clone(), move st)
+                fail .Format(e)
+            }
+        }
+        let flat = flatten_chunks(schema, pq.chunks.view_of())
+        let match_pos: Vec<u64> = []
+        if where_expr is .Some(wid) {
+            let sel = try {
+                engine_expr.eval_filter_to_sel_ext(arena, wid, scope, flat, eng.fts_indexes)?
+            } catch {
+                e => {
+                    eng.ducklakes.insert(cat_key.clone(), move st)
+                    fail e
+                }
+            }
+            for idx_u32 in sel.indices {
+                let p = idx_u32.to_u64()
+                if !already.contains(p.to_i64()) { match_pos.push(p) }
+            }
+        } else {
+            for p in 0..flat.row_count {
+                if !already.contains(p.to_i64()) { match_pos.push(p) }
+            }
+        }
+        if match_pos.is_empty() { continue }
+        // Evaluate SET expressions across the chunk once
+        let assign_cols: Vec<(u64, columnar.ColumnVector)> = []
+        for a in assignments {
+            let .Some(ci) = schema.find_column(engine_expr.strip_ident_quotes(a.0)) else {
+                eng.ducklakes.insert(cat_key.clone(), move st)
+                fail .Bind { message: "Binder Error: Table \"${target.orig_name}\" does not have a column with name \"${a.0}\"" }
+            }
+            let av = try {
+                engine_expr.eval_expr_chunk_ext(arena, a.1, scope, flat, eng.fts_indexes)?
+            } catch {
+                e => {
+                    eng.ducklakes.insert(cat_key.clone(), move st)
+                    fail e
+                }
+            }
+            assign_cols.push((ci, move av))
+        }
+        for p in match_pos {
+            let row_vs: Vec<columnar.Value> = Vec.with_capacity(schema.len())
+            for ci in 0..schema.len() {
+                row_vs.push(if ci < flat.columns.len() { flat.columns[ci].get_value(p) } else { .Null })
+            }
+            for ac in assign_cols {
+                row_vs[ac.0] = ac.1.get_value(p)
+            }
+            updated_rows.push(move row_vs)
+        }
+        total_updated += match_pos.len()
+        pending_del.push((df.file_id, move match_pos))
+    }
+
+    // Also evaluate matching inlined data rows
+    let inl_upd_res = try dl_inl_eval_inlined_matches(eng, arena, cat_key, tbl, snap, qual, where_expr)
+    let (inlined_del_refs, inlined_matched_vals) = match inl_upd_res {
+        .Ok(p) => p
+        .Err(e) => {
+            eng.ducklakes.insert(cat_key.clone(), move st)
+            fail e
+        }
+    }
+    if !inlined_matched_vals.is_empty() {
+        let flat_inl = flatten_chunks(schema, rows_to_chunks(schema, inlined_matched_vals.view_of()).view_of())
+        let assign_inl: Vec<(u64, columnar.ColumnVector)> = []
+        for a in assignments {
+            let .Some(ci) = schema.find_column(engine_expr.strip_ident_quotes(a.0)) else {
+                eng.ducklakes.insert(cat_key.clone(), move st)
+                fail .Bind { message: "Binder Error: Table \"${target.orig_name}\" does not have a column with name \"${a.0}\"" }
+            }
+            let av = try {
+                engine_expr.eval_expr_chunk_ext(arena, a.1, scope, flat_inl, eng.fts_indexes)?
+            } catch {
+                e => {
+                    eng.ducklakes.insert(cat_key.clone(), move st)
+                    fail e
+                }
+            }
+            assign_inl.push((ci, move av))
+        }
+        for p in 0..inlined_matched_vals.len() {
+            let rv = inlined_matched_vals[p].clone()
+            for ac in assign_inl { rv[ac.0] = ac.1.get_value(p) }
+            updated_rows.push(move rv)
+        }
+        total_updated += inlined_matched_vals.len()
+    }
+
+    if total_updated > 0 {
+        // Check NOT NULL constraints on updated rows
+        let sc_u = sqlparser.to_upper_ascii(sc_name)
+        let tb_u = sqlparser.to_upper_ascii(tbl_name)
+        let nn_raw = eng.settings.lookup("${scratch_key("DL_NN")}${cat_key}__${sc_u}__$tb_u") ?? ""
+        if !nn_raw.is_empty() {
+            let nn_set: Set<str> = Set.new()
+            for np in nn_raw.split(",") {
+                if !np.is_empty() { let _ = nn_set.insert(np.clone()) }
+            }
+            for ci in 0..schema.len() {
+                let cu = sqlparser.to_upper_ascii(schema.columns[ci].name)
+                if nn_set.contains(cu) {
+                    for rv in updated_rows {
+                        if rv[ci] is .Null {
+                            eng.ducklakes.insert(cat_key.clone(), move st)
+                            fail .Bind {
+                                message: "Constraint Error: NOT NULL constraint failed: $tbl_name.${schema.columns[ci].name}"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let snap_before_upd = st.current_snapshot
+        let upd_snap = dl_inl_alloc_tx_snap(mut eng, mut st, cat_key, "update:$tbl_name")
+        dl_sync_global_next_fid_before(eng, cat_key, mut st)
+        let del_r = try dl_inl_apply_deletes(
+            mut eng, mut st, cat_key, tbl, pending_del.view_of(), inlined_del_refs.view_of(), upd_snap,
+        )
+        if del_r is .Err(e) {
+            eng.ducklakes.insert(cat_key.clone(), move st)
+            fail e
+        }
+        let new_chunks = rows_to_chunks(schema, updated_rows.view_of())
+        let app_r = try dl_inl_append_or_inline_at(mut eng, mut st, cat_key, eff_tbl, new_chunks.view_of(), .Some(upd_snap), false)
+        if app_r is .Err(e) {
+            eng.ducklakes.insert(cat_key.clone(), move st)
+            fail e
+        }
+        dl_fixup_snap_timestamps(mut st)
+        dl_sync_global_next_fid_after(mut eng, cat_key, st)
+        dl_w32_collapse_update_snapshot(mut st, snap_before_upd)
+        if (try w25_persist_ducklake_state(eng, cat_key, st)).is_err() {}
+        let sync_res = try sync_ducklake_if_pg(eng, cat_key, st)
+        eng.ducklakes.insert(cat_key.clone(), move st)
+        sync_res?
+        w26_sync_ducklake_metadata_tables(mut eng, cat_key)
+        w27_restore_main_manifest_if_branch(eng, cat_key)
+    } else {
+        eng.ducklakes.insert(cat_key.clone(), move st)
+    }
+    make_status_result("Count", "$total_updated")
+}
+

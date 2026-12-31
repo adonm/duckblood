@@ -1,0 +1,318 @@
+namespace duckblood.engine
+
+// --- 5. Shared-Path Cleanup Protection (`ducklake_cleanup_old_files`) ---
+
+priv fn dl_w32_collect_live_paths(st: ducklake.CatalogState, dropped_tids: Set<i64>, del_totals: Map<i64, u64>) -> Set<str> {
+    let live: Set<str> = Set.new()
+    for df in st.data_files {
+        if df.end_snapshot < 0 && !dropped_tids.contains(df.table_id) {
+            let fully_del = df.record_count > 0 && (del_totals.lookup(df.file_id) ?? 0) >= df.record_count
+            if !fully_del {
+                let _ = live.insert(dl_w32_canon_path(st.resolve_data_uri(df.path, df.path_is_relative)))
+            }
+        }
+    }
+    let latest_del: Map<i64, i64> = Map.new()
+    for dlf in st.delete_files {
+        if dlf.end_snapshot < 0 && !dropped_tids.contains(dlf.table_id) {
+            let prev = latest_del.lookup(dlf.data_file_id) ?? -1i64
+            if dlf.delete_file_id > prev {
+                latest_del.insert(dlf.data_file_id, dlf.delete_file_id)
+            }
+        }
+    }
+    for dlf in st.delete_files {
+        if dlf.end_snapshot < 0 && !dropped_tids.contains(dlf.table_id) {
+            let is_latest = match latest_del.lookup(dlf.data_file_id) {
+                .Some(lid) => dlf.delete_file_id == lid
+                .None => true
+            }
+            if is_latest {
+                let _ = live.insert(dl_w32_canon_path(st.resolve_data_uri(dlf.path, dlf.path_is_relative)))
+            }
+        }
+    }
+    live
+}
+
+priv fn dl_w32_snap_ts_us(st: ducklake.CatalogState, snap_id: i64) -> i64 {
+    for sn in st.snapshots {
+        if sn.snapshot_id == snap_id {
+            return (sn.timestamp_ns / 1000).to_i64()
+        }
+    }
+    0i64
+}
+
+priv fn dl_w32_cleanup_files_tvf(
+    mut eng: Engine,
+    cat_name: str,
+    is_orphaned: bool,
+    cleanup_all: bool,
+    older_than_us: Option<i64>,
+    dry_run: bool,
+    alias: str,
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let key = dl_require_catalog_key(eng, cat_name)?
+    if !dry_run {
+        dl_verify_write_access(eng, key, cat_name)?
+    }
+    if !is_orphaned && !dry_run && eng.tx_active && eng.settings.get_view("ducklake.tx_expired:$key") == .Some("1") {
+        fail .Exec {
+            message: "Invalid Input Error: ducklake_cleanup_old_files cannot delete files in a transaction that expired snapshots, since a rollback of the expiry would keep the snapshots without their files. Commit the expiry first"
+        }
+    }
+    let .Some(st) = eng.ducklakes.get_cloned(key) else {
+        fail .Bind { message: "DuckLake catalog '$cat_name' is not attached" }
+    }
+    if is_orphaned {
+        let meta_key = dl_meta_cat_key(eng, key)
+        if eng.tables.contains("$meta_key.DUCKLAKE_METADATA") && !eng.tables.contains("$meta_key.DUCKLAKE_FILES_SCHEDULED_FOR_DELETION") {
+            fail .Exec { message: "Invalid Input Error: Failed to get files scheduled for deletion from DuckLake" }
+        }
+        if dl_lookup_global_option(eng, key, "auto_compact") is .Some(ac) && uri_lower(ac) == "false" {
+            let schema = columnar.Schema.new([columnar.ColumnDef { name: "path", ty: .Varchar }])
+            let qual = if alias.is_empty() { "ducklake_delete_orphaned_files" } else { alias.clone() }
+            return ScanOutput {
+                scope: engine_expr.EvalScope.from_schema(schema, qual)
+                chunks: []
+                stats: QueryStats {}
+            }
+        }
+    }
+    let now_us = dl_wall_now_us()
+    let cat_created_us = if !st.snapshots.is_empty() { (st.snapshots[0].timestamp_ns / 1000).to_i64() } else { now_us }
+    let to_del: Vec<str> = []
+    if is_orphaned {
+        let referenced: Set<str> = Set.new()
+        let sibs = dl_sibling_catalog_keys(eng, key)
+        for sk in sibs {
+            if eng.ducklakes.get_view(sk) is .Some(sst) {
+                for df in sst.data_files {
+                    let _ = referenced.insert(dl_w32_canon_path(sst.resolve_data_uri(df.path, df.path_is_relative)))
+                }
+                for dlf in sst.delete_files {
+                    let _ = referenced.insert(dl_w32_canon_path(sst.resolve_data_uri(dlf.path, dlf.path_is_relative)))
+                }
+            }
+            if eng.ducklake_branches.get_view(sk) is .Some(blist) {
+                for br in blist.view_of() {
+                    if br.state is .Some(bst) {
+                        for df in bst.data_files {
+                            let _ = referenced.insert(dl_w32_canon_path(bst.resolve_data_uri(df.path, df.path_is_relative)))
+                        }
+                        for dlf in bst.delete_files {
+                            let _ = referenced.insert(dl_w32_canon_path(bst.resolve_data_uri(dlf.path, dlf.path_is_relative)))
+                        }
+                    }
+                }
+            }
+        }
+        for sr in dl_load_scheduled_dels(eng, key) {
+            let _ = referenced.insert(dl_w32_canon_path(st.resolve_data_uri(sr.path, sr.path_is_relative)))
+        }
+        for lp in eng.ducklake_runtime.mvcc_all_live_files.items_view() { let _ = referenced.insert(lp.clone()) }
+        let skip_by_age = match older_than_us {
+            .Some(cut) if !cleanup_all => cut < cat_created_us && (cut < now_us - 1000000i64)
+            _ => false
+        }
+        if !skip_by_age && !st.data_path.is_empty() {
+            let pfx = if st.data_path.ends_with("/") { st.data_path.clone() } else { "${st.data_path}/" }
+            if (try eng.cache.list_prefix(pfx)).ok() is .Some(entries) {
+                for e in entries {
+                    if !referenced.contains(dl_w32_canon_path(e.uri)) && uri_lower(e.uri).ends_with(".parquet") {
+                        to_del.push(e.uri.clone())
+                    }
+                }
+            }
+        }
+    } else {
+        let exp_set = dl_load_expired_snaps(eng, key)
+        let live_snaps: Vec<i64> = []
+        for sn in st.snapshots {
+            if !exp_set.contains(sn.snapshot_id) { live_snaps.push(sn.snapshot_id) }
+        }
+        let dropped_tids: Set<i64> = Set.new()
+        let dropped_ts: Map<i64, i64> = Map.new()
+        for t in st.tables {
+            if t.end_snapshot >= 0 {
+                let t_needed = for s in live_snaps {
+                    if t.begin_snapshot <= s && s < t.end_snapshot { break true }
+                } else { false }
+                if !t_needed {
+                    let _ = dropped_tids.insert(t.table_id)
+                    dropped_ts.insert(t.table_id, dl_w32_snap_ts_us(st, t.end_snapshot))
+                }
+            }
+        }
+        let del_totals: Map<i64, u64> = Map.new()
+        for dlf in st.delete_files {
+            if dlf.end_snapshot < 0 {
+                del_totals.insert(dlf.data_file_id, (del_totals.lookup(dlf.data_file_id) ?? 0) + dlf.delete_count)
+            }
+        }
+        let live_paths = dl_w32_collect_live_paths(st, dropped_tids, del_totals)
+        for ap in eng.ducklake_runtime.mvcc_active_files.items_view() { let _ = live_paths.insert(ap.clone()) }
+        // Explicitly scheduled deletions (from compaction, rewrite, or snapshot expiry)
+        let sched_recs = dl_load_scheduled_dels(eng, key)
+        let sched_paths: Set<str> = Set.new()
+        let max_sched_ts: Map<str, i64> = Map.new()
+        for sr in sched_recs {
+            let resolved = st.resolve_data_uri(sr.path, sr.path_is_relative)
+            let cp = dl_w32_canon_path(resolved)
+            let _ = sched_paths.insert(cp.clone())
+            match max_sched_ts.lookup(cp) {
+                .Some(prev) if sr.schedule_start_us > prev => max_sched_ts.insert(move cp, sr.schedule_start_us)
+                .None => max_sched_ts.insert(move cp, sr.schedule_start_us)
+                _ => {}
+            }
+        }
+        // Protect every file still present in metadata that is needed by any non-expired snapshot
+        for df in st.data_files {
+            if df.end_snapshot >= 0 {
+                let needed = for s in live_snaps {
+                    if df.begin_snapshot <= s && s < df.end_snapshot { break true }
+                } else { false }
+                if needed {
+                    let _ = live_paths.insert(dl_w32_canon_path(st.resolve_data_uri(df.path, df.path_is_relative)))
+                }
+            }
+        }
+        for dlf in st.delete_files {
+            if dlf.end_snapshot >= 0 {
+                let needed = for s in live_snaps {
+                    if dlf.begin_snapshot <= s && s < dlf.end_snapshot { break true }
+                } else { false }
+                if needed {
+                    let _ = live_paths.insert(dl_w32_canon_path(st.resolve_data_uri(dlf.path, dlf.path_is_relative)))
+                }
+            }
+        }
+        for sr in sched_recs {
+            let resolved = st.resolve_data_uri(sr.path, sr.path_is_relative)
+            let cp = dl_w32_canon_path(resolved)
+            let eff_ts = max_sched_ts.lookup(cp) ?? sr.schedule_start_us
+            if !cleanup_all {
+                if older_than_us is .Some(cut) && eff_ts >= cut { continue }
+            }
+            if !live_paths.contains(cp) {
+                to_del.push(move resolved)
+            }
+        }
+        for df in st.data_files {
+            let sched_ts_opt: Option<i64> = if df.end_snapshot >= 0 {
+                let needed = for s in live_snaps {
+                    if df.begin_snapshot <= s && s < df.end_snapshot { break true }
+                } else { false }
+                if !needed { .Some(dl_w32_snap_ts_us(st, df.end_snapshot)) } else { .None }
+            } else if dropped_tids.contains(df.table_id) {
+                .Some(dropped_ts.lookup(df.table_id) ?? 0i64)
+            } else if df.record_count > 0 && (del_totals.lookup(df.file_id) ?? 0) >= df.record_count {
+                if exp_set.contains(df.begin_snapshot) { .Some(dl_w32_snap_ts_us(st, df.begin_snapshot)) } else { .None }
+            } else {
+                .None
+            }
+            if sched_ts_opt is .Some(sts) {
+                let resolved = st.resolve_data_uri(df.path, df.path_is_relative)
+                let cp = dl_w32_canon_path(resolved)
+                let eff_ts = match max_sched_ts.lookup(cp) {
+                    .Some(ms) if ms > sts => ms
+                    _ => sts
+                }
+                if !cleanup_all {
+                    if older_than_us is .Some(cut) && eff_ts >= cut { continue }
+                }
+                if !live_paths.contains(cp) {
+                    to_del.push(move resolved)
+                }
+            }
+        }
+        for dlf in st.delete_files {
+            if dl_is_inlined_del_file(dlf) { continue }
+            let is_drop_del = dropped_tids.contains(dlf.table_id)
+            if dlf.end_snapshot < 0 && !is_drop_del { continue }
+            let is_exp = if is_drop_del {
+                true
+            } else {
+                let needed = for s in live_snaps {
+                    if dlf.begin_snapshot <= s && s < dlf.end_snapshot { break true }
+                } else { false }
+                !needed
+            }
+            if is_exp {
+                let sts = if is_drop_del { dropped_ts.lookup(dlf.table_id) ?? 0i64 } else { dl_w32_snap_ts_us(st, dlf.end_snapshot) }
+                let resolved = st.resolve_data_uri(dlf.path, dlf.path_is_relative)
+                let cp = dl_w32_canon_path(resolved)
+                let eff_ts = match max_sched_ts.lookup(cp) {
+                    .Some(ms) if ms > sts => ms
+                    _ => sts
+                }
+                if !cleanup_all {
+                    if older_than_us is .Some(cut) && eff_ts >= cut { continue }
+                }
+                if !live_paths.contains(cp) {
+                    to_del.push(move resolved)
+                }
+            }
+        }
+    }
+    let c0 = columnar.ColumnVector.with_capacity(.Varchar, to_del.len())
+    let seen_del: Set<str> = Set.new()
+    let actually_deleted: Set<str> = Set.new()
+    let missing_on_disk: Set<str> = Set.new()
+    let deferred_dels: Vec<str> = []
+    for p in to_del {
+        let cp = dl_w32_canon_path(p)
+        if !seen_del.insert(cp.clone()) { continue }
+        if (try eng.cache.head(p)).is_err() {
+            if !dry_run { let _ = missing_on_disk.insert(move cp) }
+            continue
+        }
+        if !dry_run {
+            if !is_orphaned && eng.tx_active {
+                deferred_dels.push(p.clone())
+            } else {
+                if (try s3fifo.ObjectStore.delete(p)).is_err() {}
+            }
+            let _ = actually_deleted.insert(move cp)
+        }
+        c0.push_str(p.clone())
+    }
+    if !deferred_dels.is_empty() {
+        let dkey = "ducklake.tx_pending_file_dels:$key"
+        let prev_d: Vec<str> = match eng.settings.lookup(dkey) {
+            .Some(dj) => (try std.json.decode<Vec<str>>(dj)).ok() ?? []
+            .None => []
+        }
+        for dp in deferred_dels { prev_d.push(dp.clone()) }
+        eng.settings.insert(dkey, std.json.encode(prev_d))
+    }
+    if !is_orphaned && !dry_run && (!actually_deleted.is_empty() || !missing_on_disk.is_empty()) {
+        let sched = dl_load_scheduled_dels(eng, key)
+        let rem_sched: Vec<DlScheduledDelRec> = []
+        for sr in sched {
+            let cp = dl_w32_canon_path(st.resolve_data_uri(sr.path, sr.path_is_relative))
+            if !actually_deleted.contains(cp) && !missing_on_disk.contains(cp) {
+                rem_sched.push(sr.clone())
+            }
+        }
+        dl_save_scheduled_dels(mut eng, key, rem_sched.view_of())
+        w26_sync_ducklake_metadata_tables(mut eng, key)
+    }
+    let schema = columnar.Schema.new([
+        columnar.ColumnDef { name: "path", ty: .Varchar },
+    ])
+    let def_q = if is_orphaned { "ducklake_delete_orphaned_files" } else { "ducklake_cleanup_old_files" }
+    let qual = if alias.is_empty() { def_q } else { alias.clone() }
+    let ch = columnar.DataChunk.from_columns([move c0])
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(schema, qual)
+        chunks: chunkify(ch)
+        stats: QueryStats {}
+    }
+}
+
