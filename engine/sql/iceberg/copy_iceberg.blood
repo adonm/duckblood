@@ -1,0 +1,474 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave 38: Standalone `COPY (...) TO '<path>' (FORMAT ICEBERG, ...)` Writer
+//
+// Produces spec-compliant Iceberg v2/v3 tables with:
+//   - `format-version` (2 or 3, validating v1/v4/non-int and v3-only types)
+//   - `write.parquet.shred-variants` (default `true`, shredded `typed_value`)
+//   - `nan_value_counts` (top-level & nested STRUCT float/double, explicit 0)
+//   - `write.metadata.metrics.column.<col>` (`none` / `counts` / `full`)
+//   - `write.parquet.row-group-size` & `write.target-file-size-bytes`
+//   - Absolute `file:///` locations, inherited manifest sequence numbers,
+//     exact Avro `manifest_length`, and v3 `next-row-id`/`first-row-id`/`added-rows`.
+// ============================================================================
+
+priv fn ice_copy_slice_chunks_rows(
+    schema: columnar.Schema,
+    chunks: [columnar.DataChunk],
+    start_row: u64,
+    take_rows: u64,
+) -> Vec<columnar.DataChunk> {
+    if take_rows == 0 || chunks.is_empty() { return [] }
+    let end_row = start_row + take_rows
+    let out_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(schema.len())
+    for ci in 0..schema.len() {
+        out_cols.push(columnar.ColumnVector.with_capacity(schema.columns[ci].ty, take_rows))
+    }
+    let cur_row: u64 = 0
+    for ch in chunks {
+        let ch_end = cur_row + ch.row_count
+        if ch_end <= start_row {
+            cur_row = ch_end
+            continue
+        }
+        if cur_row >= end_row { break }
+        let lo = if start_row > cur_row { start_row - cur_row } else { 0u64 }
+        let hi = if end_row < ch_end { end_row - cur_row } else { ch.row_count }
+        for r in lo..hi {
+            for ci in 0..schema.len() {
+                if ci < ch.columns.len() {
+                    out_cols[ci].push_value(ch.columns[ci].get_value(r))
+                } else {
+                    out_cols[ci].push_null()
+                }
+            }
+        }
+        cur_row = ch_end
+    }
+    [columnar.DataChunk.from_columns(move out_cols)]
+}
+
+priv fn ice_copy_resolve_location(eng: Engine, raw_target: str) -> str {
+    let base_t = raw_target.trim()
+    while base_t.len() > 1 && base_t.ends_with("/") {
+        let tv: view str = base_t[0..(base_t.len() - 1)]
+        base_t = tv.to_owned()
+    }
+    if base_t.contains("://") {
+        return base_t
+    }
+    if base_t.starts_with("/") {
+        return "file://$base_t"
+    }
+    let wd = (eng.env_vars.lookup("WORKING_DIRECTORY") ?? (eng.env_vars.lookup("PWD") ?? "")).trim()
+    if wd.starts_with("/") {
+        return "file://${std.path.join(wd, base_t)}"
+    }
+    "file:///$base_t"
+}
+
+priv fn exec_copy_to_iceberg_w38(
+    mut eng: Engine,
+    qres: QueryResult,
+    target: str,
+    options: [(str, str)],
+    overwrite: bool,
+    append_mode: bool,
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let rows = qres.row_count()
+    let base_t = target.trim()
+    while base_t.len() > 1 && base_t.ends_with("/") {
+        let tv: view str = base_t[0..(base_t.len() - 1)]
+        base_t = tv.to_owned()
+    }
+    let has_hint = (try eng.cache.read_all("$base_t/metadata/version-hint.text")).is_ok()
+    let has_mjson = if !has_hint {
+        if (try eng.cache.list_prefix("$base_t/metadata/")).ok() is .Some(ents) {
+            for ent in ents {
+                if ent.uri.ends_with(".metadata.json") { break true }
+            } else { false }
+        } else { false }
+    } else { false }
+    let table_exists = has_hint || has_mjson
+    if !overwrite && !append_mode && table_exists {
+        fail .Exec { message: "IO Error: an Iceberg table already exists at this location: '$target'" }
+    }
+    // Preserve legacy APPEND into existing tables (used by engine_tests.blood).
+    if append_mode && table_exists {
+        let snap_id = try {
+            iceberg.append_iceberg_snapshot(
+                eng.cache,
+                target,
+                qres.schema,
+                qres.chunks.view_of(),
+            )?
+        } catch {
+            e => fail .Ext { ext: "iceberg", message: e.message() }
+        }
+        return make_status_result("Count", "$rows (snapshot $snap_id)")
+    }
+
+    // Parse COPY (FORMAT ICEBERG, ...) options
+    let fver: i64 = 2i64
+    let shred_variants = true
+    let rg_size: u64 = 65536u64
+    let target_file_bytes: u64 = 0u64
+    let props_map: Map<str, str> = Map.new()
+
+    for opt in options {
+        let k_raw = opt.0.trim()
+        let k_lo = engine_expr.to_lower_ascii(k_raw)
+        let k_up = sqlparser.to_upper_ascii(k_raw)
+        let v_raw = opt.1.trim()
+        if k_up == "FORMAT" || k_up == "OVERWRITE" || k_up == "OVERWRITE_OR_IGNORE" || k_up == "APPEND" {
+            continue
+        }
+        if k_lo == "format-version" || k_lo == "format_version" {
+            let .Some(fv) = (try std.num.parse_i64(v_raw)).ok() else {
+                fail .Bind { message: "Conversion Error: Can't cast COPY option \"format-version\" value '$v_raw' to BIGINT" }
+            }
+            if fv == 1i64 {
+                fail .Bind { message: "Not implemented Error: Writing Iceberg tables with format-version 1 is not supported" }
+            }
+            if fv != 2i64 && fv != 3i64 {
+                fail .Bind { message: "Invalid Input Error: \"format-version\" must be 2 or 3, got $fv" }
+            }
+            fver = fv
+            continue
+        }
+        if k_lo == "write.parquet.shred-variants" {
+            let vl = engine_expr.to_lower_ascii(v_raw)
+            shred_variants = vl != "false" && vl != "0" && vl != "off"
+            props_map.insert("write.parquet.shred-variants", if shred_variants { "true" } else { "false" })
+            continue
+        }
+        if k_lo == "write.parquet.row-group-size" {
+            if (try std.num.parse_u64(v_raw)).ok() is .Some(rgv) && rgv > 0u64 {
+                rg_size = rgv
+            }
+            props_map.insert(k_lo, v_raw.clone())
+            continue
+        }
+        if k_lo == "write.target-file-size-bytes" {
+            if (try std.num.parse_u64(v_raw)).ok() is .Some(tfv) && tfv > 0u64 {
+                target_file_bytes = tfv
+            }
+            props_map.insert(k_lo, v_raw.clone())
+            continue
+        }
+        props_map.insert(k_lo, v_raw.clone())
+    }
+    if !props_map.contains("write.parquet.shred-variants") {
+        props_map.insert("write.parquet.shred-variants", if shred_variants { "true" } else { "false" })
+    }
+
+    // Resolve SQL types for schema generation, v3 checks, variant shredding, and NaN counts
+    let resolved_types = resolve_copy_sql_col_types(eng, qres.schema)
+    let col_sql_types: Vec<str> = Vec.with_capacity(qres.schema.len())
+    for ci in 0..qres.schema.len() {
+        let rt = if ci < resolved_types.len() && !resolved_types[ci].trim().is_empty() {
+            resolved_types[ci].trim()
+        } else {
+            qres.schema.columns[ci].ty.label()
+        }
+        let rt_up = sqlparser.to_upper_ascii(rt)
+        if fver < 3i64 && (rt_up == "TIMESTAMP_NS" || rt_up == "TIMESTAMPTZ_NS") {
+            let cn = qres.schema.columns[ci].name
+            fail .Bind {
+                message: "Invalid Input Error: Column '$cn' of type $rt_up requires Iceberg format-version 3, the table uses $fver"
+            }
+        }
+        col_sql_types.push(move rt)
+    }
+
+    // Build Iceberg schema fields + field IDs
+    let next_fid: i64 = 1i64
+    let field_ids: Vec<i32> = Vec.with_capacity(qres.schema.len())
+    let fields_arr: Vec<iceberg.RJson> = Vec.with_capacity(qres.schema.len())
+    for ci in 0..qres.schema.len() {
+        let fid = next_fid
+        next_fid += 1i64
+        field_ids.push(fid.to_i32())
+        let ty_j = ice_cat_sql_type_to_rjson(col_sql_types[ci], qres.schema.columns[ci].ty, mut next_fid)
+        fields_arr.push(.Obj([
+            ("id", .Int(fid)),
+            ("name", .Str(qres.schema.columns[ci].name.clone())),
+            ("required", .Bool(false)),
+            ("type", move ty_j),
+        ]))
+    }
+    let last_col_id = if next_fid > 1i64 { next_fid - 1i64 } else { 0i64 }
+    let schema_fields_j = iceberg.RJson.Arr(fields_arr.clone())
+
+    // Build properties RJson and metrics config
+    let prop_pairs: Vec<(str, iceberg.RJson)> = []
+    let pkeys = props_map.keys_view()
+    for i in 0..pkeys.len() {
+        let pk = pkeys[i]
+        if props_map.get_view(pk) is .Some(pv) {
+            prop_pairs.push((pk.clone(), .Str(pv.to_owned())))
+        }
+    }
+    let props_j = iceberg.RJson.Obj(move prop_pairs)
+    let tmp_meta_for_metrics = iceberg.RJson.Obj([("properties", props_j.clone())])
+    let metrics_cfg = ice_cat_parse_metrics_config(tmp_meta_for_metrics)?
+
+    let loc = ice_copy_resolve_location(eng, target)
+    let now_ns = std.sys.Clock.wall().ns
+    let now_ms = now_ns / 1_000_000i64
+    let uid_seed = (now_ns.to_u64() ^ (rows * 2654435761u64))
+    let uuid = "00000000-0000-4000-8000-${uid_seed}"
+    let meta_uri = "$loc/metadata/00000-$uuid.metadata.json"
+
+    let schema_obj = iceberg.RJson.Obj([
+        ("type", .Str("struct")),
+        ("schema-id", .Int(0i64)),
+        ("fields", .Arr(move fields_arr)),
+    ])
+    let pspec_obj = iceberg.RJson.Obj([
+        ("spec-id", .Int(0i64)),
+        ("fields", .Arr([])),
+    ])
+    let sort_obj = iceberg.RJson.Obj([
+        ("order-id", .Int(0i64)),
+        ("fields", .Arr([])),
+    ])
+
+    // Empty table: write metadata.json with 0 snapshots and last-sequence-number = 0
+    if rows == 0u64 {
+        let mpairs: Vec<(str, iceberg.RJson)> = [
+            ("format-version", .Int(fver)),
+            ("table-uuid", .Str(uuid.clone())),
+            ("location", .Str(loc.clone())),
+            ("last-sequence-number", .Int(0i64)),
+            ("last-updated-ms", .Int(now_ms)),
+            ("last-column-id", .Int(last_col_id)),
+            ("current-schema-id", .Int(0i64)),
+            ("schemas", .Arr([move schema_obj])),
+            ("default-spec-id", .Int(0i64)),
+            ("partition-specs", .Arr([move pspec_obj])),
+            ("last-partition-id", .Int(999i64)),
+            ("default-sort-order-id", .Int(0i64)),
+            ("sort-orders", .Arr([move sort_obj])),
+            ("properties", move props_j),
+            ("current-snapshot-id", .Int(-1i64)),
+            ("refs", .Obj([])),
+            ("snapshots", .Arr([])),
+            ("snapshot-log", .Arr([])),
+            ("metadata-log", .Arr([])),
+        ]
+        if fver >= 3i64 {
+            mpairs.push(("next-row-id", .Int(0i64)))
+        }
+        let meta_json_s = iceberg.RJson.Obj(move mpairs).encode()
+        let mb: [u8] = meta_json_s
+        let _ = try { eng.cache.put(meta_uri, mb)? } catch { e => fail .Vfs(e) }
+        return make_status_result("Count", "0")
+    }
+
+    // Non-empty table: split into 1+ Parquet data files, write manifest + manifest list + metadata.json
+    let snap_id: i64 = if now_ms > 0i64 { now_ms } else { 1i64 }
+    let seq: i64 = 1i64
+    let rows_per_file: u64 = if target_file_bytes > 0u64 {
+        let est_row_b = std.num.max(qres.schema.len() * 8u64, 8u64)
+        let raw_rpf = std.num.max(target_file_bytes / est_row_b, 1u64)
+        if rows > raw_rpf {
+            std.num.max(raw_rpf, (rows + 7u64) / 8u64)
+        } else {
+            rows
+        }
+    } else {
+        rows
+    }
+
+    let fid_map: Map<str, i32> = Map.new()
+    let nested_map: Map<str, Vec<formats.ParquetSchemaElemOverride>> = Map.new()
+    for ci in 0..qres.schema.len() {
+        let cname = qres.schema.columns[ci].name
+        fid_map.insert(cname.clone(), field_ids[ci])
+        let cty_up = sqlparser.to_upper_ascii(col_sql_types[ci].trim())
+        if shred_variants && cty_up == "VARIANT" {
+            nested_map.insert(cname.clone(), [
+                formats.ParquetSchemaElemOverride {
+                    name: cname.clone()
+                    num_children: 1i32
+                    field_id: field_ids[ci]
+                    repetition: 1i32
+                },
+                formats.ParquetSchemaElemOverride {
+                    name: "typed_value"
+                    num_children: 0i32
+                    field_id: -1i32
+                    repetition: 0i32
+                },
+            ])
+        }
+    }
+
+    let m_blk = std.bytes.Bytes.new()
+    let num_files: i64 = 0i64
+    let total_files_size: i64 = 0i64
+    let start_r: u64 = 0u64
+    while start_r < rows {
+        let take_r = std.num.min(rows_per_file, rows - start_r)
+        let is_whole = start_r == 0u64 && take_r == rows
+        let sliced_buf: Vec<columnar.DataChunk> = if is_whole {
+            []
+        } else {
+            ice_copy_slice_chunks_rows(qres.schema, qres.chunks.view_of(), start_r, take_r)
+        }
+        let pq_opts = formats.ParquetWriteOptions {
+            codec: .Zstd
+            row_group_rows: rg_size
+            field_ids: fid_map.clone()
+            nested_schema_elems: nested_map.clone()
+            has_custom_field_ids: true
+        }
+        let pq_bytes = try {
+            if is_whole {
+                formats.write_parquet_bytes_with_options(qres.schema, qres.chunks.view_of(), pq_opts)?
+            } else {
+                formats.write_parquet_bytes_with_options(qres.schema, sliced_buf.view_of(), pq_opts)?
+            }
+        } catch {
+            e => fail .Format(e)
+        }
+        let data_uri = "$loc/data/00000-$num_files-$uuid.parquet"
+        let _ = try { eng.cache.put(data_uri, pq_bytes.view_of())? } catch { e => fail .Vfs(e) }
+        let fsz = pq_bytes.len().to_i64()
+        total_files_size += fsz
+        ice_cat_write_manifest_entry(
+            mut m_blk,
+            1i64,
+            snap_id,
+            seq,
+            0i64,
+            data_uri,
+            take_r.to_i64(),
+            fsz,
+            qres.schema,
+            if is_whole { qres.chunks.view_of() } else { sliced_buf.view_of() },
+            field_ids.view_of(),
+            [],
+            [],
+            .None,
+            .None,
+            [],
+            .Some(metrics_cfg.clone()),
+            col_sql_types.view_of(),
+            .Some(schema_fields_j.clone()),
+            .None,
+            true,
+        )
+        num_files += 1i64
+        start_r += take_r
+    }
+
+    let man_schema_str = ice_cat_build_manifest_entry_schema([])
+    let man_meta: Vec<(str, str)> = [
+        ("schema", schema_obj.encode()),
+        ("schema-id", "0"),
+        ("partition-spec", "[]"),
+        ("partition-spec-id", "0"),
+        ("format-version", "$fver"),
+        ("content", "data"),
+    ]
+    let man_ocf = ice_cat_build_avro_ocf_codec(man_schema_str, man_meta.view_of(), num_files.to_u64(), m_blk.view_of(), "deflate")
+    let man_uri = "$loc/metadata/$uuid-m0.avro"
+    let _ = try { eng.cache.put(man_uri, man_ocf.view_of())? } catch { e => fail .Vfs(e) }
+    let man_len = man_ocf.len().to_i64()
+
+    let ml_blk = std.bytes.Bytes.new()
+    ice_cat_write_manifest_list_entry(
+        mut ml_blk,
+        man_uri,
+        man_len,
+        0i64,
+        0i64,
+        seq,
+        snap_id,
+        num_files,
+        rows.to_i64(),
+        .None,
+        if fver >= 3i64 { .Some(0i64) } else { .None },
+    )
+    let ml_meta: Vec<(str, str)> = [
+        ("snapshot-id", "$snap_id"),
+        ("sequence-number", "$seq"),
+        ("format-version", "$fver"),
+    ]
+    let ml_sch = if fver >= 3i64 { ICE_CAT_MANIFEST_LIST_SCHEMA_V3 } else { ICE_CAT_MANIFEST_LIST_SCHEMA }
+    let ml_ocf = ice_cat_build_avro_ocf_codec(ml_sch, ml_meta.view_of(), 1u64, ml_blk.view_of(), "deflate")
+    let ml_uri = "$loc/metadata/snap-$snap_id-1-$uuid.avro"
+    let _ = try { eng.cache.put(ml_uri, ml_ocf.view_of())? } catch { e => fail .Vfs(e) }
+
+    let sum_obj = iceberg.RJson.Obj([
+        ("operation", .Str("append")),
+        ("added-data-files", .Str("$num_files")),
+        ("added-records", .Str("$rows")),
+        ("added-files-size", .Str("$total_files_size")),
+        ("total-data-files", .Str("$num_files")),
+        ("total-records", .Str("$rows")),
+        ("total-files-size", .Str("$total_files_size")),
+        ("total-delete-files", .Str("0")),
+        ("total-position-deletes", .Str("0")),
+        ("total-equality-deletes", .Str("0")),
+    ])
+    let snap_pairs: Vec<(str, iceberg.RJson)> = [
+        ("snapshot-id", .Int(snap_id)),
+        ("sequence-number", .Int(seq)),
+        ("timestamp-ms", .Int(now_ms)),
+        ("manifest-list", .Str(ml_uri.clone())),
+        ("summary", move sum_obj),
+        ("schema-id", .Int(0i64)),
+    ]
+    if fver >= 3i64 {
+        snap_pairs.push(("first-row-id", .Int(0i64)))
+        snap_pairs.push(("added-rows", .Int(rows.to_i64())))
+    }
+    let snap_obj = iceberg.RJson.Obj(move snap_pairs)
+
+    let mpairs: Vec<(str, iceberg.RJson)> = [
+        ("format-version", .Int(fver)),
+        ("table-uuid", .Str(uuid.clone())),
+        ("location", .Str(loc.clone())),
+        ("last-sequence-number", .Int(seq)),
+        ("last-updated-ms", .Int(now_ms)),
+        ("last-column-id", .Int(last_col_id)),
+        ("current-schema-id", .Int(0i64)),
+        ("schemas", .Arr([move schema_obj])),
+        ("default-spec-id", .Int(0i64)),
+        ("partition-specs", .Arr([move pspec_obj])),
+        ("last-partition-id", .Int(999i64)),
+        ("default-sort-order-id", .Int(0i64)),
+        ("sort-orders", .Arr([move sort_obj])),
+        ("properties", move props_j),
+        ("current-snapshot-id", .Int(snap_id)),
+        ("refs", .Obj([
+            ("main", .Obj([
+                ("snapshot-id", .Int(snap_id)),
+                ("type", .Str("branch")),
+            ])),
+        ])),
+        ("snapshots", .Arr([move snap_obj])),
+        ("snapshot-log", .Arr([
+            .Obj([
+                ("timestamp-ms", .Int(now_ms)),
+                ("snapshot-id", .Int(snap_id)),
+            ]),
+        ])),
+        ("metadata-log", .Arr([])),
+    ]
+    if fver >= 3i64 {
+        mpairs.push(("next-row-id", .Int(rows.to_i64())))
+    }
+    let meta_json_s = iceberg.RJson.Obj(move mpairs).encode()
+    let mb: [u8] = meta_json_s
+    let _ = try { eng.cache.put(meta_uri, mb)? } catch { e => fail .Vfs(e) }
+    make_status_result("Count", "$rows (snapshot $snap_id)")
+}
