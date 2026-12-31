@@ -7,8 +7,8 @@ DuckBlood is a vectorized columnar SQL OLAP and geospatial engine written **100%
 
 It combines DuckDB-style vectorized execution (`DataChunk`, SIMD/SWAR kernels, morsel parallelism), **compile-time embedded extensions** (GeoParquet 2.0/1.1 + `gpio` CLI, Tier 1 GDAL/OGR drivers, CRS `ST_Transform`, BM25 FTS, HNSW VSS, DuckLake, Apache Iceberg v2, Delta Lake, SQLite, PostgreSQL, AWS SigV4/S3/S3 Tables, Chargewire 1.0 + DuckDB Quack v3), and a `pgvs3`-inspired **immutable S3-FIFO object-caching data plane**.
 
-:::note[Wave 36 Verified Status]
-**7,447 / 11,769 PASS** across all **19 upstream DuckDB core & extension SQLLogicTest suites** (**91.51% assertions**, **73.58% runnable**, **0 crashes**, **0 timeouts**), including **5,265 / 6,156 `core-sql` (97.80%)**, **477 / 482 `core-optimizer` (100% runnable)**, and **9 of 19 suites at 100% runnable**. Native binary links solely against `libc.so.6` and `libm.so.6`.
+:::note[Wave 37 Verified Status]
+**7,973 / 11,769 PASS (+526)** across all **19 upstream DuckDB core & extension SQLLogicTest suites** (**92.85% assertions**, **78.78% runnable**, **0 regressions**, **0 crashes**, **0 timeouts**), including **5,435 / 6,156 `core-sql` (98.12%)**, **750 / 2,247 `ducklake` (+258)**, **134 / 136 `core-parquet` (99.88%)**, and **13 of 19 suites at 100% runnable** (including `core-fuzzer` 280/280, `core-issues` 252/252, `delta` 74/74, `core-extension` 33/33). Native binary links solely against `libc.so.6` and `libm.so.6`.
 :::
 
 :::warning[Pre-Alpha Notice]
@@ -29,5 +29,5 @@ Idiomatic capabilities, services, linear handles, clone ladder, SIMD/Arena, and 
 ::card[Benchmarks & Conformance](./reference/benchmarks.md){icon=list}
 Verified 19-suite SLT scoreboard, Speed-of-Light numbers, and paired DuckDB v2.0.1 / gpio 1.8.0 results.
 ::card[Roadmap (Waves 37–50+)](./reference/roadmap.md){icon=book}
-Wave 36 baseline, Blood v0.0.28 alignment scorecard, Wave 37 tracks, and the 10× horizon.
+Wave 37 verified baseline, Blood v0.0.28 alignment scorecard, and the Wave 38–50+ 10× horizon.
 :::

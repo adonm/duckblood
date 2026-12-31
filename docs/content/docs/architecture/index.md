@@ -19,7 +19,7 @@ description: Core invariants, 17-package Blood v0.0.28 capability workspace, and
 | `engine/fts` | `duckblood_engine_fts` | `[]` (pure) | Pure BM25 tokenization, stemming, stopwords, regex matching |
 | `engine/plan` | `duckblood_engine_plan` | `[]` (pure) | Flat `PlanArena`, `LogicalOp`, `StatsProp`, `PhysPlan`, `explain_render` |
 | `engine/opt` | `duckblood_engine_opt` | `[]` (pure) | Pure logical optimizer passes, `OptPassId`, rewrite rules |
-| `engine/core` | `duckblood_engine_core` | least-privilege | Errors, settings, `VerifyModes`/shortcuts, `MemoryPool`, `MorselDispatcher` |
+| `engine/core` | `duckblood_engine_core` | `[]` (pure) | Errors, settings, `VerifyModes`/shortcuts, `MemoryPool`, `MorselDispatcher` |
 | `engine/runtime` | `duckblood_engine_runtime` | `[.Clock, .Fs, .Stdio, .Scheduler]` | Detoxed runtime (5 deps): linear `SpillWriter`/`SpillReader`, object-store helpers |
 | `engine/expr` | `duckblood_engine_expr` | host | Vectorized scalar/agg/window kernels, `StringViewCol`/`Decimal128Col`, TZ/ICU |
 | `engine/sql` | `duckblood_engine` | host | Binder, planner, vectorized execution, `.db`/WAL/MVCC/ART, catalog TVFs, lakehouse |

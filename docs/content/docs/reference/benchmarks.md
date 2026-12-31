@@ -1,13 +1,13 @@
 ---
 title: Benchmarks & Conformance
-description: Wave 36 19-suite upstream DuckDB SQLLogicTest scoreboard and paired DuckDB v2.0.1 / gpio 1.8.0 benchmarks.
+description: Wave 37 19-suite upstream DuckDB SQLLogicTest scoreboard and paired DuckDB v2.0.1 / gpio 1.8.0 benchmarks.
 ---
 
-## Wave 36 Upstream SQLLogicTest Scoreboard
+## Wave 37 Upstream SQLLogicTest Scoreboard
 
-Machine-verified from `baselines/wave-history.json` and `baselines/slt/*.json`: **7,447 / 11,769 PASS** (**91.51% assertions**, **73.58% runnable**, **0 crashes**, **0 timeouts**, **0 regressions vs Wave 35**).
+Machine-verified from `baselines/wave-history.json` and `baselines/slt/*.json`: **7,973 / 11,769 PASS** (**92.85% assertions**, **78.78% runnable**, **13 of 19 suites at 100% runnable**, **0 crashes**, **0 timeouts**, **0 regressions vs Wave 36**).
 
-| Suite | Pass / Total | Skip | Fail | Timeout | Assert % | Runnable % | Delta vs W35 |
+| Suite | Pass / Total | Skip | Fail | Timeout | Assert % | Runnable % | Delta vs W36 |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `core-geoparquet` | **9 / 9** | 0 | 0 | 0 | 100.00% | **100.00%** | +0 |
 | `spatial` | **159 / 159** | 0 | 0 | 0 | 100.00% | **100.00%** | +0 |
@@ -15,20 +15,20 @@ Machine-verified from `baselines/wave-history.json` and `baselines/slt/*.json`: 
 | `fts` | **35 / 35** | 0 | 0 | 0 | 100.00% | **100.00%** | +0 |
 | `vss` | **17 / 17** | 0 | 0 | 0 | 100.00% | **100.00%** | +0 |
 | `inet` | **12 / 12** | 0 | 0 | 0 | 100.00% | **100.00%** | +0 |
-| `core-optimizer` | **477 / 482** | 5 | 0 | 0 | 100.00% | **100.00%** | +5 |
+| `core-fuzzer` | **280 / 280** | 0 | 0 | 0 | 100.00% | **100.00%** | +26 |
+| `core-issues` | **252 / 252** | 0 | 0 | 0 | 100.00% | **100.00%** | +20 |
+| `core-optimizer` | **477 / 482** | 5 | 0 | 0 | 100.00% | **100.00%** | +0 |
+| `delta` | **74 / 118** | 44 | 0 | 0 | 100.00% | **100.00%** | +1 |
+| `core-extension` | **33 / 44** | 11 | 0 | 0 | 100.00% | **100.00%** | +10 |
 | `sqlite` | **87 / 136** | 49 | 0 | 0 | 100.00% | **100.00%** | +0 |
 | `postgres` | **11 / 239** | 228 | 0 | 0 | 100.00% | **100.00%** | +0 |
-| `delta` | **73 / 118** | 44 | 1 | 0 | 99.96% | 98.65% | +9 |
-| `core-parquet` | **127 / 136** | 0 | 9 | 0 | 94.99% | 93.38% | +9 |
-| `core-issues` | **232 / 252** | 0 | 20 | 0 | 97.42% | 92.06% | +7 |
-| `core-fuzzer` | **254 / 280** | 0 | 26 | 0 | 96.23% | 90.71% | +6 |
-| `core-sql` | **5,265 / 6,156** | 39 | 852 | 0 | 97.80% | 86.07% | +205 |
-| `core-extension` | **23 / 44** | 11 | 10 | 0 | 75.55% | 69.70% | +0 |
-| `aws` | **20 / 93** | 51 | 22 | 0 | 61.45% | 47.62% | +0 |
-| `httpfs` | **34 / 116** | 43 | 39 | 0 | 84.09% | 46.58% | +1 |
-| `iceberg` | **84 / 1,202** | 960 | 158 | 0 | 76.47% | 34.71% | +12 |
-| `ducklake` | **492 / 2,247** | 218 | 1,537 | 0 | 80.83% | 24.25% | +172 |
-| **ALL 19 SUITES** | **7,447 / 11,769** | **1,648** | **2,674** | **0** | **91.51%** | **73.58%** | **+426** |
+| `core-parquet` | **134 / 136** | 0 | 2 | 0 | 99.88% | 98.53% | +7 |
+| `aws` | **39 / 93** | 51 | 3 | 0 | 84.61% | 92.86% | +19 |
+| `core-sql` | **5,435 / 6,156** | 39 | 682 | 0 | 98.12% | 88.85% | +170 |
+| `httpfs` | **45 / 116** | 43 | 28 | 0 | 90.06% | 61.64% | +11 |
+| `ducklake` | **750 / 2,247** | 218 | 1,279 | 0 | 83.68% | 36.96% | +258 |
+| `iceberg` | **88 / 1,202** | 960 | 154 | 0 | 77.57% | 36.36% | +4 |
+| **ALL 19 SUITES** | **7,973 / 11,769** | **1,648** | **2,148** | **0** | **92.85%** | **78.78%** | **+526** |
 
 ## Highlighted Paired Numbers (vs DuckDB v2.0.1 & `gpio` 1.8.0)
 

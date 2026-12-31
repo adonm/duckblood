@@ -7,7 +7,7 @@ description: DuckLake, Apache Iceberg v2, Delta Lake, AWS S3/S3 Tables, SQLite, 
 
 - **DuckLake (`ducklake`):** Multi-schema catalog backed by pure-Blood `bsqlite` (ACID WAL) or live PostgreSQL (`pkg/pg`), supporting time travel (`AT (VERSION => ...)`), positional deletes, data inlining, compaction, stats pruning, and CDF.
 - **Apache Iceberg v2 (`iceberg`):** Avro OCF manifest reader/writer, `field_id` schema evolution, partition/min-max bounds pruning, and Amazon S3 Tables ARN catalog resolution (`ATTACH 'arn:aws:s3tables:...' AS s3t (TYPE iceberg)`).
-- **Delta Lake (`delta`):** `_delta_log/*.json` + Parquet checkpoints, stats pruning, time travel, and writer (**73 / 74 runnable** in Wave 36).
+- **Delta Lake (`delta`):** `_delta_log/*.json` + Parquet checkpoints, stats pruning, time travel, and writer (**74 / 74 runnable — 100%** in Wave 37).
 
 ## Cloud, Federated & Analytical Extensions
 
