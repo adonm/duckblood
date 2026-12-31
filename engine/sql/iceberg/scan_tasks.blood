@@ -1,0 +1,834 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave 38: Catalog-Independent `iceberg_scan_tasks(tasks_list)` Executor
+//
+// Executes pre-planned Iceberg scan tasks (from `iceberg_scan_plan(...)` or
+// constructed task structs) with:
+//   - Partition-constant & identity `partition_values` pruning (never opening
+//     pruned Parquet files) + DuckDB `Iceberg` filter-pushdown & executor logs
+//   - Field-ID & `schema.name-mapping.default` column resolution, `initial-default`
+//     materialization, type promotion, and `time` / shredded `variant` normalization
+//   - Task-scoped positional deletes, equality deletes, Puffin deletion vectors,
+//     and per-task `row_filter` residuals
+//   - Per-file virtual columns: `filename`, `file_row_number` (restarting at 0
+//     per file), and v3 `_row_id` (`first_row_id + file_row_number`)
+// ============================================================================
+
+priv fn ice_task_rjson_to_col_val(
+    v: iceberg.RJson,
+    lty: columnar.LogicalType,
+    ice_ty: str,
+) -> columnar.Value {
+    let it_lo = uri_lower(ice_ty.trim())
+    match v {
+        .Null => .Null
+        .Bool(b) => match lty {
+            .Bool => .Bool(b)
+            .Int64 => .Int64(if b { 1i64 } else { 0i64 })
+            _ => .Varchar(if b { "true" } else { "false" })
+        }
+        .Int(iv) => match lty {
+            .Int64 => .Int64(iv)
+            .Float64 => .Float64(iv.to_f64())
+            .Date => .Date(iv)
+            .Timestamp => .Timestamp(iv)
+            .Bool => .Bool(iv != 0i64)
+            _ => .Varchar("$iv")
+        }
+        .Float(fv) => match lty {
+            .Float64 => .Float64(fv)
+            .Int64 => .Int64(fv.to_i64())
+            _ => .Varchar(columnar.Value.Float64(fv).to_display_str())
+        }
+        .Str(sv_ref) => {
+            let sv = sv_ref.clone()
+            let st = sv.trim()
+            if st == "NULL" || st == "null" { return .Null }
+            match lty {
+                .Bool => {
+                    let sl = uri_lower(st)
+                    .Bool(sl == "true" || sl == "1" || sl == "t")
+                }
+                .Int64 => match (try std.num.parse_i64(st)).ok() {
+                    .Some(iv) => .Int64(iv)
+                    .None => .Varchar(move sv)
+                }
+                .Float64 => match (try std.num.parse_f64(st)).ok() {
+                    .Some(fv) => .Float64(fv)
+                    .None => .Varchar(move sv)
+                }
+                .Date => match engine_expr.parse_date_days_ext(st) {
+                    .Some(dd) => .Date(dd)
+                    .None => match (try std.num.parse_i64(st)).ok() {
+                        .Some(dd) => .Date(dd)
+                        .None => .Varchar(move sv)
+                    }
+                }
+                .Timestamp => {
+                    if engine_expr.parse_timestamp_us_str(st) is .Some((us, _)) {
+                        .Timestamp(us)
+                    } else if (try std.num.parse_i64(st)).ok() is .Some(us) {
+                        .Timestamp(us)
+                    } else {
+                        .Varchar(move sv)
+                    }
+                }
+                .Blob => {
+                    if it_lo == "binary" || it_lo.starts_with("fixed[") {
+                        if iceberg_hex_decode_opt(st) is .Some(bs) {
+                            return .Blob(move bs)
+                        }
+                    }
+                    .Blob(std.bytes.of_str(sv))
+                }
+                _ => .Varchar(move sv)
+            }
+        }
+        other => .Varchar(other.encode())
+    }
+}
+
+priv fn ice_task_extract_meta_bytes(task_j: iceberg.RJson) -> Option<Vec<u8>> {
+    match task_j.get("metadata") {
+        .Some(.Str(s)) if !s.trim().is_empty() => .Some(std.bytes.of_str(s.trim()))
+        .Some(obj) => if obj is .Obj(_) { .Some(std.bytes.of_str(obj.encode())) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn ice_task_parse_part_map_obj(
+    obj_opt: Option<iceberg.RJson>,
+    mut out: Map<i64, iceberg.RJson>,
+) {
+    let .Some(ov) = obj_opt else { return }
+    match ov {
+        .Obj(pairs) => {
+            for p in pairs {
+                if (try std.num.parse_i64(p.0.trim())).ok() is .Some(fid) {
+                    out.insert(fid, p.1.clone())
+                }
+            }
+        }
+        .Str(s) if !s.trim().is_empty() => {
+            if parse_duckdb_struct_or_json_object(s.trim()) is .Some(pairs) {
+                for p in pairs {
+                    if (try std.num.parse_i64(p.0.trim())).ok() is .Some(fid) {
+                        let rj: iceberg.RJson = match p.1 {
+                            .Null => .Null
+                            .Bool(b) => .Bool(b)
+                            .Int64(n) => .Int(n)
+                            .Float64(f) => .Float(f)
+                            other => .Str(other.to_display_str())
+                        }
+                        out.insert(fid, move rj)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn ice_task_apply_row_filter_sql(
+    rf_sql: str,
+    schema: columnar.Schema,
+    move ch: columnar.DataChunk,
+) -> columnar.DataChunk {
+    let trimmed = rf_sql.trim()
+    if trimmed.is_empty() || ch.row_count == 0 { return ch }
+    let .Some((rf_arena, rf_expr)) = (try sqlparser.parse_expr_sql(trimmed)).ok() else {
+        return ch
+    }
+    let scope = engine_expr.EvalScope.from_schema(schema, "")
+    let .Some(mask_col) = (try engine_expr.eval_expr_chunk(rf_arena, rf_expr, scope, ch)).ok() else {
+        return ch
+    }
+    let sel = columnar.SelectionVector.with_capacity(ch.row_count)
+    for r in 0..ch.row_count {
+        let keep = match mask_col.get_value(r) {
+            .Bool(b) => b
+            .Int64(n) => n != 0
+            _ => false
+        }
+        if keep { sel.indices.push(r.to_u32()) }
+    }
+    if sel.len() == ch.row_count { return ch }
+    if sel.is_empty() {
+        let empty_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(ch.columns.len())
+        for ci in 0..ch.columns.len() {
+            empty_cols.push(columnar.ColumnVector.with_capacity(ch.columns[ci].ty, 0))
+        }
+        return columnar.DataChunk.from_columns(move empty_cols)
+    }
+    ch.apply_selection(sel)
+}
+
+priv fn ice_task_norm_eq_val_key(v: columnar.Value) -> str {
+    match v {
+        .Null => "\x00NULL"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Int64(n) => "$n"
+        .Float64(f) => {
+            if f.is_nan() { return "NaN" }
+            let iv = f.to_i64()
+            if iv.to_f64() == f { "$iv" } else { columnar.Value.Float64(f).to_display_str() }
+        }
+        .Date(d) => columnar.format_date_days(d)
+        .Timestamp(us) => {
+            // Normalize midnight timestamps to YYYY-MM-DD so DATE <-> TIMESTAMP_NS equality deletes match!
+            let s = columnar.Value.Timestamp(us).to_display_str()
+            if s.len() >= 19 && (s.ends_with(" 00:00:00") || s.ends_with(" 00:00:00.000000") || s.ends_with(" 00:00:00+00")) {
+                let dv: view str = s[0..10]
+                return dv.to_owned()
+            }
+            s
+        }
+        .Varchar(s) => {
+            let st = s.trim()
+            if st.len() >= 19 && (st.ends_with(" 00:00:00") || st.ends_with(" 00:00:00.000000") || st.ends_with(" 00:00:00+00") || st.ends_with("T00:00:00") || st.ends_with("T00:00:00Z")) {
+                let dv: view str = st[0..10]
+                return dv.to_owned()
+            }
+            if (try std.num.parse_f64(st)).ok() is .Some(fv) && !fv.is_nan() && st.contains(".") {
+                let iv = fv.to_i64()
+                if iv.to_f64() == fv { return "$iv" }
+                return columnar.Value.Float64(fv).to_display_str()
+            }
+            s.clone()
+        }
+        other => other.to_display_str()
+    }
+}
+
+priv fn ice_task_collect_all_schema_fids(raw_meta: [u8]) -> Set<i64> {
+    let out: Set<i64> = Set.new()
+    if (try iceberg.RJson.parse(std.text.from_utf8_lossy(raw_meta))).ok() is .Some(mj) {
+        if mj.get("schemas") is .Some(.Arr(schs)) {
+            for sc in schs {
+                if sc.get("fields") is .Some(fs) {
+                    let all_f: Vec<IcebergJsonField> = []
+                    iceberg_collect_nested_schema_fields(fs, mut all_f)
+                    for f in all_f { let _ = out.insert(f.id) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn ice_task_parse_delete_files_arr(opt: Option<iceberg.RJson>) -> (bool, Vec<iceberg.RJson>) {
+    let .Some(v) = opt else { return (false, []) }
+    match v {
+        .Null => (true, [])
+        .Arr(items) => (false, items.clone())
+        .Str(s) => {
+            let tr = s.trim()
+            if tr.is_empty() || tr == "[]" { return (false, []) }
+            if tr == "NULL" || tr == "null" { return (true, []) }
+            if (try iceberg.RJson.parse(tr)).ok() is .Some(.Arr(items)) {
+                return (false, move items)
+            }
+            (false, [])
+        }
+        _ => (false, [])
+    }
+}
+
+priv fn eval_iceberg_scan_tasks_tvf(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    args: [sqlparser.ExprId],
+    named_args: [(str, sqlparser.ExprId)],
+    alias: str,
+    outer_vals: Map<str, columnar.Value>,
+    needs_all_cols: bool,
+    needed_cols: Set<str>,
+    where_opt: Option<sqlparser.ExprId>,
+) -> ScanOutput needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    if args.is_empty() {
+        fail .Bind { message: "iceberg_scan_tasks() requires an argument" }
+    }
+    let call_meta_bytes: Option<Vec<u8>> = .None
+    let call_schema_id: Option<i64> = .None
+    let call_row_filter: Option<str> = .None
+    for na in named_args {
+        let ku = sqlparser.to_upper_ascii(na.0.trim())
+        if ku == "METADATA" {
+            let mv = eval_arg_val_outer(mut eng, arena, na.1, outer_vals)?
+            if !(mv is .Null) {
+                let ms = mv.to_display_str().trim()
+                if !ms.is_empty() && ms != "NULL" && ms != "null" {
+                    call_meta_bytes = .Some(std.bytes.of_str(ms))
+                }
+            }
+        } else if ku == "SCHEMA_ID" {
+            let sv = eval_arg_val_outer(mut eng, arena, na.1, outer_vals)?
+            match sv {
+                .Int64(n) => { call_schema_id = .Some(n) }
+                .Varchar(s) => {
+                    if (try std.num.parse_i64(s.trim())).ok() is .Some(n) {
+                        call_schema_id = .Some(n)
+                    }
+                }
+                _ => {}
+            }
+        } else if ku == "SNAPSHOT_ID" || ku == "SCHEMA" {
+            let _ = eval_arg_val_outer(mut eng, arena, na.1, outer_vals)?
+        } else if ku == "ROW_FILTER" {
+            let rv = eval_arg_val_outer(mut eng, arena, na.1, outer_vals)?
+            if !(rv is .Null) {
+                let rs = rv.to_display_str().trim()
+                if !rs.is_empty() { call_row_filter = .Some(move rs) }
+            }
+        }
+    }
+    let raw_arg = match (try eval_arg_val_outer(mut eng, arena, args[0], outer_vals)).ok() {
+        .Some(.Varchar(s)) => s
+        .Some(.Null) => fail .Bind { message: "Invalid Input Error: iceberg_scan_tasks() argument cannot be NULL" }
+        .Some(other) => other.to_display_str()
+        .None => extract_iceberg_table_arg(mut eng, arena, args[0], outer_vals)?
+    }
+    let trimmed = raw_arg.trim()
+    if !(trimmed.starts_with("[") || trimmed.starts_with("{")) {
+        return scan_iceberg_scan_tasks_tvf(mut eng, raw_arg, alias)?
+    }
+
+    let parsed_root = match try iceberg.RJson.parse(trimmed) {
+        .Ok(j) => move j
+        .Err(_) => return scan_iceberg_scan_tasks_tvf(mut eng, raw_arg, alias)?
+    }
+    let tasks: Vec<iceberg.RJson> = match move parsed_root {
+        .Arr(items) => move items
+        .Obj(pairs) => [.Obj(move pairs)]
+        _ => return scan_iceberg_scan_tasks_tvf(mut eng, raw_arg, alias)?
+    }
+    let qual = if alias.is_empty() { "iceberg_scan_tasks" } else { alias.clone() }
+    if tasks.is_empty() {
+        let empty_sc = columnar.Schema.new([])
+        return ScanOutput {
+            scope: engine_expr.EvalScope.from_schema(empty_sc, qual)
+            chunks: []
+            stats: QueryStats {}
+        }
+    }
+
+    // Validate all tasks upfront (null structs, file_format, record_count, delete_files) & check COUNT(*) fast path
+    let can_meta_count = !needs_all_cols && needed_cols.is_empty() && where_opt.is_none() && call_row_filter.is_none()
+    let total_meta_rows: i64 = 0i64
+    for tk in tasks {
+        if tk is .Null {
+            fail .Bind { message: "Invalid Input Error: iceberg_scan_tasks requires non-NULL task structs" }
+        }
+        let fmt_ok = match tk.get("file_format") {
+            .Some(.Str(fs)) => {
+                let fu = sqlparser.to_upper_ascii(fs.trim())
+                fu == "PARQUET" || fu == "AVRO" || fu == "ORC"
+            }
+            _ => false
+        }
+        if !fmt_ok {
+            fail .Bind { message: "Invalid Input Error: iceberg_scan_tasks task has invalid or NULL file_format" }
+        }
+        let (df_is_null, df_items) = ice_task_parse_delete_files_arr(tk.get("delete_files"))
+        if df_is_null {
+            fail .Bind { message: "Invalid Input Error: input column 'delete_files' cannot be NULL" }
+        }
+        let rc_t: i64 = match tk.get("record_count") {
+            .Some(.Int(rc)) => rc
+            .Some(.Null) | .None => fail .Bind { message: "Invalid Input Error: input column 'record_count' cannot be NULL" }
+            _ => fail .Bind { message: "Invalid Input Error: input column 'record_count' cannot be NULL" }
+        }
+        if rc_t < 0i64 {
+            fail .Bind { message: "Invalid Input Error: record_count cannot be negative" }
+        }
+        let has_rf_t = match tk.get("row_filter") { .Some(.Str(rf)) => !rf.trim().is_empty(), _ => false }
+        if !df_items.is_empty() || has_rf_t {
+            can_meta_count = false
+        } else if can_meta_count {
+            if total_meta_rows > 9_223_372_036_854_775_807i64 - rc_t {
+                can_meta_count = false
+            } else {
+                total_meta_rows += rc_t
+            }
+        }
+    }
+    if can_meta_count {
+        let out_c: Vec<columnar.DataChunk> = if total_meta_rows > 0i64 {
+            [columnar.DataChunk { columns: [], row_count: total_meta_rows.to_u64() }]
+        } else { [] }
+        return ScanOutput {
+            scope: engine_expr.EvalScope.from_schema(columnar.Schema.new([]), qual)
+            chunks: move out_c
+            stats: QueryStats { cols_total: 0, cols_projected: 0 }
+        }
+    }
+
+    // Parse schema & metadata from the first task or call-level context
+    let first_meta_opt: Option<Vec<u8>> = match ice_task_extract_meta_bytes(tasks[0]) {
+        .Some(mb) => .Some(move mb)
+        .None => match call_meta_bytes {
+            .Some(cb) => .Some(cb.clone())
+            .None => .None
+        }
+    }
+    let .Some(first_meta_bytes) = first_meta_opt else {
+        fail .Bind { message: "Invalid Input Error: metadata and schema_id cannot be NULL" }
+    }
+    let first_cur = std.json.Cursor.new(first_meta_bytes.view_of())
+    let first_sid_opt: Option<i64> = match tasks[0].get("schema_id") {
+        .Some(.Int(si)) => .Some(si)
+        _ => call_schema_id
+    }
+    let fver = (try first_cur.i64_or("format-version", 2)).ok() ?? 2
+    let jfields = iceberg_parse_schema_fields_json(first_cur, first_sid_opt)
+    let pfields = iceberg_parse_partition_specs_json(first_cur)
+    let (has_nm, nm_map) = iceberg_parse_name_mapping_json(first_meta_bytes.view_of())
+    let all_hist_fids = ice_task_collect_all_schema_fids(first_meta_bytes.view_of())
+
+    let col_defs: Vec<columnar.ColumnDef> = Vec.with_capacity(jfields.len() + 3)
+    for jf in jfields {
+        col_defs.push(columnar.ColumnDef { name: jf.name.clone(), ty: jf.logical_type })
+    }
+    let out_schema = columnar.Schema.new(move col_defs)
+    disambiguate_iceberg_schema_names(mut out_schema)
+    let base_len = out_schema.len()
+
+    let eff_needed = needed_cols.clone()
+    if where_opt is .Some(w_id) {
+        if expr_refs_ident_up(arena, w_id, "FILENAME", 0u32) { let _ = eff_needed.insert("FILENAME") }
+        if expr_refs_ident_up(arena, w_id, "FILE_ROW_NUMBER", 0u32) { let _ = eff_needed.insert("FILE_ROW_NUMBER") }
+        if expr_refs_ident_up(arena, w_id, "_ROW_ID", 0u32) { let _ = eff_needed.insert("_ROW_ID") }
+    }
+    let want_row_id = fver >= 3 && eff_needed.contains("_ROW_ID")
+    let want_filename = out_schema.find_column("filename").is_none() && eff_needed.contains("FILENAME")
+    let want_frn = out_schema.find_column("file_row_number").is_none() && eff_needed.contains("FILE_ROW_NUMBER")
+    if want_row_id { out_schema.columns.push(columnar.ColumnDef { name: "_row_id", ty: .Int64 }) }
+    if want_filename { out_schema.columns.push(columnar.ColumnDef { name: "filename", ty: .Varchar }) }
+    if want_frn { out_schema.columns.push(columnar.ColumnDef { name: "file_row_number", ty: .Int64 }) }
+
+    let jf_by_up: Map<str, IcebergJsonField> = Map.new()
+    let jf_by_id: Map<i64, IcebergJsonField> = Map.new()
+    let fid_to_out_col: Map<i64, u64> = Map.new()
+    for i in 0..jfields.len() {
+        jf_by_up.insert(sqlparser.to_upper_ascii(jfields[i].name), jfields[i].clone())
+        jf_by_id.insert(jfields[i].id, jfields[i].clone())
+        fid_to_out_col.insert(jfields[i].id, i)
+    }
+
+    let scan_preds: Vec<IceSimplePred> = []
+    if where_opt is .Some(w_id) {
+        ice_prn_extract_preds(arena, w_id, mut scan_preds)
+    }
+
+    let multi_raw = sqlparser.to_upper_ascii((eng.settings.lookup("ICEBERG_ENABLE_MULTI_FILE_SCAN_TASKS") ?? "true").trim())
+    let multi_enabled = multi_raw != "FALSE" && multi_raw != "0" && multi_raw != "OFF"
+    let log_ts = std.sys.Clock.wall().ns / 1000i64
+
+    let has_any_dels_all = false
+    let first_rf_seen: Option<str> = .None
+    let all_same_rf = true
+
+    let out_chunks: Vec<columnar.DataChunk> = []
+    let kept_tasks: u64 = 0
+    let pruned_tasks: u64 = 0
+    let rg_scanned: u64 = 0
+
+    for ti in 0..tasks.len() {
+        let task = tasks[ti]
+        let raw_fp = match task.get("file_path") { .Some(.Str(s)) => s, _ => "" }
+        if raw_fp.is_empty() { continue }
+        let spec_id: i64 = match task.get("partition_spec_id") { .Some(.Int(si)) => si, _ => 0i64 }
+        let first_rid: i64 = match task.get("first_row_id") { .Some(.Int(fr)) => fr, _ => 0i64 }
+        let row_filter_s: str = match task.get("row_filter") {
+            .Some(.Str(rf)) if !rf.trim().is_empty() => rf.clone()
+            _ => match call_row_filter { .Some(crf) => crf.clone(), .None => "" }
+        }
+
+        // Build per-task partition constants map (source_field_id -> Value)
+        let part_consts: Map<i64, columnar.Value> = Map.new()
+        let raw_pc: Map<i64, iceberg.RJson> = Map.new()
+        ice_task_parse_part_map_obj(task.get("partition_constants"), mut raw_pc)
+        for src_id in raw_pc.keys_view() {
+            if raw_pc.get_view(src_id) is .Some(rv) {
+                if jf_by_id.get_view(src_id) is .Some(jf) {
+                    part_consts.insert(src_id, ice_task_rjson_to_col_val(rv, jf.logical_type, jf.ice_type))
+                }
+            }
+        }
+        let raw_pv: Map<i64, iceberg.RJson> = Map.new()
+        ice_task_parse_part_map_obj(task.get("partition_values"), mut raw_pv)
+        for pf_id in raw_pv.keys_view() {
+            if raw_pv.get_view(pf_id) is .Some(rv) {
+                for pf in pfields {
+                    if pf.spec_id == spec_id && pf.field_id == pf_id && uri_lower(pf.transform.trim()) == "identity" {
+                        if jf_by_id.get_view(pf.source_id) is .Some(jf) {
+                            if !part_consts.contains(pf.source_id) {
+                                part_consts.insert(pf.source_id, ice_task_rjson_to_col_val(rv, jf.logical_type, jf.ice_type))
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+
+        // Partition-constant filter pushdown: skip opening pruned Parquet files
+        if !scan_preds.is_empty() {
+            let task_pruned = for pr in scan_preds {
+                let col_key = pr.col_up.clone()
+                if (try col_key.find(".")).ok() is .Some(dp) && dp + 1 < col_key.len() {
+                    let tail: view str = col_key[(dp + 1)..col_key.len()]
+                    col_key = tail.to_owned()
+                }
+                let .Some(jf) = jf_by_up.get_view(col_key) else { continue }
+                if part_consts.get_view(jf.id) is .Some(pv) {
+                    let is_n = pv is .Null
+                    let pvo = pv.to_owned()
+                    let lo_o: Option<columnar.Value> = if is_n { .None } else { .Some(pvo.clone()) }
+                    let hi_o: Option<columnar.Value> = if is_n { .None } else { .Some(pvo) }
+                    if ice_prn_range_pruned(lo_o, hi_o, is_n, is_n, pr) {
+                        break true
+                    }
+                }
+            } else { false }
+            if task_pruned {
+                pruned_tasks += 1
+                continue
+            }
+        }
+        kept_tasks += 1
+        match first_rf_seen {
+            .None => { first_rf_seen = .Some(row_filter_s.clone()) }
+            .Some(prev_rf) => { if prev_rf != row_filter_s { all_same_rf = false } }
+        }
+
+        // Load task-scoped delete files (positional, equality, puffin DV)
+        let file_pos_dels: Set<i64> = Set.new()
+        let eq_deletes: Vec<(Vec<i64>, Set<str>)> = []
+        let (_, dfiles_list) = ice_task_parse_delete_files_arr(task.get("delete_files"))
+        if !dfiles_list.is_empty() {
+            has_any_dels_all = true
+            for df in dfiles_list {
+                let df_fp = match df.get("file_path") { .Some(.Str(s)) => s, _ => "" }
+                if df_fp.is_empty() { continue }
+                let df_ct = match df.get("content") { .Some(.Int(c)) => c, _ => 1i64 }
+                let df_fmt = match df.get("file_format") { .Some(.Str(s)) => sqlparser.to_upper_ascii(s.trim()), _ => "PARQUET" }
+                if df_ct == 1 && (df_fmt == "PUFFIN" || uri_lower(df_fp).ends_with(".puffin")) {
+                    let c_off = match df.get("content_offset") { .Some(.Int(v)) => v, _ => 4i64 }
+                    let c_sz = match df.get("content_size_in_bytes") { .Some(.Int(v)) => v, _ => 0i64 }
+                    if c_sz > 0 {
+                        if (try eng.cache.read_all(df_fp)).ok() is .Some(dv_raw) {
+                            let dpos = w28_decode_puffin_dv_strict(dv_raw.view_of(), c_off, c_sz)?
+                            for p in dpos { let _ = file_pos_dels.insert(p) }
+                        }
+                    }
+                } else if df_ct == 1 {
+                    if (try formats.read_parquet_ranged(eng.cache, df_fp, [], [])).ok() is .Some(dpq) {
+                        let ref_df = match df.get("referenced_data_file") { .Some(.Str(s)) => s, _ => "" }
+                        for dch in dpq.chunks {
+                            if dch.columns.len() >= 2 {
+                                for r in 0..dch.row_count {
+                                    let fp_v = dch.columns[0].get_value(r).to_display_str()
+                                    let pos_v = match dch.columns[1].get_value(r) { .Int64(p) => p, _ => -1i64 }
+                                    if pos_v >= 0 && (fp_v.is_empty() || iceberg_path_matches(fp_v, raw_fp) || (!ref_df.is_empty() && iceberg_path_matches(ref_df, raw_fp))) {
+                                        let _ = file_pos_dels.insert(pos_v)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if df_ct == 2 {
+                    let eq_ids: Vec<i64> = []
+                    if df.get("equality_ids") is .Some(.Arr(eids)) {
+                        for ev in eids {
+                            if ev is .Int(eid_v) { eq_ids.push(eid_v) }
+                        }
+                    }
+                    if !eq_ids.is_empty() {
+                        for eid_chk in eq_ids {
+                            if !all_hist_fids.is_empty() && !all_hist_fids.contains(eid_chk) {
+                                fail .Bind { message: "Invalid Input Error: Equality delete file '$df_fp' references field id $eid_chk, but no table schema contains that field" }
+                            }
+                        }
+                        if (try formats.read_parquet_ranged(eng.cache, df_fp, [], [])).ok() is .Some(dpq) {
+                            let dfoot_opt = (try formats.read_parquet_footer(eng.cache, df_fp)).ok()
+                            let eq_col_idx: Vec<Option<u64>> = []
+                            for eid in eq_ids {
+                                let found: Option<u64> = .None
+                                if dfoot_opt is .Some((df_f, _, _)) {
+                                    for li in 0..df_f.leaves.len() {
+                                        if df_f.leaves[li].field_id.to_i64() == eid && li < dpq.schema.len() {
+                                            found = .Some(li)
+                                            break
+                                        }
+                                    }
+                                }
+                                if found.is_none() {
+                                    if jf_by_id.get_view(eid) is .Some(ejf) {
+                                        for li in 0..dpq.schema.len() {
+                                            if sqlparser.to_upper_ascii(dpq.schema.columns[li].name) == sqlparser.to_upper_ascii(ejf.name) {
+                                                found = .Some(li)
+                                                break
+                                            }
+                                        }
+                                    }
+                                }
+                                eq_col_idx.push(found)
+                            }
+                            let key_set: Set<str> = Set.new()
+                            for dch in dpq.chunks {
+                                for r in 0..dch.row_count {
+                                    let kb = std.bytes.Bytes.new()
+                                    for ki in 0..eq_col_idx.len() {
+                                        if ki > 0 { kb.push_byte('\x1f') }
+                                        match eq_col_idx[ki] {
+                                            .Some(ci) if ci < dch.columns.len() => {
+                                                let v = dch.columns[ci].get_value(r)
+                                                kb.push_str(ice_task_norm_eq_val_key(v))
+                                            }
+                                            _ => kb.push_str("\x00NULL")
+                                        }
+                                    }
+                                    let _ = key_set.insert(kb.to_str() ?? "")
+                                }
+                            }
+                            if !key_set.is_empty() {
+                                eq_deletes.push((move eq_ids, move key_set))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Read task Parquet file
+        let (pfoot, _, _) = try {
+            formats.read_parquet_footer(eng.cache, raw_fp)?
+        } catch {
+            e => fail .Format(e)
+        }
+        let pq = try {
+            formats.read_parquet_ranged(eng.cache, raw_fp, [], [])?
+        } catch {
+            e => fail .Format(e)
+        }
+        rg_scanned += if pq.row_groups_total > 0 { pq.row_groups_total } else { 1 }
+
+        // Resolve output columns against Parquet schema (field_id -> name-mapping -> fallback)
+        let col_map: Vec<Option<u64>> = Vec.with_capacity(out_schema.len())
+        for i in 0..out_schema.len() {
+            if i >= base_len {
+                col_map.push(.None)
+                continue
+            }
+            let fid = if i < jfields.len() { jfields[i].id } else { -1i64 }
+            let orig_name = if i < jfields.len() { jfields[i].name } else { out_schema.columns[i].name }
+            col_map.push(iceberg_resolve_parquet_col_idx(pfoot, pq.schema, fid, orig_name, has_nm, nm_map))
+        }
+
+        let row_offset: i64 = 0
+        for ch in pq.chunks {
+            let rc = ch.row_count
+            let aligned_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(out_schema.len())
+            for i in 0..out_schema.len() {
+                if i >= base_len {
+                    let vname = out_schema.columns[i].name
+                    if vname == "file_row_number" {
+                        let rv = columnar.ColumnVector.with_capacity(.Int64, rc)
+                        for r in 0..rc { rv.push_i64(row_offset + r.to_i64()) }
+                        aligned_cols.push(move rv)
+                    } else if vname == "_row_id" {
+                        let rv = columnar.ColumnVector.with_capacity(.Int64, rc)
+                        for r in 0..rc { rv.push_i64(first_rid + row_offset + r.to_i64()) }
+                        aligned_cols.push(move rv)
+                    } else if vname == "filename" {
+                        aligned_cols.push(columnar.ColumnVector.constant(.Varchar(raw_fp.clone()), rc))
+                    } else {
+                        aligned_cols.push(columnar.ColumnVector.constant(.Int64(0), rc))
+                    }
+                    continue
+                }
+                let tgt_ty = out_schema.columns[i].ty
+                let fid = if i < jfields.len() { jfields[i].id } else { -1i64 }
+                match col_map[i] {
+                    .Some(pci) if pci < ch.columns.len() => {
+                        let src_col = ch.columns[pci]
+                        let is_ice_time = i < jfields.len() && jfields[i].ice_type == "time"
+                        let is_ice_var = i < jfields.len() && jfields[i].ice_type == "variant"
+                        if src_col.ty == tgt_ty && !is_ice_time && !is_ice_var {
+                            aligned_cols.push(src_col.clone())
+                        } else if is_ice_time && (src_col.ty is .Varchar) {
+                            let cv = columnar.ColumnVector.with_capacity(.Varchar, rc)
+                            for r in 0..rc {
+                                match src_col.get_value(r) {
+                                    .Null => cv.push_null()
+                                    .Varchar(sv) => {
+                                        if sv.ends_with("+00") && sv.len() > 3 {
+                                            let tv: view str = sv[0..(sv.len() - 3)]
+                                            cv.push_str(tv.to_owned())
+                                        } else {
+                                            cv.push_str(move sv)
+                                        }
+                                    }
+                                    other => cv.push_str(other.to_display_str())
+                                }
+                            }
+                            aligned_cols.push(move cv)
+                        } else if is_ice_var && (src_col.ty is .Varchar) {
+                            let cv = columnar.ColumnVector.with_capacity(.Varchar, rc)
+                            for r in 0..rc {
+                                match src_col.get_value(r) {
+                                    .Null => cv.push_null()
+                                    .Varchar(sv) => match iceberg_unwrap_shredded_variant_json(sv) {
+                                        .Some(uv) => cv.push_str(move uv)
+                                        .None => cv.push_null()
+                                    }
+                                    other => cv.push_str(other.to_display_str())
+                                }
+                            }
+                            aligned_cols.push(move cv)
+                        } else {
+                            let cv = columnar.ColumnVector.with_capacity(tgt_ty, rc)
+                            for r in 0..rc {
+                                let v = src_col.get_value(r)
+                                if v is .Null {
+                                    cv.push_null()
+                                } else {
+                                    match tgt_ty {
+                                        .Varchar => cv.push_str(v.to_display_str())
+                                        .Float64 => match v {
+                                            .Int64(iv) => cv.push_f64(iv.to_f64())
+                                            .Float64(fv) => cv.push_f64(fv)
+                                            _ => cv.push_null()
+                                        }
+                                        .Int64 => match v {
+                                            .Int64(iv) => cv.push_i64(iv)
+                                            .Bool(bv) => cv.push_i64(if bv { 1 } else { 0 })
+                                            _ => cv.push_null()
+                                        }
+                                        _ => cv.push_value(v)
+                                    }
+                                }
+                            }
+                            aligned_cols.push(move cv)
+                        }
+                    }
+                    _ => {
+                        let cv = columnar.ColumnVector.with_capacity(tgt_ty, rc)
+                        if part_consts.get_view(fid) is .Some(pv) {
+                            let pvo = pv.to_owned()
+                            for _ in 0..rc { cv.push_value(pvo) }
+                        } else if i < jfields.len() && jfields[i].initial_default is .Some(dv) {
+                            for _ in 0..rc { cv.push_value(dv) }
+                        } else {
+                            for _ in 0..rc { cv.push_null() }
+                        }
+                        aligned_cols.push(move cv)
+                    }
+                }
+            }
+            let full_ch = columnar.DataChunk.from_columns(move aligned_cols)
+            let has_dels = !file_pos_dels.is_empty() || !eq_deletes.is_empty()
+            let post_del_ch = if !has_dels {
+                move full_ch
+            } else {
+                let sel = columnar.SelectionVector.with_capacity(rc)
+                for r in 0..rc {
+                    let gpos = row_offset + r.to_i64()
+                    if file_pos_dels.contains(gpos) { continue }
+                    let eq_deleted = for eqd in eq_deletes {
+                        let kb = std.bytes.Bytes.new()
+                        for ki in 0..eqd.0.len() {
+                            if ki > 0 { kb.push_byte('\x1f') }
+                            let target_eid = eqd.0[ki]
+                            let cell_v: columnar.Value = match fid_to_out_col.lookup(target_eid) {
+                                .Some(oci) if oci < full_ch.columns.len() => full_ch.columns[oci].get_value(r)
+                                _ => match iceberg_resolve_parquet_col_idx(pfoot, pq.schema, target_eid, "", has_nm, nm_map) {
+                                    .Some(raw_ci) if raw_ci < ch.columns.len() => ch.columns[raw_ci].get_value(r)
+                                    _ => .Null
+                                }
+                            }
+                            kb.push_str(ice_task_norm_eq_val_key(cell_v))
+                        }
+                        if eqd.1.contains(kb.to_str() ?? "") { break true }
+                    } else {
+                        false
+                    }
+                    if !eq_deleted {
+                        sel.indices.push(r.to_u32())
+                    }
+                }
+                if sel.is_empty() {
+                    let ec: Vec<columnar.ColumnVector> = Vec.with_capacity(full_ch.columns.len())
+                    for ci in 0..full_ch.columns.len() {
+                        ec.push(columnar.ColumnVector.with_capacity(full_ch.columns[ci].ty, 0))
+                    }
+                    columnar.DataChunk.from_columns(move ec)
+                } else {
+                    full_ch.apply_selection(sel)
+                }
+            }
+            let final_ch = if !row_filter_s.is_empty() {
+                ice_task_apply_row_filter_sql(row_filter_s, out_schema, move post_del_ch)
+            } else {
+                move post_del_ch
+            }
+            if final_ch.row_count > 0 {
+                out_chunks.push(move final_ch)
+            }
+            row_offset += rc.to_i64()
+        }
+    }
+
+    if eng.logging_enabled {
+        if !scan_preds.is_empty() {
+            eng.logs.push(LogEntry {
+                timestamp_us: log_ts
+                log_type: "Iceberg"
+                log_level: "INFO"
+                message: "Iceberg scan tasks filter pushdown kept $kept_tasks of ${tasks.len()} data files"
+            })
+        }
+        if multi_enabled && kept_tasks > 1 && !has_any_dels_all && all_same_rf {
+            eng.logs.push(LogEntry {
+                timestamp_us: log_ts
+                log_type: "Iceberg"
+                log_level: "DEBUG"
+                message: "Iceberg scan tasks executor mode=multi_file task_count=$kept_tasks"
+            })
+        } else if kept_tasks > 0 {
+            for _ in 0..kept_tasks {
+                eng.logs.push(LogEntry {
+                    timestamp_us: log_ts
+                    log_type: "Iceberg"
+                    log_level: "DEBUG"
+                    message: "Iceberg scan tasks executor mode=single_file task_count=1"
+                })
+            }
+        }
+    }
+
+    let qk = Engine.table_key(qual)
+    for ci in 0..jfields.len() {
+        if ci < base_len {
+            let cu = sqlparser.to_upper_ascii(out_schema.columns[ci].name)
+            iceberg_set_table_coltype(mut eng, qk, cu, jfields[ci].sql_type.clone())
+            eng.iceberg.last_coltypes.insert(cu, jfields[ci].sql_type.clone())
+        }
+    }
+    ScanOutput {
+        scope: engine_expr.EvalScope.from_schema(out_schema, qual)
+        chunks: move out_chunks
+        stats: QueryStats {
+            row_groups_total: rg_scanned + pruned_tasks
+            row_groups_pruned: pruned_tasks
+            cols_total: out_schema.len()
+            cols_projected: out_schema.len()
+        }
+    }
+}
