@@ -1,6 +1,6 @@
 # DuckBlood Architecture
 
-DuckBlood is a **100% pure-Blood (`v0.0.26`), zero-`unsafe`, zero-FFI** vectorized columnar SQL OLAP, geospatial (**GEOS/PROJ/MVT + GeoParquet 2.0/1.1 / `gpio` + Tier 1 GDAL/OGR drivers**), full-text search (**BM25**), vector search (**HNSW/VSS**), and lakehouse (**DuckLake, Apache Iceberg, Delta Lake, SQLite, PostgreSQL, AWS S3/S3 Tables**) analytical engine, paired with a `pgvs3`-inspired immutable S3-FIFO + NVMe object-caching data plane.
+DuckBlood is a **100% pure-Blood (`v0.0.28`), zero-`unsafe`, zero-FFI** vectorized columnar SQL OLAP, geospatial (**GEOS/PROJ/MVT + GeoParquet 2.0/1.1 / `gpio` + Tier 1 GDAL/OGR drivers**), full-text search (**BM25**), vector search (**HNSW/VSS**), and lakehouse (**DuckLake, Apache Iceberg, Delta Lake, SQLite, PostgreSQL, AWS S3/S3 Tables**) analytical engine, paired with a `pgvs3`-inspired immutable S3-FIFO + NVMe object-caching data plane.
 
 ---
 
@@ -23,7 +23,7 @@ DuckBlood is a **100% pure-Blood (`v0.0.26`), zero-`unsafe`, zero-FFI** vectoriz
 
 ## 2. Blood-Native Capability, Service & Package Model
 
-DuckBlood aligns its workspace boundaries with Blood `v0.0.26`'s capability system (`caps` / `test_caps` / `grants` in `package.blood` and `workspace.blood`), service/layer effects (`needs { S }` / `provide { L }`), and static governance (`bandage v0.2.0` + `xtask arch-check`).
+DuckBlood aligns its workspace boundaries with Blood `v0.0.28`'s capability system (`caps` / `test_caps` / `grants` in `package.blood` and `workspace.blood`), service/layer effects (`needs { S }` / `provide { L }`), and static governance (`bandage v0.3.2` + `xtask arch-check`).
 
 ### Current Workspace Layout (Wave 36 — 17 Blood Packages + Go Driver, 567k LOC, 819 Files)
 
@@ -50,7 +50,7 @@ DuckBlood aligns its workspace boundaries with Blood `v0.0.26`'s capability syst
 ### Automated Architectural Governance
 
 - **File-level monoliths eliminated (`xtask arch-check`)**: Every non-test `.blood` file is capped at **`<= 1,200` LOC** (**0 legacy monoliths** remaining as of Wave A/35/36, down from 39 monoliths / 328k LOC in Wave 33). `arch-check` also forbids wave-numbered filenames (`*_wNN*.blood`), forbids Postgres protocol-smuggling literals, and monotonically ratchets legacy `__MAGIC__` settings keys.
-- **DAG & dependency governance (`bandage v0.2.0` + `bandage.toml`)**: `package-cycle`, `boundary-violation`, `unused-dependency`, and `unlisted-dependency` are hard **errors**. `engine/types`, `engine/fts`, `engine/plan`, `engine/opt`, and `engine/core` are enforced leaf layers free of extension crates and upper adapters; `bsqlite` is isolated strictly to `adapters/sqlite_ext`.
+- **DAG & dependency governance (`bandage v0.3.2` + `bandage.toml`)**: `package-cycle`, `boundary-violation`, `unused-dependency`, and `unlisted-dependency` are hard **errors**. `engine/types`, `engine/fts`, `engine/plan`, `engine/opt`, and `engine/core` are enforced leaf layers free of extension crates and upper adapters; `bsqlite` is isolated strictly to `adapters/sqlite_ext`.
 - **Blood-Aligned Package Extraction (Next Architectural Phase)**: While file-level monoliths are solved, **`engine/sql` (~370k LOC, 484 files)** and **`engine/expr` (~124k LOC, 166 files)** remain large compilation units and over-broad capability domains. Following Blood's package-boundary principle (*give each leaf its own `package.blood` at a capability, FFI, optional-dependency, architecture, or format/codec/driver boundary*), Wave 37+ extracts pure (`caps: []`) and capability-bounded packages:
 
 ```mermaid
@@ -80,7 +80,7 @@ flowchart TD
 2. **1:1 Package-to-Namespace & Blood Lexicon Hygiene**: Separate `engine/core` and `engine/runtime` into distinct namespaces (retiring the shared `engine_core` namespace), migrate layer names to Blood's `Service.Impl` convention (`ObjectStore.Live`, `HostExt.Live`, `HostExt.Fake`), and prepare packages for `"lexicon": true` in `blood-lint.json`.
 3. **First-class Capability Services (`service` / `layer`)**: Promote `CatalogConn`, `SecretStore`, `VfsRouter`, and `WalStore` into `pub shareable service` interfaces with `.Live` / `.Memory` / `.Sim` layers so `Engine` stops carrying host state or `__MAGIC__` string keys.
 4. **Linear Resource Lifecycles & `errdefer`**: Extend the linear handle pattern (`SpillWriter`, `SqliteCatalogHandle`) to `MemoryReservation`, `TxGuard`/`MvccSnapshot`, `WalWriter`, `DbFileHandle`, and `Cursor` with `defer`/`errdefer` unwinding so leaked reservations, transactions, or fds fail to compile.
-5. **Blood `0.0.26` Memory & Kernel Primitives**: Adopt `provide { std.mem.Arena }` for per-statement/morsel scratch, `std.sync.CachePadded<T>` / `@align(128)` on hot atomics (`MorselDispatcher`, `MemoryPool`), `@derive(std.SoA)` for columnar operator state, expanded `std.simd.*` (two-`u8x32` + `boolx32.bitmask()` on x86-64-v3) with 3-line `// Kernel:` / `// Reference:` / `// Test:` headers, and native `std.sys.Uring` (falling back to `std.sys.Poll`) + `std.sys.caps_snapshot()` + `std.os.SyncMode`.
+5. **Blood `0.0.28` Memory & Kernel Primitives**: Adopt `provide { std.mem.Arena }` for per-statement/morsel scratch, `std.sync.CachePadded<T>` / `@align(128)` on hot atomics (`MorselDispatcher`, `MemoryPool`), `@derive(std.SoA)` for columnar operator state, expanded `std.simd.*` (two-`u8x32` + `boolx32.bitmask()` on x86-64-v3) with 3-line `// Kernel:` / `// Reference:` / `// Test:` headers, and native `std.sys.Uring` (falling back to `std.sys.Poll`) + `std.sys.caps_snapshot()` + `std.os.SyncMode`.
 
 ---
 

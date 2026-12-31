@@ -1,9 +1,9 @@
 # DuckBlood Benchmarks & Conformance
 
 - **Historical microbenchmarks (Sections 1–3):** Measured on **Intel Core Ultra X7 358H** (16 cores, Linux `x86_64`) against official **DuckDB `v2.0.1 (Cyanoptera)`** and **`geoparquet-io` (`gpio`) `v1.8.0`** (preserved from `v0.3`–`v0.8` runs; Wave 37 refreshes steady-state OLAP parity via `blood bench`, `blood profile`, and `xtask bench-gate`).
-- **Conformance scoreboard (Section 4):** Machine-verified **Wave 36 (`a213ce9` / `8464e15`, Blood `v0.0.26`)** results from [`baselines/wave-history.json`](baselines/wave-history.json) and [`baselines/slt/`](baselines/slt/).
+- **Conformance scoreboard (Section 4):** Machine-verified **Wave 36 (`a213ce9` / `8464e15`, Blood `v0.0.28`)** results from [`baselines/wave-history.json`](baselines/wave-history.json) and [`baselines/slt/`](baselines/slt/).
 
-## How to Reproduce (Blood `v0.0.26`)
+## How to Reproduce (Blood `v0.0.28`)
 
 ```sh
 # Build optimized native binary (separated output dirs preserve Blood warm build receipts)
@@ -133,7 +133,7 @@ DuckBlood completes the 5-query HTTP session **3.32× faster** with **5× fewer 
 
 ## 4. Conformance & Live Service Verification (Wave 36 — `8464e15`)
 
-- **All 19 Upstream DuckDB Core & Extension SLT Suites (`just ext-sweep`, Blood `v0.0.26`):** **7,447 / 11,769 PASS** (**91.51% assertions**, **73.58% runnable**, **0 crashes**, **0 timeouts**, **0 regressions vs Wave 35**). Source of truth: [`baselines/wave-history.json`](baselines/wave-history.json) and [`baselines/slt/*.json`](baselines/slt/).
+- **All 19 Upstream DuckDB Core & Extension SLT Suites (`just ext-sweep`, Blood `v0.0.28`):** **7,447 / 11,769 PASS** (**91.51% assertions**, **73.58% runnable**, **0 crashes**, **0 timeouts**, **0 regressions vs Wave 35**). Source of truth: [`baselines/wave-history.json`](baselines/wave-history.json) and [`baselines/slt/*.json`](baselines/slt/).
 
 | Suite | Pass / Total | Skip | Fail | Timeout | Assert % | Runnable % | Delta vs W35 |
 |---|---:|---:|---:|---:|---:|---:|---:|

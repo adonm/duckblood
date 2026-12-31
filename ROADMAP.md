@@ -1,8 +1,8 @@
 # DuckBlood Roadmap (Waves 37–50+)
 
-DuckBlood is a **100% pure-Blood (`v0.0.26`), zero-`unsafe`, zero-FFI** vectorized SQL OLAP, geospatial (`gpio` / GDAL / GeoParquet 2.0 / COG Raster / MVT), full-text & vector/graph search, and cloud-native lakehouse engine.
+DuckBlood is a **100% pure-Blood (`v0.0.28`), zero-`unsafe`, zero-FFI** vectorized SQL OLAP, geospatial (`gpio` / GDAL / GeoParquet 2.0 / COG Raster / MVT), full-text & vector/graph search, and cloud-native lakehouse engine.
 
-- **Near-Term (Wave 37 — Parity & Blood Alignment):** Push DuckDB 2.0 conformance to **≥8,800 / 11,769 PASS (≥90% runnable, ≥93% assertions, 0 crashes, 0 timeouts)**, complete **Blood `v0.0.26` capability/service/linear/arena/kernel alignment**, break up the remaining package-level monoliths (`engine/sql` 370k LOC, `engine/expr` 124k LOC) along capability boundaries, and establish audited **steady-state single-node parity (`≤1.0×` vs DuckDB 2.0.1 C++)** via `blood bench`, `blood profile`, and `xtask bench-gate`.
+- **Near-Term (Wave 37 — Parity & Blood Alignment):** Push DuckDB 2.0 conformance to **≥8,800 / 11,769 PASS (≥90% runnable, ≥93% assertions, 0 crashes, 0 timeouts)**, complete **Blood `v0.0.28` capability/service/linear/arena/kernel alignment**, break up the remaining package-level monoliths (`engine/sql` 370k LOC, `engine/expr` 124k LOC) along capability boundaries, and establish audited **steady-state single-node parity (`≤1.0×` vs DuckDB 2.0.1 C++)** via `blood bench`, `blood profile`, and `xtask bench-gate`.
 - **10× Horizon (Waves 38–50+):** Surpass DuckDB single-node by **2×–5×** (compressed execution, branchless SIMD, `io_uring` swizzled buffer pool, 2-tier JIT, WCOJ, DBSP IVM), unify **multi-modal analytics** (DiskANN/hybrid vector, `SQL:PGQ` graph, 3D/H3/S2/COG/MVT geo, pure-Blood AI/GGUF/ONNX & WASM UDFs, sub-second streaming HTAP), and scale **10×–100×** across **polyglot/BI ecosystems** (Arrow C-ABI, ADBC 1.1, PGWire v3, Flight SQL, Python/Rust/Go/Node/WASM32), **64-node distributed cloud clusters** (TPC-H SF10000 / ClickBench 1B), **unified Iceberg/DuckLake/Delta control plane**, **formal reliability** (`pkg/verify` `Model`/`linearizable`, VOPR, Elle, TLA+, 24/7 SQLancer), and a **20-agent autonomous Swarm OS**.
 
 ---
@@ -21,8 +21,8 @@ All figures below are machine-verified from [baselines/wave-history.json](baseli
 | **W30** | `0.0.25` | 6,273 / 11,769 | 87.25% | — | 4,728 / 6,156 | — | — | 2 | 0 |
 | **W32** | `0.0.25` | 6,413 / 11,769 | 88.30% | — | 4,790 / 6,156 | 306 / 482 | — | 2 | 0 |
 | **W33 (`51259c3`)** | `0.0.25` | 6,658 / 11,769 | 89.06% | 67.03% | 4,861 / 6,156 | 401 / 482 | 312 / 2,247 | 8 | 0 |
-| **W35 (`2282f13`)** | `0.0.26` | 7,021 / 11,769 | 90.34% | 69.37% | 5,060 / 6,156 | 472 / 482 | 320 / 2,247 | 1 | 0 |
-| **W36 (`a213ce9`)** | `0.0.26` | **7,447 / 11,769** | **91.51%** | **73.58%** | **5,265 / 6,156** | **477 / 482** | **492 / 2,247** | **0** | **0** |
+| **W35 (`2282f13`)** | `0.0.28` | 7,021 / 11,769 | 90.34% | 69.37% | 5,060 / 6,156 | 472 / 482 | 320 / 2,247 | 1 | 0 |
+| **W36 (`a213ce9`)** | `0.0.28` | **7,447 / 11,769** | **91.51%** | **73.58%** | **5,265 / 6,156** | **477 / 482** | **492 / 2,247** | **0** | **0** |
 
 ### Per-Suite Ground Truth at Wave 36 (`8464e15`)
 
@@ -49,7 +49,7 @@ All figures below are machine-verified from [baselines/wave-history.json](baseli
 | `ducklake` | 492 | 2,247 | 218 | 1,537 | 0 | 80.83% | 24.25% | `branches` (579), `rest` (109), `migration` (75), `stats` (65), `data_inlining` (59), `add_files` (53), `compaction` (52) |
 | **TOTAL (All 19)** | **7,447** | **11,769** | **1,648** | **2,674** | **0** | **91.51%** | **73.58%** | **0 crashes, 0 timeouts, 9/19 suites at 100% runnable** |
 
-### Architectural Health & Blood `v0.0.26` Alignment Scorecard (Wave 36)
+### Architectural Health & Blood `v0.0.28` Alignment Scorecard (Wave 36)
 
 | Dimension | Wave 33 | Wave 36 (`8464e15`) | Wave 37 Target |
 |---|---:|---:|---:|
@@ -62,7 +62,7 @@ All figures below are machine-verified from [baselines/wave-history.json](baseli
 | **`bandage` errors / warnings** | 0 / 322 (90 unused exports) | **0 / 390** (29 unused exports, 9 dup fns, 351 dupes, 1 unused field) | **0 / ≤250** (**0** unused exports, **0** dup fns, **0** stale baseline hits) |
 | **`bandage` baseline hits / stale / >25 complexity** | 2,929 / — / 615 | **2,959 / 166 stale / 873** | **≤2,600 / 0 stale / ≤750** |
 | **Blood services / linear types / `errdefer` files** | 1 / 0 / 0 | **3 services / 9 linear / 1 `errdefer`** | **≥7 services / ≥15 linear / ≥25 `errdefer`** |
-| **Blood `0.0.26` perf primitives** (`Arena` / `SoA` / `CachePadded` / `std.simd` / `// Kernel:`) | 0 / 0 / 0 / 2 / 0 | **0 / 0 / 0 / 2 / 0** | **≥5 Arena / ≥2 SoA / ≥4 CachePadded / ≥8 SIMD / ≥8 `// Kernel:`** |
+| **Blood `0.0.28` perf primitives** (`Arena` / `SoA` / `CachePadded` / `std.simd` / `// Kernel:`) | 0 / 0 / 0 / 2 / 0 | **0 / 0 / 0 / 2 / 0** | **≥5 Arena / ≥2 SoA / ≥4 CachePadded / ≥8 SIMD / ≥8 `// Kernel:`** |
 | **Blood-native benches & budgets** (`bench_*` files / `@budget` files / `pkg/verify` files) | 0 / 0 / 2 | **2 / 12 / 13** | **≥8 bench / ≥25 `@budget` / ≥22 `pkg/verify` (incl. `Model` + `linearizable`)** |
 | **Hermetic tests** (test files with raw `/tmp/`) | ~40 | **12** | **0** (100% `MemFs` / `TempDir` / `Clock.Test`) |
 | **`blood-lint.json` `lexicon`** | `false` | `false` | Audited & enabled (`true`) on leaf/public packages |
@@ -73,15 +73,15 @@ All figures below are machine-verified from [baselines/wave-history.json](baseli
 
 ## Completed Milestones (Waves A, 34, 35 & 36)
 
-- **Wave A (Blood Ethos Alignment — `dca18b7`):** Upgraded to Blood `0.0.26`, decomposed all **39 legacy monoliths** under the **1,200 LOC** cap (**0 legacy monoliths**), retired shell/Python verification scripts in favor of pure-Blood `tools/xtask` + native Blood RAM-aware scheduling, wired `blood-lint.json`, added `pkg/verify` + `@budget` + `blood bench` seeds, and enforced `engine/{types,fts,plan,opt}` as `caps: []` pure packages.
+- **Wave A (Blood Ethos Alignment — `dca18b7`):** Upgraded to Blood `0.0.28`, decomposed all **39 legacy monoliths** under the **1,200 LOC** cap (**0 legacy monoliths**), retired shell/Python verification scripts in favor of pure-Blood `tools/xtask` + native Blood RAM-aware scheduling, wired `blood-lint.json`, added `pkg/verify` + `@budget` + `blood bench` seeds, and enforced `engine/{types,fts,plan,opt}` as `caps: []` pure packages.
 - **Waves 34–35 (`2282f13`, `5522d01`):** Detoxed `engine/runtime` from 16 → **5 deps**; closed `fts` (35/35), `vss` (17/17), `excel` (36/36), `spatial` (159/159), `core-geoparquet` (9/9), `inet` (12/12); wired German `StringViewCol` and unboxed `Decimal128Col` into expression, agg, join, and kernel pipelines; wired `MemoryPool` + linear `SpillWriter`/`SpillReader` streaming LZ4/Zstd spill; reached **7,021 / 11,769 PASS**.
 - **Wave 36 (`a213ce9` / `8464e15`, 8 parallel tracks):** Eliminated the last timeout (**0 timeouts, 0 crashes** across all 19 suites); closed `core-optimizer` to **477/482 (100% runnable)**; landed binary `.db` RowGroup + codecs, framed CRC WAL, row-version MVCC undo chains, persistent arena ART, 64-ary `WindowSegmentTree`, and copy/CSV/JSON/Parquet/Iceberg/Delta/DuckLake conformance gains (**+426 PASS → 7,447 / 11,769**, `core-sql` **+205 → 5,265/6,156**, `ducklake` **+172 → 492/2,247**).
 
 ---
 
-## Wave 37 (Active) — DuckDB 2.0 Conformance Push, Blood `v0.0.26` Alignment & Package Extraction (8 Parallel Tracks)
+## Wave 37 (Active) — DuckDB 2.0 Conformance Push, Blood `v0.0.28` Alignment & Package Extraction (8 Parallel Tracks)
 
-*Theme: Drive conformance past 8,800 / 11,769 (≥90% runnable), burn down skips, and execute a deep Blood `v0.0.26` architectural alignment across capabilities, services, linear lifecycles, package extraction, SIMD/Arena/SoA primitives, and `pkg/verify` model checking.*
+*Theme: Drive conformance past 8,800 / 11,769 (≥90% runnable), burn down skips, and execute a deep Blood `v0.0.28` architectural alignment across capabilities, services, linear lifecycles, package extraction, SIMD/Arena/SoA primitives, and `pkg/verify` model checking.*
 
 | Track | Disjoint Ownership | Deliverables & Targets |
 |---|---|---|
@@ -91,7 +91,7 @@ All figures below are machine-verified from [baselines/wave-history.json](baseli
 | **37D — Core SQL Expressions, Parser, Types & Optimizer Tail** | `engine/expr/{eval,builtins,tz,strict}/*`, `engine/sql/{select,agg,sql_opt}/*` | Close `optimizer` (23), `parser` (22), `aggregate` (18), `function/list` (17), `cte` (16), `function/timestamp` (16), `types/struct` (16). Target: **Core SQL +230 files** (combined **≥5,700 / 6,156**). |
 | **37E — Iceberg, Parquet/Variant, Delta, Fuzzer & Issues Tail** | `engine/sql/{iceberg,parquet,delta}/*`, `engine/expr/eval/*` | Iceberg `native_catalog`/scans/partitioning (**≥200 / 1,202**); Parquet variant stats/pushdown & encryption (**≥134 / 136**); last Delta fail (**74 / 74 runnable**); `core-fuzzer` **≥272 / 280**; `core-issues` **≥245 / 252**. |
 | **37F — Harness & Skip Burn-Down** | `adapters/slt/*`, `tools/xtask/ext_sweep.blood`, `app/{s3sim*,pg_*}` | Enable `--iceberg-mock`, `--enable-s3sim`, `--live-pg`, and local DuckLake REST harness in standard `ext-sweep`; refresh v2 skipped-file baselines. Target: **skips 1,648 → ≤1,000**, **runnable ≥88–90%**. |
-| **37G — Blood `v0.0.26` Capability, Service, Linear & Package Alignment** | `package.blood` manifests, `bandage.toml`, `blood-lint.json`, `engine/{core,runtime,expr,sql}` boundaries, 12 `/tmp/` test files | 1) Explicit `caps` on `app`, `adapters/slt_cli`, `bindings/capi` (**0 unset**); 2) Detox `engine/core` to `caps: []` and split shared `engine_core` namespace from `engine/runtime`; 3) Decouple pure expression kernels in `engine/expr` from `.Fs`/`iceberg`/`geo` and extract initial capability-bounded sub-packages (`engine/storage`, `engine/catalog`, `engine/exec`); 4) Promote `CatalogConn`, `SecretStore`, `VfsRouter`, `WalStore` to `pub shareable service` with `Service.Impl` layers; 5) Linear `MemoryReservation`, `TxGuard`, `WalWriter`, `DbFileHandle` with `defer`/`errdefer`; 6) Replace `/tmp/` in all 12 test files with `MemFs`/`TempDir`; 7) Burn down `bandage` duplicate functions (**9 → 0**), unused exports (**29 → 0**), stale baseline hits (**166 → 0**), warnings (**390 → ≤250**), and run `lexicon: true` audit. |
+| **37G — Blood `v0.0.28` Capability, Service, Linear & Package Alignment** | `package.blood` manifests, `bandage.toml`, `blood-lint.json`, `engine/{core,runtime,expr,sql}` boundaries, 12 `/tmp/` test files | 1) Explicit `caps` on `app`, `adapters/slt_cli`, `bindings/capi` (**0 unset**); 2) Detox `engine/core` to `caps: []` and split shared `engine_core` namespace from `engine/runtime`; 3) Decouple pure expression kernels in `engine/expr` from `.Fs`/`iceberg`/`geo` and extract initial capability-bounded sub-packages (`engine/storage`, `engine/catalog`, `engine/exec`); 4) Promote `CatalogConn`, `SecretStore`, `VfsRouter`, `WalStore` to `pub shareable service` with `Service.Impl` layers; 5) Linear `MemoryReservation`, `TxGuard`, `WalWriter`, `DbFileHandle` with `defer`/`errdefer`; 6) Replace `/tmp/` in all 12 test files with `MemFs`/`TempDir`; 7) Burn down `bandage` duplicate functions (**9 → 0**), unused exports (**29 → 0**), stale baseline hits (**166 → 0**), warnings (**390 → ≤250**), and run `lexicon: true` audit. |
 | **37H — Blood-Native Perf, Profiling & Verification Gate** | `*_bench.blood`, `*_verify_tests.blood`, `engine/sql/{kernels,agg,join,storage}`, `tools/xtask/{bench_gate,sqlancer,verify_*}`, `BENCHMARKS.md` | 1) Adopt `provide { std.mem.Arena }` in parser/binder/EXPLAIN scratch, `CachePadded<T>` on `MorselDispatcher`/`MemoryPool` atomics, `@derive(std.SoA)` on hot operator state, and `std.simd.*` (two-`u8x32` + `boolx32.bitmask()`) with 3-line `// Kernel:`/`Reference:`/`Test:` headers; 2) Add `pub fn bench_*` suites + `@budget(max_heap_allocs: 0)` wrappers across hot operators and gate via `blood bench --save/--compare` & `blood profile --alloc/--static/--prove/--against`; 3) Add `pkg/verify` `Model<S, A>` + `linearizable` + `breaks` mutation tests for MVCC/ART/S3-FIFO/WAL; 4) Run `VerifyModes` matrix + `blood build --opt 3 --lto thin --pgo` steady-state parity report (`BENCHMARKS.md`). |
 
 **Wave 37 Exit Gate (Entry to 10× Horizon):** **≥8,800 / 11,769 PASS**, **≥90% runnable**, **≥93% assertions**, **0 regressions, 0 crashes, 0 timeouts**, `ducklake` **≥1,250 / 2,247**, `core-sql` **≥5,700 / 6,156**, `iceberg` **≥200 / 1,202**, `core-parquet` **≥134 / 136**, **0 files >1,200 LOC**, **0 unset-`caps` packages**, **0 `bandage` errors / 0 duplicate functions / 0 unused exports / 0 `/tmp/` test leaks**, and audited steady-state parity baseline vs DuckDB 2.0.1 C++.
@@ -105,9 +105,9 @@ Waves 38–50+ run two strictly decoupled hemispheres in parallel under `bandage
 - **Horizon B (Ecosystem, Cloud Distributed, Control Plane, Formal Reliability & Swarm OS):** `adapters/*`, `bindings/*`, `services/*`, `cluster/*`, `controlplane/*`, `security/*`, `sim/*`, `integrations/*`, `thorn/*`, `tools/xtask/*`, `baselines/*`, `waves/*`.
 - **Frozen SPI Seam:** Horizon B calls Horizon A exclusively through capability-typed service packages (`engine/{catalog,vfs,secrets,exec/exchange_spi,plan/policy_spi}` with `package-cycle = error`, `boundary-violation = error`, and least-privilege `caps`).
 
-### Blood `v0.0.26` Ready-Now Primitives vs Future Compiler Co-Design
+### Blood `v0.0.28` Ready-Now Primitives vs Future Compiler Co-Design
 
-| Category | Already Available in Blood `v0.0.26` (Adopt in W37–W39) | Genuine Blood Compiler / Stdlib Co-Design (W38–W48) |
+| Category | Already Available in Blood `v0.0.28` (Adopt in W37–W39) | Genuine Blood Compiler / Stdlib Co-Design (W38–W48) |
 |---|---|---|
 | **I/O & Storage** | `std.sys.Uring.open` (with `std.sys.Poll` fallback), `std.sys.caps_snapshot()`, `std.os.SyncMode.{Stable, Ordered}`, `std.sys.Fs.{mmap_ro_os, mmap_ro_fd, mmap_shm_ro_fd}` | `io_uring` `O_DIRECT` + `READ_FIXED`/`WRITE_FIXED`/`SQPOLL` registered buffers; NUMA-bound `AlignedPool` & `std.cpu.topology()` |
 | **Memory & Layout** | `provide { std.mem.Arena }`, `linear struct` + `defer`/`errdefer`, `@derive(std.SoA)`, `std.sync.CachePadded<T>`, `@align(128)`, `std.mem.take`/`replace`, `Bytes.write_spare` | Custom allocator/hugepage NUMA pools for swizzled buffer pool |

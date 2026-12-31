@@ -318,3 +318,15 @@ hooks:
     PATH="$PATH:/usr/bin:/usr/local/bin:/opt/homebrew/bin" git config core.hooksPath .githooks
     chmod +x .githooks/pre-commit
     @echo "ok: git core.hooksPath -> .githooks"
+
+# Check in-repo Bloody docs site (strict: broken links, components, settings)
+docs-check:
+    cd docs && bloody check --strict
+
+# Build static Bloody docs site into docs/out/ (HTML + client search + llms.txt)
+docs-build:
+    cd docs && bloody build --strict
+
+# Serve Bloody docs site locally with live reload (http://localhost:3000/docs)
+docs-dev:
+    cd docs && bloody dev

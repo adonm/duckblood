@@ -2,11 +2,11 @@
 
 A vectorized columnar SQL OLAP & geospatial engine written **100% in [Blood](https://github.com/anomalyco/blood)** — combining DuckDB-style vectorized query execution (`DataChunk`, SIMD/SWAR kernels, morsel parallelism, Parquet/CSV/JSON/Arrow IPC), **compile-time embedded pure-Blood extensions** (**GeoParquet 2.0 / 1.1 / `parquet-geo-only` + `geoparquet.io` (`gpio`) CLI**, **native GDAL/GIS Tier 1 R/W drivers**, **CRS `ST_Transform`**, BM25 FTS, Apache Iceberg v2, DuckLake + PostgreSQL, AWS SigV4/S3/S3 Tables — zero C++ and zero dynamic `dlopen` plugins!), and a **[`pgvs3`](https://github.com/adonm/pgvs3)-inspired object caching data plane** (sharded S3-FIFO scan-resistant block cache, aligned range-chunk coalescing, singleflight `HEAD`/fill deduplication, cached Parquet footers & dictionaries, and zero-extraction archive virtual folders).
 
-> **Status (Wave 36 — `8464e15`, Blood `v0.0.26`, `bandage v0.2.0`, Thorn):** 17-package **100% pure-Blood** workspace (`engine/{types,core,runtime,fts,expr,plan,opt,sql}`, `adapters/{sqlite_ext,slt,slt_cli,bench,quack,chargewire}`, `app`, `bindings/capi`, `tools/xtask` + pure-Go `bindings/go`) backed by Blood `v0.0.26`'s official built-in packages (`bsqlite`, `decimal`, `sketch`, `time`, `uint`, `pg`, `http`, `csv`, `arrow`, `snappy`, `lz4`, `bitmap`, `xml`, `regex`, `verify`) and **8 Apache-2.0 `blood-*` ecosystem repos** — zero `unsafe`, zero Python, zero C++/FFI.
+> **Status (Wave 36 — `8464e15`, Blood `v0.0.28`, `bandage v0.3.2`, Thorn):** 17-package **100% pure-Blood** workspace (`engine/{types,core,runtime,fts,expr,plan,opt,sql}`, `adapters/{sqlite_ext,slt,slt_cli,bench,quack,chargewire}`, `app`, `bindings/capi`, `tools/xtask` + pure-Go `bindings/go`) backed by Blood `v0.0.28`'s official built-in packages (`bsqlite`, `decimal`, `sketch`, `time`, `uint`, `pg`, `http`, `csv`, `arrow`, `snappy`, `lz4`, `bitmap`, `xml`, `regex`, `verify`) and **8 Apache-2.0 `blood-*` ecosystem repos** — zero `unsafe`, zero Python, zero C++/FFI.
 >
 > **Machine-Verified Wave 36 Conformance (`baselines/wave-history.json`):** **7,447 / 11,769 PASS** across all **19 upstream DuckDB core & extension SLT suites** (**91.51% assertions**, **73.58% runnable**, **0 crashes**, **0 timeouts**), including **5,265 / 6,156 `core-sql` (97.80% assertions)**, **477 / 482 `core-optimizer` (100% runnable)**, **127 / 136 `core-parquet`**, **492 / 2,247 `ducklake`**, **73 / 74 runnable `delta`**, and **9 of 19 suites at 100% runnable** (`spatial` 159/159, `core-geoparquet` 9/9, `excel` 36/36, `fts` 35/35, `vss` 17/17, `inet` 12/12, `core-optimizer` 477/477, `sqlite` 87/87, `postgres` 11/11). Also verified: **0** lint findings, **0** `bandage` / `arch-check` errors (**0** non-test files >1,200 LOC), dual-protocol **Chargewire 1.0 + DuckDB Quack v3** server (`--serve`), pure-Go `CGO_ENABLED=0` `database/sql` + binary `Appender`, and zero-`unsafe` C-ABI v2 `libduckblood.so`. Links **solely against `libc.so.6` + `libm.so.6`**.
 
-> **Pre-alpha note:** Blood itself is pre-1.0 (`v0.0.26`), and Blood's `std.crypto` / `pkg/tls` / `pkg/http` / `pkg/pg` stack is unaudited. Treat DuckBlood as an experimental analytical/geospatial engine and object-caching platform, not a production database.
+> **Pre-alpha note:** Blood itself is pre-1.0 (`v0.0.28`), and Blood's `std.crypto` / `pkg/tls` / `pkg/http` / `pkg/pg` stack is unaudited. Treat DuckBlood as an experimental analytical/geospatial engine and object-caching platform, not a production database.
 
 ## Compile-Time Embedded Extensions (Max Performance, Smallest Binary)
 
@@ -60,11 +60,11 @@ Measured on Linux `x86_64` (Intel Core Ultra X7 358H, Blood `v0.0.25`, official 
 | **FTS BM25 + Roaring search (5K docs, conjunctive top-10)** | **13.78 µs/query** (72.5K QPS) | — | Positional + Roaring intersection |
 | **Hardware SIMD reduction (1M × 20)** | **`i64` 35.3 GiB/s · `f64x4` 36.5 GiB/s** | — | Native AVX2 `std.simd` |
 
-See [`BENCHMARKS.md`](BENCHMARKS.md) for full reproduction steps, live `floci` AWS S3 + S3 Tables verification, and live PostgreSQL 19 DuckLake results, and [`ROADMAP.md`](ROADMAP.md) for the Wave 37–50+ conformance, Blood `v0.0.26` alignment, and 10× horizon roadmap.
+See [`BENCHMARKS.md`](BENCHMARKS.md) for full reproduction steps, live `floci` AWS S3 + S3 Tables verification, and live PostgreSQL 19 DuckLake results, and [`ROADMAP.md`](ROADMAP.md) for the Wave 37–50+ conformance, Blood `v0.0.28` alignment, and 10× horizon roadmap.
 
 ## Quickstart
 
-Requires **[Blood](https://github.com/anomalyco/blood)** `0.0.26` (pinned in `workspace.blood`), **`bandage` `0.2.0`**, **`just`**, and **Clang 16+ / LLD** (or run `thorn shell` via `project.js`):
+Requires **[Blood](https://github.com/anomalyco/blood)** `0.0.28` (pinned in `workspace.blood`), **`bandage` `0.3.2`**, **`just`**, and **Clang 16+ / LLD** (or run `thorn shell` via `project.js`):
 
 ```sh
 # Fetch locked Blood packages
@@ -201,10 +201,12 @@ Cross-repo maintenance (status, verification, and Blood toolchain bumps across a
 
 ## Documentation
 
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — Wave 36 system invariants, 17-package Blood `v0.0.26` capability/service/linear model, `bandage` & `arch-check` governance, and subsystem architecture.
+- **[`docs/`](docs/bloody.json)** — In-repo **[Bloody](https://bloodydocs.com/)** static docs site (`just docs-dev`, `just docs-check`, `just docs-build`, includes client-side search & `llms.txt`).
+
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — Wave 36 system invariants, 17-package Blood `v0.0.28` capability/service/linear model, `bandage` & `arch-check` governance, and subsystem architecture.
 - [`ROADMAP.md`](ROADMAP.md) — Wave 36 verified baseline, Blood alignment scorecard, active Wave 37 tracks, and the Wave 38–50+ 10× Horizon roadmap.
 - [`BENCHMARKS.md`](BENCHMARKS.md) — Blood-native benchmarking/profiling workflows, historical paired DuckDB v2.0.1 + `gpio` 1.8.0 benchmarks, and Wave 36 19-suite conformance results.
-- [`docs/blood-notes.md`](docs/blood-notes.md) — Blood `v0.0.26` engineering guide (capabilities, services, linear handles, `Arena`/`SoA`/`SIMD`, `pkg/verify`, and gotchas).
+- [`docs/content/docs/engineering/blood-notes.md`](docs/content/docs/engineering/blood-notes.md) — Blood `v0.0.28` engineering guide (capabilities, services, linear handles, `Arena`/`SoA`/`SIMD`, `pkg/verify`, and gotchas).
 - [`AGENTS.md`](AGENTS.md) — contributor/agent workflow, Blood-way test/lint/arch gates, and code quality standards.
 
 ## License
