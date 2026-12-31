@@ -1,12 +1,17 @@
 // Prebuilt `crane` OCI registry CLI (google/go-containerregistry) for validating
 // and pushing Thorn-built container images without Docker or a Dockerfile.
 const version = "0.22.1"
-const mac = thorn.platform === "darwin-arm64"
-if (!mac && thorn.platform !== "linux-amd64") {
-  throw new Error(`crane ${version} via Thorn supports linux-amd64 and darwin-arm64, not ${thorn.platform}`)
+const targetMap = {
+  "linux-amd64": "Linux_x86_64",
+  "linux-arm64": "Linux_arm64",
+  "darwin-arm64": "Darwin_arm64",
 }
-
-const target = mac ? "Darwin_arm64" : "Linux_x86_64"
+const target = targetMap[thorn.platform]
+if (!target) {
+  throw new Error(
+    `crane ${version} via Thorn supports linux-amd64, linux-arm64, and darwin-arm64, not ${thorn.platform}`
+  )
+}
 const release = `https://github.com/google/go-containerregistry/releases/download/v${version}`
 
 export default thorn.build({
