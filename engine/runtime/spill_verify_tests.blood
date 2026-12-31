@@ -305,3 +305,384 @@ test "verify.breaks catches ObjectSpillReader corruption-check mutant" {
     }
     verify.assert_all_break([verify.breaks("object_spill_skip_crc", p_obj, .{})])
 }
+
+// ============================================================================
+// Expanded `pkg/verify` Quota State-Machine Model & Multi-Chunk Streaming Gates
+// ============================================================================
+
+priv const SQ_VIOL_MAX_QUOTA: u8 = 1u8
+priv const SQ_VIOL_CONSERVATION: u8 = 2u8
+priv const SQ_VIOL_ERRDEFER_ROLLBACK: u8 = 4u8
+
+priv const SQ_QUOTA_CAP: u64 = 384u64
+
+@derive(Eq, Hash, Copy, Show)
+priv struct SpillQuotaState {
+    /// Per-slot lifecycle: 0 = absent, 1 = written-unfinalized (1 chunk), 2 = finished on MemFs
+    s0: u8
+    s1: u8
+    viol_bits: u8
+}
+
+@derive(Eq, Copy, Show)
+priv enum SpillQuotaAction {
+    CreateAndWrite { slot: u8, big_chunk: bool }
+    Finish { slot: u8 }
+    Abort { slot: u8 }
+    Remove { slot: u8 }
+}
+
+@derive(Eq, Copy, Show)
+priv enum SpillQuotaMutant {
+    None
+    LeakQuotaOnAbort
+    LeakQuotaOnFailedWrite
+    IgnoreMaxQuota
+}
+
+@derive(Copy)
+priv struct SpillQuotaModel {
+    mutant: SpillQuotaMutant
+}
+
+impl verify.Named<SpillQuotaAction> for SpillQuotaModel {
+    fn action_name(_m: Self, a: SpillQuotaAction) -> str {
+        match a {
+            .CreateAndWrite { .. } => "create_write"
+            .Finish { .. } => "finish"
+            .Abort { .. } => "abort"
+            .Remove { .. } => "remove"
+        }
+    }
+}
+
+priv fn sq_schema() -> columnar.Schema {
+    columnar.Schema.new([
+        columnar.ColumnDef { name: "id", ty: .Int64 },
+        columnar.ColumnDef { name: "txt", ty: .Varchar },
+    ])
+}
+
+priv fn sq_make_chunk(nrows: u64) -> columnar.DataChunk {
+    let cid = columnar.ColumnVector.with_capacity(.Int64, nrows)
+    let ctx = columnar.ColumnVector.with_capacity(.Varchar, nrows)
+    for i in 0..nrows {
+        cid.push_i64(i.to_i64())
+        ctx.push_str("r_${i}_abcdefgh")
+    }
+    columnar.DataChunk.from_columns([move cid, move ctx])
+}
+
+priv fn sq_slot_path(slot: u8) -> str {
+    if slot == 0u8 { "/sq_fsm/s0.dbsp" } else { "/sq_fsm/s1.dbsp" }
+}
+
+priv fn sq_seed_slot(
+    slot: u8,
+    state: u8,
+    quota: TempDirQuota,
+) -> Option<SpillWriter> needs { std.sys.Fs } {
+    if state == 0u8 { return .None }
+    let p = sq_slot_path(slot)
+    let .Ok(w) = try SpillWriter.open(p, sq_schema(), .Raw, SPILL_BLOCK_MIN_BYTES, quota) else {
+        return .None
+    }
+    let ch = sq_make_chunk(2u64)
+    if (try w.write_chunk(ch, quota)).is_err() {
+        w.abort(quota)
+        return .None
+    }
+    if state == 2u8 {
+        if (try w.finish(quota)).is_err() {
+            return .None
+        }
+        return .None
+    }
+    .Some(move w)
+}
+
+priv fn sq_close_opt(move wopt: Option<SpillWriter>, quota: TempDirQuota) needs { std.sys.Fs } {
+    match move wopt {
+        .Some(w) => w.abort(quota)
+        .None => {}
+    }
+}
+
+priv fn sq_step(m: SpillQuotaModel, s: SpillQuotaState, a: SpillQuotaAction) -> SpillQuotaState {
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.make_dir_all("/sq_fsm")
+        let cap = match m.mutant {
+            .IgnoreMaxQuota => 0u64
+            _ => SQ_QUOTA_CAP
+        }
+        let quota = TempDirQuota.new(cap)
+        let w0 = sq_seed_slot(0u8, s.s0, quota)
+        let w1 = sq_seed_slot(1u8, s.s1, quota)
+        let viol: u8 = s.viol_bits
+        let ns0 = s.s0
+        let ns1 = s.s1
+
+        match a {
+            .CreateAndWrite { slot, big_chunk } => {
+                let before_used = quota.used()
+                let p = sq_slot_path(slot)
+                let open_r = try SpillWriter.open(p, sq_schema(), .Raw, SPILL_BLOCK_MIN_BYTES, quota)
+                match move open_r {
+                    .Err(_) => {
+                        if quota.used() != before_used {
+                            viol = viol | SQ_VIOL_ERRDEFER_ROLLBACK
+                        }
+                    }
+                    .Ok(w) => {
+                        let ch = sq_make_chunk(if big_chunk { 24u64 } else { 2u64 })
+                        let pre_w = quota.used()
+                        let wr = try w.write_chunk(ch, quota)
+                        if wr is .Err(_) {
+                            if m.mutant is .LeakQuotaOnFailedWrite {
+                                let _ = quota.used_bytes.fetch_add(16u64, .AcqRel)
+                            }
+                            if quota.used() != pre_w {
+                                viol = viol | SQ_VIOL_ERRDEFER_ROLLBACK
+                            }
+                            w.abort(quota)
+                            if quota.used() != before_used {
+                                viol = viol | SQ_VIOL_CONSERVATION
+                            }
+                        } else {
+                            if quota.used() > SQ_QUOTA_CAP {
+                                viol = viol | SQ_VIOL_MAX_QUOTA
+                            }
+                            if slot == 0u8 { ns0 = 1u8 } else { ns1 = 1u8 }
+                            w.abort(quota)
+                        }
+                    }
+                }
+            }
+            .Finish { slot } => {
+                let target = if slot == 0u8 { std.mem.take(mut w0) } else { std.mem.take(mut w1) }
+                if move target is .Some(w) {
+                    let before_w_bytes = w.disk_bytes
+                    let before_used = quota.used()
+                    let fin_r = try w.finish(quota)
+                    if fin_r is .Err(_) {
+                        let expect = if before_used >= before_w_bytes { before_used - before_w_bytes } else { 0u64 }
+                        let exists = (try std.sys.Fs.exists(sq_slot_path(slot))).ok() ?? true
+                        if quota.used() != expect || exists {
+                            viol = viol | SQ_VIOL_ERRDEFER_ROLLBACK
+                        }
+                        if slot == 0u8 { ns0 = 0u8 } else { ns1 = 0u8 }
+                    } else {
+                        if quota.used() > SQ_QUOTA_CAP {
+                            viol = viol | SQ_VIOL_MAX_QUOTA
+                        }
+                        if slot == 0u8 { ns0 = 2u8 } else { ns1 = 2u8 }
+                    }
+                }
+            }
+            .Abort { slot } => {
+                let target = if slot == 0u8 { std.mem.take(mut w0) } else { std.mem.take(mut w1) }
+                if move target is .Some(w) {
+                    let before_w_bytes = w.disk_bytes
+                    let before_used = quota.used()
+                    w.abort(quota)
+                    if m.mutant is .LeakQuotaOnAbort {
+                        let _ = quota.used_bytes.fetch_add(before_w_bytes, .AcqRel)
+                    }
+                    let expect = if before_used >= before_w_bytes { before_used - before_w_bytes } else { 0u64 }
+                    let exists = (try std.sys.Fs.exists(sq_slot_path(slot))).ok() ?? true
+                    if quota.used() != expect || exists {
+                        viol = viol | SQ_VIOL_CONSERVATION
+                    }
+                    if slot == 0u8 { ns0 = 0u8 } else { ns1 = 0u8 }
+                }
+            }
+            .Remove { slot } => {
+                remove_spill_file(sq_slot_path(slot), quota)
+                let exists = (try std.sys.Fs.exists(sq_slot_path(slot))).ok() ?? true
+                if exists {
+                    viol = viol | SQ_VIOL_CONSERVATION
+                }
+                if slot == 0u8 { ns0 = 0u8 } else { ns1 = 0u8 }
+            }
+        }
+
+        sq_close_opt(move w0, quota)
+        sq_close_opt(move w1, quota)
+        if ns0 == 0u8 && ns1 == 0u8 && quota.used() != 0u64 {
+            viol = viol | SQ_VIOL_CONSERVATION
+        }
+        SpillQuotaState { s0: ns0, s1: ns1, viol_bits: viol }
+    }
+}
+
+impl verify.Model<SpillQuotaState, SpillQuotaAction> for SpillQuotaModel {
+    fn init(_m: Self, mut out: Vec<SpillQuotaState>) {
+        out.push(SpillQuotaState { s0: 0u8, s1: 0u8, viol_bits: 0u8 })
+    }
+
+    fn actions(_m: Self, s: SpillQuotaState, mut out: Vec<SpillQuotaAction>) {
+        if s.viol_bits != 0u8 { return }
+        if s.s0 == 0u8 {
+            out.push(.CreateAndWrite { slot: 0u8, big_chunk: false })
+            out.push(.CreateAndWrite { slot: 0u8, big_chunk: true })
+        }
+        if s.s1 == 0u8 {
+            out.push(.CreateAndWrite { slot: 1u8, big_chunk: false })
+        }
+        if s.s0 == 1u8 {
+            out.push(.Finish { slot: 0u8 })
+            out.push(.Abort { slot: 0u8 })
+        }
+        if s.s1 == 1u8 {
+            out.push(.Finish { slot: 1u8 })
+            out.push(.Abort { slot: 1u8 })
+        }
+        if s.s0 == 2u8 { out.push(.Remove { slot: 0u8 }) }
+        if s.s1 == 2u8 { out.push(.Remove { slot: 1u8 }) }
+    }
+
+    fn step(m: Self, s: SpillQuotaState, a: SpillQuotaAction) -> Option<SpillQuotaState> {
+        .Some(sq_step(m, s, a))
+    }
+
+    fn check(_m: Self, s: SpillQuotaState, mut out: Vec<verify.FailureId>) {
+        if (s.viol_bits & SQ_VIOL_ERRDEFER_ROLLBACK) != 0u8 {
+            out.push(verify.FailureId.invariant("errdefer", .Custom("rollback_zero_leak")))
+        }
+        if (s.viol_bits & SQ_VIOL_MAX_QUOTA) != 0u8 {
+            out.push(verify.FailureId.invariant("quota", .Custom("max_quota_enforced")))
+        }
+        if (s.viol_bits & SQ_VIOL_CONSERVATION) != 0u8 {
+            out.push(verify.FailureId.invariant("quota", .Custom("quota_conservation")))
+        }
+    }
+}
+
+test "verify.spec exhaustive BFS proves SpillWriter quota cap, conservation, and errdefer rollback" {
+    let sp = verify.spec<SpillQuotaModel, SpillQuotaState, SpillQuotaAction>(
+        SpillQuotaModel { mutant: .None },
+    )
+    let space = sp.explore(.{ name: "spill_quota_fsm", max_states: .Some(500u64), deadlock: false })
+    assert space.is_exhausted()
+    assert space.states_len() >= 8u64
+}
+
+test "verify.breaks catches broken SpillWriter quota and errdefer rollback invariants" {
+    let p_abort = verify.spec<SpillQuotaModel, SpillQuotaState, SpillQuotaAction>(
+        SpillQuotaModel { mutant: .LeakQuotaOnAbort },
+    ).try_explore(.{ name: "spill_quota_fsm", max_states: .Some(500u64) }).verdict
+
+    let p_errdefer = verify.spec<SpillQuotaModel, SpillQuotaState, SpillQuotaAction>(
+        SpillQuotaModel { mutant: .LeakQuotaOnFailedWrite },
+    ).try_explore(.{ name: "spill_quota_fsm", max_states: .Some(500u64) }).verdict
+
+    let p_max = verify.spec<SpillQuotaModel, SpillQuotaState, SpillQuotaAction>(
+        SpillQuotaModel { mutant: .IgnoreMaxQuota },
+    ).try_explore(.{ name: "spill_quota_fsm", max_states: .Some(500u64) }).verdict
+
+    verify.assert_all_break([
+        verify.breaks(
+            "leak_quota_on_abort",
+            p_abort,
+            .{ op: .Some("quota"), kind: .Some(.Custom("quota_conservation")) },
+        ),
+        verify.breaks(
+            "leak_quota_on_failed_write",
+            p_errdefer,
+            .{ op: .Some("errdefer"), kind: .Some(.Custom("rollback_zero_leak")) },
+        ),
+        verify.breaks(
+            "ignore_max_quota",
+            p_max,
+            .{ op: .Some("quota"), kind: .Some(.Custom("max_quota_enforced")) },
+        ),
+    ])
+}
+
+priv fn check_multi_chunk_spill_eof(mut t: std.Tape, skip_eof_tamper_check: bool) -> bool {
+    let codec: SpillCodec = match t.pick(3u64) {
+        0u64 => .Raw
+        1u64 => .Lz4
+        _ => .Zstd
+    }
+    let nchunks = t.uint_span(1u64, 5u64)
+    let schema = sq_schema()
+    let expected_ids: Vec<i64> = []
+
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.make_dir_all("/verify_multi")
+        let quota = TempDirQuota.new(4u64 * 1024u64 * 1024u64)
+        let path = "/verify_multi/stream.dbsp"
+        let .Ok(w) = try SpillWriter.open(path, schema, codec, SPILL_BLOCK_MIN_BYTES, quota) else {
+            return false
+        }
+        for ci in 0..nchunks {
+            let nrows = t.uint_span(1u64, 24u64)
+            let cid = columnar.ColumnVector.with_capacity(.Int64, nrows)
+            let ctx = columnar.ColumnVector.with_capacity(.Varchar, nrows)
+            for r in 0..nrows {
+                let v = (ci * 100u64 + r).to_i64()
+                expected_ids.push(v)
+                cid.push_i64(v)
+                ctx.push_str("multi_${ci}_${r}_zzzzzz")
+            }
+            let ch = columnar.DataChunk.from_columns([move cid, move ctx])
+            if (try w.write_chunk(ch, quota)).is_err() {
+                w.abort(quota)
+                return false
+            }
+        }
+        let .Ok(stats) = try w.finish(quota) else { return false }
+        if stats.blocks_written != nchunks || stats.rows_written != expected_ids.len() {
+            remove_spill_file(path, quota)
+            return false
+        }
+        let .Ok(loaded) = drain_spill_file_result(path) else {
+            remove_spill_file(path, quota)
+            return false
+        }
+        let got_idx: u64 = 0u64
+        for ch in loaded {
+            for r in 0..ch.row_count {
+                if got_idx >= expected_ids.len() {
+                    remove_spill_file(path, quota)
+                    return false
+                }
+                if !ch.columns[0].get_value(r).key_eq(.Int64(expected_ids[got_idx])) {
+                    remove_spill_file(path, quota)
+                    return false
+                }
+                got_idx += 1u64
+            }
+        }
+        if got_idx != expected_ids.len() {
+            remove_spill_file(path, quota)
+            return false
+        }
+
+        // Tamper the EOF1 footer total_rows byte and confirm SpillReader rejects it
+        let .Ok(orig) = try std.sys.Fs.read(path) else { return false }
+        if orig.len() < 24u64 { return false }
+        let bad = orig.clone()
+        let eof_row_pos = bad.len() - 12u64
+        bad[eof_row_pos] = bad[eof_row_pos] ^ 1u8
+        let _ = try std.sys.Fs.write(path, bad)
+        let eof_rejected = if skip_eof_tamper_check { false } else { drain_spill_file_result(path).is_err() }
+        let _ = try std.sys.Fs.write(path, orig)
+        remove_spill_file(path, quota)
+        eof_rejected && quota.used() == 0u64
+    }
+}
+
+test "verify.property proves multi-chunk SpillWriter/SpillReader roundtrip and EOF footer integrity" {
+    verify.property(.{ name: "multi_chunk_spill_eof", seed: 20260502u64, trials: 48u64 }) { mut t =>
+        check_multi_chunk_spill_eof(mut t, false)
+    }
+}
+
+test "verify.breaks catches skipped SpillReader EOF footer tamper check mutant" {
+    let p_eof = verify.check(.{ name: "multi_chunk_eof_mutant", seed: 31u64, trials: 12u64 }) { mut t =>
+        check_multi_chunk_spill_eof(mut t, true)
+    }
+    verify.assert_all_break([verify.breaks("spill_skip_eof_check", p_eof, .{})])
+}
