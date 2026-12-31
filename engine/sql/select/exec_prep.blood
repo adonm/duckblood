@@ -527,3 +527,184 @@ priv fn select_analyze_exec_flags(
     let lift_win_ob = has_win_ob || (agg_has_win && (has_grp_ob || has_non_proj_ob))
     SelectExecFlags { has_select_unnest, all_bare_unnests, agg_has_win, lift_win_ob }
 }
+
+priv fn validate_group_by_alias_refs(
+    work_arena: sqlparser.AstArena,
+    eff_stmt: sqlparser.SelectStmt,
+    scope: engine_expr.EvalScope,
+) fails { engine_core.Error } {
+    let has_alias_rel_gb = for ci in 0..scope.schema.len() {
+        if sqlparser.to_upper_ascii(scope.qualifiers[ci]) == "ALIAS"
+            || sqlparser.to_upper_ascii(scope.schema.columns[ci].name) == "ALIAS"
+        {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_alias_rel_gb { return }
+    for g_chk in eff_stmt.group_by {
+        if work_arena.exprs[g_chk.raw.to_u64()] is .ColumnRef { table: gt, name: gn }
+            && sqlparser.to_upper_ascii(gt) == "ALIAS"
+        {
+            let gnu = sqlparser.to_upper_ascii(gn)
+            for sit in eff_stmt.items {
+                if sqlparser.to_upper_ascii(sit.alias) == gnu {
+                    let s_str = sqlparser.to_upper_ascii(engine_expr.reconstruct_expr_sql_with(work_arena, sit.expr, engine_expr.ReconstructSqlOptions {}, 0u32))
+                    if s_str.contains("ALIAS.") {
+                        fail .Bind { message: "Binder Error: GROUP BY alias cannot reference another alias" }
+                    }
+                }
+            }
+        } else {
+            let g_str = sqlparser.to_upper_ascii(engine_expr.reconstruct_expr_sql_with(work_arena, g_chk, engine_expr.ReconstructSqlOptions {}, 0u32))
+            if g_str.contains("ALIAS.") {
+                fail .Bind { message: "Binder Error: alias qualification cannot be used inside a GROUP BY expression" }
+            }
+        }
+    }
+}
+
+priv fn augment_unnest_order_by_items(
+    mut work_arena: sqlparser.AstArena,
+    eff_stmt: sqlparser.SelectStmt,
+    scope: engine_expr.EvalScope,
+) -> (sqlparser.SelectStmt, u64) {
+    let unnest_stmt = eff_stmt.clone()
+    if eff_stmt.order_by.is_empty() || eff_stmt.distinct || !eff_stmt.distinct_on.is_empty() {
+        return (move unnest_stmt, 0u64)
+    }
+    let ob_refs: Set<str> = Set.new()
+    for obi in eff_stmt.order_by {
+        let stk: Vec<sqlparser.ExprId> = [obi.expr]
+        while !stk.is_empty() {
+            let .Ok(cur_oe) = try stk.pop() else { break }
+            match work_arena.exprs[cur_oe.raw.to_u64()] {
+                .ColumnRef { name: ocn, .. } => { let _ = ob_refs.insert(sqlparser.to_upper_ascii(ocn)) }
+                _ => engine_expr.push_expr_children_basic(work_arena, cur_oe, mut stk)
+            }
+        }
+    }
+    let proj_names_up: Set<str> = Set.new()
+    for pi in eff_stmt.items {
+        if !pi.alias.is_empty() {
+            let _ = proj_names_up.insert(sqlparser.to_upper_ascii(pi.alias))
+        } else if work_arena.exprs[pi.expr.raw.to_u64()] is .ColumnRef { name: pcn, .. } {
+            let _ = proj_names_up.insert(sqlparser.to_upper_ascii(pcn))
+        }
+    }
+    let extra_items: Vec<sqlparser.SelectItem> = []
+    for sc_col in scope.schema.columns {
+        let scu = sqlparser.to_upper_ascii(sc_col.name)
+        if ob_refs.contains(scu) && !proj_names_up.contains(scu) {
+            let _ = proj_names_up.insert(scu)
+            let ce = work_arena.add_expr(.ColumnRef { table: "", name: sc_col.name.clone() })
+            extra_items.push(sqlparser.SelectItem { expr: ce, alias: sc_col.name.clone() })
+        }
+    }
+    let extra_n = extra_items.len()
+    if extra_n > 0 {
+        let new_its = unnest_stmt.items.clone()
+        for ei in move extra_items { new_its.push(move ei) }
+        unnest_stmt.items = move new_its
+    }
+    (move unnest_stmt, extra_n)
+}
+
+priv fn trim_trailing_result_cols(
+    schema: columnar.Schema,
+    move chunks: Vec<columnar.DataChunk>,
+    keep_n: u64,
+) -> (columnar.Schema, Vec<columnar.DataChunk>) {
+    let trim_defs: Vec<columnar.ColumnDef> = Vec.with_capacity(keep_n)
+    for ci in 0..keep_n { trim_defs.push(schema.columns[ci].clone()) }
+    let trim_schema = columnar.Schema.new(move trim_defs)
+    let trim_chunks: Vec<columnar.DataChunk> = Vec.with_capacity(chunks.len())
+    for ch in move chunks {
+        let tcols: Vec<columnar.ColumnVector> = Vec.with_capacity(keep_n)
+        for ci in 0..keep_n { tcols.push(ch.columns[ci].clone()) }
+        trim_chunks.push(columnar.DataChunk.from_columns(move tcols))
+    }
+    (move trim_schema, move trim_chunks)
+}
+
+priv fn select_finalize_limit_and_result(
+    mut eng: Engine,
+    work_arena: sqlparser.AstArena,
+    eff_stmt: sqlparser.SelectStmt,
+    is_zero_limit: bool,
+    spill_cnt_start: u64,
+    move res_schema: columnar.Schema,
+    move after_order: Vec<columnar.DataChunk>,
+    stats: QueryStats,
+    sq_cache: engine_expr.SubqueryCache,
+) -> QueryResult fails { engine_core.Error } {
+    let has_limit_or_offset = eff_stmt.limit.is_some()
+        || eff_stmt.limit_expr.is_some()
+        || eff_stmt.offset.is_some()
+        || eff_stmt.offset_expr.is_some()
+    let final_chunks: Vec<columnar.DataChunk> = if is_zero_limit {
+        []
+    } else if !has_limit_or_offset {
+        move after_order
+    } else {
+        let total_before_limit: u64 = 0
+        for ch in after_order { total_before_limit += ch.row_count }
+        let (eff_lim, eff_off) = resolve_limit_offset(
+            mut eng,
+            work_arena,
+            total_before_limit,
+            eff_stmt.limit,
+            eff_stmt.limit_expr,
+            eff_stmt.limit_percent,
+            eff_stmt.offset,
+            eff_stmt.offset_expr,
+            sq_cache,
+        )?
+        if eff_lim.is_none() && eff_off.is_none() {
+            move after_order
+        } else {
+            apply_limit_offset(after_order.view_of(), eff_lim, eff_off)
+        }
+    }
+    select_check_final_memory_limit(eng, spill_cnt_start, final_chunks.view_of())?
+    let row_cnt: u64 = 0
+    for ch in final_chunks { row_cnt += ch.row_count }
+    let st = stats
+    st.rows_returned = row_cnt
+    QueryResult { schema: res_schema, chunks: final_chunks, stats: st }
+}
+
+priv fn validate_unnest_order_by_positions(
+    arena: sqlparser.AstArena,
+    order_by: [sqlparser.OrderItem],
+    visible_ncols: u64,
+) fails { engine_core.Error } {
+    for obi in order_by {
+        let top_e = match arena.exprs[obi.expr.raw.to_u64()] {
+            .Collate { expr, .. } => expr
+            _ => obi.expr
+        }
+        if arena.exprs[top_e.raw.to_u64()] is .LiteralInt(pos1) {
+            if pos1 < 1 || pos1.to_u64() > visible_ncols {
+                fail .Bind {
+                    message: "Binder Error: ORDER term out of range - should be between 1 and $visible_ncols"
+                }
+            }
+        }
+        let stk: Vec<sqlparser.ExprId> = [obi.expr]
+        while !stk.is_empty() {
+            let .Ok(cur) = try stk.pop() else { break }
+            match arena.exprs[cur.raw.to_u64()] {
+                .PositionalCol(pos1) => {
+                    if pos1 < 1 || pos1 > visible_ncols {
+                        fail .Bind {
+                            message: "Binder Error: ORDER term out of range - should be between 1 and $visible_ncols"
+                        }
+                    }
+                }
+                _ => engine_expr.push_expr_children_basic(arena, cur, mut stk)
+            }
+        }
+    }
+}
