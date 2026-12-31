@@ -1,0 +1,627 @@
+namespace duckblood.engine
+
+/// Write a DuckLake positional delete Parquet file named `ducklake-<did>-delete.parquet`
+/// with optional `_ducklake_snapshot_id` per-row column for multi-snapshot time-travel.
+pub fn dl_inl_write_delete_parquet(
+    mut eng: Engine,
+    mut st: ducklake.CatalogState,
+    cat_key: str,
+    tbl: ducklake.LakeTable,
+    data_file_id: i64,
+    pos_snaps: [(i64, i64)],
+    begin_snap: i64,
+    partial_max_opt: Option<i64>,
+    with_snap_col: bool,
+) -> i64 needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+} fails { engine_core.Error } {
+    // Sort and deduplicate by pos ascending (keep earliest snapshot per pos)
+    let sorted_ps: Vec<(i64, i64)> = Vec.with_capacity(pos_snaps.len())
+    for ps in pos_snaps { sorted_ps.push(ps) }
+    sorted_ps.sort_by { a, b =>
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else if a.1 < b.1 { .Less }
+        else if a.1 > b.1 { .Greater }
+        else { .Equal }
+    }
+    let dedup_ps: Vec<(i64, i64)> = Vec.with_capacity(sorted_ps.len())
+    for ps in sorted_ps {
+        if dedup_ps.is_empty() || dedup_ps[dedup_ps.len() - 1].0 != ps.0 {
+            dedup_ps.push(ps)
+        }
+    }
+    let n = dedup_ps.len()
+    let df_path: str = for df in st.data_files {
+        if df.file_id == data_file_id { break df.path.clone() }
+    } else { "" }
+    let distinct_snaps: Set<i64> = Set.new()
+    for ps in dedup_ps { let _ = distinct_snaps.insert(ps.1) }
+    let dl_ver_w = dl_inl_catalog_ver(eng, cat_key).trim()
+    let is_v10_w = dl_ver_w == "1.0" || dl_ver_w == "0.3"
+    let want_dv = dl_write_deletion_vectors_enabled(eng, cat_key, tbl.schema_name, tbl.table_name)
+    let use_puffin = want_dv && !(is_v10_w && distinct_snaps.len() > 1)
+    let did = st.next_file_id
+    st.next_file_id += 1
+    let (del_bytes, rel, del_footer_sz) = if use_puffin {
+        let (pbytes, pfoot) = dl_puffin_encode(df_path, dedup_ps.view_of())
+        (move pbytes, "${tbl.rel_path}ducklake-${did}-delete.puffin", pfoot)
+    } else {
+        let c_fp = columnar.ColumnVector.with_capacity(.Varchar, n)
+        let c_pos = columnar.ColumnVector.with_capacity(.Int64, n)
+        for ps in dedup_ps {
+            c_fp.push_str(df_path.clone())
+            c_pos.push_i64(ps.0)
+        }
+        let (del_schema, del_chunk) = if with_snap_col {
+            let c_sn = columnar.ColumnVector.with_capacity(.Int64, n)
+            for ps in dedup_ps { c_sn.push_i64(ps.1) }
+            (
+                columnar.Schema.new([
+                    columnar.ColumnDef { name: "file_path", ty: .Varchar },
+                    columnar.ColumnDef { name: "pos", ty: .Int64 },
+                    columnar.ColumnDef { name: "_ducklake_internal_snapshot_id", ty: .Int64 },
+                ]),
+                columnar.DataChunk.from_columns([move c_fp, move c_pos, move c_sn]),
+            )
+        } else {
+            (
+                columnar.Schema.new([
+                    columnar.ColumnDef { name: "file_path", ty: .Varchar },
+                    columnar.ColumnDef { name: "pos", ty: .Int64 },
+                ]),
+                columnar.DataChunk.from_columns([move c_fp, move c_pos]),
+            )
+        }
+        let del_pq = try {
+            formats.write_parquet_bytes(del_schema, [move del_chunk], .Zstd, 65536)?
+        } catch {
+            e => fail .Format(e)
+        }
+        let pq_fsz = dl_parquet_footer_size_from_bytes(del_pq.view_of())
+        (move del_pq, "${tbl.rel_path}ducklake-${did}-delete.parquet", pq_fsz)
+    }
+    let abs = st.resolve_data_uri(rel, true)
+    let _ = try { eng.cache.put(abs, del_bytes.view_of())? } catch { e => fail .Vfs(e) }
+    eng.settings.insert("ducklake.del_fsize:$cat_key:$did", "${del_bytes.len()}")
+    eng.settings.insert("ducklake.del_footer_sz:$cat_key:$did", "$del_footer_sz")
+    let inner_u_del = dl_inner_uri(eng, cat_key)
+    if !inner_u_del.is_empty() {
+        eng.settings.insert("ducklake.del_fsize_uri:$inner_u_del:$did", "${del_bytes.len()}")
+        eng.settings.insert("ducklake.del_footer_sz_uri:$inner_u_del:$did", "$del_footer_sz")
+    }
+    if dl_inl_is_encrypted(eng, cat_key) {
+        let _ = eng.ducklake_ext.encrypted_files.insert(move abs)
+    }
+    st.delete_files.push(ducklake.DeleteFile {
+        delete_file_id: did
+        table_id: tbl.table_id
+        data_file_id
+        begin_snapshot: begin_snap
+        end_snapshot: -1
+        path: move rel
+        path_is_relative: true
+        delete_count: n
+    })
+    let ext = dl_ext_get(eng, cat_key)
+    if partial_max_opt is .Some(pm) {
+        ext.delete_file_partial_max.insert(did, pm)
+    }
+    if with_snap_col {
+        let _ = ext.snap_delete_files.insert(did)
+    }
+    if eng.tx_active {
+        let _ = ext.tx_delete_files.insert(did)
+        let ps_copy: Vec<(i64, i64)> = Vec.with_capacity(dedup_ps.len())
+        for ps in dedup_ps { ps_copy.push(ps) }
+        ext.tx_delete_file_rows.insert(did, move ps_copy)
+    }
+    dl_ext_put(mut eng, cat_key, move ext)
+    did
+}
+
+/// Apply a set of file-level deletions and inlined-row deletions for a DuckLake table (`DELETE` or `UPDATE`).
+pub fn dl_inl_apply_deletes(
+    mut eng: Engine,
+    mut st: ducklake.CatalogState,
+    cat_key: str,
+    tbl: ducklake.LakeTable,
+    file_dels: [(i64, Vec<u64>)],
+    inlined_dels: [(str, i64, i64, i64)],
+    del_snap: i64,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} fails { engine_core.Error } {
+    let meta_key = dl_inl_meta_key(eng, cat_key)
+    let active_bid = dl_inl_branch_id(eng, cat_key)
+    let dl_ver = dl_inl_catalog_ver(eng, cat_key)
+    let is_v2 = dl_cat_is_v2_version(dl_ver)
+    let lim = dl_inl_effective_limit(eng, cat_key, tbl.schema_name, tbl.table_name)
+
+    // 1. Apply inlined-data row deletions (physically remove same-snapshot rows so subsequent same-tx updates don't collide)
+    if !inlined_dels.is_empty() {
+        let same_snap_by_tk: Map<str, Set<str>> = Map.new()
+        let older_dels: Vec<(str, i64, i64, i64)> = []
+        for idel in inlined_dels {
+            if idel.3 == del_snap {
+                let s = same_snap_by_tk.remove(idel.0) ?? Set.new()
+                let _ = s.insert("${idel.1}:${idel.3}")
+                same_snap_by_tk.insert(idel.0.clone(), move s)
+            } else {
+                older_dels.push(idel.clone())
+            }
+        }
+        for tk in same_snap_by_tk.keys_view() {
+            let .Some(rset) = same_snap_by_tk.get_view(tk) else { continue }
+            let .Some(itbl) = eng.tables.remove(tk) else { continue }
+            let rows = chunks_to_rows(itbl.schema, itbl.chunks.view_of())
+            let kept: Vec<Vec<columnar.Value>> = Vec.with_capacity(rows.len())
+            for r in rows {
+                let drop_row = r.len() >= 2 && r[0] is .Int64(rid) && r[1] is .Int64(bs) && rset.contains("$rid:$bs")
+                if !drop_row { kept.push(r.clone()) }
+            }
+            let cdefs: Vec<(str, columnar.LogicalType)> = []
+            for c in itbl.schema.columns { cdefs.push((c.name.clone(), c.ty)) }
+            eng.tables.insert(tk.clone(), w26_dl_make_table(itbl.name, cdefs.view_of(), kept.view_of()))
+        }
+        if !older_dels.is_empty() {
+            if is_v2 {
+                let ext = dl_ext_get(eng, cat_key)
+                for idel in older_dels {
+                    ext.inlined_vis_ends.push(DlInlinedVisEnd {
+                        table_id: tbl.table_id
+                        row_id: idel.1
+                        row_branch_id: idel.2
+                        row_snapshot: idel.3
+                        branch_id: active_bid
+                        end_snapshot: del_snap
+                    })
+                }
+                dl_ext_put(mut eng, cat_key, move ext)
+            } else {
+                let by_tk: Map<str, Set<i64>> = Map.new()
+                for idel in older_dels {
+                    let s = by_tk.remove(idel.0) ?? Set.new()
+                    let _ = s.insert(idel.1)
+                    by_tk.insert(idel.0.clone(), move s)
+                }
+                for tk in by_tk.keys_view() {
+                    let .Some(rset) = by_tk.get_view(tk) else { continue }
+                    let .Some(itbl) = eng.tables.remove(tk) else { continue }
+                    let (_, _, _, ei_opt, _) = dl_inl_parse_table_layout(itbl.schema)
+                    let rows = chunks_to_rows(itbl.schema, itbl.chunks.view_of())
+                    if ei_opt is .Some(ei) {
+                        for ri in 0..rows.len() {
+                            if !rows[ri].is_empty() && rows[ri][0] is .Int64(rid) && rset.contains(rid)
+                                && ei < rows[ri].len() && (rows[ri][ei] is .Null)
+                            {
+                                rows[ri][ei] = .Int64(del_snap)
+                            }
+                        }
+                    }
+                    let cdefs: Vec<(str, columnar.LogicalType)> = []
+                    for c in itbl.schema.columns { cdefs.push((c.name.clone(), c.ty)) }
+                    eng.tables.insert(tk.clone(), w26_dl_make_table(itbl.name, cdefs.view_of(), rows.view_of()))
+                }
+            }
+        }
+    }
+
+    // 2. Apply Parquet file deletions (inline into ducklake_inlined_delete_<tid> when total <= lim)
+    let inl_fids = w29_dl_get_inlined_fids(eng, cat_key)
+    let rem_fdels: Vec<(i64, Vec<u64>)> = []
+    for item in file_dels {
+        let df_opt: Option<ducklake.DataFile> = for df in st.data_files {
+            if df.file_id == item.0 { break .Some(df.clone()) }
+        } else { .None }
+        let full = false
+        if df_opt is .Some(df) {
+            if !inl_fids.contains(df.file_id) && df.record_count > 0 {
+                let seen = dl_inl_read_all_delete_positions(eng, st, cat_key, tbl.table_id, df.file_id, del_snap)
+                for pos in item.1 { let _ = seen.insert(pos.to_i64()) }
+                if seen.len() >= df.record_count { full = true }
+            }
+        }
+        if full {
+            let is_tx_local_df = eng.tx_active
+                && eng.settings.contains("${dl_tx_file_marker_prefix(cat_key)}${item.0}")
+            if is_tx_local_df {
+                let kept_dfs: Vec<ducklake.DataFile> = Vec.with_capacity(st.data_files.len())
+                for df_c in st.data_files {
+                    if df_c.file_id == item.0 {
+                        if df_c.path_is_relative {
+                            let df_u = st.resolve_data_uri(df_c.path, df_c.path_is_relative)
+                            if (try s3fifo.ObjectStore.delete(df_u)).is_err() {}
+                        }
+                    } else {
+                        kept_dfs.push(df_c.clone())
+                    }
+                }
+                st.data_files = move kept_dfs
+                let kept_dls: Vec<ducklake.DeleteFile> = Vec.with_capacity(st.delete_files.len())
+                for dl_c in st.delete_files {
+                    if dl_c.data_file_id == item.0 {
+                        let dl_u = st.resolve_data_uri(dl_c.path, dl_c.path_is_relative)
+                        if (try s3fifo.ObjectStore.delete(dl_u)).is_err() {}
+                    } else {
+                        kept_dls.push(dl_c.clone())
+                    }
+                }
+                st.delete_files = move kept_dls
+            } else {
+                for fi in 0..st.data_files.len() {
+                    if st.data_files[fi].file_id == item.0 && st.data_files[fi].end_snapshot < 0 {
+                        st.data_files[fi].end_snapshot = del_snap
+                    }
+                }
+                for di in 0..st.delete_files.len() {
+                    if st.delete_files[di].data_file_id == item.0 && st.delete_files[di].end_snapshot < 0 {
+                        st.delete_files[di].end_snapshot = del_snap
+                    }
+                }
+            }
+        } else {
+            rem_fdels.push((item.0, item.1.clone()))
+        }
+    }
+    let total_fdels: i64 = 0
+    for item in rem_fdels.view_of() { total_fdels += item.1.len().to_i64() }
+    if total_fdels == 0 { return }
+    if lim > 0 && total_fdels <= lim {
+        let dt_name = "ducklake_inlined_delete_${tbl.table_id}"
+        let dt_k = "$meta_key.${sqlparser.to_upper_ascii(dt_name)}"
+        w26_dl_ensure_empty_meta_table(
+            mut eng,
+            W26MetaTblRef { meta_key: meta_key.clone(), tname: dt_name.clone() },
+            [("file_id", .Int64), ("row_id", .Int64), ("begin_snapshot", .Int64), ("branch_id", .Int64)],
+        )
+        let rows: Vec<Vec<columnar.Value>> = match eng.tables.get_view(dt_k) {
+            .Some(dt) => chunks_to_rows(dt.schema, dt.chunks.view_of())
+            .None => []
+        }
+        for item in rem_fdels {
+            for pos in item.1 {
+                rows.push([.Int64(item.0), .Int64(pos.to_i64()), .Int64(del_snap), .Int64(active_bid)])
+            }
+        }
+        eng.tables.insert(
+            dt_k,
+            w26_dl_make_table(
+                dt_name,
+                [("file_id", .Int64), ("row_id", .Int64), ("begin_snapshot", .Int64), ("branch_id", .Int64)],
+                rows.view_of(),
+            ),
+        )
+    } else {
+        let sched_dels_to_add: Vec<DlScheduledDelRec> = []
+        let now_sched_us = dl_wall_now_us()
+        let (is_v2_sc, _) = dl_is_v2_catalog(eng, cat_key)
+        let inner_u_sc = dl_inner_uri(eng, cat_key)
+        for item in rem_fdels {
+            let ext_d = dl_ext_get(eng, cat_key)
+            let merged_ps: Vec<(i64, i64)> = []
+            let eff_begin = del_snap
+            let need_snap_col = false
+            let eff_pmax: Option<i64> = .None
+            let remove_dids: Set<i64> = Set.new()
+            for dlf in st.delete_files {
+                if dlf.data_file_id != item.0 || dlf.end_snapshot >= 0 { continue }
+                let old_ps = dl_inl_read_delete_file_pos_snaps(eng, st, dlf)
+                for ops in old_ps { merged_ps.push(ops) }
+                let is_tx_dlf = eng.tx_active
+                    && (ext_d.tx_delete_files.contains(dlf.delete_file_id) || dlf.begin_snapshot == del_snap)
+                if is_tx_dlf {
+                    let old_u = st.resolve_data_uri(dlf.path, dlf.path_is_relative)
+                    if (try s3fifo.ObjectStore.delete(old_u)).is_err() {}
+                    let _ = remove_dids.insert(dlf.delete_file_id)
+                    if dlf.begin_snapshot < eff_begin { eff_begin = dlf.begin_snapshot }
+                    if ext_d.snap_delete_files.contains(dlf.delete_file_id) {
+                        need_snap_col = true
+                        eff_pmax = .Some(del_snap)
+                    }
+                } else {
+                    // Replacing a committed delete file: fold its (pos, snap) into a snapshot-annotated cumulative file
+                    // and schedule the superseded committed delete file for cleanup.
+                    if dlf.begin_snapshot < eff_begin { eff_begin = dlf.begin_snapshot }
+                    need_snap_col = true
+                    eff_pmax = .Some(del_snap)
+                    let _ = remove_dids.insert(dlf.delete_file_id)
+                    let old_u_sc = st.resolve_data_uri(dlf.path, dlf.path_is_relative)
+                    let cached_sz: Option<i64> = match eng.settings.lookup("ducklake.del_fsize:$cat_key:${dlf.delete_file_id}") {
+                        .Some(sv) => (try std.num.parse_i64(sv.trim())).ok()
+                        .None => if !inner_u_sc.is_empty() {
+                            match eng.settings.lookup("ducklake.del_fsize_uri:$inner_u_sc:${dlf.delete_file_id}") {
+                                .Some(sv) => (try std.num.parse_i64(sv.trim())).ok()
+                                .None => .None
+                            }
+                        } else { .None }
+                    }
+                    let fsz_sc = match cached_sz {
+                        .Some(sz) => sz
+                        .None => match (try s3fifo.ObjectStore.head(old_u_sc)).ok() {
+                            .Some(m) => m.size.to_i64()
+                            .None => 512i64 + dlf.delete_count.to_i64() * 16i64
+                        }
+                    }
+                    sched_dels_to_add.push(DlScheduledDelRec {
+                        data_file_id: dlf.delete_file_id
+                        path: dlf.path.clone()
+                        path_is_relative: dlf.path_is_relative
+                        schedule_start_us: now_sched_us
+                        file_size_bytes: if is_v2_sc { .Some(fsz_sc) } else { .None }
+                    })
+                }
+            }
+            if !remove_dids.is_empty() {
+                let kept_dl: Vec<ducklake.DeleteFile> = Vec.with_capacity(st.delete_files.len())
+                for dlf in st.delete_files {
+                    if !remove_dids.contains(dlf.delete_file_id) {
+                        kept_dl.push(dlf.clone())
+                    }
+                }
+                st.delete_files = move kept_dl
+            }
+            for pos in item.1 { merged_ps.push((pos.to_i64(), del_snap)) }
+            let _ = dl_inl_write_delete_parquet(
+                mut eng, mut st, cat_key, tbl, item.0, merged_ps.view_of(), eff_begin, eff_pmax, need_snap_col,
+            )?
+        }
+        if !sched_dels_to_add.is_empty() {
+            let cur_sc = dl_load_scheduled_dels(eng, cat_key)
+            let seen_sc: Set<i64> = Set.new()
+            for c in cur_sc { let _ = seen_sc.insert(c.data_file_id) }
+            for sa in sched_dels_to_add {
+                if seen_sc.insert(sa.data_file_id) {
+                    cur_sc.push(sa.clone())
+                }
+            }
+            dl_save_scheduled_dels(mut eng, cat_key, cur_sc.view_of())
+        }
+    }
+}
+
+/// Evaluate matching inlined data rows for `DELETE` or `UPDATE`.
+/// Returns `(matched_inlined_refs, matched_row_values)` where each ref is `(inl_table_key, row_id, row_branch_id, begin_snap)`.
+pub fn dl_inl_eval_inlined_matches(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    cat_key: str,
+    tbl: ducklake.LakeTable,
+    snap: i64,
+    qual: str,
+    where_expr: Option<sqlparser.ExprId>,
+    sq: engine_expr.SubqueryCache,
+) -> (Vec<(str, i64, i64, i64)>, Vec<Vec<columnar.Value>>) fails { engine_core.Error } {
+    let schema = tbl.schema()
+    let has_rid_col = schema.find_column("rowid").is_some()
+    let eval_cols: Vec<columnar.ColumnDef> = schema.columns.clone()
+    if !has_rid_col { eval_cols.push(columnar.ColumnDef { name: "rowid", ty: .Int64 }) }
+    let eval_schema = columnar.Schema.new(move eval_cols)
+    let scope = engine_expr.EvalScope.from_schema(eval_schema, qual)
+    let meta_key = dl_inl_meta_key(eng, cat_key)
+    let active_bid = dl_inl_branch_id(eng, cat_key)
+    let vis_ends = dl_inl_load_vis_ends(eng, meta_key, tbl.table_id, active_bid)
+    let pfx = "$meta_key.DUCKLAKE_INLINED_DATA_${tbl.table_id}_"
+    let matched_refs: Vec<(str, i64, i64, i64)> = []
+    let matched_vals: Vec<Vec<columnar.Value>> = []
+    for tk in eng.tables.keys_view() {
+        if !tk.starts_with(pfx) { continue }
+        let .Some(itbl) = eng.tables.get_view(tk) else { continue }
+        if itbl.row_count() == 0 { continue }
+        let (is_v2, u_start, u_end, ei_opt, bi_opt) = dl_inl_parse_table_layout(itbl.schema)
+        let rows = chunks_to_rows(itbl.schema, itbl.chunks.view_of())
+        let live_refs: Vec<(i64, i64, i64)> = []
+        let live_vals: Vec<Vec<columnar.Value>> = []
+        for r in rows {
+            if r.len() < 2 { continue }
+            let .Int64(rid) = r[0] else { continue }
+            let .Int64(bsnap) = r[1] else { continue }
+            if bsnap > snap { continue }
+            let rbid: i64 = match bi_opt {
+                .Some(bi) if bi < r.len() => match r[bi] { .Int64(b) => b, _ => 0i64 }
+                _ => 0i64
+            }
+            if is_v2 && rbid != active_bid && rbid != 0 { continue }
+            let esnap_opt: Option<i64> = if is_v2 {
+                vis_ends.lookup("$rid:$rbid:$bsnap")
+            } else {
+                match ei_opt {
+                    .Some(ei) if ei < r.len() => match r[ei] { .Int64(es) => .Some(es), _ => .None }
+                    _ => .None
+                }
+            }
+            if esnap_opt is .Some(es) && es <= snap { continue }
+            let aligned: Vec<columnar.Value> = Vec.with_capacity(schema.len())
+            for ci in 0..schema.len() {
+                let tgt = schema.columns[ci]
+                let found_v: Option<columnar.Value> = match dl_inl_find_src_col(eng, cat_key, tbl, itbl.name, itbl.schema, u_start, u_end, tgt.name) {
+                    .Some(si) if si < r.len() => .Some(dl_inl_cast_value(r[si].clone(), tgt.ty))
+                    _ => .None
+                }
+                match found_v {
+                    .Some(v) => aligned.push(move v)
+                    .None => aligned.push(dl_lookup_col_default(eng, cat_key, "${tbl.schema_name}.${tbl.table_name}", tgt.name, tgt.ty))
+                }
+            }
+            live_refs.push((rid, rbid, bsnap))
+            live_vals.push(move aligned)
+        }
+        if live_vals.is_empty() { continue }
+        let flat_base = flatten_chunks(schema, rows_to_chunks(schema, live_vals.view_of()).view_of())
+        let flat = if has_rid_col {
+            move flat_base
+        } else {
+            let ecols = flat_base.columns.clone()
+            let rcv = columnar.ColumnVector.with_capacity(.Int64, flat_base.row_count)
+            for lr in live_refs { rcv.push_i64(lr.0) }
+            ecols.push(move rcv)
+            columnar.DataChunk.from_columns(move ecols)
+        }
+        if where_expr is .Some(wid) {
+            let sel = engine_expr.eval_filter_to_sel_full(arena, wid, scope, flat, eng.fts_indexes, sq)?
+            for idx_u32 in sel.indices {
+                let idx = idx_u32.to_u64()
+                if idx < live_refs.len() {
+                    let lr = live_refs[idx]
+                    matched_refs.push((tk.clone(), lr.0, lr.1, lr.2))
+                    matched_vals.push(live_vals[idx].clone())
+                }
+            }
+        } else {
+            for idx in 0..live_refs.len() {
+                let lr = live_refs[idx]
+                matched_refs.push((tk.clone(), lr.0, lr.1, lr.2))
+                matched_vals.push(live_vals[idx].clone())
+            }
+        }
+    }
+    (move matched_refs, move matched_vals)
+}
+
+/// Execute `DELETE FROM <ducklake_table> [WHERE ...]` with full data-inlining & deletion-inlining support.
+pub fn dl_inl_exec_delete(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    cat_key: str,
+    tbl_name: str,
+    orig_table: str,
+    where_expr: Option<sqlparser.ExprId>,
+) -> QueryResult needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    HostExt,
+} fails { engine_core.Error } {
+    check_db_not_read_only(eng, cat_key, false)?
+    let del_sq = init_sq_cache(mut eng)
+    if where_expr is .Some(wid_pre) {
+        let oq_d: Set<str> = Set.new()
+        let oc_d: Set<str> = Set.new()
+        if eng.ducklakes.get_view(cat_key) is .Some(st_pre) {
+            if st_pre.find_table(tbl_name, st_pre.current_snapshot) is .Some(tbl_pre) {
+                let _ = oq_d.insert(sqlparser.to_upper_ascii(tbl_pre.table_name))
+                for c in tbl_pre.schema().columns { let _ = oc_d.insert(sqlparser.to_upper_ascii(c.name)) }
+                let _ = oc_d.insert("ROWID")
+            }
+        }
+        let corr_d: Set<sqlparser.QueryId> = Set.new()
+        materialize_expr_subqueries_ext(mut eng, arena, wid_pre, Map.new(), oq_d, oc_d, mut del_sq, mut corr_d)?
+    }
+    let .Some(st) = eng.ducklakes.remove(cat_key) else {
+        fail .Exec { message: "DuckLake catalog '$cat_key' disappeared" }
+    }
+    let snap = st.current_snapshot
+    let .Some(tbl) = st.find_table(tbl_name, snap) else {
+        eng.ducklakes.insert(cat_key.clone(), move st)
+        fail .Bind { message: "DuckLake table '$orig_table' does not exist" }
+    }
+    let schema = tbl.schema()
+    let has_rid_col_d = schema.find_column("rowid").is_some()
+    let del_eval_cols: Vec<columnar.ColumnDef> = schema.columns.clone()
+    if !has_rid_col_d { del_eval_cols.push(columnar.ColumnDef { name: "rowid", ty: .Int64 }) }
+    let del_eval_schema = columnar.Schema.new(move del_eval_cols)
+    let scope = engine_expr.EvalScope.from_schema(del_eval_schema, tbl.table_name)
+    let pending: Vec<(i64, Vec<u64>)> = []
+    let total_deleted: u64 = 0
+    let del_rid_starts = dl_w32_build_file_row_id_starts(st, tbl.table_id)
+    let del_ext = dl_ext_get(eng, cat_key)
+
+    for df in st.data_files {
+        if df.table_id != tbl.table_id { continue }
+        if df.begin_snapshot > snap || (df.end_snapshot >= 0 && df.end_snapshot <= snap) { continue }
+        let already_i64 = dl_inl_read_all_delete_positions(eng, st, cat_key, tbl.table_id, df.file_id, snap)
+        let df_uri = st.resolve_data_uri(df.path, df.path_is_relative)
+        let pq = try {
+            formats.read_parquet_ranged(eng.cache, df_uri, [], [])?
+        } catch {
+            e => {
+                eng.ducklakes.insert(cat_key.clone(), move st)
+                fail .Format(e)
+            }
+        }
+        let flat_base = flatten_chunks(schema, pq.chunks.view_of())
+        let flat = if has_rid_col_d {
+            move flat_base
+        } else {
+            let df_rmeta_d = del_ext.flushed_file_row_meta.get_cloned(df.file_id)
+            let df_erids_d: Option<Vec<i64>> = match eng.settings.lookup("ducklake.file_rowids:$cat_key:${df.file_id}") {
+                .Some(j) => (try std.json.decode<Vec<i64>>(j)).ok()
+                .None => .None
+            }
+            let df_rbase_d = match eng.settings.lookup("ducklake.file_rowid_start:$cat_key:${df.file_id}") {
+                .Some(s) => (try std.num.parse_i64(s.trim())).ok() ?? (del_rid_starts.lookup(df.file_id) ?? 0i64)
+                .None => del_rid_starts.lookup(df.file_id) ?? 0i64
+            }
+            let ecols = flat_base.columns.clone()
+            let rcv = columnar.ColumnVector.with_capacity(.Int64, flat_base.row_count)
+            for p in 0..flat_base.row_count {
+                let rv = match df_rmeta_d {
+                    .Some(rm) if p < rm.len() => rm[p].0
+                    _ => match df_erids_d {
+                        .Some(er) if p < er.len() => er[p]
+                        _ => df_rbase_d + p.to_i64()
+                    }
+                }
+                rcv.push_i64(rv)
+            }
+            ecols.push(move rcv)
+            columnar.DataChunk.from_columns(move ecols)
+        }
+        let to_del: Vec<u64> = []
+        if where_expr is .Some(wid) {
+            let sel = try {
+                engine_expr.eval_filter_to_sel_full(arena, wid, scope, flat, eng.fts_indexes, del_sq)?
+            } catch {
+                e => {
+                    eng.ducklakes.insert(cat_key.clone(), move st)
+                    fail e
+                }
+            }
+            for idx_u32 in sel.indices {
+                let p = idx_u32.to_u64()
+                if !already_i64.contains(p.to_i64()) { to_del.push(p) }
+            }
+        } else {
+            for p in 0..flat.row_count {
+                if !already_i64.contains(p.to_i64()) { to_del.push(p) }
+            }
+        }
+        if !to_del.is_empty() {
+            total_deleted += to_del.len()
+            pending.push((df.file_id, move to_del))
+        }
+    }
+
+    let inl_res = try dl_inl_eval_inlined_matches(eng, arena, cat_key, tbl, snap, tbl.table_name, where_expr, del_sq)
+    let (inlined_dels, _) = match inl_res {
+        .Ok(pair) => pair
+        .Err(e) => {
+            eng.ducklakes.insert(cat_key.clone(), move st)
+            fail e
+        }
+    }
+    total_deleted += inlined_dels.len()
+
+    if total_deleted > 0 {
+        let del_snap = dl_inl_alloc_tx_snap(mut eng, mut st, cat_key, "deleted_from_table:${tbl.table_id}")
+        let app_r = try dl_inl_apply_deletes(
+            mut eng, mut st, cat_key, tbl, pending.view_of(), inlined_dels.view_of(), del_snap,
+        )
+        if app_r is .Err(e) {
+            eng.ducklakes.insert(cat_key.clone(), move st)
+            fail e
+        }
+        if (try w25_persist_ducklake_state(eng, cat_key, st)).is_err() {}
+        let sync_res = try sync_ducklake_if_pg(eng, cat_key, st)
+        eng.ducklakes.insert(cat_key.clone(), move st)
+        sync_res?
+        w26_sync_ducklake_metadata_tables(mut eng, cat_key)
+        w27_restore_main_manifest_if_branch(eng, cat_key)
+    } else {
+        eng.ducklakes.insert(cat_key.clone(), move st)
+    }
+    make_status_result("Count", "$total_deleted")
+}

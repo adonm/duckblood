@@ -1,0 +1,236 @@
+namespace duckblood.engine
+
+/// Return true if a column type declaration or SQL statement specifies a collation (unsupported in DuckLake).
+pub fn dl_type_has_collation(type_str: str, raw_sql: str) -> bool {
+    let tu = sqlparser.to_upper_ascii(type_str)
+    let su = sqlparser.to_upper_ascii(raw_sql)
+    if tu.contains("COLLATE ") || su.contains(" COLLATE ") {
+        return true
+    }
+    let check_str = "$tu $su"
+    let pfx_list: [str; 5] = ["VARCHAR('", "STRING('", "TEXT('", "CHAR('", "BPCHAR('"]
+    for p in pfx_list {
+        if check_str.contains(p) { return true }
+    }
+    false
+}
+
+priv fn dl_alter_ts_rank(t: str) -> i64 {
+    if t == "TIMESTAMP_S" { return 1 }
+    if t == "TIMESTAMP_MS" { return 2 }
+    if t == "TIMESTAMP" || t == "DATETIME" || t == "TIMESTAMP_US" { return 3 }
+    if t == "TIMESTAMP_NS" { return 4 }
+    if t == "TIMESTAMPTZ" || t == "TIMESTAMP WITH TIME ZONE" || t == "TIMESTAMP_TZ" { return 5 }
+    if t == "TIMESTAMPTZ_NS" { return 6 }
+    0
+}
+
+/// Return true if changing a column from `old_decl`/`old_ty` to `new_decl`/`new_ty` is a valid DuckLake widening.
+pub fn dl_alter_is_valid_type_change(
+    old_decl: str,
+    old_ty: columnar.LogicalType,
+    new_decl: str,
+    new_ty: columnar.LogicalType,
+) -> bool {
+    let ou = sqlparser.to_upper_ascii(old_decl.trim())
+    let nu = sqlparser.to_upper_ascii(new_decl.trim())
+    if ou.is_empty() || nu.is_empty() || ou == nu { return true }
+    if ou == "NULL" || ou == "SQLNULL" { return true }
+    // Allow nested/complex/variant/geometry promotions (handled structurally)
+    if ou.starts_with("STRUCT") || nu.starts_with("STRUCT")
+        || ou.starts_with("LIST") || nu.starts_with("LIST")
+        || ou.starts_with("MAP") || nu.starts_with("MAP")
+        || ou.contains("[") || nu.contains("[")
+        || ou == "VARIANT" || nu == "VARIANT"
+        || ou.starts_with("GEOMETRY") || nu.starts_with("GEOMETRY")
+    {
+        return true
+    }
+    // Same logical category checks
+    let os = dl_signed_int_bits(ou)
+    let ns = dl_signed_int_bits(nu)
+    if os > 0 && ns > 0 { return ns >= os }
+    let ou_b = dl_unsigned_int_bits(ou)
+    let nu_b = dl_unsigned_int_bits(nu)
+    if ou_b > 0 && nu_b > 0 { return nu_b >= ou_b }
+    if ou_b > 0 && ns > 0 { return ns > ou_b }
+    if os > 0 && nu_b > 0 { return false }
+    if (os > 0 || ou_b > 0) && (nu == "FLOAT" || nu == "REAL" || nu == "FLOAT4" || nu == "DOUBLE" || nu == "FLOAT8" || nu.starts_with("DECIMAL") || nu.starts_with("NUMERIC")) {
+        return true
+    }
+    if (ou == "FLOAT" || ou == "REAL" || ou == "FLOAT4") && (nu == "DOUBLE" || nu == "FLOAT8") {
+        return true
+    }
+    if (ou == "DOUBLE" || ou == "FLOAT8") && (nu == "FLOAT" || nu == "REAL" || nu == "FLOAT4") {
+        return false
+    }
+    if dl_parse_decimal_ps(ou) is .Some((op, osc)) && dl_parse_decimal_ps(nu) is .Some((np, nsc)) {
+        return nsc >= osc && np >= op && (np - nsc) >= (op - osc)
+    }
+    // Date / Timestamp promotions
+    if ou == "DATE" && (nu.starts_with("TIMESTAMP") || nu == "DATETIME") { return true }
+    let orank = dl_alter_ts_rank(ou)
+    let nrank = dl_alter_ts_rank(nu)
+    if orank > 0 && nrank > 0 {
+        return nrank >= orank
+    }
+    if old_ty == new_ty { return true }
+    false
+}
+
+/// Check whether `col_name` in `tbl` currently contains any NULL values (across live data files and inlined rows).
+pub fn dl_alter_check_col_no_nulls(
+    eng: Engine,
+    st: ducklake.CatalogState,
+    cat_key: str,
+    tbl: ducklake.LakeTable,
+    col_name: str,
+) needs {
+    s3fifo.ObjectStore,
+} fails { engine_core.Error } {
+    let col_lo = uri_lower(col_name)
+    let col_opt: Option<ducklake.LakeColumn> = for c in tbl.columns {
+        if uri_lower(c.name) == col_lo { break .Some(c.clone()) }
+    } else { .None }
+    let .Some(col) = col_opt else { return }
+    let cur_snap = st.current_snapshot
+    let inl_fids = w29_dl_get_inlined_fids(eng, cat_key)
+    let meta_key = dl_inl_meta_key(eng, cat_key)
+    let active_bid = dl_inl_branch_id(eng, cat_key)
+
+    // 1. Check live Parquet data files
+    for df in st.data_files {
+        if df.table_id != tbl.table_id || df.end_snapshot >= 0 || df.record_count == 0 { continue }
+        if inl_fids.contains(df.file_id) { continue }
+        let has_dels = for dlf in st.delete_files {
+            if dlf.data_file_id == df.file_id && dlf.end_snapshot < 0 && dlf.delete_count > 0 { break true }
+        } else { false }
+        let found_stat = false
+        for cs in df.stats {
+            if cs.column_id == col.column_id {
+                found_stat = true
+                if cs.null_count > 0 && !has_dels {
+                    fail .Bind { message: "Constraint Error: Cannot SET NOT NULL on column \"$col_name\" - column contains NULL values" }
+                }
+                break
+            }
+        }
+        if !found_stat && !has_dels {
+            // Check Parquet footer metadata directly for null counts (including nested leaves)
+            let uri = st.resolve_data_uri(df.path, df.path_is_relative)
+            if (try s3fifo.ObjectStore.read_all(uri)).ok() is .Some(raw_bytes) && raw_bytes.len() >= 12 {
+                let n = raw_bytes.len()
+                let flen: u64 = raw_bytes[n - 8].to_u64()
+                    | (raw_bytes[n - 7].to_u64() << 8)
+                    | (raw_bytes[n - 6].to_u64() << 16)
+                    | (raw_bytes[n - 5].to_u64() << 24)
+                if flen > 0 && flen + 8 <= n {
+                    let fslice = raw_bytes[(n - 8 - flen)..(n - 8)]
+                    if (try formats.parse_parquet_footer_bytes(fslice)).ok() is .Some(footer) {
+                        for li in 0..footer.leaves.len() {
+                            let llo = uri_lower(footer.leaves[li].name)
+                            if llo == col_lo || llo.starts_with("$col_lo.") {
+                                for rg in footer.row_groups {
+                                    if li < rg.columns.len() && rg.columns[li].stats.null_count > 0 {
+                                        fail .Bind { message: "Constraint Error: Cannot SET NOT NULL on column \"$col_name\" - column contains NULL values" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Check live inlined data rows
+    let vis_ends = dl_inl_load_vis_ends(eng, meta_key, tbl.table_id, active_bid)
+    let pfx = "$meta_key.DUCKLAKE_INLINED_DATA_${tbl.table_id}_"
+    for tk in eng.tables.keys_view() {
+        if !tk.starts_with(pfx) { continue }
+        let .Some(itbl) = eng.tables.get_view(tk) else { continue }
+        if itbl.row_count() == 0 { continue }
+        let (is_v2, u_start, u_end, ei_opt, bi_opt) = dl_inl_parse_table_layout(itbl.schema)
+        let src_opt = dl_inl_find_src_col(eng, cat_key, tbl, itbl.name, itbl.schema, u_start, u_end, col.name)
+        for ch in itbl.chunks {
+            if ch.columns.len() < 2 { continue }
+            for r in 0..ch.row_count {
+                let .Int64(rid) = ch.columns[0].get_value(r) else { continue }
+                let .Int64(bsnap) = ch.columns[1].get_value(r) else { continue }
+                if bsnap > cur_snap { continue }
+                let rbid: i64 = match bi_opt {
+                    .Some(bi) if bi < ch.columns.len() => match ch.columns[bi].get_value(r) { .Int64(b) => b, _ => 0i64 }
+                    _ => 0i64
+                }
+                if is_v2 && rbid != active_bid && rbid != 0 { continue }
+                let ended = if is_v2 {
+                    !vis_ends.is_empty() && vis_ends.lookup("$rid:$rbid:$bsnap").is_some()
+                } else {
+                    match ei_opt {
+                        .Some(ei) if ei < ch.columns.len() => ch.columns[ei].get_value(r) is .Int64(_)
+                        _ => false
+                    }
+                }
+                if ended { continue }
+                let is_null_val = match src_opt {
+                    .Some(sci) if sci < ch.columns.len() => ch.columns[sci].get_value(r) is .Null
+                    _ => true
+                }
+                if is_null_val {
+                    fail .Bind { message: "Constraint Error: Cannot SET NOT NULL on column \"$col_name\" - column contains NULL values" }
+                }
+            }
+        }
+    }
+}
+
+/// Return true if `tbl` has transaction-local inlined rows written in the active transaction.
+pub fn dl_alter_has_tx_local_inlined(
+    eng: Engine,
+    cat_key: str,
+    table_id: i64,
+) -> bool {
+    if !eng.tx_active { return false }
+    let ext = dl_ext_get(eng, cat_key)
+    let .Some(tx_snap) = ext.tx_active_snap_id else { return false }
+    let meta_key = dl_inl_meta_key(eng, cat_key)
+    let pfx = "$meta_key.DUCKLAKE_INLINED_DATA_${table_id}_"
+    for tk in eng.tables.keys_view() {
+        if !tk.starts_with(pfx) { continue }
+        let .Some(itbl) = eng.tables.get_view(tk) else { continue }
+        if itbl.row_count() == 0 { continue }
+        for ch in itbl.chunks {
+            if ch.columns.len() < 2 { continue }
+            for r in 0..ch.row_count {
+                if ch.columns[1].get_value(r) is .Int64(bsnap) && bsnap >= tx_snap {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Update TABLE-scoped `eng.ducklake_options` entries when a DuckLake table is renamed.
+pub fn dl_alter_update_options_on_rename(
+    mut eng: Engine,
+    cat_key: str,
+    pre_tbl: ducklake.LakeTable,
+    new_tbl: str,
+) {
+    let .Some(opts) = eng.ducklake_options.remove(cat_key) else { return }
+    let sc_lo = uri_lower(pre_tbl.schema_name.trim())
+    let old_lo = uri_lower(pre_tbl.table_name.trim())
+    let new_clean = new_tbl.trim()
+    let old_full = "$sc_lo.$old_lo"
+    let new_full = "${pre_tbl.schema_name.trim()}.$new_clean"
+    for i in 0..opts.len() {
+        if opts[i].scope == "TABLE" {
+            let entry_lo = uri_lower(opts[i].scope_entry.trim())
+            if entry_lo == old_full || (sc_lo == "main" && entry_lo == old_lo) {
+                opts[i].scope_entry = new_full.clone()
+            }
+        }
+    }
+    eng.ducklake_options.insert(cat_key.clone(), move opts)
+}
