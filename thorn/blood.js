@@ -1,13 +1,20 @@
-// Pinned Blood compiler binary recipe (linux-amd64 and darwin-arm64).
+// Pinned Blood compiler binary recipe (linux-amd64, linux-arm64, and darwin-arm64).
 // Uses requires: [libc] on Linux (omitting cxxruntime) because blood only links
 // libc/libm/libdl/libpthread and adding cxxruntime triggers Thorn 0.3.14's ELF
 // RPATH patcher to expand PT_LOAD over .bss, breaking sysroot.k2 loading.
 const version = "0.0.28"
-const mac = thorn.platform === "darwin-arm64"
-if (!mac && thorn.platform !== "linux-amd64") {
-  throw new Error(`blood ${version} via Thorn supports linux-amd64 and darwin-arm64, not ${thorn.platform}`)
+const targetMap = {
+  "linux-amd64": "linux-x86_64",
+  "linux-arm64": "linux-arm64",
+  "darwin-arm64": "macos-arm64",
 }
-
+const target = targetMap[thorn.platform]
+if (!target) {
+  throw new Error(
+    `blood ${version} via Thorn supports linux-amd64, linux-arm64, and darwin-arm64, not ${thorn.platform}`
+  )
+}
+const mac = thorn.platform === "darwin-arm64"
 const release = `https://github.com/anomalyco/blood/releases/download/v${version}`
 
 export default thorn.build({
@@ -15,7 +22,7 @@ export default thorn.build({
   version,
   requires: mac ? [] : [thorn.import("libc")],
   source: {
-    url: `${release}/blood-${version}-${mac ? "macos-arm64" : "linux-x86_64"}.tar.gz`,
+    url: `${release}/blood-${version}-${target}.tar.gz`,
     checksums: `${release}/SHA256SUMS.txt`,
     strip: 0,
   },
