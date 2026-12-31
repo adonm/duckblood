@@ -508,34 +508,404 @@ priv fn try_fast_point_filter_chunks(
     .Some((move kept, chunks.len(), pruned))
 }
 
-priv fn prune_table_chunks_zonemap_with_sq(
+priv fn clone_chunk_projected(ch: columnar.DataChunk, keep_idxs: [u64]) -> columnar.DataChunk {
+    if keep_idxs.is_empty() { return ch.clone() }
+    let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(keep_idxs.len())
+    for ki in keep_idxs {
+        cols.push(ch.columns[ki].clone())
+    }
+    columnar.DataChunk { columns: move cols, row_count: ch.row_count }
+}
+
+priv fn clone_chunks_projected(chunks: [columnar.DataChunk], keep_idxs: [u64]) -> Vec<columnar.DataChunk> {
+    let out: Vec<columnar.DataChunk> = Vec.with_capacity(chunks.len())
+    if keep_idxs.is_empty() {
+        for ch in chunks { out.push(ch.clone()) }
+    } else {
+        for ch in chunks { out.push(clone_chunk_projected(ch, keep_idxs)) }
+    }
+    out
+}
+
+priv fn clone_chunks_projected_par(
+    settings: Map<str, str>,
+    chunks: [columnar.DataChunk],
+    keep_idxs: [u64],
+) -> Vec<columnar.DataChunk> needs { std.tasks.Tasks } {
+    let n = chunks.len()
+    if n < 8u64 || !engine_core.shortcut_enabled(settings, "parallel_scan") || std.tasks.Tasks.width() <= 1u64 {
+        return clone_chunks_projected(chunks, keep_idxs)
+    }
+    let n_workers = std.num.min(std.num.min(std.tasks.Tasks.width(), n), 16u64)
+    let ranges = make_worker_chunk_ranges(n, n_workers)
+    let w_res: Vec<Vec<columnar.DataChunk>> = std.tasks.run_workers(
+        n_workers,
+        { wid =>
+            let (cs, ce) = ranges[wid]
+            let local: Vec<columnar.DataChunk> = Vec.with_capacity(ce - cs)
+            for ci in cs..ce {
+                local.push(clone_chunk_projected(chunks[ci], keep_idxs))
+            }
+            local
+        },
+    )
+    let out: Vec<columnar.DataChunk> = Vec.with_capacity(n)
+    for wi in 0..w_res.len() {
+        let wlen = w_res[wi].len()
+        for k in 0..wlen {
+            let ch = (try w_res[wi].replace(k, columnar.DataChunk { columns: [], row_count: 0 })).ok() ?? w_res[wi][k].clone()
+            out.push(move ch)
+        }
+    }
+    out
+}
+
+priv fn inmem_col_has_special_sem_type(eng: Engine, tbl_key: str, col_up: str) -> bool {
+    if !engine_expr.w34_lookup_colcoll_key(eng.settings, tbl_key, col_up, "").is_empty() {
+        return true
+    }
+    let raw_ct = lookup_table_coltype_raw(eng, tbl_key, col_up)
+    if !raw_ct.is_empty() {
+        let rtu = sqlparser.to_upper_ascii(raw_ct.trim())
+        if rtu != "BIGINT" && rtu != "INTEGER" && rtu != "INT" && rtu != "INT64" && rtu != "INT32"
+            && rtu != "SMALLINT" && rtu != "TINYINT" && rtu != "DOUBLE" && rtu != "FLOAT"
+            && rtu != "REAL" && rtu != "VARCHAR" && rtu != "TEXT" && rtu != "STRING"
+            && rtu != "BOOLEAN" && rtu != "BOOL" && rtu != "DATE" && rtu != "TIMESTAMP"
+            && rtu != "DATETIME" && rtu != "TIMESTAMP WITHOUT TIME ZONE"
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn inmem_where_can_fuse_scan(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    wid: sqlparser.ExprId,
+    tbl_key: str,
+    schema: columnar.Schema,
+    qual: str,
+    tbl_base: str,
+    outer_vals: Map<str, columnar.Value>,
+) -> bool {
+    if !outer_vals.is_empty() { return false }
+    if !engine_core.shortcut_enabled(eng.settings, "late_mat") { return false }
+    if eng.settings.lookup("DEBUG_DISABLE_OPTIMIZER") is .Some(d) && sqlparser.to_upper_ascii(d.trim()) == "TRUE" {
+        return false
+    }
+    if expr_has_any_subquery(arena, wid)
+        || engine_expr.expr_has_volatile_call(arena, wid, 0u32)
+        || expr_has_seq_call_iter(arena, wid)
+        || expr_has_collate(arena, wid)
+        || w23_pushdown_expr_may_throw(arena, wid, 0u32)
+        || w24_expr_has_throwing_cast(arena, wid, 0u32)
+    {
+        return false
+    }
+    let .Some(refs) = w24_walk_pred_colrefs(arena, wid) else { return false }
+    if refs.is_empty() { return false }
+    let q_up = sqlparser.to_upper_ascii(qual)
+    let b_up = sqlparser.to_upper_ascii(tbl_base)
+    for rf in refs {
+        let nu = sqlparser.to_upper_ascii(rf.1)
+        if nu == "ROWID" || nu == "__VIRT_ROWID" || nu == "FILENAME" || nu == "FILE_ROW_NUMBER" {
+            return false
+        }
+        if !rf.0.is_empty() {
+            let tu = sqlparser.to_upper_ascii(rf.0)
+            if tu != q_up && tu != b_up { return false }
+        }
+        if schema.find_column(rf.1).is_none() { return false }
+        if !tbl_key.is_empty() && inmem_col_has_special_sem_type(eng, tbl_key, nu) { return false }
+    }
+    true
+}
+
+priv struct FusedScanWorkerOut {
+    chunks: Vec<columnar.DataChunk>
+    pruned: u64
+    failed: bool
+}
+
+priv fn filter_and_project_inmem_chunks_par(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    wid: sqlparser.ExprId,
+    tbl_key: str,
+    schema: columnar.Schema,
+    qual: str,
+    tbl_base: str,
+    chunks: [columnar.DataChunk],
+    sq: engine_expr.SubqueryCache,
+    outer_vals: Map<str, columnar.Value>,
+    keep_idxs: [u64],
+) -> Option<(Vec<columnar.DataChunk>, u64, u64)> needs { std.tasks.Tasks } {
+    if chunks.is_empty() { return .Some(([], 0u64, 0u64)) }
+    if !inmem_where_can_fuse_scan(eng, arena, wid, tbl_key, schema, qual, tbl_base, outer_vals) {
+        return .None
+    }
+    let total = chunks.len()
+    let scan_scope = engine_expr.EvalScope.from_schema(schema, qual)
+    let work_arena = arena.clone()
+    let eff_wid = w33_reorder_where_guards(mut work_arena, w35_rewrite_prefix_eq_where(mut work_arena, wid, scan_scope))
+    let row_offs: Vec<u64> = Vec.with_capacity(total)
+    let acc_off: u64 = 0u64
+    for ci in 0..total {
+        row_offs.push(acc_off)
+        acc_off += chunks[ci].row_count
+    }
+    let use_par = total >= 4u64
+        && engine_core.shortcut_enabled(eng.settings, "parallel_scan")
+        && std.tasks.Tasks.width() > 1u64
+    if use_par {
+        let n_workers = std.num.min(std.num.min(std.tasks.Tasks.width(), total), 16u64)
+        let ranges = make_worker_chunk_ranges(total, n_workers)
+        let w_outs: Vec<FusedScanWorkerOut> = std.tasks.run_workers(
+            n_workers,
+            { w_id =>
+                let (cs, ce) = ranges[w_id]
+                let local: Vec<columnar.DataChunk> = []
+                let pruned: u64 = 0u64
+                let failed = for ci in cs..ce {
+                    if !fused_scan_eval_one_chunk(
+                        arena, work_arena, wid, eff_wid, schema, scan_scope, chunks[ci], row_offs[ci],
+                        eng.fts_indexes, sq, keep_idxs, mut local, mut pruned,
+                    ) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                FusedScanWorkerOut { chunks: move local, pruned, failed }
+            },
+        )
+        let out_c: Vec<columnar.DataChunk> = []
+        let tot_pruned: u64 = 0u64
+        for wi in 0..w_outs.len() {
+            if w_outs[wi].failed { return .None }
+            tot_pruned += w_outs[wi].pruned
+            let wlen = w_outs[wi].chunks.len()
+            for k in 0..wlen {
+                let ch = (try w_outs[wi].chunks.replace(k, columnar.DataChunk { columns: [], row_count: 0 })).ok() ?? w_outs[wi].chunks[k].clone()
+                out_c.push(move ch)
+            }
+        }
+        return .Some((move out_c, total, tot_pruned))
+    }
+    let out_c: Vec<columnar.DataChunk> = []
+    let pruned: u64 = 0u64
+    for ci in 0..total {
+        if !fused_scan_eval_one_chunk(
+            arena, work_arena, wid, eff_wid, schema, scan_scope, chunks[ci], row_offs[ci],
+            eng.fts_indexes, sq, keep_idxs, mut out_c, mut pruned,
+        ) {
+            return .None
+        }
+    }
+    .Some((move out_c, total, pruned))
+}
+
+priv fn fused_scan_eval_one_chunk(
+    orig_arena: sqlparser.AstArena,
+    work_arena: sqlparser.AstArena,
+    orig_wid: sqlparser.ExprId,
+    eff_wid: sqlparser.ExprId,
+    schema: columnar.Schema,
+    scan_scope: engine_expr.EvalScope,
+    ch: columnar.DataChunk,
+    row_off: u64,
+    fts_indexes: Map<str, bm25.Index>,
+    sq: engine_expr.SubqueryCache,
+    keep_idxs: [u64],
+    mut out_c: Vec<columnar.DataChunk>,
+    mut pruned: u64,
+) -> bool {
+    if !chunk_may_match_filter_sq(orig_arena, orig_wid, schema, ch, sq, row_off, 0u32) {
+        pruned += 1u64
+        return true
+    }
+    let rc = ch.row_count
+    if rc == 0u64 { return true }
+    let sel_res = try {
+        eval_filter_sel_chain(work_arena, eff_wid, scan_scope, ch, fts_indexes, sq, 0u32)?
+    }
+    match move sel_res {
+        .Ok(sel) => {
+            let kept_n = sel.indices.len()
+            if kept_n == 0u64 {
+                return true
+            }
+            if kept_n == rc {
+                let idxs = sel.indices.view_of()
+                let is_id = for i in 0..kept_n {
+                    if idxs[i].to_u64() != i { break false }
+                } else {
+                    true
+                }
+                if is_id {
+                    out_c.push(clone_chunk_projected(ch, keep_idxs))
+                } else {
+                    out_c.push(w24_gather_chunk_rows_u32_projected(ch, idxs, keep_idxs))
+                }
+            } else {
+                out_c.push(w24_gather_chunk_rows_u32_projected(ch, sel.indices.view_of(), keep_idxs))
+            }
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn tr_has_lateral_or_table_func(
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    depth: u32,
+) -> bool {
+    if depth >= 24u32 { return true }
+    let nd = depth + 1u32
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .TableFunc { .. } => true
+        .Subquery { lateral, .. } => lateral
+        .Join { left, right, .. } =>
+            tr_has_lateral_or_table_func(arena, left, nd) || tr_has_lateral_or_table_func(arena, right, nd)
+        _ => false
+    }
+}
+priv fn project_schema_by_idxs(schema: columnar.Schema, keep_idxs: [u64]) -> columnar.Schema {
+    if keep_idxs.is_empty() { return schema.clone() }
+    let defs: Vec<columnar.ColumnDef> = Vec.with_capacity(keep_idxs.len())
+    for ki in keep_idxs {
+        defs.push(schema.columns[ki].clone())
+    }
+    columnar.Schema.new(move defs)
+}
+
+priv fn tr_has_whole_row_ref(
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    raw_needed: Set<str>,
+    depth: u32,
+) -> bool {
+    if depth >= 32u32 { return false }
+    let nd = depth + 1u32
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Table { name, alias, .. } => {
+            if !alias.is_empty() && raw_needed.contains(sqlparser.to_upper_ascii(alias)) { return true }
+            let base = last_ident_part_raw(name)
+            if !base.is_empty() && raw_needed.contains(sqlparser.to_upper_ascii(base)) { return true }
+            if !name.is_empty() && raw_needed.contains(sqlparser.to_upper_ascii(name)) { return true }
+            false
+        }
+        .Subquery { alias, .. } | .TableFunc { alias, .. } | .File { alias, .. } => {
+            !alias.is_empty() && raw_needed.contains(sqlparser.to_upper_ascii(alias))
+        }
+        .Join { left, right, .. } => {
+            tr_has_whole_row_ref(arena, left, raw_needed, nd)
+                || tr_has_whole_row_ref(arena, right, raw_needed, nd)
+        }
+        .Sample { source, .. } | .MatchRecognize { source, .. } => {
+            tr_has_whole_row_ref(arena, source, raw_needed, nd)
+        }
+        _ => false
+    }
+}
+
+priv fn stmt_has_inmem_proj_blocker(
+    arena: sqlparser.AstArena,
+    stmt: sqlparser.SelectStmt,
+    raw_needed: Set<str>,
+) -> bool {
+    if stmt.group_by_all || stmt.order_by_all || !stmt.distinct_on.is_empty() {
+        return true
+    }
+    for it in stmt.items { if expr_has_any_subquery(arena, it.expr) { return true } }
+    if stmt.where_expr is .Some(w) && expr_has_any_subquery(arena, w) { return true }
+    if stmt.having is .Some(h) && expr_has_any_subquery(arena, h) { return true }
+    if stmt.qualify is .Some(q) && expr_has_any_subquery(arena, q) { return true }
+    for g in stmt.group_by { if expr_has_any_subquery(arena, g) { return true } }
+    for o in stmt.order_by { if expr_has_any_subquery(arena, o.expr) { return true } }
+    if stmt.from is .Some(tr_id) && tr_has_whole_row_ref(arena, tr_id, raw_needed, 0u32) {
+        return true
+    }
+    false
+}
+
+priv fn compute_inmem_keep_cols(
+    schema: columnar.Schema,
+    qual: str,
+    tbl_base: str,
+    needs_all_cols: bool,
+    needed_cols: Set<str>,
+    arena: sqlparser.AstArena,
+    where_opt: Option<sqlparser.ExprId>,
+) -> Vec<u64> {
+    if needs_all_cols || schema.len() <= 1u64 { return [] }
+    let eff_need = needed_cols.clone()
+    if where_opt is .Some(w) {
+        let w_all = false
+        collect_expr_cols(arena, w, mut w_all, mut eff_need)
+        if w_all || expr_has_any_subquery(arena, w) { return [] }
+        add_expr_table_prefixes(arena, w, mut eff_need, 0u32)
+    }
+    let q_up = sqlparser.to_upper_ascii(qual)
+    let b_up = sqlparser.to_upper_ascii(tbl_base)
+    let keep: Vec<u64> = Vec.with_capacity(schema.len())
+    for ci in 0..schema.len() {
+        let cu = sqlparser.to_upper_ascii(schema.columns[ci].name)
+        if eff_need.contains(cu)
+            || (!q_up.is_empty() && eff_need.contains("$q_up.$cu"))
+            || (!b_up.is_empty() && eff_need.contains("$b_up.$cu"))
+        {
+            keep.push(ci)
+        }
+    }
+    if keep.is_empty() {
+        // E.g. SELECT count(*) FROM t: keep one lightweight fixed-width column to preserve row_count.
+        let pick: u64 = 0u64
+        for ci in 0..schema.len() {
+            match schema.columns[ci].ty {
+                .Bool | .Int64 | .Date | .Timestamp | .Float64 => {
+                    pick = ci
+                    break
+                }
+                _ => {}
+            }
+        }
+        keep.push(pick)
+    }
+    if keep.len() >= schema.len() { return [] }
+    keep
+}
+
+priv fn prune_table_chunks_zonemap_proj_with_sq(
     arena: sqlparser.AstArena,
     where_opt: Option<sqlparser.ExprId>,
     schema: columnar.Schema,
     chunks: [columnar.DataChunk],
     sq: engine_expr.SubqueryCache,
     outer_vals: Map<str, columnar.Value>,
+    keep_idxs: [u64],
 ) -> (Vec<columnar.DataChunk>, u64, u64) {
     let total = chunks.len()
     let .Some(wid) = where_opt else {
-        let out: Vec<columnar.DataChunk> = Vec.with_capacity(total)
-        for ch in chunks { out.push(ch.clone()) }
-        return (out, total, 0)
+        return (clone_chunks_projected(chunks, keep_idxs), total, 0)
     }
     if engine_expr.expr_has_volatile_call(arena, wid, 0u32) || expr_has_seq_call_iter(arena, wid) {
-        let out: Vec<columnar.DataChunk> = Vec.with_capacity(total)
-        for ch in chunks { out.push(ch.clone()) }
-        return (out, total, 0)
+        return (clone_chunks_projected(chunks, keep_idxs), total, 0)
     }
-    if try_fast_point_filter_chunks(arena, wid, schema, chunks, outer_vals) is .Some(fast_r) {
-        return fast_r
+    if try_fast_point_filter_chunks(arena, wid, schema, chunks, outer_vals) is .Some((fast_kept, fast_tot, fast_pr)) {
+        if keep_idxs.is_empty() {
+            return (move fast_kept, fast_tot, fast_pr)
+        }
+        return (clone_chunks_projected(fast_kept.view_of(), keep_idxs), fast_tot, fast_pr)
     }
     let kept: Vec<columnar.DataChunk> = Vec.with_capacity(total)
     let pruned: u64 = 0
     let row_off: u64 = 0
     for ch in chunks {
         if chunk_may_match_filter_sq(arena, wid, schema, ch, sq, row_off, 0u32) {
-            kept.push(ch.clone())
+            kept.push(clone_chunk_projected(ch, keep_idxs))
         } else {
             pruned += 1
         }
@@ -569,7 +939,8 @@ priv fn join_pushdown_expr_is_safe(
                     saw_ref = true
                 }
             }
-            .LiteralInt(_) | .LiteralFloat(_) | .LiteralStr(_) | .LiteralBool(_) | .LiteralNull => {}
+            .LiteralInt(_) | .LiteralFloat(_) | .LiteralStr(_) | .LiteralBool(_) | .LiteralNull
+                | .LiteralDate(_) | .LiteralTimestamp(_) | .LiteralInterval { .. } => {}
             .Unary { op, expr } => {
                 if !(op is .Not || op is .Neg || op is .IsNull || op is .IsNotNull) { return false }
                 stack.push(expr)
