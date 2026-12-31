@@ -147,6 +147,22 @@ Waves 38–50+ run two strictly decoupled hemispheres in parallel under `bandage
   - `38L` **Swarm OS v1**: `baselines/schema.json`, `waves/wave-NN.json` disjoint-lease DAG scheduler & shared Git/Thorn worktree pool (`tools/xtask/wave_sched.blood`).
 - **Exit Gate:** **≥2.0×** faster than DuckDB 2.0.1 on ClickBench 10M & TPC-H SF10 scan/filter/agg; 100% Apache Arrow `adbc_validation` (0 bytes copied); ≤18 MiB reproducible OCI; 10 conflict-free worktrees provisioned in <5s.
 
+### Post-Wave 38 Ecosystem Modularization (Low-Churn Phased Execution)
+
+*Executed sequentially after Wave 38 lands on `main`, keeping `blood-data` and `blood-sql` as cohesive multi-package monorepos to minimize repo churn:*
+
+- **Phase 1 — Stdlib & Internal Deduplication (Net Negative LOC):**
+  - Replace `engine/sql/parquet/brotli_*.blood` with official `brotli` (`source: .Blood`) inside `blood-data/pkg/formats` (-1,000 LOC).
+  - Delete duplicate `blood-data/pkg/formats/arrow_ipc.blood` in favor of official `arrow` (`source: .Blood`) (-1,300 LOC).
+  - Migrate `blood-inet` → official `trie` CIDR (`Ipv4Net`/`Ipv6Net`), align `simd_bloom` with `sketch.Bloom`, delegate low-level CSV lexing to official `csv`, and replace bespoke `app/s3sim*` with `adonm/blood-floci/pkg/s3`.
+- **Phase 2 — Community Convergence & Upstream PRs:**
+  - Reconcile `blood-hnsw` ↔ `superintelligenceco/hnsw` and evaluate `elcoosp/glotte` for CLDR/UCA collation.
+  - Upstream GDAL/OGR/CRS improvements into `opengeos/terrio-blood` + `opengeos/terrio-crs-blood` and thin `blood-geo` + `app/gdal_*`.
+  - Upstream PRs to `anomalyco/blood` for `arrow` (C Data/Stream Interface), `sketch` (SIMD batch probe), and `parquet` (Brotli/stats).
+- **Phase 3 — Cohesive Monorepo Extraction:**
+  - Split `object_store` (VFS + DP range coalescer + singleflight + virtual archives + HTTP/S3/MemFs) out of `blood-data/pkg/s3fifo` + `app/host_vfs*`.
+  - Consolidate generic `codecs` (ALP/ALPRD/FSST2/compressed vectors/SwissTable), `parquet`, `avro`, `iceberg`, `delta`, and `ducklake` inside `blood-data`, and `pgwire`/`slt` inside `blood-sql`, leaving DuckBlood focused on query planning, vectorized/compressed execution, and thin bindings.
+
 ---
 
 ## Wave 39 — `io_uring` Swizzled Buffer Pool, Vortex/Lance/BtrBlocks2, PGWire v3 & Polyglot Drivers
@@ -155,15 +171,15 @@ Waves 38–50+ run two strictly decoupled hemispheres in parallel under `bandage
 
 - **Horizon A (Engine — 7 tracks):**
   - `39A` Zero-`unsafe` LeanStore/Umbra swizzled buffer pool (`engine/buffer`: 64-bit tagged `PageRef`, optimistic `VersionLock`, `CachePadded` epoch counters, linear `PageGuard`, `blood profile --prove`-checked slot bounds).
-  - `39B` Async NVMe engine built on `std.sys.Uring.open` + `std.sys.Poll` fallback + `std.sys.caps_snapshot()` + `std.os.SyncMode.{Stable, Ordered}` (adopting `O_DIRECT`/`READ_FIXED`/`SQPOLL` as Blood extends `Uring`) + `SimNvme` VOPR fault injector.
+  - `39B` Async NVMe engine built on `std.sys.Uring.open` + `std.sys.Poll` fallback + `std.sys.caps_snapshot()` + `std.os.SyncMode.{Stable, Ordered}` (adopting `O_DIRECT`/`READ_FIXED`/`SQPOLL` as Blood extends `Uring`) + `SimNvme` VOPR fault injector + **Skarve-inspired fail-closed remote object-store I/O**: DP optimal byte-range coalescing (≤8 MiB window, zero unselected-gap reads across protected boundaries), strong `ETag`/`If-Match` + post-query generation verification (`fused_open`) with reader quarantine on remote mutation, per-query I/O & working-memory admission budgets, and zero credential leakage outside `blood-aws`.
   - `39C` BtrBlocks2 cascading `.db` v2.1 format + `39D` native **Vortex** reader/writer + `39E` native **Lance v2** & **Parquet v3** reader/writer.
-  - `39F` NUMA-aware morsel scheduler & L3-local work stealing + `39G` async linear spill v2 & storage crash `pkg/verify` VOPR.
+  - `39F` NUMA-aware morsel scheduler & L3-local work stealing + **bounded-memory exact order statistics** (order-preserving `f64→u64` radix-bucket multi-pass pruning with row-group min/max tile skipping and IEEE-754 interval-certified rational fallback for exact out-of-core `MEDIAN`/`QUANTILE_DISC`) + `39G` async linear spill v2 & storage crash `pkg/verify` VOPR.
 - **Horizon B (Platform — 5 tracks):**
   - `39H` Pure-Blood **PostgreSQL Wire Protocol v3** server (`--serve-pg :5432`: Extended Query, portals, `COPY IN/OUT` binary, SCRAM-SHA-256 + TLS 1.3, `pg_catalog` introspection).
-  - `39I` Native **Python wheel** (`duckblood` DB-API 2.0 + zero-copy PyArrow/Polars/Pandas replacement scans).
-  - `39J` Native **Rust** (`duckblood-rs` + `arrow-rs`), **Go** (embedded C-ABI + ADBC), and **Node/Bun N-API** bindings.
+  - `39I` Native **Python wheel** (`duckblood` DB-API 2.0 + zero-copy PyArrow/Polars/Pandas replacement scans + zero-dependency `ctypes` typed `memoryview` C-ABI path).
+  - `39J` Native **Rust** (`duckblood-rs` + `arrow-rs`), **Go** (embedded C-ABI + ADBC), and **Node/Bun** (`koffi` async FFI / N-API) bindings + automated **OSS publication hygiene audit** (0 private URLs/secrets/paths).
   - `39K` Live BI compatibility CI (`psql`, `psycopg3`, `pgjdbc`, `psqlODBC`, Superset, Metabase, Grafana, Tableau traces).
-  - `39L` Overnight `xtask sqlancer` daemon (**≥50k queries/night** across TLP/NoREC/DQP/CERT/PQS + `std.Tape` delta-shrinking).
+  - `39L` Overnight `xtask sqlancer` daemon (**≥50k queries/night** across TLP/NoREC/DQP/CERT/PQS + `std.Tape` delta-shrinking) + **SOTA benchmark rigor** (paired within-runner medians, 95% bootstrap CIs, peak RSS, separate 1-core vs multi-core leaderboards, metered 0 ms vs 35 ms WAN RTT HTTP benchmarks, and mandatory adversarial "where we lose" audit).
 - **Exit Gate:** **≥12 GB/s** single-NVMe scan; **≥2.5×** faster out-of-core TPC-H SF100 (16 GB cap); ≥92% multi-socket NUMA scaling; ≥2,000 concurrent PGWire sessions at <150 MiB RSS; 100% BI smoke matrix; 7 green overnight SQLancer runs.
 
 ---
@@ -193,7 +209,7 @@ Waves 38–50+ run two strictly decoupled hemispheres in parallel under `bandage
 *Theme: Scale vector search to 10M+ embeddings on NVMe and prove 4–16 node distributed query execution over pure-Blood QUIC/Arrow exchange.*
 
 - **Horizon A (Multi-Modal — 5 tracks):** DiskANN Vamana SSD graph + PQ/SQ8/Binary quantization (`blood-hnsw`), pre/post/ACORN filtered ANN, Reciprocal Rank Fusion (RRF) hybrid BM25 + dense + sparse vector search, and cost-based `VECTOR_INDEX_SCAN`.
-- **Horizon B (Distributed — 5 tracks):** `engine/exec/exchange_spi` pure-Blood **QUIC/HTTP3 Arrow shuffle**, Coordinator + Worker (`cluster/coord`, `cluster/worker`) stage scheduler with adaptive broadcast vs hash-partitioned exchange, dynamic stage-level fault retry, and 4–16 node TPC-H SF1000 smoke cluster.
+- **Horizon B (Distributed — 5 tracks):** `engine/exec/exchange_spi` pure-Blood **QUIC/HTTP3 Arrow shuffle**, Coordinator + Worker (`cluster/coord`, `cluster/worker`) stage scheduler with adaptive broadcast vs hash-partitioned exchange, **deterministic compensated partial accumulators** (`i128` / Knuth TwoSum + checksummed canonical arrival-order- and thread-count-invariant merges), dynamic stage-level fault retry, and 4–16 node TPC-H SF1000 smoke cluster.
 - **Exit Gate:** **≥95% Recall@10** at **<10 ms p99** on 10M 768-d vectors (<4 GiB RAM); 16-node cluster achieves **≥12× linear scaling** on TPC-H SF1000 with **0 wrong results** under killed-worker fault injection.
 
 ---
@@ -212,7 +228,12 @@ Waves 38–50+ run two strictly decoupled hemispheres in parallel under `bandage
 
 *Theme: Unify 3D vector, raster, tile serving, and geospatial lakehouse indexing alongside a pure-Blood multi-engine Catalog Server.*
 
-- **Horizon A (Spatial — 5 tracks):** Full 3D/Z/M geometry & geodesic `GEOGRAPHY`, native **H3** + **S2** hierarchical indexing, Cloud-Optimized GeoTIFF (**COG**) out-of-core raster algebra (`ST_Raster*`), live **MVT** & **PMTiles v3** tile server (`--serve-tiles`), and **GeoParquet 2.0 + Iceberg v3 Geometry** full pushdown.
+- **Horizon A (Spatial — 5 tracks):**
+  - Full 3D/Z/M geometry & geodesic `GEOGRAPHY` with **fail-closed explicit CRS contracts** (no silent implicit reprojection).
+  - Native **H3** + **S2** hierarchical indexing.
+  - **Exact Fractional COG Raster & Zonal Statistics (`ST_Raster*`, `ST_ZonalStats`, inspired by `FlorentCf/skarve`):** exact planar cell-intersection coverage with automatic rational fallback on thin/subpixel polygons + opt-in $2\times 2$ affine pullback for rotated/sheared grids; **physical-tile-grouped shared-scan batching (`cleave` pattern)** decoding each raster tile once across thousands of polygons in bounded RSS; optional **lossless hierarchical tile-summary snapshots** (`sum`/`support`/`min`/`max`/`count`, `byte_delta_v1` predictor, selectable `band` vs `row_group_v1` layouts, 16-ulp exterior+hole interior rectangle certificates for $O(1)$ interior-tile reduction and order-statistic quantile pruning).
+  - Live **MVT** & **PMTiles v3** tile server (`--serve-tiles`).
+  - **GeoParquet 2.0 + Iceberg v3 Geometry** native pushdown with sync `ChunkReader` row-group/page bounding-box outline pruning.
 - **Horizon B (Control Plane — 5 tracks):** Pure-Blood **Unified Catalog Server (`controlplane/catalog_srv`)** speaking **Iceberg REST v2/v3**, **DuckLake REST**, and **Unity/Delta REST** simultaneously over pluggable Postgres/SQLite/Raft metadata, with atomic multi-table transactions and branch/tag zero-copy cloning.
 - **Exit Gate:** Sub-15 ms p99 live MVT tile serving over 100M+ GeoParquet/COG features; unified catalog passes official Iceberg REST TCK + DuckLake REST + Delta UniForm interoperability suites.
 
