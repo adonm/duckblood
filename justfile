@@ -81,7 +81,7 @@ test-all *args:
 
 # Run pure engine leaf package tests strictly on the Blood VM
 test-vm *args:
-    BLOOD_TEST_VM=1 blood test --engine vm engine/types engine/plan engine/opt engine/fts {{args}}
+    BLOOD_TEST_VM=1 blood test --engine vm engine/derive engine/types engine/plan engine/opt engine/fts adapters/arrow_abi {{args}}
 
 # Run native Blood property-based test suites (@tag("pbt")) in VM lane
 test-pbt *args:
