@@ -1,748 +1,471 @@
 namespace duckblood.engine
 
-/// Fast single-key equi-join dispatch hook called from `exec_hash_join` BEFORE flattening probe chunks.
-/// Supports INNER, LEFT, RIGHT, FULL, SEMI, ANTI on Int64/Date/Timestamp, Float64, and Varchar.
-/// Uses runtime min-max + bitset/bloom filters and parallel probe via `std.tasks.run_workers`
-/// when `probe_total_rows >= 32768 && probe_chunks.len() >= 2 && std.tasks.Tasks.width() > 1`.
+priv enum J1FastIndex {
+    I64(FastI64JoinIndex)
+    F64(FastF64JoinIndex)
+    Str(FastStrJoinIndex)
+    Dec128(FastDec128JoinIndex)
+}
+
+priv fn j1_collect_worker_chunks(mut w_res: Vec<Vec<columnar.DataChunk>>) -> Vec<columnar.DataChunk> {
+    let out: Vec<columnar.DataChunk> = []
+    for wi in 0..w_res.len() {
+        for k in 0..w_res[wi].len() {
+            let ch = (try w_res[wi].replace(k, columnar.DataChunk { columns: [], row_count: 0 })).ok() ?? w_res[wi][k].clone()
+            out.push(move ch)
+        }
+    }
+    out
+}
+
+priv fn j1_should_par(allow_par: bool, rows: u64, n_chunks: u64, n_threads: u64) -> bool {
+    allow_par && rows >= PAR_JOIN_PROBE_ROW_THRESHOLD && n_chunks >= 2 && n_threads > 1
+}
+
+priv fn j1_build_fast_index(
+    col: columnar.ColumnVector, ty: columnar.LogicalType, ns0: bool, dedup: bool, use_rf: bool, weak_hash: bool,
+) -> J1FastIndex {
+    if ty is .Int64 || ty is .Date || ty is .Timestamp { .I64(fast_i64_index_build_opts(col, ns0, dedup, use_rf, weak_hash)) }
+    else if ty is .Float64 { .F64(fast_f64_index_build_opts(col, ns0, dedup, use_rf, weak_hash)) }
+    else { .Str(fast_str_index_build_opts(col, ns0, dedup, use_rf, weak_hash)) }
+}
+
+priv fn j1_append_present_quals(mut scope: engine_expr.EvalScope, quals: [str]) {
+    for q in quals {
+        scope.schema.columns.push(columnar.ColumnDef { name: "__virt_present", ty: .Bool })
+        scope.qualifiers.push(q.clone())
+    }
+}
+
+priv fn j1_setup_join_out_scope(
+    out_scope_in: engine_expr.EvalScope, l_scope: engine_expr.EvalScope, r_scope: engine_expr.EvalScope, eff_kind: sqlparser.JoinKind,
+) -> (engine_expr.EvalScope, Vec<str>, Vec<str>) {
+    let is_sa = eff_kind is .Semi || eff_kind is .Anti
+    let out_scope = out_scope_in.clone()
+    let l_new_pq: Vec<str> = if eff_kind is .Right || eff_kind is .Full { collect_missing_present_quals(l_scope) } else { [] }
+    let r_new_pq: Vec<str> = if !is_sa && (eff_kind is .Left || eff_kind is .Full) { collect_missing_present_quals(r_scope) } else { [] }
+    j1_append_present_quals(mut out_scope, l_new_pq.view_of())
+    j1_append_present_quals(mut out_scope, r_new_pq.view_of())
+    (out_scope, l_new_pq, r_new_pq)
+}
+
+priv fn j1_str_col_is_special(col: columnar.ColumnVector, rc: u64, ns0: bool) -> bool {
+    (!ns0 && engine_expr.col_has_union_tag_prefix(col, rc) && col_has_union_active_null(col))
+        || join_col_needs_semantic_str_key(col, false)
+}
+
+priv fn j1_fast_index_is_empty(idx: J1FastIndex, ns0: bool) -> bool {
+    match idx {
+        .I64(ht) => ht.rf.non_null_count == 0 && (!ns0 || ht.null_rows.is_empty())
+        .F64(ht) => ht.rf.non_null_count == 0 && (!ns0 || ht.null_rows.is_empty())
+        .Str(ht) => ht.rf.non_null_count == 0 && (!ns0 || ht.null_rows.is_empty())
+        .Dec128(ht) => ht.rf.non_null_count == 0u64 && (!ns0 || ht.null_rows.is_empty())
+    }
+}
+
+priv fn j1_materialize_joined_rows(
+    lchunk: columnar.DataChunk, rchunk: columnar.DataChunk,
+    l_match_rows: [u32], r_match_rows: [u32], l_has_nulls: bool, r_has_nulls: bool,
+    out_ncols: u64, include_right: bool, using_l_to_r: Map<u64, u64>,
+    skip_right_cols: Set<u64>, l_new_pq: [str], r_new_pq: [str],
+) -> Vec<columnar.DataChunk> {
+    let total_out = l_match_rows.len()
+    let chunks: Vec<columnar.DataChunk> = []
+    if total_out == 0 { return chunks }
+    let coalesce_using = !using_l_to_r.is_empty()
+    chunks.reserve((total_out + columnar.STANDARD_VECTOR_SIZE - 1) / columnar.STANDARD_VECTOR_SIZE)
+    let off: u64 = 0
+    while off < total_out {
+        let take = std.num.min(columnar.STANDARD_VECTOR_SIZE, total_out - off)
+        let mat_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(out_ncols)
+        for ci in 0..lchunk.columns.len() {
+            if coalesce_using && using_l_to_r.lookup(ci) is .Some(ri) {
+                mat_cols.push(gather_coalesce_using_column_range(lchunk.columns[ci], rchunk.columns[ri], l_match_rows, r_match_rows, off, take))
+            } else {
+                mat_cols.push(gather_join_column_range(lchunk.columns[ci], l_match_rows, off, take, l_has_nulls))
+            }
+        }
+        if include_right {
+            for ci in 0..rchunk.columns.len() {
+                if !skip_right_cols.contains(ci) {
+                    mat_cols.push(gather_join_column_range(rchunk.columns[ci], r_match_rows, off, take, r_has_nulls))
+                }
+            }
+        }
+        for _lq in l_new_pq { mat_cols.push(build_present_col_range(l_match_rows, off, take, l_has_nulls)) }
+        for _rq in r_new_pq { mat_cols.push(build_present_col_range(r_match_rows, off, take, r_has_nulls)) }
+        chunks.push(columnar.DataChunk.from_columns(move mat_cols))
+        off += take
+    }
+    chunks
+}
+
+priv fn j1_empty_build_left_probe(
+    l_chunks: [columnar.DataChunk], rchunk: columnar.DataChunk, eff_kind: sqlparser.JoinKind,
+    skip_right_cols: Set<u64>, r_present_cnt: u64,
+) -> Vec<columnar.DataChunk> {
+    if eff_kind is .Inner || eff_kind is .Semi { return [] }
+    let out: Vec<columnar.DataChunk> = Vec.with_capacity(l_chunks.len())
+    for ci in 0..l_chunks.len() {
+        if l_chunks[ci].row_count == 0 { continue }
+        if eff_kind is .Anti { out.push(l_chunks[ci].clone()) }
+        else if eff_kind is .Left { out.push(materialize_left_unmatched_chunk(l_chunks[ci], rchunk, skip_right_cols, r_present_cnt)) }
+    }
+    out
+}
+
+priv fn j1_probe_chunk_with_idx(
+    idx: J1FastIndex, ch: columnar.DataChunk, key_col: u64, l_dcs: [engine_expr.Decimal128Col],
+    ci: u64, build_strs: [str], ns0: bool, eff_kind: sqlparser.JoinKind,
+    mut p_rows: Vec<u32>, mut b_rows: Vec<u32>,
+) -> bool {
+    match idx {
+        .I64(ht) => probe_chunk_i64_right_ht(ch.columns[key_col], ht, ns0, eff_kind, mut p_rows, mut b_rows)
+        .F64(ht) => probe_chunk_f64_right_ht(ch.columns[key_col], ht, ns0, eff_kind, mut p_rows, mut b_rows)
+        .Str(ht) => probe_chunk_str_right_ht(ch.columns[key_col], ht, build_strs, ns0, eff_kind, mut p_rows, mut b_rows)
+        .Dec128(ht) => probe_chunk_dec128_right_ht(l_dcs[ci], ht, ns0, eff_kind, mut p_rows, mut b_rows)
+    }
+}
+
+priv fn j1_probe_right_inner_range(
+    c_start: u64, c_end: u64, r_chunks: [columnar.DataChunk], lchunk: columnar.DataChunk,
+    idx: J1FastIndex, build_strs: [str], rk0: u64, ns0: bool, skip_right_cols: Set<u64>,
+) -> Vec<columnar.DataChunk> {
+    let local_out: Vec<columnar.DataChunk> = []
+    let p_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
+    let b_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
+    let no_dcs: Vec<engine_expr.Decimal128Col> = []
+    for ci in c_start..c_end {
+        let rch = r_chunks[ci]
+        if rch.row_count == 0 { continue }
+        let _ = j1_probe_chunk_with_idx(idx, rch, rk0, no_dcs.view_of(), ci, build_strs, ns0, .Inner, mut p_rows, mut b_rows)
+        if !p_rows.is_empty() {
+            materialize_probe_right_inner_chunk(lchunk, rch, b_rows.view_of(), p_rows.view_of(), skip_right_cols, mut local_out)
+        }
+    }
+    local_out
+}
+
+priv fn j1_probe_left_range(
+    c_start: u64, c_end: u64, l_chunks: [columnar.DataChunk], rchunk: columnar.DataChunk,
+    idx: J1FastIndex, l_dcs: [engine_expr.Decimal128Col], build_strs: [str], packed_r: Option<W24PackedJoinRows>,
+    lk0: u64, ns0: bool, eff_kind: sqlparser.JoinKind, is_semi_anti: bool, skip_right_cols: Set<u64>, r_present_cnt: u64,
+) -> Vec<columnar.DataChunk> {
+    let local_out: Vec<columnar.DataChunk> = []
+    let p_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
+    let b_rows: Vec<u32> = Vec.with_capacity(if is_semi_anti { 0 } else { columnar.STANDARD_VECTOR_SIZE })
+    for ci in c_start..c_end {
+        let lch = l_chunks[ci]
+        if lch.row_count == 0 { continue }
+        let rh_n = j1_probe_chunk_with_idx(idx, lch, lk0, l_dcs, ci, build_strs, ns0, eff_kind, mut p_rows, mut b_rows)
+        if !p_rows.is_empty() {
+            materialize_probe_left_chunk_packed(
+                lch, rchunk, packed_r, p_rows.view_of(), b_rows.view_of(),
+                rh_n, is_semi_anti, skip_right_cols, r_present_cnt, mut local_out,
+            )
+        }
+    }
+    local_out
+}
+
+priv fn j1_run_probe_left(
+    l_chunks: [columnar.DataChunk], rchunk: columnar.DataChunk, idx: J1FastIndex,
+    l_dcs: [engine_expr.Decimal128Col], build_strs: [str], packed_r: Option<W24PackedJoinRows>,
+    lk0: u64, ns0: bool, eff_kind: sqlparser.JoinKind, is_semi_anti: bool,
+    skip_right_cols: Set<u64>, r_present_cnt: u64, allow_par: bool, ln: u64,
+) -> Vec<columnar.DataChunk> needs { std.tasks.Tasks } {
+    let n_chunks = l_chunks.len()
+    let n_threads = std.tasks.Tasks.width()
+    if !j1_should_par(allow_par, ln, n_chunks, n_threads) {
+        return j1_probe_left_range(
+            0, n_chunks, l_chunks, rchunk, idx, l_dcs, build_strs, packed_r,
+            lk0, ns0, eff_kind, is_semi_anti, skip_right_cols, r_present_cnt,
+        )
+    }
+    let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
+    let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
+    let w_res: Vec<Vec<columnar.DataChunk>> = std.tasks.run_workers(
+        n_workers,
+        { wid =>
+            let (cs, ce) = ranges[wid]
+            j1_probe_left_range(
+                cs, ce, l_chunks, rchunk, idx, l_dcs, build_strs, packed_r,
+                lk0, ns0, eff_kind, is_semi_anti, skip_right_cols, r_present_cnt,
+            )
+        },
+    )
+    j1_collect_worker_chunks(mut w_res)
+}
+
 priv fn try_exec_fast_equi_join(
-    settings: Map<str, str>,
-    lscan: ScanOutput,
-    rscan: ScanOutput,
-    l_scope: engine_expr.EvalScope,
-    r_scope: engine_expr.EvalScope,
-    out_scope_in: engine_expr.EvalScope,
-    eff_kind: sqlparser.JoinKind,
-    lk0: u64,
-    rk0: u64,
-    ns0: bool,
-    using_l_to_r: Map<u64, u64>,
-    skip_right_cols: Set<u64>,
-    ln: u64,
-    rn: u64,
+    settings: Map<str, str>, lscan: ScanOutput, rscan: ScanOutput,
+    l_scope: engine_expr.EvalScope, r_scope: engine_expr.EvalScope, out_scope_in: engine_expr.EvalScope,
+    eff_kind: sqlparser.JoinKind, lk0: u64, rk0: u64, ns0: bool,
+    using_l_to_r: Map<u64, u64>, skip_right_cols: Set<u64>, ln: u64, rn: u64,
 ) -> Option<ScanOutput> needs { std.tasks.Tasks } {
     if ln == 0 || rn == 0 { return .None }
     let use_rf = engine_core.shortcut_enabled(settings, "runtime_filters")
     let allow_par = engine_core.shortcut_enabled(settings, "parallel_scan")
     let weak_hash = engine_core.weak_hash_tags_enabled(settings)
-    let is_supported_kind = eff_kind is .Inner || eff_kind is .Left || eff_kind is .Right
-        || eff_kind is .Full || eff_kind is .Semi || eff_kind is .Anti
-    if !is_supported_kind { return .None }
-
+    if !(eff_kind is .Inner || eff_kind is .Left || eff_kind is .Right || eff_kind is .Full || eff_kind is .Semi || eff_kind is .Anti) {
+        return .None
+    }
     if lk0 >= l_scope.schema.len() || rk0 >= r_scope.schema.len() { return .None }
     let l_ty = l_scope.schema.columns[lk0].ty
     let r_ty = r_scope.schema.columns[rk0].ty
     if join_resolve_dec128_scale(settings, l_scope, lk0, r_scope, rk0) is .Some(dec_scale) {
         if !(l_ty != r_ty && !using_l_to_r.is_empty()) {
-            if try_exec_fast_equi_join_dec128(
+            return j1_try_exec_fast_equi_dec128(
                 lscan, rscan, l_scope, r_scope, out_scope_in, eff_kind, lk0, rk0, ns0,
                 dec_scale, using_l_to_r, skip_right_cols, ln, rn, use_rf, allow_par, weak_hash,
-            ) is .Some(dec_out) {
-                return .Some(move dec_out)
-            }
+            )
         }
         return .None
     }
     if l_ty != r_ty { return .None }
     let is_i64 = l_ty is .Int64 || l_ty is .Date || l_ty is .Timestamp
-    let is_f64 = l_ty is .Float64
-    let is_str = l_ty is .Varchar
-    if !is_i64 && !is_f64 && !is_str { return .None }
-    if is_str {
+    if !is_i64 && !(l_ty is .Float64) && !(l_ty is .Varchar) { return .None }
+    if l_ty is .Varchar {
         let (l_sem_ty, l_iv) = w35_scope_col_is_interval_or_nested(settings, l_scope, lk0)
         let (r_sem_ty, r_iv) = w35_scope_col_is_interval_or_nested(settings, r_scope, rk0)
         if l_sem_ty || r_sem_ty || l_iv || r_iv { return .None }
-        let has_special_str = for ch in lscan.chunks {
-            if lk0 < ch.columns.len() {
-                let is_un = !ns0 && engine_expr.col_has_union_tag_prefix(ch.columns[lk0], ch.row_count)
-                    && col_has_union_active_null(ch.columns[lk0])
-                if is_un || join_col_needs_semantic_str_key(ch.columns[lk0], false) {
-                    break true
-                }
-            }
-        } else {
-            for ch in rscan.chunks {
-                if rk0 < ch.columns.len() {
-                    let is_un = !ns0 && engine_expr.col_has_union_tag_prefix(ch.columns[rk0], ch.row_count)
-                        && col_has_union_active_null(ch.columns[rk0])
-                    if is_un || join_col_needs_semantic_str_key(ch.columns[rk0], false) {
-                        break true
-                    }
-                }
-            } else { false }
-        }
-        if has_special_str { return .None }
+        for ch in lscan.chunks { if lk0 < ch.columns.len() && j1_str_col_is_special(ch.columns[lk0], ch.row_count, ns0) { return .None } }
+        for ch in rscan.chunks { if rk0 < ch.columns.len() && j1_str_col_is_special(ch.columns[rk0], ch.row_count, ns0) { return .None } }
     }
 
     let is_semi_anti = eff_kind is .Semi || eff_kind is .Anti
-    let out_scope = out_scope_in.clone()
-    let l_new_pq: Vec<str> = if eff_kind is .Right || eff_kind is .Full {
-        collect_missing_present_quals(l_scope)
-    } else {
-        []
-    }
-    let r_new_pq: Vec<str> = if !is_semi_anti && (eff_kind is .Left || eff_kind is .Full) {
-        collect_missing_present_quals(r_scope)
-    } else {
-        []
-    }
-    for lq in l_new_pq {
-        out_scope.schema.columns.push(columnar.ColumnDef { name: "__virt_present", ty: .Bool })
-        out_scope.qualifiers.push(lq.clone())
-    }
-    for rq in r_new_pq {
-        out_scope.schema.columns.push(columnar.ColumnDef { name: "__virt_present", ty: .Bool })
-        out_scope.qualifiers.push(rq.clone())
-    }
+    let (out_scope, l_new_pq, r_new_pq) = j1_setup_join_out_scope(out_scope_in, l_scope, r_scope, eff_kind)
 
-    // RIGHT and FULL outer joins: single-threaded runtime-filtered build-right probe-left.
     if eff_kind is .Right || eff_kind is .Full {
         let lchunk = fast_flatten_chunks_preserve_sv(l_scope.schema, lscan.chunks.view_of())
         let rchunk = fast_flatten_chunks_preserve_sv(r_scope.schema, rscan.chunks.view_of())
-        if lchunk.columns[lk0].ty != l_ty || rchunk.columns[rk0].ty != r_ty {
-            return .None
-        }
+        if lchunk.columns[lk0].ty != l_ty || rchunk.columns[rk0].ty != r_ty { return .None }
         let est = std.num.min(std.num.max(ln, rn), 1048576u64)
         let l_match_rows: Vec<u32> = Vec.with_capacity(est)
         let r_match_rows: Vec<u32> = Vec.with_capacity(est)
-        let (l_has_nulls, r_has_nulls) = if is_i64 {
-            exec_fast_right_full_i64(lchunk.columns[lk0], rchunk.columns[rk0], ln, rn, ns0, eff_kind, use_rf, weak_hash, mut l_match_rows, mut r_match_rows)
-        } else if is_f64 {
-            exec_fast_right_full_f64(lchunk.columns[lk0], rchunk.columns[rk0], ln, rn, ns0, eff_kind, use_rf, weak_hash, mut l_match_rows, mut r_match_rows)
-        } else {
-            exec_fast_right_full_str(lchunk.columns[lk0], rchunk.columns[rk0], ln, rn, ns0, eff_kind, use_rf, weak_hash, mut l_match_rows, mut r_match_rows)
-        }
-        let total_out = l_match_rows.len()
-        let coalesce_using = !using_l_to_r.is_empty()
-        let chunks: Vec<columnar.DataChunk> = []
-        if total_out > 0 {
-            let n_chunks = (total_out + columnar.STANDARD_VECTOR_SIZE - 1) / columnar.STANDARD_VECTOR_SIZE
-            chunks.reserve(n_chunks)
-            let off: u64 = 0
-            while off < total_out {
-                let take = std.num.min(columnar.STANDARD_VECTOR_SIZE, total_out - off)
-                let mat_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(out_scope.schema.len())
-                for ci in 0..lchunk.columns.len() {
-                    if coalesce_using && using_l_to_r.lookup(ci) is .Some(ri) {
-                        mat_cols.push(gather_coalesce_using_column_range(
-                            lchunk.columns[ci], rchunk.columns[ri],
-                            l_match_rows.view_of(), r_match_rows.view_of(), off, take,
-                        ))
-                    } else {
-                        mat_cols.push(gather_join_column_range(lchunk.columns[ci], l_match_rows.view_of(), off, take, l_has_nulls))
-                    }
-                }
-                for ci in 0..rchunk.columns.len() {
-                    if skip_right_cols.contains(ci) { continue }
-                    mat_cols.push(gather_join_column_range(rchunk.columns[ci], r_match_rows.view_of(), off, take, r_has_nulls))
-                }
-                for _lq in l_new_pq {
-                    mat_cols.push(build_present_col_range(l_match_rows.view_of(), off, take, l_has_nulls))
-                }
-                for _rq in r_new_pq {
-                    mat_cols.push(build_present_col_range(r_match_rows.view_of(), off, take, r_has_nulls))
-                }
-                chunks.push(columnar.DataChunk.from_columns(move mat_cols))
-                off += take
-            }
-        }
-        return .Some(ScanOutput {
-            scope: out_scope
-            chunks
-            stats: merge_stats(lscan.stats, rscan.stats)
-        })
+        let (lh, rh) = j1_exec_fast_right_full_col(
+            lchunk.columns[lk0], rchunk.columns[rk0], l_ty, ln, rn, ns0, eff_kind, use_rf, weak_hash, mut l_match_rows, mut r_match_rows,
+        )
+        let chunks = j1_materialize_joined_rows(
+            lchunk, rchunk, l_match_rows.view_of(), r_match_rows.view_of(), lh, rh,
+            out_scope.schema.len(), true, using_l_to_r, skip_right_cols, l_new_pq.view_of(), r_new_pq.view_of(),
+        )
+        return .Some(ScanOutput { scope: out_scope, chunks, stats: merge_stats(lscan.stats, rscan.stats) })
     }
 
-    // INNER join with larger right side: build on left, probe right chunks (parallel if large)!
     if eff_kind is .Inner && rn > ln && join_chunks_key_ty_ok(rscan.chunks.view_of(), rk0, r_ty, r_scope.schema.len()) {
         let lchunk = fast_flatten_chunks_preserve_sv(l_scope.schema, lscan.chunks.view_of())
         if lchunk.columns[lk0].ty != l_ty { return .None }
+        let idx = j1_build_fast_index(lchunk.columns[lk0], l_ty, ns0, false, use_rf, weak_hash)
+        if j1_fast_index_is_empty(idx, ns0) {
+            return .Some(ScanOutput { scope: out_scope, chunks: [], stats: merge_stats(lscan.stats, rscan.stats) })
+        }
         let r_chunks = rscan.chunks.view_of()
         let n_chunks = r_chunks.len()
         let n_threads = std.tasks.Tasks.width()
-        let use_par = allow_par && rn >= PAR_JOIN_PROBE_ROW_THRESHOLD && n_chunks >= 2 && n_threads > 1
-        let out_chunks: Vec<columnar.DataChunk> = []
-        if is_i64 {
-            let ht = fast_i64_index_build_opts(lchunk.columns[lk0], ns0, false, use_rf, weak_hash)
-            if ht.rf.non_null_count == 0 && (!ns0 || ht.null_rows.is_empty()) {
-                return .Some(ScanOutput { scope: out_scope, chunks: [], stats: merge_stats(lscan.stats, rscan.stats) })
-            }
-            if use_par {
-                let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
-                let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
-                let w_res: Vec<Vec<columnar.DataChunk>> = std.tasks.run_workers(
-                    n_workers,
-                    { wid =>
-                        let (c_start, c_end) = ranges[wid]
-                        let local_out: Vec<columnar.DataChunk> = []
-                        let p_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
-                        let b_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
-                        for ci in c_start..c_end {
-                            let rch = r_chunks[ci]
-                            if rch.row_count == 0 { continue }
-                            let _ = probe_chunk_i64_right_ht(rch.columns[rk0], ht, ns0, .Inner, mut p_rows, mut b_rows)
-                            if !p_rows.is_empty() {
-                                materialize_probe_right_inner_chunk(lchunk, rch, b_rows.view_of(), p_rows.view_of(), skip_right_cols, mut local_out)
-                            }
-                        }
-                        local_out
-                    },
-                )
-                for wi in 0..w_res.len() {
-                    let wlen = w_res[wi].len()
-                    for k in 0..wlen {
-                        let ch = (try w_res[wi].replace(k, columnar.DataChunk { columns: [], row_count: 0 })).ok() ?? w_res[wi][k].clone()
-                        out_chunks.push(move ch)
-                    }
-                }
-            } else {
-                let p_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
-                let b_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
-                for ci in 0..n_chunks {
-                    let rch = r_chunks[ci]
-                    if rch.row_count == 0 { continue }
-                    let _ = probe_chunk_i64_right_ht(rch.columns[rk0], ht, ns0, .Inner, mut p_rows, mut b_rows)
-                    if !p_rows.is_empty() {
-                        materialize_probe_right_inner_chunk(lchunk, rch, b_rows.view_of(), p_rows.view_of(), skip_right_cols, mut out_chunks)
-                    }
-                }
-            }
-        } else if is_f64 {
-            let ht = fast_f64_index_build_opts(lchunk.columns[lk0], ns0, false, use_rf, weak_hash)
-            if ht.rf.non_null_count == 0 && (!ns0 || ht.null_rows.is_empty()) {
-                return .Some(ScanOutput { scope: out_scope, chunks: [], stats: merge_stats(lscan.stats, rscan.stats) })
-            }
-            if use_par {
-                let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
-                let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
-                let w_res: Vec<Vec<columnar.DataChunk>> = std.tasks.run_workers(
-                    n_workers,
-                    { wid =>
-                        let (c_start, c_end) = ranges[wid]
-                        let local_out: Vec<columnar.DataChunk> = []
-                        let p_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
-                        let b_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
-                        for ci in c_start..c_end {
-                            let rch = r_chunks[ci]
-                            if rch.row_count == 0 { continue }
-                            let _ = probe_chunk_f64_right_ht(rch.columns[rk0], ht, ns0, .Inner, mut p_rows, mut b_rows)
-                            if !p_rows.is_empty() {
-                                materialize_probe_right_inner_chunk(lchunk, rch, b_rows.view_of(), p_rows.view_of(), skip_right_cols, mut local_out)
-                            }
-                        }
-                        local_out
-                    },
-                )
-                for wi in 0..w_res.len() {
-                    let wlen = w_res[wi].len()
-                    for k in 0..wlen {
-                        let ch = (try w_res[wi].replace(k, columnar.DataChunk { columns: [], row_count: 0 })).ok() ?? w_res[wi][k].clone()
-                        out_chunks.push(move ch)
-                    }
-                }
-            } else {
-                let p_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
-                let b_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
-                for ci in 0..n_chunks {
-                    let rch = r_chunks[ci]
-                    if rch.row_count == 0 { continue }
-                    let _ = probe_chunk_f64_right_ht(rch.columns[rk0], ht, ns0, .Inner, mut p_rows, mut b_rows)
-                    if !p_rows.is_empty() {
-                        materialize_probe_right_inner_chunk(lchunk, rch, b_rows.view_of(), p_rows.view_of(), skip_right_cols, mut out_chunks)
-                    }
-                }
-            }
+        let build_strs = lchunk.columns[lk0].strs.view_of()
+        let out_chunks = if j1_should_par(allow_par, rn, n_chunks, n_threads) {
+            let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
+            let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
+            let w_res: Vec<Vec<columnar.DataChunk>> = std.tasks.run_workers(
+                n_workers,
+                { wid =>
+                    let (cs, ce) = ranges[wid]
+                    j1_probe_right_inner_range(cs, ce, r_chunks, lchunk, idx, build_strs, rk0, ns0, skip_right_cols)
+                },
+            )
+            j1_collect_worker_chunks(mut w_res)
         } else {
-            let ht = fast_str_index_build_opts(lchunk.columns[lk0], ns0, false, use_rf, weak_hash)
-            let build_strs = lchunk.columns[lk0].strs.view_of()
-            if ht.rf.non_null_count == 0 && (!ns0 || ht.null_rows.is_empty()) {
-                return .Some(ScanOutput { scope: out_scope, chunks: [], stats: merge_stats(lscan.stats, rscan.stats) })
-            }
-            if use_par {
-                let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
-                let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
-                let w_res: Vec<Vec<columnar.DataChunk>> = std.tasks.run_workers(
-                    n_workers,
-                    { wid =>
-                        let (c_start, c_end) = ranges[wid]
-                        let local_out: Vec<columnar.DataChunk> = []
-                        let p_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
-                        let b_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
-                        for ci in c_start..c_end {
-                            let rch = r_chunks[ci]
-                            if rch.row_count == 0 { continue }
-                            let _ = probe_chunk_str_right_ht(rch.columns[rk0], ht, build_strs, ns0, .Inner, mut p_rows, mut b_rows)
-                            if !p_rows.is_empty() {
-                                materialize_probe_right_inner_chunk(lchunk, rch, b_rows.view_of(), p_rows.view_of(), skip_right_cols, mut local_out)
-                            }
-                        }
-                        local_out
-                    },
-                )
-                for wi in 0..w_res.len() {
-                    let wlen = w_res[wi].len()
-                    for k in 0..wlen {
-                        let ch = (try w_res[wi].replace(k, columnar.DataChunk { columns: [], row_count: 0 })).ok() ?? w_res[wi][k].clone()
-                        out_chunks.push(move ch)
-                    }
-                }
-            } else {
-                let p_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
-                let b_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
-                for ci in 0..n_chunks {
-                    let rch = r_chunks[ci]
-                    if rch.row_count == 0 { continue }
-                    let _ = probe_chunk_str_right_ht(rch.columns[rk0], ht, build_strs, ns0, .Inner, mut p_rows, mut b_rows)
-                    if !p_rows.is_empty() {
-                        materialize_probe_right_inner_chunk(lchunk, rch, b_rows.view_of(), p_rows.view_of(), skip_right_cols, mut out_chunks)
-                    }
-                }
-            }
+            j1_probe_right_inner_range(0, n_chunks, r_chunks, lchunk, idx, build_strs, rk0, ns0, skip_right_cols)
         }
-        return .Some(ScanOutput {
-            scope: out_scope
-            chunks: out_chunks
-            stats: merge_stats(lscan.stats, rscan.stats)
-        })
+        return .Some(ScanOutput { scope: out_scope, chunks: out_chunks, stats: merge_stats(lscan.stats, rscan.stats) })
     }
 
-    // Build on right, probe left chunks directly (zero flattening of left probe side!)
-    // Parallelized via `std.tasks.run_workers` for INNER, LEFT, SEMI, ANTI!
-    if !join_chunks_key_ty_ok(lscan.chunks.view_of(), lk0, l_ty, l_scope.schema.len()) {
-        return .None
-    }
+    if !join_chunks_key_ty_ok(lscan.chunks.view_of(), lk0, l_ty, l_scope.schema.len()) { return .None }
     let rchunk = fast_flatten_chunks_preserve_sv(r_scope.schema, rscan.chunks.view_of())
     if rchunk.columns[rk0].ty != r_ty { return .None }
 
+    let idx = j1_build_fast_index(rchunk.columns[rk0], r_ty, ns0, is_semi_anti, use_rf, weak_hash)
     let l_chunks = lscan.chunks.view_of()
-    let n_chunks = l_chunks.len()
-    let dedup = is_semi_anti
     let r_present_cnt = r_new_pq.len()
-    let n_threads = std.tasks.Tasks.width()
-    let use_par = allow_par && ln >= PAR_JOIN_PROBE_ROW_THRESHOLD && n_chunks >= 2 && n_threads > 1
-    let out_chunks: Vec<columnar.DataChunk> = []
-
-    if is_i64 {
-        let ht = fast_i64_index_build_opts(rchunk.columns[rk0], ns0, dedup, use_rf, weak_hash)
-        let empty_build = ht.rf.non_null_count == 0 && (!ns0 || ht.null_rows.is_empty())
-        if empty_build {
-            if eff_kind is .Inner || eff_kind is .Semi {
-                return .Some(ScanOutput { scope: out_scope, chunks: [], stats: merge_stats(lscan.stats, rscan.stats) })
-            } else if eff_kind is .Anti {
-                let anti_out: Vec<columnar.DataChunk> = Vec.with_capacity(n_chunks)
-                for ci in 0..n_chunks {
-                    if l_chunks[ci].row_count > 0 { anti_out.push(l_chunks[ci].clone()) }
-                }
-                return .Some(ScanOutput { scope: out_scope, chunks: anti_out, stats: merge_stats(lscan.stats, rscan.stats) })
-            } else if eff_kind is .Left {
-                let left_out: Vec<columnar.DataChunk> = Vec.with_capacity(n_chunks)
-                for ci in 0..n_chunks {
-                    if l_chunks[ci].row_count > 0 {
-                        left_out.push(materialize_left_unmatched_chunk(l_chunks[ci], rchunk, skip_right_cols, r_present_cnt))
-                    }
-                }
-                return .Some(ScanOutput { scope: out_scope, chunks: left_out, stats: merge_stats(lscan.stats, rscan.stats) })
-            }
-        }
-        let packed_r = maybe_pack_build_payload(
-            rchunk, skip_right_cols, ln, is_semi_anti, engine_core.shortcut_enabled(settings, "perfect_hash_join"),
-        )
-        if use_par {
-            let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
-            let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
-            let w_res: Vec<Vec<columnar.DataChunk>> = std.tasks.run_workers(
-                n_workers,
-                { wid =>
-                    let (c_start, c_end) = ranges[wid]
-                    let local_out: Vec<columnar.DataChunk> = []
-                    let p_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
-                    let b_rows: Vec<u32> = Vec.with_capacity(if is_semi_anti { 0 } else { columnar.STANDARD_VECTOR_SIZE })
-                    for ci in c_start..c_end {
-                        let lch = l_chunks[ci]
-                        if lch.row_count == 0 { continue }
-                        let rh_n = probe_chunk_i64_right_ht(lch.columns[lk0], ht, ns0, eff_kind, mut p_rows, mut b_rows)
-                        if !p_rows.is_empty() {
-                            materialize_probe_left_chunk_packed(
-                                lch, rchunk, packed_r, p_rows.view_of(), b_rows.view_of(),
-                                rh_n, is_semi_anti, skip_right_cols, r_present_cnt, mut local_out,
-                            )
-                        }
-                    }
-                    local_out
-                },
-            )
-            for wi in 0..w_res.len() {
-                let wlen = w_res[wi].len()
-                for k in 0..wlen {
-                    let ch = (try w_res[wi].replace(k, columnar.DataChunk { columns: [], row_count: 0 })).ok() ?? w_res[wi][k].clone()
-                    out_chunks.push(move ch)
-                }
-            }
-        } else {
-            let p_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
-            let b_rows: Vec<u32> = Vec.with_capacity(if is_semi_anti { 0 } else { columnar.STANDARD_VECTOR_SIZE })
-            for ci in 0..n_chunks {
-                let lch = l_chunks[ci]
-                if lch.row_count == 0 { continue }
-                let rh_n = probe_chunk_i64_right_ht(lch.columns[lk0], ht, ns0, eff_kind, mut p_rows, mut b_rows)
-                if !p_rows.is_empty() {
-                    materialize_probe_left_chunk_packed(
-                        lch, rchunk, packed_r, p_rows.view_of(), b_rows.view_of(),
-                        rh_n, is_semi_anti, skip_right_cols, r_present_cnt, mut out_chunks,
-                    )
-                }
-            }
-        }
-    } else if is_f64 {
-        let ht = fast_f64_index_build_opts(rchunk.columns[rk0], ns0, dedup, use_rf, weak_hash)
-        let empty_build = ht.rf.non_null_count == 0 && (!ns0 || ht.null_rows.is_empty())
-        if empty_build {
-            if eff_kind is .Inner || eff_kind is .Semi {
-                return .Some(ScanOutput { scope: out_scope, chunks: [], stats: merge_stats(lscan.stats, rscan.stats) })
-            } else if eff_kind is .Anti {
-                let anti_out: Vec<columnar.DataChunk> = Vec.with_capacity(n_chunks)
-                for ci in 0..n_chunks {
-                    if l_chunks[ci].row_count > 0 { anti_out.push(l_chunks[ci].clone()) }
-                }
-                return .Some(ScanOutput { scope: out_scope, chunks: anti_out, stats: merge_stats(lscan.stats, rscan.stats) })
-            } else if eff_kind is .Left {
-                let left_out: Vec<columnar.DataChunk> = Vec.with_capacity(n_chunks)
-                for ci in 0..n_chunks {
-                    if l_chunks[ci].row_count > 0 {
-                        left_out.push(materialize_left_unmatched_chunk(l_chunks[ci], rchunk, skip_right_cols, r_present_cnt))
-                    }
-                }
-                return .Some(ScanOutput { scope: out_scope, chunks: left_out, stats: merge_stats(lscan.stats, rscan.stats) })
-            }
-        }
-        if use_par {
-            let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
-            let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
-            let w_res: Vec<Vec<columnar.DataChunk>> = std.tasks.run_workers(
-                n_workers,
-                { wid =>
-                    let (c_start, c_end) = ranges[wid]
-                    let local_out: Vec<columnar.DataChunk> = []
-                    let p_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
-                    let b_rows: Vec<u32> = Vec.with_capacity(if is_semi_anti { 0 } else { columnar.STANDARD_VECTOR_SIZE })
-                    for ci in c_start..c_end {
-                        let lch = l_chunks[ci]
-                        if lch.row_count == 0 { continue }
-                        let rh_n = probe_chunk_f64_right_ht(lch.columns[lk0], ht, ns0, eff_kind, mut p_rows, mut b_rows)
-                        if !p_rows.is_empty() {
-                            materialize_probe_left_chunk(
-                                lch, rchunk, p_rows.view_of(), b_rows.view_of(),
-                                rh_n, is_semi_anti, skip_right_cols, r_present_cnt, mut local_out,
-                            )
-                        }
-                    }
-                    local_out
-                },
-            )
-            for wi in 0..w_res.len() {
-                let wlen = w_res[wi].len()
-                for k in 0..wlen {
-                    let ch = (try w_res[wi].replace(k, columnar.DataChunk { columns: [], row_count: 0 })).ok() ?? w_res[wi][k].clone()
-                    out_chunks.push(move ch)
-                }
-            }
-        } else {
-            let p_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
-            let b_rows: Vec<u32> = Vec.with_capacity(if is_semi_anti { 0 } else { columnar.STANDARD_VECTOR_SIZE })
-            for ci in 0..n_chunks {
-                let lch = l_chunks[ci]
-                if lch.row_count == 0 { continue }
-                let rh_n = probe_chunk_f64_right_ht(lch.columns[lk0], ht, ns0, eff_kind, mut p_rows, mut b_rows)
-                if !p_rows.is_empty() {
-                    materialize_probe_left_chunk(
-                        lch, rchunk, p_rows.view_of(), b_rows.view_of(),
-                        rh_n, is_semi_anti, skip_right_cols, r_present_cnt, mut out_chunks,
-                    )
-                }
-            }
-        }
-    } else {
-        let ht = fast_str_index_build_opts(rchunk.columns[rk0], ns0, dedup, use_rf, weak_hash)
-        let build_strs = rchunk.columns[rk0].strs.view_of()
-        let empty_build = ht.rf.non_null_count == 0 && (!ns0 || ht.null_rows.is_empty())
-        if empty_build {
-            if eff_kind is .Inner || eff_kind is .Semi {
-                return .Some(ScanOutput { scope: out_scope, chunks: [], stats: merge_stats(lscan.stats, rscan.stats) })
-            } else if eff_kind is .Anti {
-                let anti_out: Vec<columnar.DataChunk> = Vec.with_capacity(n_chunks)
-                for ci in 0..n_chunks {
-                    if l_chunks[ci].row_count > 0 { anti_out.push(l_chunks[ci].clone()) }
-                }
-                return .Some(ScanOutput { scope: out_scope, chunks: anti_out, stats: merge_stats(lscan.stats, rscan.stats) })
-            } else if eff_kind is .Left {
-                let left_out: Vec<columnar.DataChunk> = Vec.with_capacity(n_chunks)
-                for ci in 0..n_chunks {
-                    if l_chunks[ci].row_count > 0 {
-                        left_out.push(materialize_left_unmatched_chunk(l_chunks[ci], rchunk, skip_right_cols, r_present_cnt))
-                    }
-                }
-                return .Some(ScanOutput { scope: out_scope, chunks: left_out, stats: merge_stats(lscan.stats, rscan.stats) })
-            }
-        }
-        if use_par {
-            let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
-            let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
-            let w_res: Vec<Vec<columnar.DataChunk>> = std.tasks.run_workers(
-                n_workers,
-                { wid =>
-                    let (c_start, c_end) = ranges[wid]
-                    let local_out: Vec<columnar.DataChunk> = []
-                    let p_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
-                    let b_rows: Vec<u32> = Vec.with_capacity(if is_semi_anti { 0 } else { columnar.STANDARD_VECTOR_SIZE })
-                    for ci in c_start..c_end {
-                        let lch = l_chunks[ci]
-                        if lch.row_count == 0 { continue }
-                        let rh_n = probe_chunk_str_right_ht(lch.columns[lk0], ht, build_strs, ns0, eff_kind, mut p_rows, mut b_rows)
-                        if !p_rows.is_empty() {
-                            materialize_probe_left_chunk(
-                                lch, rchunk, p_rows.view_of(), b_rows.view_of(),
-                                rh_n, is_semi_anti, skip_right_cols, r_present_cnt, mut local_out,
-                            )
-                        }
-                    }
-                    local_out
-                },
-            )
-            for wi in 0..w_res.len() {
-                let wlen = w_res[wi].len()
-                for k in 0..wlen {
-                    let ch = (try w_res[wi].replace(k, columnar.DataChunk { columns: [], row_count: 0 })).ok() ?? w_res[wi][k].clone()
-                    out_chunks.push(move ch)
-                }
-            }
-        } else {
-            let p_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
-            let b_rows: Vec<u32> = Vec.with_capacity(if is_semi_anti { 0 } else { columnar.STANDARD_VECTOR_SIZE })
-            for ci in 0..n_chunks {
-                let lch = l_chunks[ci]
-                if lch.row_count == 0 { continue }
-                let rh_n = probe_chunk_str_right_ht(lch.columns[lk0], ht, build_strs, ns0, eff_kind, mut p_rows, mut b_rows)
-                if !p_rows.is_empty() {
-                    materialize_probe_left_chunk(
-                        lch, rchunk, p_rows.view_of(), b_rows.view_of(),
-                        rh_n, is_semi_anti, skip_right_cols, r_present_cnt, mut out_chunks,
-                    )
-                }
-            }
-        }
+    if j1_fast_index_is_empty(idx, ns0) {
+        let chunks = j1_empty_build_left_probe(l_chunks, rchunk, eff_kind, skip_right_cols, r_present_cnt)
+        return .Some(ScanOutput { scope: out_scope, chunks, stats: merge_stats(lscan.stats, rscan.stats) })
     }
-
-    .Some(ScanOutput {
-        scope: out_scope
-        chunks: out_chunks
-        stats: merge_stats(lscan.stats, rscan.stats)
-    })
+    let packed_r: Option<W24PackedJoinRows> = if is_i64 {
+        maybe_pack_build_payload(rchunk, skip_right_cols, ln, is_semi_anti, engine_core.shortcut_enabled(settings, "perfect_hash_join"))
+    } else { .None }
+    let no_dcs: Vec<engine_expr.Decimal128Col> = []
+    let out_chunks = j1_run_probe_left(
+        l_chunks, rchunk, idx, no_dcs.view_of(), rchunk.columns[rk0].strs.view_of(),
+        packed_r, lk0, ns0, eff_kind, is_semi_anti, skip_right_cols, r_present_cnt, allow_par, ln,
+    )
+    .Some(ScanOutput { scope: out_scope, chunks: out_chunks, stats: merge_stats(lscan.stats, rscan.stats) })
 }
 
-// ----------------------------------------------------------------------------
-// 7. Fast Runtime-Filtered & Parallel MARK Equi-Join
-// ----------------------------------------------------------------------------
-
-priv fn fast_mark_is_plain_str(s: str) -> bool {
+priv fn j1_fast_mark_is_plain_str(s: str) -> bool {
     if !is_plain_varchar_for_cmp(s) { return false }
     if s.is_empty() { return true }
     let b0 = s.byte(0)
     if b0 == ' ' || b0 == '\t' || b0 == '\n' || b0 == '\r' || b0 == '+' { return false }
-    // Avoid strings with ':' (TIME/TIMETZ) where SQL equality may normalize format.
-    for i in 0..s.len() {
-        if s.byte(i) == ':' { return false }
-    }
+    for i in 0..s.len() { if s.byte(i) == ':' { return false } }
     true
 }
 
-priv fn fast_mark_col_all_plain_str(col: columnar.ColumnVector) -> bool {
+priv fn j1_fast_mark_col_all_plain_str(col: columnar.ColumnVector) -> bool {
     let n = col.len
     if col.strs.is_empty() && col.str_views is .Some(sv) {
         let vs = sv.views.view_of()
         let all_v = sv.validity.all_valid
-        for i in 0..n {
-            if (all_v || sv.validity.is_valid(i)) && !join_sv_view_is_plain_cmp(sv.arena, vs[i]) {
-                return false
-            }
-        }
+        for i in 0..n { if (all_v || sv.validity.is_valid(i)) && !join_sv_view_is_plain_cmp(sv.arena, vs[i]) { return false } }
         return true
     }
     let strs = col.strs.view_of()
     let all_v = col.validity.all_valid
-    for i in 0..n {
-        if (all_v || col.validity.is_valid(i)) && !fast_mark_is_plain_str(strs[i]) {
-            return false
-        }
-    }
+    for i in 0..n { if (all_v || col.validity.is_valid(i)) && !j1_fast_mark_is_plain_str(strs[i]) { return false } }
     true
 }
 
-priv fn build_mark_chunk_with_col(
-    lch: columnar.DataChunk,
-    move marker: columnar.ColumnVector,
-) -> columnar.DataChunk {
-    let n_cols = lch.columns.len()
-    let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(n_cols + 1)
-    for ci in 0..n_cols {
-        cols.push(lch.columns[ci].clone())
-    }
+priv fn j1_build_mark_chunk(lch: columnar.DataChunk, move marker: columnar.ColumnVector) -> columnar.DataChunk {
+    let cols: Vec<columnar.ColumnVector> = Vec.with_capacity(lch.columns.len() + 1)
+    for ci in 0..lch.columns.len() { cols.push(lch.columns[ci].clone()) }
     cols.push(move marker)
     columnar.DataChunk.from_columns(move cols)
 }
 
-priv fn probe_mark_chunk_i64(
-    lcol: columnar.ColumnVector,
-    ht: FastI64JoinIndex,
-) -> columnar.ColumnVector {
-    let rc = lcol.len
-    let marker = columnar.ColumnVector.with_capacity(.Bool, rc)
-    let l_ints = lcol.ints.view_of()
-    let l_all_v = lcol.validity.all_valid
-    let r_has_null = ht.has_any_null
-    if ht.rf.non_null_count == 0 && r_has_null {
-        return make_all_null_col(.Bool, rc)
-    }
-    if !r_has_null && l_all_v && ht.rf.use_exact_bitset {
-        let min_k = ht.rf.min_key
-        let max_k = ht.rf.max_key
-        let ebits = ht.rf.exact_bits.view_of()
-        for l in 0..rc {
-            let k = l_ints[l]
-            let hit = k >= min_k && k <= max_k && {
-                let off = i64_u64_diff(k, min_k)
-                ((ebits[off >> 6] >> (off & 63)) & 1u64) != 0u64
-            }
-            marker.bools.push(if hit { 1u8 } else { 0u8 })
-        }
-        marker.len = rc
-        return marker
-    }
-    for l in 0..rc {
-        if !l_all_v && !lcol.validity.is_valid(l) {
-            marker.push_null()
-        } else {
-            let k_m = l_ints[l]
-            let (h0, _) = if ht.use_rf && !ht.weak_hash && !fast_i64_rf_check(ht.rf, k_m) {
-                (JOIN_HT_EMPTY, JOIN_HT_EMPTY)
-            } else {
-                fast_i64_index_lookup(ht, k_m)
-            }
-            if h0 != JOIN_HT_EMPTY {
-                marker.push_bool(true)
-            } else if r_has_null {
-                marker.push_null()
-            } else {
-                marker.push_bool(false)
-            }
-        }
-    }
-    marker
+@inline(always)
+priv fn j1_push_mark_hit(mut marker: columnar.ColumnVector, hit: bool, r_has_null: bool) {
+    if hit { marker.push_bool(true) }
+    else if r_has_null { marker.push_null() }
+    else { marker.push_bool(false) }
 }
 
-priv fn probe_mark_chunk_f64(
-    lcol: columnar.ColumnVector,
-    ht: FastF64JoinIndex,
+priv fn j1_probe_mark_chunk(
+    idx: J1FastIndex, lch: columnar.DataChunk, li: u64, l_dcs: [engine_expr.Decimal128Col], ci: u64, build_strs: [str],
 ) -> columnar.ColumnVector {
-    let rc = lcol.len
-    let marker = columnar.ColumnVector.with_capacity(.Bool, rc)
-    let l_flts = lcol.floats.view_of()
-    let l_all_v = lcol.validity.all_valid
-    let r_has_null = ht.has_any_null
-    if ht.rf.non_null_count == 0 && r_has_null {
-        return make_all_null_col(.Bool, rc)
-    }
-    for l in 0..rc {
-        if !l_all_v && !lcol.validity.is_valid(l) {
-            marker.push_null()
-        } else {
-            let (h0, _) = fast_f64_index_lookup(ht, l_flts[l])
-            if h0 != JOIN_HT_EMPTY {
-                marker.push_bool(true)
-            } else if r_has_null {
-                marker.push_null()
-            } else {
-                marker.push_bool(false)
+    match idx {
+        .I64(ht) => {
+            let lcol = lch.columns[li]
+            let rc = lcol.len
+            let r_has_null = ht.has_any_null
+            if ht.rf.non_null_count == 0 && r_has_null { return make_all_null_col(.Bool, rc) }
+            let marker = columnar.ColumnVector.with_capacity(.Bool, rc)
+            let l_ints = lcol.ints.view_of()
+            let l_all_v = lcol.validity.all_valid
+            if !r_has_null && l_all_v && ht.rf.use_exact_bitset {
+                let min_k = ht.rf.min_key
+                let max_k = ht.rf.max_key
+                let ebits = ht.rf.exact_bits.view_of()
+                for l in 0..rc {
+                    let k = l_ints[l]
+                    marker.bools.push(if k >= min_k && k <= max_k && j1_bitset_has(ebits, i64_u64_diff(k, min_k)) { 1u8 } else { 0u8 })
+                }
+                marker.len = rc
+                return marker
             }
+            for l in 0..rc {
+                if !l_all_v && !lcol.validity.is_valid(l) { marker.push_null() }
+                else {
+                    let k_m = l_ints[l]
+                    let hit = (!ht.use_rf || ht.weak_hash || fast_i64_rf_check(ht.rf, k_m))
+                        && fast_i64_index_lookup(ht, k_m).0 != JOIN_HT_EMPTY
+                    j1_push_mark_hit(mut marker, hit, r_has_null)
+                }
+            }
+            marker
+        }
+        .F64(ht) => {
+            let lcol = lch.columns[li]
+            let rc = lcol.len
+            let r_has_null = ht.has_any_null
+            if ht.rf.non_null_count == 0 && r_has_null { return make_all_null_col(.Bool, rc) }
+            let marker = columnar.ColumnVector.with_capacity(.Bool, rc)
+            let l_flts = lcol.floats.view_of()
+            let l_all_v = lcol.validity.all_valid
+            for l in 0..rc {
+                if !l_all_v && !lcol.validity.is_valid(l) { marker.push_null() }
+                else { j1_push_mark_hit(mut marker, fast_f64_index_lookup(ht, l_flts[l]).0 != JOIN_HT_EMPTY, r_has_null) }
+            }
+            marker
+        }
+        .Str(ht) => {
+            let lcol = lch.columns[li]
+            let rc = lcol.len
+            let r_has_null = ht.has_any_null
+            if ht.rf.non_null_count == 0 && r_has_null { return make_all_null_col(.Bool, rc) }
+            let marker = columnar.ColumnVector.with_capacity(.Bool, rc)
+            if lcol.strs.is_empty() && lcol.str_views is .Some(lsv) {
+                let lvs = lsv.views.view_of()
+                let l_all_v = lsv.validity.all_valid
+                for l in 0..rc {
+                    if !l_all_v && !lsv.validity.is_valid(l) { marker.push_null() }
+                    else { j1_push_mark_hit(mut marker, fast_str_index_lookup_sv_view(ht, build_strs, lsv.arena, lvs[l]).0 != JOIN_HT_EMPTY, r_has_null) }
+                }
+                return marker
+            }
+            let l_strs = lcol.strs.view_of()
+            let l_all_v = lcol.validity.all_valid
+            for l in 0..rc {
+                if !l_all_v && !lcol.validity.is_valid(l) { marker.push_null() }
+                else { j1_push_mark_hit(mut marker, fast_str_index_lookup(ht, build_strs, l_strs[l]).0 != JOIN_HT_EMPTY, r_has_null) }
+            }
+            marker
+        }
+        .Dec128(ht) => {
+            let ldc = l_dcs[ci]
+            let rc = ldc.len()
+            let r_has_null = ht.has_any_null
+            if ht.rf.non_null_count == 0u64 && r_has_null { return make_all_null_col(.Bool, rc) }
+            let marker = columnar.ColumnVector.with_capacity(.Bool, rc)
+            let l_all_v = ldc.validity.all_valid
+            for l in 0..rc {
+                if !l_all_v && !ldc.validity.is_valid(l) { marker.push_null() }
+                else {
+                    let (hi, lo) = engine_expr.dec128_col_raw_parts(ldc, l)
+                    j1_push_mark_hit(mut marker, fast_dec128_index_lookup(ht, hi, lo).0 != JOIN_HT_EMPTY, r_has_null)
+                }
+            }
+            marker
         }
     }
-    marker
 }
 
-priv fn probe_mark_chunk_str(
-    lcol: columnar.ColumnVector,
-    ht: FastStrJoinIndex,
-    build_strs: [str],
-) -> columnar.ColumnVector {
-    let rc = lcol.len
-    let marker = columnar.ColumnVector.with_capacity(.Bool, rc)
-    let l_all_v = lcol.validity.all_valid
-    let r_has_null = ht.has_any_null
-    if ht.rf.non_null_count == 0 && r_has_null {
-        return make_all_null_col(.Bool, rc)
-    }
-    if lcol.strs.is_empty() && lcol.str_views is .Some(lsv) {
-        let lvs = lsv.views.view_of()
-        for l in 0..rc {
-            if !l_all_v && !lsv.validity.is_valid(l) {
-                marker.push_null()
-            } else {
-                let (h0, _) = fast_str_index_lookup_sv_view(ht, build_strs, lsv.arena, lvs[l])
-                if h0 != JOIN_HT_EMPTY { marker.push_bool(true) }
-                else if r_has_null { marker.push_null() }
-                else { marker.push_bool(false) }
+priv fn j1_run_mark_probe(
+    l_chunks: [columnar.DataChunk], idx: J1FastIndex, li: u64,
+    l_dcs: [engine_expr.Decimal128Col], build_strs: [str], allow_par: bool, ln: u64,
+) -> Vec<columnar.DataChunk> needs { std.tasks.Tasks } {
+    let n_chunks = l_chunks.len()
+    let n_threads = std.tasks.Tasks.width()
+    if !j1_should_par(allow_par, ln, n_chunks, n_threads) {
+        let out: Vec<columnar.DataChunk> = Vec.with_capacity(n_chunks)
+        for ci in 0..n_chunks {
+            if l_chunks[ci].row_count > 0 {
+                out.push(j1_build_mark_chunk(l_chunks[ci], j1_probe_mark_chunk(idx, l_chunks[ci], li, l_dcs, ci, build_strs)))
             }
         }
-        return marker
+        return out
     }
-    let l_strs = lcol.strs.view_of()
-    for l in 0..rc {
-        if !l_all_v && !lcol.validity.is_valid(l) {
-            marker.push_null()
-        } else {
-            let (h0, _) = fast_str_index_lookup(ht, build_strs, l_strs[l])
-            if h0 != JOIN_HT_EMPTY {
-                marker.push_bool(true)
-            } else if r_has_null {
-                marker.push_null()
-            } else {
-                marker.push_bool(false)
+    let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
+    let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
+    let w_res: Vec<Vec<columnar.DataChunk>> = std.tasks.run_workers(
+        n_workers,
+        { wid =>
+            let (cs, ce) = ranges[wid]
+            let local_out: Vec<columnar.DataChunk> = Vec.with_capacity(ce - cs)
+            for ci in cs..ce {
+                if l_chunks[ci].row_count > 0 {
+                    local_out.push(j1_build_mark_chunk(l_chunks[ci], j1_probe_mark_chunk(idx, l_chunks[ci], li, l_dcs, ci, build_strs)))
+                }
             }
-        }
-    }
-    marker
+            local_out
+        },
+    )
+    j1_collect_worker_chunks(mut w_res)
 }
 
-priv fn probe_mark_chunk_dec128(
-    ldc: engine_expr.Decimal128Col,
-    ht: FastDec128JoinIndex,
-) -> columnar.ColumnVector {
-    let rc = ldc.len()
-    let marker = columnar.ColumnVector.with_capacity(.Bool, rc)
-    let l_all_v = ldc.validity.all_valid
-    let r_has_null = ht.has_any_null
-    if ht.rf.non_null_count == 0u64 && r_has_null { return make_all_null_col(.Bool, rc) }
-    for l in 0..rc {
-        if !l_all_v && !ldc.validity.is_valid(l) {
-            marker.push_null()
-        } else {
-            let (hi, lo) = engine_expr.dec128_col_raw_parts(ldc, l)
-            let (h0, _) = fast_dec128_index_lookup(ht, hi, lo)
-            if h0 != JOIN_HT_EMPTY { marker.push_bool(true) }
-            else if r_has_null { marker.push_null() }
-            else { marker.push_bool(false) }
-        }
-    }
-    marker
-}
-
-/// Fast runtime-filtered & parallel single-key `=` MARK join preserving exact 3VL semantics.
 priv fn try_exec_fast_mark_join(
-    settings: Map<str, str>,
-    arena: sqlparser.AstArena,
-    lscan: ScanOutput,
-    rscan: ScanOutput,
-    out_scope: engine_expr.EvalScope,
-    l_expr: sqlparser.ExprId,
-    r_expr: sqlparser.ExprId,
+    settings: Map<str, str>, arena: sqlparser.AstArena, lscan: ScanOutput, rscan: ScanOutput,
+    out_scope: engine_expr.EvalScope, l_expr: sqlparser.ExprId, r_expr: sqlparser.ExprId,
 ) -> Option<ScanOutput> needs { std.tasks.Tasks } {
     let use_rf = engine_core.shortcut_enabled(settings, "runtime_filters")
     let allow_par = engine_core.shortcut_enabled(settings, "parallel_scan")
@@ -751,347 +474,83 @@ priv fn try_exec_fast_mark_join(
     let .ColumnRef { table: rt, name: rname } = arena.exprs[r_expr.raw.to_u64()] else { return .None }
     let .Some(li) = join_scope_resolve(lscan.scope, lt, lname) else { return .None }
     let .Some(ri) = join_scope_resolve(rscan.scope, rt, rname) else { return .None }
-
     let ln = join_chunks_total_rows(lscan.chunks.view_of())
     let rn = join_chunks_total_rows(rscan.chunks.view_of())
     if ln == 0 || rn == 0 { return .None }
 
     if join_resolve_dec128_scale(settings, lscan.scope, li, rscan.scope, ri) is .Some(dec_scale) {
-        if try_exec_fast_mark_join_dec128(
-            lscan, rscan, out_scope, li, ri, dec_scale, use_rf, allow_par, weak_hash,
-        ) is .Some(dec_out) {
-            return .Some(move dec_out)
-        }
-        return .None
+        let rchunk = fast_flatten_chunks_preserve_sv(rscan.scope.schema, rscan.chunks.view_of())
+        let .Some(rdc) = engine_expr.dec128_col_from_col_exact(rchunk.columns[ri], 38u32, dec_scale, false) else { return .None }
+        let .Some(l_dcs) = j1_dec128_load_probe_chunks(lscan.chunks.view_of(), li, dec_scale) else { return .None }
+        let idx: J1FastIndex = .Dec128(fast_dec128_index_build_opts(rdc, false, true, use_rf, weak_hash))
+        let no_strs: Vec<str> = []
+        let out_chunks = j1_run_mark_probe(lscan.chunks.view_of(), idx, li, l_dcs.view_of(), no_strs.view_of(), allow_par, ln)
+        return .Some(ScanOutput { scope: out_scope.clone(), chunks: out_chunks, stats: merge_stats(lscan.stats, rscan.stats) })
     }
     let l_ty = lscan.scope.schema.columns[li].ty
     let r_ty = rscan.scope.schema.columns[ri].ty
-    if l_ty != r_ty { return .None }
-    let is_i64 = l_ty is .Int64 || l_ty is .Date || l_ty is .Timestamp
-    let is_f64 = l_ty is .Float64
-    let is_str = l_ty is .Varchar
-    if !is_i64 && !is_f64 && !is_str { return .None }
-
-    if !join_chunks_key_ty_ok(lscan.chunks.view_of(), li, l_ty, lscan.scope.schema.len()) {
-        return .None
-    }
+    if l_ty != r_ty || !(l_ty is .Int64 || l_ty is .Date || l_ty is .Timestamp || l_ty is .Float64 || l_ty is .Varchar) { return .None }
+    if !join_chunks_key_ty_ok(lscan.chunks.view_of(), li, l_ty, lscan.scope.schema.len()) { return .None }
     let rchunk = fast_flatten_chunks_preserve_sv(rscan.scope.schema, rscan.chunks.view_of())
     if rchunk.columns[ri].ty != r_ty { return .None }
-
-    if is_str {
-        if !fast_mark_col_all_plain_str(rchunk.columns[ri]) { return .None }
-        if col_has_union_active_null(rchunk.columns[ri]) { return .None }
+    if l_ty is .Varchar {
+        if !j1_fast_mark_col_all_plain_str(rchunk.columns[ri]) || col_has_union_active_null(rchunk.columns[ri]) { return .None }
         for ci in 0..lscan.chunks.len() {
             let ch = lscan.chunks[ci]
-            if ch.row_count > 0 && !fast_mark_col_all_plain_str(ch.columns[li]) {
-                return .None
-            }
-            if ch.row_count > 0 && li < ch.columns.len() && col_has_union_active_null(ch.columns[li]) {
+            if ch.row_count > 0 && (!j1_fast_mark_col_all_plain_str(ch.columns[li]) || (li < ch.columns.len() && col_has_union_active_null(ch.columns[li]))) {
                 return .None
             }
         }
     }
-
-    let l_chunks = lscan.chunks.view_of()
-    let n_chunks = l_chunks.len()
-    let n_threads = std.tasks.Tasks.width()
-    let use_par = allow_par && ln >= PAR_JOIN_PROBE_ROW_THRESHOLD && n_chunks >= 2 && n_threads > 1
-    let out_chunks: Vec<columnar.DataChunk> = []
-
-    if is_i64 {
-        let ht = fast_i64_index_build_opts(rchunk.columns[ri], false, true, use_rf, weak_hash)
-        if use_par {
-            let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
-            let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
-            let w_res: Vec<Vec<columnar.DataChunk>> = std.tasks.run_workers(
-                n_workers,
-                { wid =>
-                    let (c_start, c_end) = ranges[wid]
-                    let local_out: Vec<columnar.DataChunk> = Vec.with_capacity(c_end - c_start)
-                    for ci in c_start..c_end {
-                        let lch = l_chunks[ci]
-                        if lch.row_count == 0 { continue }
-                        let mc = probe_mark_chunk_i64(lch.columns[li], ht)
-                        local_out.push(build_mark_chunk_with_col(lch, move mc))
-                    }
-                    local_out
-                },
-            )
-            for wi in 0..w_res.len() {
-                let wlen = w_res[wi].len()
-                for k in 0..wlen {
-                    let ch = (try w_res[wi].replace(k, columnar.DataChunk { columns: [], row_count: 0 })).ok() ?? w_res[wi][k].clone()
-                    out_chunks.push(move ch)
-                }
-            }
-        } else {
-            for ci in 0..n_chunks {
-                let lch = l_chunks[ci]
-                if lch.row_count == 0 { continue }
-                let mc = probe_mark_chunk_i64(lch.columns[li], ht)
-                out_chunks.push(build_mark_chunk_with_col(lch, move mc))
-            }
-        }
-    } else if is_f64 {
-        let ht = fast_f64_index_build_opts(rchunk.columns[ri], false, true, use_rf, weak_hash)
-        if use_par {
-            let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
-            let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
-            let w_res: Vec<Vec<columnar.DataChunk>> = std.tasks.run_workers(
-                n_workers,
-                { wid =>
-                    let (c_start, c_end) = ranges[wid]
-                    let local_out: Vec<columnar.DataChunk> = Vec.with_capacity(c_end - c_start)
-                    for ci in c_start..c_end {
-                        let lch = l_chunks[ci]
-                        if lch.row_count == 0 { continue }
-                        let mc = probe_mark_chunk_f64(lch.columns[li], ht)
-                        local_out.push(build_mark_chunk_with_col(lch, move mc))
-                    }
-                    local_out
-                },
-            )
-            for wi in 0..w_res.len() {
-                let wlen = w_res[wi].len()
-                for k in 0..wlen {
-                    let ch = (try w_res[wi].replace(k, columnar.DataChunk { columns: [], row_count: 0 })).ok() ?? w_res[wi][k].clone()
-                    out_chunks.push(move ch)
-                }
-            }
-        } else {
-            for ci in 0..n_chunks {
-                let lch = l_chunks[ci]
-                if lch.row_count == 0 { continue }
-                let mc = probe_mark_chunk_f64(lch.columns[li], ht)
-                out_chunks.push(build_mark_chunk_with_col(lch, move mc))
-            }
-        }
-    } else {
-        let ht = fast_str_index_build_opts(rchunk.columns[ri], false, true, use_rf, weak_hash)
-        let build_strs = rchunk.columns[ri].strs.view_of()
-        if use_par {
-            let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
-            let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
-            let w_res: Vec<Vec<columnar.DataChunk>> = std.tasks.run_workers(
-                n_workers,
-                { wid =>
-                    let (c_start, c_end) = ranges[wid]
-                    let local_out: Vec<columnar.DataChunk> = Vec.with_capacity(c_end - c_start)
-                    for ci in c_start..c_end {
-                        let lch = l_chunks[ci]
-                        if lch.row_count == 0 { continue }
-                        let mc = probe_mark_chunk_str(lch.columns[li], ht, build_strs)
-                        local_out.push(build_mark_chunk_with_col(lch, move mc))
-                    }
-                    local_out
-                },
-            )
-            for wi in 0..w_res.len() {
-                let wlen = w_res[wi].len()
-                for k in 0..wlen {
-                    let ch = (try w_res[wi].replace(k, columnar.DataChunk { columns: [], row_count: 0 })).ok() ?? w_res[wi][k].clone()
-                    out_chunks.push(move ch)
-                }
-            }
-        } else {
-            for ci in 0..n_chunks {
-                let lch = l_chunks[ci]
-                if lch.row_count == 0 { continue }
-                let mc = probe_mark_chunk_str(lch.columns[li], ht, build_strs)
-                out_chunks.push(build_mark_chunk_with_col(lch, move mc))
-            }
-        }
-    }
-
-    .Some(ScanOutput {
-        scope: out_scope.clone()
-        chunks: out_chunks
-        stats: merge_stats(lscan.stats, rscan.stats)
-    })
+    let idx = j1_build_fast_index(rchunk.columns[ri], r_ty, false, true, use_rf, weak_hash)
+    let no_dcs: Vec<engine_expr.Decimal128Col> = []
+    let out_chunks = j1_run_mark_probe(lscan.chunks.view_of(), idx, li, no_dcs.view_of(), rchunk.columns[ri].strs.view_of(), allow_par, ln)
+    .Some(ScanOutput { scope: out_scope.clone(), chunks: out_chunks, stats: merge_stats(lscan.stats, rscan.stats) })
 }
 
-priv fn dec128_load_probe_chunks(
-    chunks: [columnar.DataChunk],
-    key_col: u64,
-    scale: u32,
-) -> Option<Vec<engine_expr.Decimal128Col>> {
+priv fn j1_dec128_load_probe_chunks(chunks: [columnar.DataChunk], key_col: u64, scale: u32) -> Option<Vec<engine_expr.Decimal128Col>> {
     let out: Vec<engine_expr.Decimal128Col> = Vec.with_capacity(chunks.len())
     for ci in 0..chunks.len() {
         let ch = chunks[ci]
-        if ch.row_count == 0 {
-            out.push(engine_expr.Decimal128Col.new(38u32, scale))
-            continue
-        }
+        if ch.row_count == 0 { out.push(engine_expr.Decimal128Col.new(38u32, scale)); continue }
         if key_col >= ch.columns.len() { return .None }
-        let .Some(dc) = engine_expr.dec128_col_from_col_exact(ch.columns[key_col], 38u32, scale, false) else {
-            return .None
-        }
+        let .Some(dc) = engine_expr.dec128_col_from_col_exact(ch.columns[key_col], 38u32, scale, false) else { return .None }
         out.push(move dc)
     }
     .Some(move out)
 }
 
-/// Unboxed `Decimal128Col` / `I128` single-key equi-join (INNER, LEFT, RIGHT, FULL, SEMI, ANTI).
-priv fn try_exec_fast_equi_join_dec128(
-    lscan: ScanOutput,
-    rscan: ScanOutput,
-    l_scope: engine_expr.EvalScope,
-    r_scope: engine_expr.EvalScope,
-    out_scope_in: engine_expr.EvalScope,
-    eff_kind: sqlparser.JoinKind,
-    lk0: u64,
-    rk0: u64,
-    ns0: bool,
-    dec_scale: u32,
-    using_l_to_r: Map<u64, u64>,
-    skip_right_cols: Set<u64>,
-    ln: u64,
-    rn: u64,
-    use_rf: bool,
-    allow_par: bool,
-    weak_hash: bool,
+priv fn j1_try_exec_fast_equi_dec128(
+    lscan: ScanOutput, rscan: ScanOutput, l_scope: engine_expr.EvalScope, r_scope: engine_expr.EvalScope,
+    out_scope_in: engine_expr.EvalScope, eff_kind: sqlparser.JoinKind, lk0: u64, rk0: u64, ns0: bool,
+    dec_scale: u32, using_l_to_r: Map<u64, u64>, skip_right_cols: Set<u64>,
+    ln: u64, rn: u64, use_rf: bool, allow_par: bool, weak_hash: bool,
 ) -> Option<ScanOutput> needs { std.tasks.Tasks } {
     let is_semi_anti = eff_kind is .Semi || eff_kind is .Anti
-    let out_scope = out_scope_in.clone()
-    let l_new_pq: Vec<str> = if eff_kind is .Right || eff_kind is .Full { collect_missing_present_quals(l_scope) } else { [] }
-    let r_new_pq: Vec<str> = if !is_semi_anti && (eff_kind is .Left || eff_kind is .Full) { collect_missing_present_quals(r_scope) } else { [] }
-    for lq in l_new_pq { out_scope.schema.columns.push(columnar.ColumnDef { name: "__virt_present", ty: .Bool }); out_scope.qualifiers.push(lq.clone()) }
-    for rq in r_new_pq { out_scope.schema.columns.push(columnar.ColumnDef { name: "__virt_present", ty: .Bool }); out_scope.qualifiers.push(rq.clone()) }
+    let (out_scope, l_new_pq, r_new_pq) = j1_setup_join_out_scope(out_scope_in, l_scope, r_scope, eff_kind)
     if eff_kind is .Right || eff_kind is .Full {
         let lchunk = fast_flatten_chunks_preserve_sv(l_scope.schema, lscan.chunks.view_of())
         let rchunk = fast_flatten_chunks_preserve_sv(r_scope.schema, rscan.chunks.view_of())
         let .Some(ldc) = engine_expr.dec128_col_from_col_exact(lchunk.columns[lk0], 38u32, dec_scale, false) else { return .None }
         let .Some(rdc) = engine_expr.dec128_col_from_col_exact(rchunk.columns[rk0], 38u32, dec_scale, false) else { return .None }
-        let l_match_rows: Vec<u32> = Vec.with_capacity(std.num.min(std.num.max(ln, rn), 1048576u64))
-        let r_match_rows: Vec<u32> = Vec.with_capacity(std.num.min(std.num.max(ln, rn), 1048576u64))
-        let (l_has_nulls, r_has_nulls) = exec_fast_right_full_dec128(ldc, rdc, ln, rn, ns0, eff_kind, use_rf, weak_hash, mut l_match_rows, mut r_match_rows)
-        let total_out = l_match_rows.len()
-        let coalesce_using = !using_l_to_r.is_empty()
-        let chunks: Vec<columnar.DataChunk> = []
-        let off: u64 = 0u64
-        while off < total_out {
-            let take = std.num.min(columnar.STANDARD_VECTOR_SIZE, total_out - off)
-            let mat_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(out_scope.schema.len())
-            for ci in 0..lchunk.columns.len() {
-                if coalesce_using && using_l_to_r.lookup(ci) is .Some(ri) {
-                    mat_cols.push(gather_coalesce_using_column_range(lchunk.columns[ci], rchunk.columns[ri], l_match_rows.view_of(), r_match_rows.view_of(), off, take))
-                } else {
-                    mat_cols.push(gather_join_column_range(lchunk.columns[ci], l_match_rows.view_of(), off, take, l_has_nulls))
-                }
-            }
-            for ci in 0..rchunk.columns.len() {
-                if skip_right_cols.contains(ci) { continue }
-                mat_cols.push(gather_join_column_range(rchunk.columns[ci], r_match_rows.view_of(), off, take, r_has_nulls))
-            }
-            for _lq in l_new_pq { mat_cols.push(build_present_col_range(l_match_rows.view_of(), off, take, l_has_nulls)) }
-            for _rq in r_new_pq { mat_cols.push(build_present_col_range(r_match_rows.view_of(), off, take, r_has_nulls)) }
-            chunks.push(columnar.DataChunk.from_columns(move mat_cols))
-            off += take
-        }
+        let est = std.num.min(std.num.max(ln, rn), 1048576u64)
+        let l_match_rows: Vec<u32> = Vec.with_capacity(est)
+        let r_match_rows: Vec<u32> = Vec.with_capacity(est)
+        let (lh, rh) = j1_exec_fast_right_full_dec128(ldc, rdc, ln, rn, ns0, eff_kind, use_rf, weak_hash, mut l_match_rows, mut r_match_rows)
+        let chunks = j1_materialize_joined_rows(
+            lchunk, rchunk, l_match_rows.view_of(), r_match_rows.view_of(), lh, rh,
+            out_scope.schema.len(), true, using_l_to_r, skip_right_cols, l_new_pq.view_of(), r_new_pq.view_of(),
+        )
         return .Some(ScanOutput { scope: out_scope, chunks, stats: merge_stats(lscan.stats, rscan.stats) })
     }
     let rchunk = fast_flatten_chunks_preserve_sv(r_scope.schema, rscan.chunks.view_of())
     let .Some(rdc) = engine_expr.dec128_col_from_col_exact(rchunk.columns[rk0], 38u32, dec_scale, false) else { return .None }
-    let .Some(l_dcs) = dec128_load_probe_chunks(lscan.chunks.view_of(), lk0, dec_scale) else { return .None }
-    let ht = fast_dec128_index_build_opts(rdc, ns0, is_semi_anti, use_rf, weak_hash)
-    let l_chunks = lscan.chunks.view_of()
-    let n_chunks = l_chunks.len()
-    let r_present_cnt = r_new_pq.len()
-    let n_threads = std.tasks.Tasks.width()
-    let use_par = allow_par && ln >= PAR_JOIN_PROBE_ROW_THRESHOLD && n_chunks >= 2 && n_threads > 1
-    let out_chunks: Vec<columnar.DataChunk> = []
-    if use_par {
-        let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
-        let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
-        let w_res: Vec<Vec<columnar.DataChunk>> = std.tasks.run_workers(n_workers, { wid =>
-            let (c_start, c_end) = ranges[wid]
-            let local_out: Vec<columnar.DataChunk> = []
-            let p_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
-            let b_rows: Vec<u32> = Vec.with_capacity(if is_semi_anti { 0 } else { columnar.STANDARD_VECTOR_SIZE })
-            for ci in c_start..c_end {
-                let lch = l_chunks[ci]
-                if lch.row_count == 0 { continue }
-                let rh_n = probe_chunk_dec128_right_ht(l_dcs[ci], ht, ns0, eff_kind, mut p_rows, mut b_rows)
-                if !p_rows.is_empty() {
-                    materialize_probe_left_chunk(lch, rchunk, p_rows.view_of(), b_rows.view_of(), rh_n, is_semi_anti, skip_right_cols, r_present_cnt, mut local_out)
-                }
-            }
-            local_out
-        })
-        for wi in 0..w_res.len() {
-            for k in 0..w_res[wi].len() {
-                let ch = (try w_res[wi].replace(k, columnar.DataChunk { columns: [], row_count: 0 })).ok() ?? w_res[wi][k].clone()
-                out_chunks.push(move ch)
-            }
-        }
-    } else {
-        let p_rows: Vec<u32> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
-        let b_rows: Vec<u32> = Vec.with_capacity(if is_semi_anti { 0 } else { columnar.STANDARD_VECTOR_SIZE })
-        for ci in 0..n_chunks {
-            let lch = l_chunks[ci]
-            if lch.row_count == 0 { continue }
-            let rh_n = probe_chunk_dec128_right_ht(l_dcs[ci], ht, ns0, eff_kind, mut p_rows, mut b_rows)
-            if !p_rows.is_empty() {
-                materialize_probe_left_chunk(lch, rchunk, p_rows.view_of(), b_rows.view_of(), rh_n, is_semi_anti, skip_right_cols, r_present_cnt, mut out_chunks)
-            }
-        }
-    }
+    let .Some(l_dcs) = j1_dec128_load_probe_chunks(lscan.chunks.view_of(), lk0, dec_scale) else { return .None }
+    let idx: J1FastIndex = .Dec128(fast_dec128_index_build_opts(rdc, ns0, is_semi_anti, use_rf, weak_hash))
+    let no_strs: Vec<str> = []
+    let out_chunks = j1_run_probe_left(
+        lscan.chunks.view_of(), rchunk, idx, l_dcs.view_of(), no_strs.view_of(), .None,
+        lk0, ns0, eff_kind, is_semi_anti, skip_right_cols, r_new_pq.len(), allow_par, ln,
+    )
     .Some(ScanOutput { scope: out_scope, chunks: out_chunks, stats: merge_stats(lscan.stats, rscan.stats) })
 }
-
-/// Unboxed `Decimal128Col` / `I128` single-key `=` MARK join preserving exact 3VL semantics.
-priv fn try_exec_fast_mark_join_dec128(
-    lscan: ScanOutput,
-    rscan: ScanOutput,
-    out_scope: engine_expr.EvalScope,
-    li: u64,
-    ri: u64,
-    dec_scale: u32,
-    use_rf: bool,
-    allow_par: bool,
-    weak_hash: bool,
-) -> Option<ScanOutput> needs { std.tasks.Tasks } {
-    let rchunk = fast_flatten_chunks_preserve_sv(rscan.scope.schema, rscan.chunks.view_of())
-    let .Some(rdc) = engine_expr.dec128_col_from_col_exact(rchunk.columns[ri], 38u32, dec_scale, false) else { return .None }
-    let .Some(l_dcs) = dec128_load_probe_chunks(lscan.chunks.view_of(), li, dec_scale) else { return .None }
-    let ht = fast_dec128_index_build_opts(rdc, false, true, use_rf, weak_hash)
-    let l_chunks = lscan.chunks.view_of()
-    let n_chunks = l_chunks.len()
-    let ln = join_chunks_total_rows(l_chunks)
-    let n_threads = std.tasks.Tasks.width()
-    let use_par = allow_par && ln >= PAR_JOIN_PROBE_ROW_THRESHOLD && n_chunks >= 2 && n_threads > 1
-    let out_chunks: Vec<columnar.DataChunk> = []
-    if use_par {
-        let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
-        let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
-        let w_res: Vec<Vec<columnar.DataChunk>> = std.tasks.run_workers(n_workers, { wid =>
-            let (c_start, c_end) = ranges[wid]
-            let local_out: Vec<columnar.DataChunk> = Vec.with_capacity(c_end - c_start)
-            for ci in c_start..c_end {
-                let lch = l_chunks[ci]
-                if lch.row_count == 0 { continue }
-                let mc = probe_mark_chunk_dec128(l_dcs[ci], ht)
-                local_out.push(build_mark_chunk_with_col(lch, move mc))
-            }
-            local_out
-        })
-        for wi in 0..w_res.len() {
-            for k in 0..w_res[wi].len() {
-                let ch = (try w_res[wi].replace(k, columnar.DataChunk { columns: [], row_count: 0 })).ok() ?? w_res[wi][k].clone()
-                out_chunks.push(move ch)
-            }
-        }
-    } else {
-        for ci in 0..n_chunks {
-            let lch = l_chunks[ci]
-            if lch.row_count == 0 { continue }
-            let mc = probe_mark_chunk_dec128(l_dcs[ci], ht)
-            out_chunks.push(build_mark_chunk_with_col(lch, move mc))
-        }
-    }
-    .Some(ScanOutput { scope: out_scope.clone(), chunks: out_chunks, stats: merge_stats(lscan.stats, rscan.stats) })
-}
-
-// ----------------------------------------------------------------------------
-// 8. BETWEEN Decomposition & Sorted Piecewise / Binary-Search Range Join (IE_JOIN)
-// ----------------------------------------------------------------------------
