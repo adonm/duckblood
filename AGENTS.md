@@ -1,6 +1,6 @@
 # DuckBlood
 
-Pure-Blood (`v0.0.28`), zero-`unsafe`, zero-FFI vectorized columnar SQL OLAP, geospatial, full-text (`BM25`), vector (`HNSW`), and lakehouse analytical engine with an immutable object-caching data plane.
+Pure-Blood (`v0.0.30`), zero-`unsafe`, zero-FFI vectorized columnar SQL OLAP, geospatial, full-text (`BM25`), vector (`HNSW`), and lakehouse analytical engine with an immutable object-caching data plane.
 
 ## Route
 
@@ -60,5 +60,5 @@ just bandage-audit origin/main               # diff-only static analysis audit
 - **Zero wave-suffix filenames:** never add `*_wNN*.blood` or `wNN_*.blood` files; name files by domain responsibility.
 - **Zero magic keys or protocol smuggling:** never introduce magic `__[A-Z0-9_]+__` string-literal keys or in-band protocol-smuggling strings (`xtask arch-check` ratchets these to zero). Model state with typed structs, enums, and linear types.
 - **Explicit visibility & zero `unsafe`:** write `pub` on exported items and `pub struct` fields, `priv` on hidden items and fields; never leave new items bare. Clone heap values explicitly with `.clone()` only when ownership requires it; never silently swallow errors.
-- **Blood `v0.0.28` alignment:** declare explicit least-privilege `caps` on every `package.blood` (keep pure leaves `caps: []`); name service layers `Service.Impl`; release resource handles via `linear struct` + `defer`/`errdefer`; use `provide { std.mem.Arena }` for scoped scratch and `CachePadded<T>` on contended atomics; document tuned SIMD/SWAR kernels with 3-line `// Kernel:` / `// Reference:` / `// Test:` headers; follow Blood lexicon naming (`as_*` borrows, `to_*` owns, `into_*` consumes, `from_*` validates, `Options`/`Config`/`Context`).
+- **Blood `v0.0.30` alignment:** declare explicit least-privilege `caps` on every `package.blood` (keep pure leaves `caps: []`); name service layers `Service.Impl`; release resource handles via `linear struct` + `defer`/`errdefer`; use `provide { std.mem.Arena }` for scoped scratch and `CachePadded<T>` on contended atomics; document tuned SIMD/SWAR kernels with 3-line `// Kernel:` / `// Reference:` / `// Test:` headers; follow Blood lexicon naming (`as_*` borrows, `to_*` owns, `into_*` consumes, `from_*` validates, `Options`/`Config`/`Context`).
 - **Doc freshness:** keep `AGENTS.md` `<= 8 KiB`, zero `file:line` references, and zero broken links. Update `///` comments and CLI `--help` text in the same commit as behavior changes.

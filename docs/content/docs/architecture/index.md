@@ -1,6 +1,6 @@
 ---
 title: Architecture Overview
-description: Core invariants, 20-package Blood v0.0.28 capability workspace, and Wave 39+ package extraction plan.
+description: Core invariants, 20-package Blood v0.0.30 capability workspace, and Wave 39+ package extraction plan.
 ---
 
 ## Core Architectural Invariants
