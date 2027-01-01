@@ -1,112 +1,130 @@
 namespace duckblood
 
-// ============================================================================
-// LiveObjectStore & LiveHostExt Host Service Layers
-// ============================================================================
-
-/// Live OS + HTTP/S3/SigV4 `s3fifo.ObjectStore` layer:
-/// - Local paths & `file://` resolve symlinks (`stat_follow_symlink` via `std.sys.Fs.resolve` +
-///   `std.sys.Fs.stat` so target size/inode/mtime are authoritative and symlink swaps invalidate
-///   caches cleanly) + true O(1) positional `std.sys.Fs.read_exact_at` and atomic
-///   `std.sys.Fs.write_atomic` (zero whole-file reads for ranged Parquet!).
-/// - `s3://`, `http://`, and `https://` use Blood's `pkg/http` with exponential-backoff retries
-///   (`429`/`5xx`), S3 Multipart uploads (`> 8 MiB`), paginated `ListObjectsV2`, `DELETE`,
-///   longest-prefix scoped multi-secret routing, optional persistent local NVMe disk cache tier,
-///   and pure-Blood AWS SigV4 signing (`AWS4-HMAC-SHA256`).
 priv fn parse_host_uri(raw_uri: str) -> s3fifo.Uri fails { s3fifo.Error } {
     let lo = ascii_lower(raw_uri)
     if lo.starts_with("s3a://") || lo.starts_with("s3n://") {
         let rest_v: view str = raw_uri[6..raw_uri.len()]
         let u = s3fifo.Uri.parse("s3://${rest_v.to_owned()}")?
-        return s3fifo.Uri {
-            raw: raw_uri.clone()
-            scheme: .S3
-            host: u.host
-            path: u.path
-        }
+        return s3fifo.Uri { raw: raw_uri.clone(), scheme: .S3, host: u.host, path: u.path }
     }
     s3fifo.Uri.parse(raw_uri)?
 }
 
+priv fn b7_attach_version_id(is_s3: bool, url: str, vid_opt: Option<str>) -> (str, str) {
+    if is_s3 && vid_opt is .Some(pvid) {
+        let qv = "versionId=${aws.aws_uri_encode(pvid, true)}"
+        let sep = if url.contains("?") { "&" } else { "?" }
+        ("$url$sep$qv", qv)
+    } else { (url.clone(), "") }
+}
+
+priv fn b7_auth_hdrs(auth_opt: Option<str>) -> Vec<(str, str)> {
+    if auth_opt is .Some(ah) { [("authorization", ah.clone())] } else { [] }
+}
+
+priv fn b7_exec_s3_or_http(
+    uri: s3fifo.Uri,
+    spec: HttpSignSpec,
+    hdrs: [(str, str)],
+    body: [u8],
+    do_sigv4: bool,
+    eff_cfg: HostVfsConfig,
+    cfg_shared: std.sync.Shared<std.sync.Mutex<HostVfsConfig>>,
+) -> http.ClientResponse needs { std.sys.Fs, std.sys.Clock, http.Client } fails { s3fifo.Error } {
+    try { exec_http_retry(spec, hdrs, body, do_sigv4, eff_cfg, cfg_shared)? } catch {
+        s3fifo.Error.Io { message } if uri.scheme is .S3 => {
+            let clean_s3 = strip_s3_query_for_err(uri.raw)
+            fail .Io { message: "IO Error: transport failure: connection error for HTTP ${spec.method} to '$clean_s3' ($message)" }
+        }
+        other => fail other
+    }
+}
+
+priv fn b7_slice_clamped(bytes: [u8], range: s3fifo.ByteRange) -> Vec<u8> fails { s3fifo.Error } {
+    let clamped = range.clamp(bytes.len())?
+    let out: Vec<u8> = Vec.with_capacity(clamped.length)
+    for i in clamped.offset..(clamped.offset + clamped.length) { out.push(bytes[i]) }
+    out
+}
+
+priv fn b7_check_etag_match(
+    cfg_shared: std.sync.Shared<std.sync.Mutex<HostVfsConfig>>,
+    eff_cfg: HostVfsConfig,
+    raw_uri: str,
+    expected_etag: str,
+    srv_etag: str,
+    skip_if_disk_cache: bool,
+) needs { std.sys.Fs } fails { s3fifo.Error } {
+    if !eff_cfg.unsafe_disable_etag_checks
+        && !(skip_if_disk_cache && eff_cfg.disk_cache.enabled())
+        && !expected_etag.is_empty() && !srv_etag.is_empty() && expected_etag != srv_etag
+    {
+        invalidate_cached_meta(cfg_shared, raw_uri)
+        disk_cache_invalidate_meta(eff_cfg.disk_cache, raw_uri)
+        fail .Http { status: 412u16, message: "HTTP Error: Content changed (ETag on reading file '$raw_uri' changed from $expected_etag to $srv_etag)" }
+    }
+}
+
+priv fn b7_fail_404(scheme: s3fifo.Scheme, raw_uri: str, url: str) -> s3fifo.Error {
+    if scheme is .Http || scheme is .Https {
+        .Http { status: 404u16, message: "HTTP Error: HTTP GET error on '$url' (HTTP 404 Not Found)" }
+    } else { .NotFound { uri: raw_uri.clone() } }
+}
+
+priv fn b7_cache_remote_block(
+    dc: DiskCacheConfig,
+    raw_uri: str,
+    disk_etag: str,
+    srv_etag: str,
+    tot_sz_opt: Option<u64>,
+    ct: str,
+    off: u64,
+    data: [u8],
+) needs { std.sys.Fs, std.sys.Clock } {
+    if !dc.enabled() { return }
+    let (eff_etag, etag_changed) = disk_cache_resolve_etag(disk_etag, srv_etag)
+    if etag_changed {
+        disk_cache_invalidate_meta(dc, raw_uri)
+        disk_cache_invalidate_etag_blocks(dc, raw_uri, disk_etag)
+    }
+    if (etag_changed || disk_etag.is_empty()) && !eff_etag.is_empty() && tot_sz_opt is .Some(tot_sz) {
+        persist_fresh_remote_meta(dc, raw_uri, s3fifo.ObjectMeta { uri: raw_uri.clone(), size: tot_sz, etag: eff_etag.clone(), content_type: ct.clone() })
+    }
+    if !eff_etag.is_empty() { disk_cache_put_block(dc, raw_uri, eff_etag, off, data) }
+}
+
+/// Live OS + HTTP/S3/SigV4 `s3fifo.ObjectStore` layer.
 pub layer LiveObjectStore(
     move cfg_shared: std.sync.Shared<std.sync.Mutex<HostVfsConfig>>,
-): s3fifo.ObjectStore needs {
-    std.sys.Fs,
-    std.sys.Clock,
-    http.Client,
-} {
+): s3fifo.ObjectStore needs { std.sys.Fs, std.sys.Clock, http.Client } {
     fn head(raw_uri: str) -> s3fifo.ObjectMeta fails { s3fifo.Error } {
         let uri = parse_host_uri(raw_uri)?
         let cfg = read_host_cfg(cfg_shared).resolve_for_uri(uri.raw)
         match uri.scheme {
             .Local | .File => {
-                let p = local_path_of(uri)
-                let (_, st) = try { stat_follow_symlink(p)? } catch { e => fail map_io_err(e, raw_uri) }
-                let etag = "\"fs-${st.inode}-${st.len}-${st.modified.ns}\""
+                let (_, st) = try { stat_follow_symlink(local_path_of(uri))? } catch { e => fail map_io_err(e, raw_uri) }
                 s3fifo.ObjectMeta {
-                    uri: uri.raw
-                    size: st.len
-                    etag
-                    content_type: "application/octet-stream"
-                    modified_ns: if st.modified.ns > 0 { st.modified.ns.to_u64() } else { 0 }
+                    uri: uri.raw, size: st.len, etag: "\"fs-${st.inode}-${st.len}-${st.modified.ns}\"",
+                    content_type: "application/octet-stream",
+                    modified_ns: if st.modified.ns > 0 { st.modified.ns.to_u64() } else { 0 },
                 }
             }
             .S3 | .Http | .Https | .Cloud => {
                 let (eff_uri, eff_cfg, q_ver_opt) = extract_s3_query_overrides(uri, cfg)?
-                if !eff_cfg.disk_cache.enabled() {
-                    if lookup_cached_meta(cfg_shared, uri.raw) is .Some(cm) {
-                        return cm
-                    }
-                }
+                if !eff_cfg.disk_cache.enabled() && lookup_cached_meta(cfg_shared, uri.raw) is .Some(cm) { return cm }
                 let stale_opt: Option<s3fifo.ObjectMeta> = match disk_cache_lookup_meta(eff_cfg.disk_cache, uri.raw) {
                     .Fresh(dmeta) => return store_cached_meta(cfg_shared, uri.raw, dmeta, q_ver_opt)
                     .Stale(smeta) => .Some(move smeta)
                     .Miss => .None
                 }
                 let (url, host, path, auth_opt, do_sigv4) = resolve_remote_http_parts(eff_uri, eff_cfg)
-                let (req_url, req_q) = if eff_uri.scheme is .S3 {
-                    if q_ver_opt is .Some(pvid) {
-                        let qv = "versionId=${aws.aws_uri_encode(pvid, true)}"
-                        let sep = if url.contains("?") { "&" } else { "?" }
-                        ("$url$sep$qv", qv)
-                    } else {
-                        (url.clone(), "")
-                    }
-                } else {
-                    (url.clone(), "")
-                }
-                let hdrs: Vec<(str, str)> = []
-                if auth_opt is .Some(ah) { hdrs.push(("authorization", ah)) }
+                let (req_url, req_q) = b7_attach_version_id(eff_uri.scheme is .S3, url, q_ver_opt)
+                let hdrs = b7_auth_hdrs(auth_opt)
                 if eff_cfg.force_download {
-                    let resp = try {
-                        exec_http_retry(
-                            HttpSignSpec { method: "GET", url: req_url.clone(), host: host.clone(), path: path.clone(), query: req_q.clone() },
-                            hdrs.view_of(),
-                            [],
-                            do_sigv4,
-                            eff_cfg,
-                            cfg_shared,
-                        )?
-                    } catch {
-                        s3fifo.Error.Io { message } if uri.scheme is .S3 => {
-                            let clean_s3 = strip_s3_query_for_err(uri.raw)
-                            fail .Io { message: "IO Error: transport failure: connection error for HTTP GET to '$clean_s3' ($message)" }
-                        }
-                        other => fail other
-                    }
-                    if resp.status == 404u16 {
-                        disk_cache_invalidate_meta(eff_cfg.disk_cache, uri.raw)
-                        if uri.scheme is .Http || uri.scheme is .Https {
-                            fail .Http { status: 404u16, message: "HTTP Error: HTTP GET error on '$url' (HTTP 404 Not Found)" }
-                        }
-                        fail .NotFound { uri: uri.raw }
-                    }
-                    if resp.status == 403u16 {
-                        fail .Http { status: 403u16, message: "HTTP Error: HTTP GET error on '$url' (HTTP 403 Forbidden: Authentication Failure)" }
-                    }
-                    if resp.status >= 400u16 {
-                        fail .Http { status: resp.status, message: "HTTP Error: HTTP GET error on '$url' (HTTP ${resp.status})" }
-                    }
+                    let resp = b7_exec_s3_or_http(uri, HttpSignSpec { method: "GET", url: req_url, host, path, query: req_q }, hdrs.view_of(), [], do_sigv4, eff_cfg, cfg_shared)?
+                    if resp.status == 404u16 { disk_cache_invalidate_meta(eff_cfg.disk_cache, uri.raw); fail b7_fail_404(uri.scheme, uri.raw, url) }
+                    if resp.status == 403u16 { fail .Http { status: 403u16, message: "HTTP Error: HTTP GET error on '$url' (HTTP 403 Forbidden: Authentication Failure)" } }
+                    if resp.status >= 400u16 { fail .Http { status: resp.status, message: "HTTP Error: HTTP GET error on '$url' (HTTP ${resp.status})" } }
                     let size = resp.body.len()
                     let etag = resp.headers.get("etag") ?? build_remote_fallback_etag(size, resp.headers.get("last-modified"))
                     let ct = resp.headers.get("content-type") ?? "application/octet-stream"
@@ -116,89 +134,35 @@ pub layer LiveObjectStore(
                     persist_fresh_remote_meta(eff_cfg.disk_cache, uri.raw, meta)
                     return store_cached_meta(cfg_shared, uri.raw, meta, ver_id_opt)
                 }
-                if stale_opt is .Some(sm) && disk_cache_is_strong_etag(sm.etag) {
-                    hdrs.push(("if-none-match", sm.etag.clone()))
-                }
-                let resp = try {
-                    exec_http_retry(
-                        HttpSignSpec { method: "HEAD", url: req_url.clone(), host: host.clone(), path: path.clone(), query: req_q.clone() },
-                        hdrs.view_of(),
-                        [],
-                        do_sigv4,
-                        eff_cfg,
-                        cfg_shared,
-                    )?
-                } catch {
-                    s3fifo.Error.Io { message } if uri.scheme is .S3 => {
-                        let clean_s3 = strip_s3_query_for_err(uri.raw)
-                        fail .Io { message: "IO Error: transport failure: connection error for HTTP HEAD to '$clean_s3' ($message)" }
-                    }
-                    other => fail other
-                }
-                if resp.status == 304u16 {
-                    if stale_opt is .Some(sm) {
-                        let srv_etag = resp.headers.get("etag") ?? ""
-                        let (eff_etag, _) = disk_cache_resolve_etag(sm.etag, srv_etag)
-                        let refreshed = s3fifo.ObjectMeta {
-                            uri: sm.uri.clone()
-                            size: sm.size
-                            etag: eff_etag
-                            content_type: sm.content_type.clone()
-                        }
-                        disk_cache_refresh_meta_ttl(eff_cfg.disk_cache, uri.raw, refreshed)
-                        return refreshed
-                    }
+                if stale_opt is .Some(sm) && disk_cache_is_strong_etag(sm.etag) { hdrs.push(("if-none-match", sm.etag.clone())) }
+                let resp = b7_exec_s3_or_http(uri, HttpSignSpec { method: "HEAD", url: req_url.clone(), host: host.clone(), path: path.clone(), query: req_q.clone() }, hdrs.view_of(), [], do_sigv4, eff_cfg, cfg_shared)?
+                if resp.status == 304u16 && stale_opt is .Some(sm) {
+                    let (eff_etag, _) = disk_cache_resolve_etag(sm.etag, resp.headers.get("etag") ?? "")
+                    let refreshed = s3fifo.ObjectMeta { uri: sm.uri.clone(), size: sm.size, etag: eff_etag, content_type: sm.content_type.clone() }
+                    disk_cache_refresh_meta_ttl(eff_cfg.disk_cache, uri.raw, refreshed)
+                    return refreshed
                 }
                 if resp.status == 404u16 {
                     disk_cache_invalidate_meta(eff_cfg.disk_cache, uri.raw)
-                    if uri.scheme is .S3 {
-                        fail .Http { status: 404u16, message: "HTTP Error: HTTP HEAD error on '$url' (HTTP 404 Not Found)" }
-                    }
+                    if uri.scheme is .S3 { fail .Http { status: 404u16, message: "HTTP Error: HTTP HEAD error on '$url' (HTTP 404 Not Found)" } }
                     fail .NotFound { uri: uri.raw }
                 }
                 let size_override: Option<u64> = .None
-                let missing_http_cl = (uri.scheme is .Http || uri.scheme is .Https)
-                    && resp.status >= 200u16
-                    && resp.status < 300u16
-                    && resp.headers.get("content-length") is .None
-                if ((resp.status == 401u16 || resp.status == 403u16 || resp.status == 405u16)
-                    && (uri.scheme is .Http || uri.scheme is .Https))
-                    || missing_http_cl
-                {
-                    let get_resp = exec_http_retry(
-                        HttpSignSpec { method: "GET", url: req_url.clone(), host: host.clone(), path: path.clone(), query: req_q.clone() },
-                        hdrs.view_of(),
-                        [],
-                        do_sigv4,
-                        eff_cfg,
-                        cfg_shared,
-                    )?
-                    if get_resp.status == 404u16 {
-                        disk_cache_invalidate_meta(eff_cfg.disk_cache, uri.raw)
-                        fail .NotFound { uri: uri.raw }
-                    }
-                    if get_resp.status >= 400u16 {
-                        fail .Http { status: get_resp.status, message: "GET fallback after HEAD ${resp.status} failed for $url" }
-                    }
+                let is_http = uri.scheme is .Http || uri.scheme is .Https
+                let missing_http_cl = is_http && resp.status >= 200u16 && resp.status < 300u16 && resp.headers.get("content-length") is .None
+                if (is_http && (resp.status == 401u16 || resp.status == 403u16 || resp.status == 405u16)) || missing_http_cl {
+                    let get_resp = exec_http_retry(HttpSignSpec { method: "GET", url: req_url, host, path, query: req_q }, hdrs.view_of(), [], do_sigv4, eff_cfg, cfg_shared)?
+                    if get_resp.status == 404u16 { disk_cache_invalidate_meta(eff_cfg.disk_cache, uri.raw); fail .NotFound { uri: uri.raw } }
+                    if get_resp.status >= 400u16 { fail .Http { status: get_resp.status, message: "GET fallback after HEAD ${resp.status} failed for $url" } }
                     size_override = .Some(get_resp.body.len())
                     resp = move get_resp
                 }
-                if resp.status == 403u16 {
-                    fail .Http { status: 403u16, message: "HTTP Error: HTTP HEAD error on '$url' (HTTP 403 Forbidden: Authentication Failure)" }
-                }
-                if resp.status >= 400u16 {
-                    fail .Http { status: resp.status, message: "HTTP Error: HTTP HEAD error on '$url' (HTTP ${resp.status})" }
-                }
-                let cl_str = resp.headers.get("content-length") ?? "0"
-                let size = match size_override {
-                    .Some(sz) => sz
-                    .None => (try std.num.parse_u64(cl_str.trim())).ok() ?? 0
-                }
+                if resp.status == 403u16 { fail .Http { status: 403u16, message: "HTTP Error: HTTP HEAD error on '$url' (HTTP 403 Forbidden: Authentication Failure)" } }
+                if resp.status >= 400u16 { fail .Http { status: resp.status, message: "HTTP Error: HTTP HEAD error on '$url' (HTTP ${resp.status})" } }
+                let size = size_override ?? ((try std.num.parse_u64((resp.headers.get("content-length") ?? "0").trim())).ok() ?? 0)
                 let etag = resp.headers.get("etag") ?? build_remote_fallback_etag(size, resp.headers.get("last-modified"))
                 let ct = resp.headers.get("content-type") ?? "application/octet-stream"
-                if stale_opt is .Some(sm) && !sm.etag.is_empty() && sm.etag != etag {
-                    disk_cache_invalidate_etag_blocks(eff_cfg.disk_cache, uri.raw, sm.etag)
-                }
+                if stale_opt is .Some(sm) && !sm.etag.is_empty() && sm.etag != etag { disk_cache_invalidate_etag_blocks(eff_cfg.disk_cache, uri.raw, sm.etag) }
                 let ver_id_opt = if q_ver_opt.is_some() { q_ver_opt.clone() } else { resp.headers.get("x-amz-version-id") }
                 let meta = s3fifo.ObjectMeta { uri: uri.raw.clone(), size, etag, content_type: ct }
                 persist_fresh_remote_meta(eff_cfg.disk_cache, uri.raw, meta)
@@ -208,169 +172,71 @@ pub layer LiveObjectStore(
         }
     }
 
-    fn read_range(
-        raw_uri: str,
-        range: s3fifo.ByteRange,
-    ) -> Vec<u8> fails { s3fifo.Error } {
+    fn read_range(raw_uri: str, range: s3fifo.ByteRange) -> Vec<u8> fails { s3fifo.Error } {
         let uri = parse_host_uri(raw_uri)?
         if range.length == 0 { return [] }
         let cfg = read_host_cfg(cfg_shared).resolve_for_uri(uri.raw)
         match uri.scheme {
             .Local | .File => {
-                let p = local_path_of(uri)
-                let (real_p, st) = try { stat_follow_symlink(p)? } catch { e => fail map_io_err(e, raw_uri) }
+                let (real_p, st) = try { stat_follow_symlink(local_path_of(uri))? } catch { e => fail map_io_err(e, raw_uri) }
                 let clamped = range.clamp(st.len)?
                 if clamped.length == 0 { return [] }
                 let fd = try { std.sys.Fs.open(real_p, .Read)? } catch { e => fail map_io_err(e, raw_uri) }
                 defer std.sys.Fs.close_quiet(move fd)
-                try { std.sys.Fs.read_exact_at(fd, clamped.offset, clamped.length)? } catch {
-                    e => fail map_io_err(e, raw_uri)
-                }
+                try { std.sys.Fs.read_exact_at(fd, clamped.offset, clamped.length)? } catch { e => fail map_io_err(e, raw_uri) }
             }
             .S3 | .Http | .Https | .Cloud => {
                 let (eff_uri, eff_cfg, q_ver_opt) = extract_s3_query_overrides(uri, cfg)?
                 if lookup_full_file_cache(cfg_shared, uri.raw) is .Some(full_bytes) {
-                    let clamped = range.clamp(full_bytes.len())?
-                    let out: Vec<u8> = Vec.with_capacity(clamped.length)
-                    let bv = full_bytes.view_of()
-                    for i in clamped.offset..(clamped.offset + clamped.length) {
-                        out.push(bv[i])
-                    }
-                    return out
+                    return b7_slice_clamped(full_bytes.view_of(), range)?
                 }
                 let cached_meta_opt: Option<s3fifo.ObjectMeta> = if eff_cfg.disk_cache.enabled() {
                     match disk_cache_lookup_meta(eff_cfg.disk_cache, uri.raw) {
                         .Fresh(dm) => {
-                            if !dm.etag.is_empty() {
-                                if disk_cache_get_block(eff_cfg.disk_cache, uri.raw, dm.etag, range.offset, range.length) is .Some(hit) {
-                                    return hit
-                                }
+                            if !dm.etag.is_empty() && disk_cache_get_block(eff_cfg.disk_cache, uri.raw, dm.etag, range.offset, range.length) is .Some(hit) {
+                                return hit
                             }
                             .Some(move dm)
                         }
                         .Stale(sm) => .Some(move sm)
                         .Miss => .None
                     }
-                } else {
-                    .None
-                }
+                } else { .None }
                 let raw_meta_opt = lookup_raw_cached_meta(cfg_shared, uri.raw)
                 let expected_etag = if raw_meta_opt is .Some(rm) { rm.etag.clone() } else { "" }
                 let disk_etag = if cached_meta_opt is .Some(cm) { cm.etag.clone() } else { "" }
                 let (url, host, path, auth_opt, do_sigv4) = resolve_remote_http_parts(eff_uri, eff_cfg)
-                let (eff_url, eff_q) = if eff_uri.scheme is .S3 {
-                    let vid_opt = if q_ver_opt.is_some() { q_ver_opt.clone() } else { lookup_pinned_version_id(cfg_shared, uri.raw) }
-                    if vid_opt is .Some(pvid) {
-                        let qv = "versionId=${aws.aws_uri_encode(pvid, true)}"
-                        let sep = if url.contains("?") { "&" } else { "?" }
-                        ("$url$sep$qv", qv)
-                    } else {
-                        (url.clone(), "")
-                    }
-                } else {
-                    (url.clone(), "")
-                }
+                let vid_opt = if q_ver_opt.is_some() { q_ver_opt.clone() } else { lookup_pinned_version_id(cfg_shared, uri.raw) }
+                let (eff_url, eff_q) = b7_attach_version_id(eff_uri.scheme is .S3, url, vid_opt)
                 let want_full_dl = eff_cfg.force_download
-                    || (eff_cfg.force_download_threshold > 0u64
-                        && raw_meta_opt is .Some(rm2)
-                        && rm2.size > 0u64
-                        && rm2.size <= eff_cfg.force_download_threshold)
+                    || (eff_cfg.force_download_threshold > 0u64 && raw_meta_opt is .Some(rm2) && rm2.size > 0u64 && rm2.size <= eff_cfg.force_download_threshold)
                 if want_full_dl {
-                    let dl_hdrs: Vec<(str, str)> = []
-                    if auth_opt is .Some(ah) { dl_hdrs.push(("authorization", ah.clone())) }
-                    let resp = try {
-                        exec_http_retry(
-                            HttpSignSpec { method: "GET", url: eff_url.clone(), host: host.clone(), path: path.clone(), query: eff_q.clone() },
-                            dl_hdrs.view_of(),
-                            [],
-                            do_sigv4,
-                            eff_cfg,
-                            cfg_shared,
-                        )?
-                    } catch {
-                        s3fifo.Error.Io { message } if uri.scheme is .S3 => {
-                            let clean_s3 = strip_s3_query_for_err(uri.raw)
-                            fail .Io { message: "IO Error: transport failure: connection error for HTTP GET to '$clean_s3' ($message)" }
-                        }
-                        other => fail other
-                    }
-                    if resp.status == 404u16 {
-                        disk_cache_invalidate_meta(eff_cfg.disk_cache, uri.raw)
-                        if uri.scheme is .Http || uri.scheme is .Https {
-                            fail .Http { status: 404u16, message: "HTTP Error: HTTP GET error on '$url' (HTTP 404 Not Found)" }
-                        }
-                        fail .NotFound { uri: uri.raw }
-                    }
-                    if resp.status >= 400u16 {
-                        fail .Http { status: resp.status, message: "HTTP Error: HTTP GET error on '$url' (HTTP ${resp.status})" }
-                    }
-                    let srv_etag = resp.headers.get("etag") ?? ""
-                    if !eff_cfg.unsafe_disable_etag_checks && !expected_etag.is_empty() && !srv_etag.is_empty() && expected_etag != srv_etag {
-                        invalidate_cached_meta(cfg_shared, uri.raw)
-                        disk_cache_invalidate_meta(eff_cfg.disk_cache, uri.raw)
-                        fail .Http { status: 412u16, message: "HTTP Error: Content changed (ETag on reading file '${uri.raw}' changed from $expected_etag to $srv_etag)" }
-                    }
-                    let clamped = range.clamp(resp.body.len())?
-                    let out: Vec<u8> = Vec.with_capacity(clamped.length)
-                    let bv = resp.body.view_of()
-                    for i in clamped.offset..(clamped.offset + clamped.length) {
-                        out.push(bv[i])
-                    }
+                    let dl_hdrs = b7_auth_hdrs(auth_opt)
+                    let resp = b7_exec_s3_or_http(uri, HttpSignSpec { method: "GET", url: eff_url, host, path, query: eff_q }, dl_hdrs.view_of(), [], do_sigv4, eff_cfg, cfg_shared)?
+                    if resp.status == 404u16 { disk_cache_invalidate_meta(eff_cfg.disk_cache, uri.raw); fail b7_fail_404(uri.scheme, uri.raw, url) }
+                    if resp.status >= 400u16 { fail .Http { status: resp.status, message: "HTTP Error: HTTP GET error on '$url' (HTTP ${resp.status})" } }
+                    b7_check_etag_match(cfg_shared, eff_cfg, uri.raw, expected_etag, resp.headers.get("etag") ?? "", false)?
+                    let out = b7_slice_clamped(resp.body.view_of(), range)?
                     store_full_file_cache(cfg_shared, uri.raw, resp.body)
                     return out
                 }
-                let efc_whole_small = eff_cfg.enable_external_file_cache
-                    && !eff_cfg.force_download
-                    && !eff_cfg.disk_cache.enabled()
-                    && raw_meta_opt is .Some(rm3)
-                    && rm3.size > 0u64
-                    && rm3.size <= 262_144u64
+                let efc_whole_small = eff_cfg.enable_external_file_cache && !eff_cfg.force_download && !eff_cfg.disk_cache.enabled()
+                    && raw_meta_opt is .Some(rm3) && rm3.size > 0u64 && rm3.size <= 262_144u64
                 let req_off = if efc_whole_small { 0u64 } else { range.offset }
-                let req_len = if efc_whole_small {
-                    match raw_meta_opt { .Some(rm4) => rm4.size, .None => range.length }
-                } else {
-                    range.length
-                }
-                let end_inc = req_off + req_len - 1
-                let range_hdr = "bytes=$req_off-$end_inc"
+                let req_len = if efc_whole_small { match raw_meta_opt { .Some(rm4) => rm4.size, .None => range.length } } else { range.length }
+                let range_hdr = "bytes=$req_off-${req_off + req_len - 1}"
                 let hdrs: Vec<(str, str)> = [("range", range_hdr.clone())]
                 if auth_opt is .Some(ah) { hdrs.push(("authorization", ah.clone())) }
                 let sent_if_match = disk_cache_is_strong_etag(disk_etag)
-                if sent_if_match {
-                    hdrs.push(("if-match", disk_etag.clone()))
-                }
-                let resp = try {
-                    exec_http_retry(
-                        HttpSignSpec { method: "GET", url: eff_url.clone(), host: host.clone(), path: path.clone(), query: eff_q.clone() },
-                        hdrs.view_of(),
-                        [],
-                        do_sigv4,
-                        eff_cfg,
-                        cfg_shared,
-                    )?
-                } catch {
-                    s3fifo.Error.Io { message } if uri.scheme is .S3 => {
-                        let clean_s3 = strip_s3_query_for_err(uri.raw)
-                        fail .Io { message: "IO Error: transport failure: connection error for HTTP GET to '$clean_s3' ($message)" }
-                    }
-                    other => fail other
-                }
-                // Conditional Range GET returned 412 Precondition Failed: object was replaced live!
-                // Purge stale disk metadata & old ETag blocks, then refetch once unconditionally.
+                if sent_if_match { hdrs.push(("if-match", disk_etag.clone())) }
+                let resp = b7_exec_s3_or_http(uri, HttpSignSpec { method: "GET", url: eff_url, host: host.clone(), path: path.clone(), query: eff_q }, hdrs.view_of(), [], do_sigv4, eff_cfg, cfg_shared)?
                 if resp.status == 412u16 && sent_if_match {
                     invalidate_cached_meta(cfg_shared, uri.raw)
                     disk_cache_invalidate_meta(eff_cfg.disk_cache, uri.raw)
                     disk_cache_invalidate_etag_blocks(eff_cfg.disk_cache, uri.raw, disk_etag)
                     let retry_hdrs: Vec<(str, str)> = [("range", range_hdr)]
                     if auth_opt is .Some(ah) { retry_hdrs.push(("authorization", ah)) }
-                    resp = exec_http_retry(
-                        HttpSignSpec { method: "GET", url: url.clone(), host, path },
-                        retry_hdrs.view_of(),
-                        [],
-                        do_sigv4,
-                        eff_cfg,
-                        cfg_shared,
-                    )?
+                    resp = exec_http_retry(HttpSignSpec { method: "GET", url: url.clone(), host, path }, retry_hdrs.view_of(), [], do_sigv4, eff_cfg, cfg_shared)?
                     disk_etag = ""
                     expected_etag = ""
                 }
@@ -379,44 +245,13 @@ pub layer LiveObjectStore(
                     disk_cache_invalidate_meta(eff_cfg.disk_cache, uri.raw)
                     fail .Http { status: 416u16, message: "HTTP Error: Content changed (ETag on reading file '${uri.raw}' changed, HTTP 416)" }
                 }
-                if resp.status == 404u16 {
-                    disk_cache_invalidate_meta(eff_cfg.disk_cache, uri.raw)
-                    fail .NotFound { uri: uri.raw }
-                }
+                if resp.status == 404u16 { disk_cache_invalidate_meta(eff_cfg.disk_cache, uri.raw); fail .NotFound { uri: uri.raw } }
                 if resp.status == 206u16 {
                     let srv_etag = resp.headers.get("etag") ?? ""
-                    if !eff_cfg.unsafe_disable_etag_checks && !eff_cfg.disk_cache.enabled() && !expected_etag.is_empty() && !srv_etag.is_empty() && expected_etag != srv_etag {
-                        invalidate_cached_meta(cfg_shared, uri.raw)
-                        disk_cache_invalidate_meta(eff_cfg.disk_cache, uri.raw)
-                        fail .Http { status: 412u16, message: "HTTP Error: Content changed (ETag on reading file '${uri.raw}' changed from $expected_etag to $srv_etag)" }
-                    }
-                    let (eff_etag, etag_changed) = disk_cache_resolve_etag(disk_etag, srv_etag)
-                    if eff_cfg.disk_cache.enabled() {
-                        if etag_changed {
-                            disk_cache_invalidate_meta(eff_cfg.disk_cache, uri.raw)
-                            disk_cache_invalidate_etag_blocks(eff_cfg.disk_cache, uri.raw, disk_etag)
-                        }
-                        if (etag_changed || disk_etag.is_empty()) && !eff_etag.is_empty() {
-                            if parse_content_range_total(resp.headers.get("content-range")) is .Some(tot_sz) {
-                                let ct = resp.headers.get("content-type") ?? "application/octet-stream"
-                                persist_fresh_remote_meta(
-                                    eff_cfg.disk_cache,
-                                    uri.raw,
-                                    s3fifo.ObjectMeta { uri: uri.raw.clone(), size: tot_sz, etag: eff_etag.clone(), content_type: ct },
-                                )
-                            }
-                        }
-                        if !eff_etag.is_empty() {
-                            disk_cache_put_block(eff_cfg.disk_cache, uri.raw, eff_etag, req_off, resp.body.view_of())
-                        }
-                    }
+                    b7_check_etag_match(cfg_shared, eff_cfg, uri.raw, expected_etag, srv_etag, true)?
+                    b7_cache_remote_block(eff_cfg.disk_cache, uri.raw, disk_etag, srv_etag, parse_content_range_total(resp.headers.get("content-range")), resp.headers.get("content-type") ?? "application/octet-stream", req_off, resp.body.view_of())
                     if efc_whole_small {
-                        let clamped = range.clamp(resp.body.len())?
-                        let out_s: Vec<u8> = Vec.with_capacity(clamped.length)
-                        let bv_s = resp.body.view_of()
-                        for i in clamped.offset..(clamped.offset + clamped.length) {
-                            out_s.push(bv_s[i])
-                        }
+                        let out_s = b7_slice_clamped(resp.body.view_of(), range)?
                         store_full_file_cache(cfg_shared, uri.raw, resp.body)
                         return out_s
                     }
@@ -424,45 +259,15 @@ pub layer LiveObjectStore(
                 }
                 if resp.status == 200u16 {
                     let srv_etag = resp.headers.get("etag") ?? ""
-                    if !eff_cfg.unsafe_disable_etag_checks && !eff_cfg.disk_cache.enabled() && !expected_etag.is_empty() && !srv_etag.is_empty() && expected_etag != srv_etag {
-                        invalidate_cached_meta(cfg_shared, uri.raw)
-                        disk_cache_invalidate_meta(eff_cfg.disk_cache, uri.raw)
-                        fail .Http { status: 412u16, message: "HTTP Error: Content changed (ETag on reading file '${uri.raw}' changed from $expected_etag to $srv_etag)" }
-                    }
+                    b7_check_etag_match(cfg_shared, eff_cfg, uri.raw, expected_etag, srv_etag, true)?
                     let full_len = resp.body.len()
                     if full_len != range.length && !eff_cfg.auto_fallback_to_full_download {
-                        fail .Http {
-                            status: 200u16
-                            message: "HTTP Error: Content-Length from server mismatches requested range, server may not support range requests. You can try to resolve this by enabling `SET force_download=true`"
-                        }
+                        fail .Http { status: 200u16, message: "HTTP Error: Content-Length from server mismatches requested range, server may not support range requests. You can try to resolve this by enabling `SET force_download=true`" }
                     }
                     let clamped = range.clamp(full_len)?
-                    let out: Vec<u8> = Vec.with_capacity(clamped.length)
-                    let bv = resp.body.view_of()
-                    for i in clamped.offset..(clamped.offset + clamped.length) {
-                        out.push(bv[i])
-                    }
-                    if full_len != range.length {
-                        store_full_file_cache(cfg_shared, uri.raw, resp.body)
-                    }
-                    let (eff_etag, etag_changed) = disk_cache_resolve_etag(disk_etag, srv_etag)
-                    if eff_cfg.disk_cache.enabled() {
-                        if etag_changed {
-                            disk_cache_invalidate_meta(eff_cfg.disk_cache, uri.raw)
-                            disk_cache_invalidate_etag_blocks(eff_cfg.disk_cache, uri.raw, disk_etag)
-                        }
-                        if (etag_changed || disk_etag.is_empty()) && !eff_etag.is_empty() {
-                            let ct = resp.headers.get("content-type") ?? "application/octet-stream"
-                            persist_fresh_remote_meta(
-                                eff_cfg.disk_cache,
-                                uri.raw,
-                                s3fifo.ObjectMeta { uri: uri.raw.clone(), size: full_len, etag: eff_etag.clone(), content_type: ct },
-                            )
-                        }
-                        if !eff_etag.is_empty() {
-                            disk_cache_put_block(eff_cfg.disk_cache, uri.raw, eff_etag, clamped.offset, out.view_of())
-                        }
-                    }
+                    let out = b7_slice_clamped(resp.body.view_of(), range)?
+                    if full_len != range.length { store_full_file_cache(cfg_shared, uri.raw, resp.body) }
+                    b7_cache_remote_block(eff_cfg.disk_cache, uri.raw, disk_etag, srv_etag, .Some(full_len), resp.headers.get("content-type") ?? "application/octet-stream", clamped.offset, out.view_of())
                     return out
                 }
                 fail .Http { status: resp.status, message: "GET Range failed for $url" }
@@ -476,68 +281,24 @@ pub layer LiveObjectStore(
         let cfg = read_host_cfg(cfg_shared).resolve_for_uri(uri.raw)
         match uri.scheme {
             .Local | .File => {
-                let p = local_path_of(uri)
-                let (real_p, _) = try { stat_follow_symlink(p)? } catch { e => fail map_io_err(e, raw_uri) }
+                let (real_p, _) = try { stat_follow_symlink(local_path_of(uri))? } catch { e => fail map_io_err(e, raw_uri) }
                 try { std.sys.Fs.read(real_p)? } catch { e => fail map_io_err(e, raw_uri) }
             }
             .S3 | .Http | .Https | .Cloud => {
                 let (eff_uri, eff_cfg, q_ver_opt) = extract_s3_query_overrides(uri, cfg)?
-                if lookup_full_file_cache(cfg_shared, uri.raw) is .Some(full_bytes) {
-                    return full_bytes
-                }
-                if eff_cfg.disk_cache.enabled() {
-                    if disk_cache_get_meta(eff_cfg.disk_cache, uri.raw) is .Some(dm) && dm.size > 0u64 {
-                        if disk_cache_get_block(eff_cfg.disk_cache, uri.raw, dm.etag, 0u64, dm.size) is .Some(hit) {
-                            return hit
-                        }
-                    }
-                }
-                let raw_meta_opt = lookup_raw_cached_meta(cfg_shared, uri.raw)
-                let expected_etag = if raw_meta_opt is .Some(rm) { rm.etag.clone() } else { "" }
+                if lookup_full_file_cache(cfg_shared, uri.raw) is .Some(full_bytes) { return full_bytes }
+                if eff_cfg.disk_cache.enabled() && disk_cache_get_meta(eff_cfg.disk_cache, uri.raw) is .Some(dm) && dm.size > 0u64
+                    && disk_cache_get_block(eff_cfg.disk_cache, uri.raw, dm.etag, 0u64, dm.size) is .Some(hit)
+                { return hit }
+                let expected_etag = if lookup_raw_cached_meta(cfg_shared, uri.raw) is .Some(rm) { rm.etag.clone() } else { "" }
                 let (url, host, path, auth_opt, do_sigv4) = resolve_remote_http_parts(eff_uri, eff_cfg)
-                let hdrs: Vec<(str, str)> = []
-                if auth_opt is .Some(ah) { hdrs.push(("authorization", ah)) }
-                let (eff_url, eff_q) = if eff_uri.scheme is .S3 {
-                    let vid_opt = if q_ver_opt.is_some() { q_ver_opt.clone() } else { lookup_pinned_version_id(cfg_shared, uri.raw) }
-                    if vid_opt is .Some(pvid) {
-                        let qv = "versionId=${aws.aws_uri_encode(pvid, true)}"
-                        let sep = if url.contains("?") { "&" } else { "?" }
-                        ("$url$sep$qv", qv)
-                    } else {
-                        (url.clone(), "")
-                    }
-                } else {
-                    (url.clone(), "")
-                }
-                let resp = try {
-                    exec_http_retry(
-                        HttpSignSpec { method: "GET", url: eff_url, host, path, query: eff_q },
-                        hdrs.view_of(),
-                        [],
-                        do_sigv4,
-                        eff_cfg,
-                        cfg_shared,
-                    )?
-                } catch {
-                    s3fifo.Error.Io { message } if uri.scheme is .S3 => {
-                        let clean_s3 = strip_s3_query_for_err(uri.raw)
-                        fail .Io { message: "IO Error: transport failure: connection error for HTTP GET to '$clean_s3' ($message)" }
-                    }
-                    other => fail other
-                }
-                if resp.status == 404u16 {
-                    if uri.scheme is .Http || uri.scheme is .Https {
-                        fail .Http { status: 404u16, message: "HTTP Error: HTTP GET error on '$url' (HTTP 404 Not Found)" }
-                    }
-                    fail .NotFound { uri: uri.raw }
-                }
+                let hdrs = b7_auth_hdrs(auth_opt)
+                let vid_opt = if q_ver_opt.is_some() { q_ver_opt.clone() } else { lookup_pinned_version_id(cfg_shared, uri.raw) }
+                let (eff_url, eff_q) = b7_attach_version_id(eff_uri.scheme is .S3, url, vid_opt)
+                let resp = b7_exec_s3_or_http(uri, HttpSignSpec { method: "GET", url: eff_url, host, path, query: eff_q }, hdrs.view_of(), [], do_sigv4, eff_cfg, cfg_shared)?
+                if resp.status == 404u16 { fail b7_fail_404(uri.scheme, uri.raw, url) }
                 if resp.status >= 400u16 { fail .Http { status: resp.status, message: "GET failed for $url" } }
-                let srv_etag = resp.headers.get("etag") ?? ""
-                if !eff_cfg.unsafe_disable_etag_checks && !expected_etag.is_empty() && !srv_etag.is_empty() && expected_etag != srv_etag {
-                    invalidate_cached_meta(cfg_shared, uri.raw)
-                    disk_cache_invalidate_meta(eff_cfg.disk_cache, uri.raw)
-                    fail .Http { status: 412u16, message: "HTTP Error: Content changed (ETag on reading file '${uri.raw}' changed from $expected_etag to $srv_etag)" }
-                }
+                b7_check_etag_match(cfg_shared, eff_cfg, uri.raw, expected_etag, resp.headers.get("etag") ?? "", false)?
                 resp.body
             }
             .Memory => fail .NotFound { uri: uri.raw }
@@ -555,46 +316,26 @@ pub layer LiveObjectStore(
                 }
                 try { std.sys.Fs.write_atomic(p, data)? } catch { e => fail map_io_err(e, raw_uri) }
                 let st = try { std.sys.Fs.stat(p)? } catch { e => fail map_io_err(e, raw_uri) }
-                s3fifo.ObjectMeta {
-                    uri: uri.raw
-                    size: st.len
-                    etag: "\"fs-${st.inode}-${st.len}-${st.modified.ns}\""
-                    content_type: "application/octet-stream"
-                }
+                s3fifo.ObjectMeta { uri: uri.raw, size: st.len, etag: "\"fs-${st.inode}-${st.len}-${st.modified.ns}\"", content_type: "application/octet-stream" }
             }
             .S3 | .Http | .Https | .Cloud => {
                 let (eff_uri, eff_cfg, q_ver_opt) = extract_s3_query_overrides(uri, cfg)?
-                if q_ver_opt.is_some() {
-                    fail .Io { message: "Invalid Input Error: s3_version_id is only supported for reading" }
-                }
+                if q_ver_opt.is_some() { fail .Io { message: "Invalid Input Error: s3_version_id is only supported for reading" } }
                 invalidate_cached_meta(cfg_shared, uri.raw)
                 disk_cache_invalidate_meta(eff_cfg.disk_cache, uri.raw)
-                // Automatic S3 Multipart Upload for objects > 8 MiB!
                 if eff_uri.scheme is .S3 && data.len() > 5 * 1024 * 1024 {
                     let meta = s3_multipart_put(eff_uri, data, eff_cfg, cfg_shared)?
                     disk_cache_put_meta(eff_cfg.disk_cache, uri.raw, meta)
                     return meta
                 }
                 let (url, host, path, auth_opt, do_sigv4) = resolve_remote_http_parts(eff_uri, eff_cfg)
-                let hdrs: Vec<(str, str)> = []
-                if auth_opt is .Some(ah) { hdrs.push(("authorization", ah)) }
-                let resp = exec_http_retry(
-                    HttpSignSpec { method: "PUT", url: url.clone(), host, path },
-                    hdrs.view_of(),
-                    data,
-                    do_sigv4,
-                    eff_cfg,
-                    cfg_shared,
-                )?
-                if resp.status >= 400u16 {
-                    fail .Http { status: resp.status, message: "PUT failed for $url" }
-                }
-                let etag = resp.headers.get("etag") ?? "\"http-${data.len()}\""
+                let hdrs = b7_auth_hdrs(auth_opt)
+                let resp = exec_http_retry(HttpSignSpec { method: "PUT", url: url.clone(), host, path }, hdrs.view_of(), data, do_sigv4, eff_cfg, cfg_shared)?
+                if resp.status >= 400u16 { fail .Http { status: resp.status, message: "PUT failed for $url" } }
                 let meta = s3fifo.ObjectMeta {
-                    uri: uri.raw.clone()
-                    size: data.len()
-                    etag
-                    content_type: "application/octet-stream"
+                    uri: uri.raw.clone(), size: data.len(),
+                    etag: resp.headers.get("etag") ?? "\"http-${data.len()}\"",
+                    content_type: "application/octet-stream",
                 }
                 disk_cache_put_meta(cfg.disk_cache, uri.raw, meta)
                 meta
@@ -609,73 +350,37 @@ pub layer LiveObjectStore(
         match uri.scheme {
             .Local | .File => {
                 let p = local_path_of(uri)
-                let base_dir = if (try std.sys.Fs.lstat(p)).ok() is .Some(st) && st.kind is .Dir {
-                    p.clone()
-                } else {
-                    let par = (try std.path.parent(p)).ok() ?? "."
-                    if par.is_empty() { "." } else { par }
-                }
-                // Non-recursive when listing root `/` directly so root-level globs don't walk the whole OS
-                let recursive = !(base_dir == "/" && p == "/")
+                let base_dir = if (try std.sys.Fs.lstat(p)).ok() is .Some(st) && st.kind is .Dir { p.clone() }
+                    else { let par = (try std.path.parent(p)).ok() ?? "."; if par.is_empty() { "." } else { par } }
                 let out: Vec<s3fifo.ObjectEntry> = []
-                walk_local_prefix(base_dir, p, recursive, mut out)
+                walk_local_prefix(base_dir, p, !(base_dir == "/" && p == "/"), mut out)
                 out.sort_by { a, b => a.uri.cmp(b.uri) }
                 out
             }
             .S3 => {
                 let (eff_uri, eff_cfg, _) = extract_s3_query_overrides(uri, cfg)?
-                // Paginated S3 `ListObjectsV2` loop (`continuation-token` across >1,000 objects!).
-                let bucket_uri = s3fifo.Uri {
-                    raw: "s3://${eff_uri.host}/"
-                    scheme: .S3
-                    host: eff_uri.host.clone()
-                    path: ""
-                }
+                let bucket_uri = s3fifo.Uri { raw: "s3://${eff_uri.host}/", scheme: .S3, host: eff_uri.host.clone(), path: "" }
                 let (base_url, host, canon_path) = resolve_s3_http_parts(bucket_uri, eff_cfg)
                 let enc_prefix = aws.aws_uri_encode(eff_uri.path, true)
-                let out: Vec<s3fifo.ObjectEntry> = []
-                let cont_token = ""
-                let page: u64 = 0
+                let (out, cont_token, page): (Vec<s3fifo.ObjectEntry>, str, u64) = ([], "", 0)
                 while page < 256 {
-                    let query_str = if cont_token.is_empty() {
-                        "list-type=2&prefix=$enc_prefix"
-                    } else {
-                        "continuation-token=${aws.aws_uri_encode(cont_token, true)}&list-type=2&prefix=$enc_prefix"
-                    }
+                    let query_str = if cont_token.is_empty() { "list-type=2&prefix=$enc_prefix" }
+                        else { "continuation-token=${aws.aws_uri_encode(cont_token, true)}&list-type=2&prefix=$enc_prefix" }
                     let full_url = "$base_url?$query_str"
                     let resp = try {
-                        exec_http_retry(
-                            HttpSignSpec { method: "GET", url: full_url.clone(), host: host.clone(), path: canon_path.clone(), query: query_str },
-                            [],
-                            [],
-                            true,
-                            eff_cfg,
-                            cfg_shared,
-                        )?
+                        exec_http_retry(HttpSignSpec { method: "GET", url: full_url.clone(), host: host.clone(), path: canon_path.clone(), query: query_str }, [], [], true, eff_cfg, cfg_shared)?
                     } catch {
-                        s3fifo.Error.Io { message } => {
-                            fail .Io { message: "IO Error: transport failure: connection error for HTTP GET to 's3://${eff_uri.host}/' ($message)" }
-                        }
+                        s3fifo.Error.Io { message } => fail .Io { message: "IO Error: transport failure: connection error for HTTP GET to 's3://${eff_uri.host}/' ($message)" }
                         other => fail other
                     }
-                    if resp.status >= 400u16 {
-                        fail .Http { status: resp.status, message: "S3 ListObjectsV2 failed for $full_url" }
-                    }
+                    if resp.status >= 400u16 { fail .Http { status: resp.status, message: "S3 ListObjectsV2 failed for $full_url" } }
                     let parsed = aws.parse_list_objects_v2_xml(resp.body.view_of())
                     for obj in parsed.objects {
                         let obj_uri = "s3://${uri.host}/${obj.key}"
-                        let clean_etag = obj.etag.replace("&quot;", "\"")
                         store_query_meta_only(cfg_shared, obj_uri, s3fifo.ObjectMeta {
-                            uri: obj_uri.clone()
-                            size: obj.size
-                            etag: move clean_etag
-                            content_type: "application/octet-stream"
+                            uri: obj_uri.clone(), size: obj.size, etag: obj.etag.replace("&quot;", "\""), content_type: "application/octet-stream",
                         })
-                        out.push(s3fifo.ObjectEntry {
-                            uri: move obj_uri
-                            size: obj.size
-                            etag: obj.etag.clone()
-                        })
+                        out.push(s3fifo.ObjectEntry { uri: move obj_uri, size: obj.size, etag: obj.etag.clone() })
                     }
                     if !parsed.is_truncated || parsed.next_continuation_token.is_empty() { break }
                     cont_token = parsed.next_continuation_token
@@ -691,134 +396,65 @@ pub layer LiveObjectStore(
         let uri = parse_host_uri(raw_uri)?
         let cfg = read_host_cfg(cfg_shared).resolve_for_uri(uri.raw)
         match uri.scheme {
-            .Local | .File => {
-                let p = local_path_of(uri)
-                try { std.sys.Fs.remove(p)? } catch { e => fail map_io_err(e, raw_uri) }
-            }
+            .Local | .File => try { std.sys.Fs.remove(local_path_of(uri))? } catch { e => fail map_io_err(e, raw_uri) }
             .S3 | .Http | .Https | .Cloud => {
                 let (eff_uri, eff_cfg, _) = extract_s3_query_overrides(uri, cfg)?
                 invalidate_cached_meta(cfg_shared, uri.raw)
                 disk_cache_invalidate_meta(eff_cfg.disk_cache, uri.raw)
                 let (url, host, path, auth_opt, do_sigv4) = resolve_remote_http_parts(eff_uri, eff_cfg)
-                let hdrs: Vec<(str, str)> = []
-                if auth_opt is .Some(ah) { hdrs.push(("authorization", ah)) }
-                let resp = exec_http_retry(
-                    HttpSignSpec { method: "DELETE", url: url.clone(), host, path },
-                    hdrs.view_of(),
-                    [],
-                    do_sigv4,
-                    eff_cfg,
-                    cfg_shared,
-                )?
-                if resp.status == 404u16 {
-                    if uri.scheme is .Http || uri.scheme is .Https {
-                        fail .Http { status: 404u16, message: "HTTP Error: HTTP GET error on '$url' (HTTP 404 Not Found)" }
-                    }
-                    fail .NotFound { uri: uri.raw }
-                }
-                if resp.status >= 400u16 {
-                    fail .Http { status: resp.status, message: "DELETE failed for $url" }
-                }
+                let hdrs = b7_auth_hdrs(auth_opt)
+                let resp = exec_http_retry(HttpSignSpec { method: "DELETE", url: url.clone(), host, path }, hdrs.view_of(), [], do_sigv4, eff_cfg, cfg_shared)?
+                if resp.status == 404u16 { fail b7_fail_404(uri.scheme, uri.raw, url) }
+                if resp.status >= 400u16 { fail .Http { status: resp.status, message: "DELETE failed for $url" } }
             }
             .Memory => fail .ReadOnly { uri: uri.raw }
         }
     }
 }
 
-/// Live host extension bridge implementing `duckblood.engine.HostExt`:
-/// - Propagates SQL `CREATE SECRET` updates directly into the active SigV4 `LiveObjectStore`.
-/// - Resolves Amazon S3 Tables ARNs via SigV4-signed `GET /tables/{arn}/{ns}/{tbl}` (`s3tables` service).
-/// - Loads & transactionally syncs official PostgreSQL DuckLake catalogs via pure-Blood `pkg/pg`.
+/// Live host extension bridge implementing `duckblood.engine.HostExt`.
 pub layer LiveHostExt(
     move cfg_shared: std.sync.Shared<std.sync.Mutex<HostVfsConfig>>,
 ): duckblood.engine.HostExt needs {
-    std.sys.Net,
-    std.sys.Dns,
-    std.sys.Poll,
-    std.sys.Clock,
-    std.sys.Random,
-    std.sys.TlsRoots,
-    tls.Tls,
-    crypto.Crypto,
-    http.Client,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, crypto.Crypto, http.Client,
 } {
     fn apply_secret(secret: duckblood.engine.S3Secret) fails { engine_core.Error } {
         apply_secret_to_host_cfg(cfg_shared, secret)
     }
 
-    fn resolve_s3table(
-        arn: aws.S3TableBucketArn,
-        ns_name: str,
-        table_name: str,
-    ) -> aws.S3TableInfo fails { engine_core.Error } {
-        let base_cfg = read_host_cfg(cfg_shared)
-        let cfg = HostVfsConfig.resolve_for_uri(base_cfg, "s3://")
+    fn resolve_s3table(arn: aws.S3TableBucketArn, ns_name: str, table_name: str) -> aws.S3TableInfo fails { engine_core.Error } {
+        let cfg = HostVfsConfig.resolve_for_uri(read_host_cfg(cfg_shared), "s3://")
         let .Some(creds) = cfg.aws_creds else {
-            fail .Exec {
-                message: "Amazon S3 Tables requires AWS credentials (set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY or run CREATE SECRET)"
-            }
+            fail .Exec { message: "Amazon S3 Tables requires AWS credentials (set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY or run CREATE SECRET)" }
         }
         let (url, signed) = aws.build_s3tables_get_table_request_with_endpoint(
-            arn,
-            ns_name,
-            table_name,
-            current_amz_date(),
-            creds,
-            aws.S3TablesEndpoint {
-                endpoint: cfg.s3_endpoint.clone()
-                use_ssl: cfg.s3_use_ssl
-            },
+            arn, ns_name, table_name, current_amz_date(), creds,
+            aws.S3TablesEndpoint { endpoint: cfg.s3_endpoint.clone(), use_ssl: cfg.s3_use_ssl },
         )
         let req = http.ClientRequest.get(url).with_max_response_bytes(4 * 1024 * 1024)
-        set_hdr(mut req, "Authorization", signed.authorization)
-        set_hdr(mut req, "x-amz-date", signed.x_amz_date)
-        set_hdr(mut req, "x-amz-content-sha256", signed.x_amz_content_sha256)
-        if !signed.x_amz_security_token.is_empty() {
-            set_hdr(mut req, "x-amz-security-token", signed.x_amz_security_token)
-        }
-        let resp = try { http.Client.execute(req)? } catch {
-            e => fail .Vfs(map_http_err(e))
-        }
-        if resp.status >= 400u16 {
-            fail .Exec { message: "S3 Tables GetTable HTTP ${resp.status} for $url" }
-        }
-        try { aws.parse_s3table_info_json(resp.body.view_of())? } catch {
-            e => fail .Ext { ext: "aws", message: e.message() }
-        }
+        b7_set_sigv4_hdrs(mut req, signed.authorization, signed.x_amz_date, signed.x_amz_content_sha256, signed.x_amz_security_token)
+        let resp = try { http.Client.execute(req)? } catch { e => fail .Vfs(map_http_err(e)) }
+        if resp.status >= 400u16 { fail .Exec { message: "S3 Tables GetTable HTTP ${resp.status} for $url" } }
+        try { aws.parse_s3table_info_json(resp.body.view_of())? } catch { e => fail .Ext { ext: "aws", message: e.message() } }
     }
 
-    fn pg_ducklake_load(
-        pg_url: str,
-        catalog_name: str,
-        data_path: str,
-    ) -> ducklake.CatalogState fails { engine_core.Error } {
+    fn pg_ducklake_load(pg_url: str, catalog_name: str, data_path: str) -> ducklake.CatalogState fails { engine_core.Error } {
         pg_ducklake_load_catalog(pg_url, catalog_name, data_path)?
     }
 
-    fn pg_ducklake_sync(
-        pg_url: str,
-        state: ducklake.CatalogState,
-    ) fails { engine_core.Error } {
+    fn pg_ducklake_sync(pg_url: str, state: ducklake.CatalogState) fails { engine_core.Error } {
         pg_ducklake_sync_catalog(pg_url, state)?
     }
 
-    fn pg_query(
-        conninfo: str,
-        sql_query: str,
-        mode: duckblood.engine.PgQueryMode,
-    ) -> (columnar.Schema, Vec<columnar.DataChunk>) fails { engine_core.Error } {
-        let env = read_host_cfg(cfg_shared).postgres_env
-        pg_execute_query(conninfo, sql_query, mode, env)?
+    fn pg_query(conninfo: str, sql_query: str, mode: duckblood.engine.PgQueryMode) -> (columnar.Schema, Vec<columnar.DataChunk>) fails { engine_core.Error } {
+        pg_execute_query(conninfo, sql_query, mode, read_host_cfg(cfg_shared).postgres_env)?
     }
 
     fn pg_check_connection(conninfo: str) fails { engine_core.Error } {
-        let env = read_host_cfg(cfg_shared).postgres_env
-        let cfg = pg_scanner_config(conninfo, env)?
+        let cfg = pg_scanner_config(conninfo, read_host_cfg(cfg_shared).postgres_env)?
         let conn = pg_connect_scanner(cfg)?
         pg.Conn.close(move conn)
     }
 
-    fn drain_http_logs() -> Vec<duckblood.engine.HostHttpLog> {
-        drain_host_http_logs(cfg_shared)
-    }
+    fn drain_http_logs() -> Vec<duckblood.engine.HostHttpLog> { drain_host_http_logs(cfg_shared) }
 }
