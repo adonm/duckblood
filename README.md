@@ -169,10 +169,10 @@ ln -sf "$(pwd)/.tmp/duckblood" .tmp/ogr2ogr   # BusyBox-style argv[0] multi-call
 | `engine/plan` | `duckblood_engine_plan` | `[]` (pure) | Flat `PlanArena`, `LogicalOp`, `StatsProp`, `PhysPlan`, `explain_render` |
 | `engine/opt` | `duckblood_engine_opt` | `[]` (pure) | Pure logical optimizer passes, `OptPassId`, rewrite rules |
 | `engine/core` | `duckblood_engine_core` | host* | Engine errors, settings metadata, `VerifyModes`/shortcuts, `MemoryPool`, `MorselDispatcher` |
-| `engine/runtime` | `duckblood_engine_runtime` | host | Detoxed runtime (5 deps): linear `SpillWriter`/`SpillReader`, object-store & cache helpers |
+| `engine/runtime` | `duckblood_engine_runtime` | host | Detoxed runtime (5 deps): linear `ObjectSpillWriter`/`ObjectSpillReader`, object-store & cache helpers |
 | `engine/expr` | `duckblood_engine_expr` | host* | Vectorized expression evaluation, `StringViewCol`/`Decimal128Col`, scalar/agg/window kernels, TZ/ICU |
 | `engine/sql` | `duckblood_engine` | host | Binder, planner, vectorized operators, `.db`/WAL/MVCC/ART storage, catalog TVFs, lakehouse & embedded extensions |
-| `adapters/sqlite_ext` | `duckblood_sqlite_ext` | host | Sole `bsqlite` boundary (`bandage.toml` `only_from`), linear `SqliteCatalogHandle`, GeoPackage `.gpkg` |
+| `adapters/sqlite_ext` | `duckblood_sqlite_ext` | host | Sole `bsqlite` boundary (`bandage.toml` `only_from`), DuckDB SQLite/GeoPackage `.gpkg` integration |
 | `adapters/slt` | `duckblood_slt` | host | Pure-Blood SQLLogicTest runner & multi-connection MVCC upstream harness |
 | `adapters/slt_cli` | `duckblood_slt_cli` | host | Thin fast-build SLT binary (`duckblood.slt.main`) |
 | `adapters/quack` | `duckblood_quack` | host | Pure-Blood DuckDB Quack v3 binary wire protocol server adapter |

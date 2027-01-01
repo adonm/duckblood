@@ -7,7 +7,7 @@ description: Core invariants, 20-package Blood v0.0.30 capability workspace, and
 
 1. **Zero `unsafe`, zero FFI, zero dynamic extension ABI:** No raw pointers, no C/C++ bindings, no Python harnesses, and no `dlopen`. The native binary links solely against `libc.so.6` and `libm.so.6`. All host side effects flow through capability-typed Blood services (`s3fifo.ObjectStore`, `HostExt`, `IcebergRestHost`, `ProtoRouter`, `tls.Tls`, `crypto.Crypto`, `std.sys.*`, `std.tasks.Tasks`, `std.sim`).
 2. **Compile-time embedded extensions fused with optimizer and cache:** Embedding spatial, FTS, VSS, lakehouse, SQLite, PostgreSQL, and cloud support directly in the workspace lets the optimizer push spatial bounding boxes, FlatGeobuf R-Tree ranges, COG tile rectangles, Iceberg/Delta/DuckLake min/max bounds, and runtime join filters straight into `ObjectCache` range planning before origin HTTP GETs.
-3. **Flat arenas, zero-RC ownership, and linear resource lifecycles:** SQL ASTs (`sqlparser.AstArena`), interned logical types (`TypeArena`/`TypeId`), relational plans (`PlanArena`/`PlanId`), and ART/R-Tree nodes live in flat `Vec` arenas indexed by `@derive(Copy)` `u32` handles. Resource handles (`SpillWriter`, `SpillReader`, `SqliteCatalogHandle`, etc.) are `linear struct` types released via `defer`/`errdefer`.
+3. **Flat arenas, zero-RC ownership, and linear resource lifecycles:** SQL ASTs (`sqlparser.AstArena`), interned logical types (`TypeArena`/`TypeId`), relational plans (`PlanArena`/`PlanId`), and ART/R-Tree nodes live in flat `Vec` arenas indexed by `@derive(Copy)` `u32` handles. Resource handles (`ObjectSpillWriter`, `ObjectSpillReader`, etc.) are `linear struct` types released via `defer`/`errdefer`.
 4. **Zero-authority immutable object caching:** Cached blocks are addressed by `(uri_hash, etag_hash, block_idx)` (`-1` for small whole files) with conditional `If-Match` / `If-None-Match` validation.
 5. **Deterministic offline & simulated verification:** Pure-Blood fakes, `http.Client.Stub`, `std.sys.MemFs`, `std.sys.Clock.Test`, `std.r#test.TempDir`, local `s3sim`, and `std.tasks.Tasks.Deterministic` + `SimClock` under `--engine vm`.
 
@@ -22,10 +22,10 @@ description: Core invariants, 20-package Blood v0.0.30 capability workspace, and
 | `engine/opt` | `duckblood_engine_opt` | `[]` (pure) | Pure logical optimizer passes, `OptPassId`, late-materialization rewrites |
 | `engine/core` | `duckblood_engine_core` | `[]` (pure) | Errors, settings, `VerifyModes`/shortcuts, `CachePadded` `MemoryPool`, `MorselDispatcher` |
 | `adapters/arrow_abi` | `duckblood_arrow_abi` | `[]` (pure) | Zero-`unsafe` Apache Arrow C Data / Stream Interface descriptors & conversions |
-| `engine/runtime` | `duckblood_engine_runtime` | `[.Clock, .Fs, .Stdio, .Scheduler]` | Detoxed runtime (5 deps): linear `SpillWriter`/`SpillReader`, object-store helpers |
+| `engine/runtime` | `duckblood_engine_runtime` | `[.Clock, .Fs, .Stdio, .Scheduler]` | Detoxed runtime (5 deps): linear `ObjectSpillWriter`/`ObjectSpillReader`, object-store helpers |
 | `engine/expr` | `duckblood_engine_expr` | host | Vectorized/compressed scalar/agg/window kernels, `SelectionMask`, `StringViewCol`/`Decimal128Col`, TZ/ICU |
 | `engine/sql` | `duckblood_engine` | host | Binder, planner, vectorized/compressed execution, SIMD SwissTable/SBBF, `.db`/WAL/MVCC/ART, lakehouse |
-| `adapters/sqlite_ext` | `duckblood_sqlite_ext` | host (sole `bsqlite`) | Isolated pure-Blood SQLite3 (`bsqlite`) boundary & linear `SqliteCatalogHandle` |
+| `adapters/sqlite_ext` | `duckblood_sqlite_ext` | host (sole `bsqlite`) | Isolated pure-Blood SQLite3 (`bsqlite`) boundary & GeoPackage support |
 | `adapters/slt` | `duckblood_slt` | host | Upstream DuckDB SQLLogicTest runner & multi-connection MVCC harness |
 | `adapters/slt_cli` | `duckblood_slt_cli` | explicit host | Thin fast-build SLT binary (`duckblood.slt.main`) |
 | `adapters/bench` | `duckblood_bench` | host | Conformance scoreboard & 10-workload Speed-of-Light benchmark suite |
@@ -56,7 +56,7 @@ flowchart TD
     catalog --> expr["engine/expr (pure scalar/agg/window kernels)"]
     expr --> fts["engine/fts [caps: []]"]
     expr --> types["engine/types [caps: []]"]
-    storage --> runtime["engine/runtime (MemoryPool, linear SpillWriter, ObjectCache)"]
+    storage --> runtime["engine/runtime (MemoryPool, ObjectSpill, ObjectCache)"]
     runtime --> core["engine/core"]
     types --> core
 ```

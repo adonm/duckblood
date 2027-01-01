@@ -14,7 +14,7 @@ description: Columnar DataChunk, StringViewCol/Decimal128Col, .db RowGroup codec
 - **HashJoin** (perfect-hash fast path, probe-side runtime bloom/min-max filter pushdown, mark/semi/anti/asof/spatial joins).
 - **HashAggregate** (dense `i64` fast path, partitioned parallel hash aggregate, `EXPORT_STATE`/`COMBINE`/`FINALIZE`, Blood `sketch` HLL/KLL/CountMin).
 - **Window & Sorting** (CSR shared-sort windows, 64-ary `WindowSegmentTree` for sliding frames, Top-N heap, radix/parallel sort).
-- **Streaming Spill** via `MemoryPool` and linear `SpillWriter`/`SpillReader` with LZ4/Zstd block frames.
+- **Streaming Spill** via `MemoryPool` and linear `ObjectSpillWriter`/`ObjectSpillReader` with LZ4/Zstd block frames.
 
 ## Durable `.db` Storage, WAL, MVCC & ART
 
