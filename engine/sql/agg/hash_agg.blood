@@ -1,5 +1,116 @@
 namespace duckblood.engine
 
+priv fn a1_is_custom_collation(c: str) -> bool {
+    !c.is_empty() && c != "C" && c != "BINARY" && c != "POSIX"
+}
+
+priv fn a1_strip_agg_arg_collate(
+    arena: sqlparser.AstArena,
+    name: str,
+    ae: sqlparser.ExprId,
+) -> sqlparser.ExprId fails { engine_core.Error } {
+    let strip = name == "LIST" || name == "ARRAY_AGG" || name == "STRING_AGG" || name == "GROUP_CONCAT"
+        || name == "FIRST" || name == "LAST" || name == "ANY_VALUE" || name == "ARBITRARY"
+    if strip && arena.exprs[ae.raw.to_u64()] is .Collate { expr: inner_ce, collation: ce_c } {
+        engine_expr.validate_collation_name_v2(ce_c)?
+        return inner_ce
+    }
+    ae
+}
+
+priv fn a1_init_agg_states(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    scope: engine_expr.EvalScope,
+    sq_cache: engine_expr.SubqueryCache,
+    agg_specs: [engine_expr.AggSpec],
+    hist_arg2_meta: [engine_expr.HistArg2Meta],
+    is_global: bool,
+) -> Vec<engine_expr.AggState> {
+    let naggs = agg_specs.len()
+    let states: Vec<engine_expr.AggState> = Vec.with_capacity(naggs)
+    for ai in 0..naggs {
+        let s = agg_specs[ai]
+        let st = agg_init_state_from_spec(s, hist_arg2_meta[ai])
+        if (s.name == "LIST" || s.name == "ARRAY_AGG") && s.arg_expr is .Some(lae)
+            && engine_expr.expr_is_json_in_scope(arena, lae, scope, sq_cache)
+        {
+            st.is_json_list = true
+        }
+        if s.arg_expr is .Some(ae) {
+            if is_global && (s.distinct || s.name == "MIN" || s.name == "MAX" || s.name == "ARG_MIN" || s.name == "ARG_MAX") {
+                let ac = lookup_col_collation(eng, scope, ae, arena)
+                if ac.is_empty() { ac = engine_expr.extract_expr_collation(arena, ae, scope, sq_cache) }
+                let is_nested_ctor = match arena.exprs[ae.raw.to_u64()] {
+                    .TupleLit(_) | .StructLit(_) | .ListLit(_) => true
+                    .FuncCall { name: fn_n, .. } => {
+                        let u = sqlparser.to_upper_ascii(fn_n)
+                        u == "ROW" || u == "STRUCT_PACK" || u == "LIST_VALUE"
+                    }
+                    _ => false
+                }
+                if ac.is_empty() && (expr_is_string_typed_hint(arena, ae, scope) || is_nested_ctor) {
+                    ac = (eng.settings.lookup("DEFAULT_COLLATION") ?? "").trim()
+                }
+                if a1_is_custom_collation(sqlparser.to_upper_ascii(ac)) { st.collation = move ac }
+                if st.hist_type_hint.is_empty() {
+                    let ae_ct = engine_expr.resolve_expr_sql_type(arena, ae, scope, sq_cache)
+                    let ae_up = sqlparser.to_upper_ascii(ae_ct).trim()
+                    if ae_up.contains("VARCHAR('") || ae_up == "VARIANT" { st.hist_type_hint = move ae_ct }
+                }
+            } else if !is_global && (s.distinct || s.name == "MIN" || s.name == "MAX") {
+                let ac = lookup_col_collation(eng, scope, ae, arena)
+                if a1_is_custom_collation(ac) { st.collation = ac }
+            }
+        }
+        states.push(move st)
+    }
+    states
+}
+
+priv fn a1_distinct_i64_ingest_col(
+    kc: columnar.ColumnVector,
+    mut ht_keys: Vec<i64>,
+    mut ht_used: Vec<u8>,
+    mut out_vals: Vec<i64>,
+    record_vals: bool,
+    cap_in: u64,
+    mask_in: u64,
+    has_null_in: bool,
+    n_used_in: u64,
+    weak_hash: bool,
+    mem_limit_opt: Option<u64>,
+) -> (u64, u64, bool, u64) fails { engine_core.Error } {
+    let cap = cap_in
+    let mask = mask_in
+    let has_null = has_null_in
+    let n_used = n_used_in
+    let all_v = kc.validity.all_valid
+    let ints = kc.ints.view_of()
+    for r in 0..kc.len {
+        if !all_v && !kc.validity.is_valid(r) { has_null = true; continue }
+        let v = ints[r]
+        let slot = engine_core.weak_hash_tag(weak_hash, columnar.hash_u64_mix(v.to_u64())) & mask
+        loop {
+            if ht_used[slot] == 0u8 {
+                ht_used[slot] = 1u8; ht_keys[slot] = v; n_used += 1
+                if record_vals { out_vals.push(v) }
+                if n_used * 10 >= cap * 6 {
+                    let (nc, nm) = a1_i64_ht_grow(mut ht_keys, mut ht_used, cap, weak_hash)
+                    cap = nc; mask = nm
+                    if mem_limit_opt is .Some(lim) {
+                        engine_expr.strict_w22_check_agg_memory_limit(cap.saturating_mul(16u64), .Some(lim))?
+                    }
+                }
+                break
+            }
+            if ht_keys[slot] == v { break }
+            slot = (slot + 1) & mask
+        }
+    }
+    (cap, mask, has_null, n_used)
+}
+
 priv fn agg_eval_order_by_col_variant_aware(
     arena: sqlparser.AstArena,
     oe: sqlparser.ExprId,
@@ -20,12 +131,16 @@ priv fn agg_eval_order_by_col_variant_aware(
 }
 
 priv fn agg_tracked_mem_bytes(agg_mem_bytes: u64, max_chunk_bytes: u64, n_groups: u64) -> u64 {
-    let ht_est = if n_groups == 0u64 {
-        0u64
-    } else {
+    let ht_est = if n_groups == 0u64 { 0u64 } else {
         agg_next_pow2(std.num.max(n_groups.saturating_mul(2u64), 16u64)).saturating_mul(8u64)
     }
     agg_mem_bytes.saturating_add(max_chunk_bytes).saturating_add(ht_est)
+}
+
+priv fn a1_check_agg_mem(agg_mem_bytes: u64, max_chunk_bytes: u64, n_groups: u64, mem_limit_opt: Option<u64>) fails { engine_core.Error } {
+    if mem_limit_opt.is_some() {
+        engine_expr.strict_w22_check_agg_memory_limit(agg_tracked_mem_bytes(agg_mem_bytes, max_chunk_bytes, n_groups), mem_limit_opt)?
+    }
 }
 
 priv fn agg_init_state_from_spec(
@@ -58,14 +173,10 @@ priv fn agg_build_post_meta(
     named_gb_aliases: Set<str>,
 ) -> PostAggMeta {
     let post_alias_colls: Map<str, str> = Map.new()
-    if stmt.from is .Some(ftr) {
-        collect_from_alias_colls(eng, arena, ftr, mut post_alias_colls, 0u32)
-    }
+    if stmt.from is .Some(ftr) { collect_from_alias_colls(eng, arena, ftr, mut post_alias_colls, 0u32) }
     PostAggMeta {
-        scope: scope.clone()
-        alias_colls: post_alias_colls
-        named_gb_aliases: named_gb_aliases.clone()
-        allow_all_gb_aliases: stmt.group_by_all
+        scope: scope.clone(), alias_colls: post_alias_colls,
+        named_gb_aliases: named_gb_aliases.clone(), allow_all_gb_aliases: stmt.group_by_all,
     }
 }
 
@@ -131,7 +242,6 @@ priv fn exec_hash_aggregate_set(
     w32_validate_agg_order_by_cols(arena, stmt, scope)?
     w32_validate_stat_agg_arg_types(arena, agg_specs.view_of(), scope)?
 
-    // Resolve DuckDB `GROUP BY ALL`, positional `GROUP BY 1, 2`, and SELECT-list aliases!
     let eff_group_by = agg_resolve_eff_group_by(eng, arena, stmt, scope, already_resolved_gb)?
     let ngroups = eff_group_by.len()
     let naggs = agg_specs.len()
@@ -144,62 +254,7 @@ priv fn exec_hash_aggregate_set(
     let w26_tk_gi = w26_no_order_top_key_group_index(eng, arena, stmt, eff_group_by.view_of())
 
     if ngroups == 0 {
-        // Global ungrouped SIMD + Parallel fast-path (with FILTER, 2-arg aggs, and agg ORDER BY support)!
-        let states: Vec<engine_expr.AggState> = Vec.with_capacity(naggs)
-        for ai in 0..naggs {
-            let s = agg_specs[ai]
-            let st = engine_expr.agg_state_new(s.name, s.distinct, s.sep, s.mvt_extent, s.quantile_q, s.order_by.view_of())
-            st.has_arg2 = s.arg2_expr.is_some()
-            st.quantile_qs = s.quantile_qs.clone()
-            st.star_arg = s.star_arg
-            st.sep_is_null = s.sep_is_null
-            st.top_n = s.top_n
-            st.bit_has_bounds = s.bit_has_bounds
-            st.bit_min_i64 = s.bit_min_i64
-            st.bit_max_i64 = s.bit_max_i64
-            st.hist_arg2_is_str_lit_list = hist_arg2_meta[ai].all_str_lits
-            st.hist_arg2_is_double = hist_arg2_meta[ai].has_double_cast
-            st.hist_bin_special_floats = hist_arg2_meta[ai].specials.clone()
-            st.hist_bin_exact_strs = hist_arg2_meta[ai].exact_dec_strs.clone()
-            st.hist_arg2_type_hint = hist_arg2_meta[ai].type_hint.clone()
-            if (s.name == "LIST" || s.name == "ARRAY_AGG") && s.arg_expr is .Some(lae) {
-                if engine_expr.expr_is_json_in_scope(arena, lae, scope, sq_cache) {
-                    st.is_json_list = true
-                }
-            }
-            if (s.distinct || s.name == "MIN" || s.name == "MAX" || s.name == "ARG_MIN" || s.name == "ARG_MAX") && s.arg_expr is .Some(ae) {
-                let ac = lookup_col_collation(eng, scope, ae, arena)
-                if ac.is_empty() {
-                    ac = engine_expr.extract_expr_collation(arena, ae, scope, sq_cache)
-                }
-                let is_nested_ctor = match arena.exprs[ae.raw.to_u64()] {
-                    .TupleLit(_) | .StructLit(_) | .ListLit(_) => true
-                    .FuncCall { name: fn_n, .. } => {
-                        let u = sqlparser.to_upper_ascii(fn_n)
-                        u == "ROW" || u == "STRUCT_PACK" || u == "LIST_VALUE"
-                    }
-                    _ => false
-                }
-                if ac.is_empty() && (expr_is_string_typed_hint(arena, ae, scope) || is_nested_ctor) {
-                    ac = (eng.settings.lookup("DEFAULT_COLLATION") ?? "").trim()
-                }
-                let ac_up = sqlparser.to_upper_ascii(ac)
-                if !ac_up.is_empty() && ac_up != "C" && ac_up != "BINARY" && ac_up != "POSIX" {
-                    st.collation = move ac
-                }
-                if st.hist_type_hint.is_empty() {
-                    let ae_ct = engine_expr.resolve_expr_sql_type(arena, ae, scope, sq_cache)
-                    let ae_up = sqlparser.to_upper_ascii(ae_ct).trim()
-                    if ae_up.contains("VARCHAR('") || ae_up == "VARIANT" {
-                        st.hist_type_hint = move ae_ct
-                    }
-                }
-            }
-            if !s.type_hint.is_empty() {
-                st.hist_type_hint = s.type_hint.clone()
-            }
-            states.push(move st)
-        }
+        let states = a1_init_agg_states(eng, arena, scope, sq_cache, agg_specs.view_of(), hist_arg2_meta.view_of(), true)
         let ran_par_global = w32_try_eval_st_asmvt_chunks(arena, agg_specs.view_of(), scope, chunks, fts_indexes, sq_cache, mut states)?
             || w28_try_exec_fast_count_distinct_i64(eng.settings, arena, scope, chunks, agg_specs.view_of(), corr_queries, mem_limit_opt, mut states)
             || w24_try_exec_shared_filter_global_agg(eng.settings, arena, scope, chunks, fts_indexes, sq_cache, agg_specs.view_of(), corr_queries, mem_limit_opt, mut states)?
@@ -213,36 +268,21 @@ priv fn exec_hash_aggregate_set(
                     if sp.top_n_expr is .Some(tne) && ch.row_count > 0 {
                         let tn_col = engine_expr.eval_expr_chunk_full(arena, tne, scope, ch, fts_indexes, sq_cache)?
                         for r in 0..ch.row_count {
-                            let nv = agg_validate_runtime_top_n(sp.name, tn_col.get_value(r))?
-                            states[ai].top_n = nv
+                            states[ai].top_n = agg_validate_runtime_top_n(sp.name, tn_col.get_value(r))?
                         }
                     }
                     let has_ob = !sp.order_by.is_empty()
                     if sp.filter_expr.is_some() || sp.arg2_expr.is_some() || has_ob {
                         let fcol_opt: Option<columnar.ColumnVector> = if sp.filter_expr is .Some(fe) {
                             .Some(agg_eval_expr_chunk_seq(mut eng, arena, fe, scope, ch, sq_cache, .None, ctes, outer_vals, corr_queries)?)
-                        } else {
-                            .None
-                        }
-                        let strip_coll_u1 = sp.name == "LIST" || sp.name == "ARRAY_AGG"
-                            || sp.name == "STRING_AGG" || sp.name == "GROUP_CONCAT"
-                            || sp.name == "FIRST" || sp.name == "LAST" || sp.name == "ANY_VALUE" || sp.name == "ARBITRARY"
+                        } else { .None }
                         let arg1_opt: Option<columnar.ColumnVector> = if !sp.star_arg && sp.arg_expr is .Some(ae) {
-                            let eval_ae = if strip_coll_u1 && arena.exprs[ae.raw.to_u64()] is .Collate { expr: inner_ce, collation: ce_c } {
-                                engine_expr.validate_collation_name_v2(ce_c)?
-                                inner_ce
-                            } else {
-                                ae
-                            }
+                            let eval_ae = a1_strip_agg_arg_collate(arena, sp.name, ae)?
                             .Some(agg_eval_expr_chunk_seq(mut eng, arena, eval_ae, scope, ch, sq_cache, fcol_opt, ctes, outer_vals, corr_queries)?)
-                        } else {
-                            .None
-                        }
+                        } else { .None }
                         let arg2_opt: Option<columnar.ColumnVector> = if sp.arg2_expr is .Some(ae2) {
                             .Some(agg_eval_expr_chunk_seq(mut eng, arena, ae2, scope, ch, sq_cache, fcol_opt, ctes, outer_vals, corr_queries)?)
-                        } else {
-                            .None
-                        }
+                        } else { .None }
                         let ob_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(sp.order_by.len())
                         for o in sp.order_by {
                             let oc0 = agg_eval_expr_chunk_seq(mut eng, arena, o.expr, scope, ch, sq_cache, fcol_opt, ctes, outer_vals, corr_queries)?
@@ -257,19 +297,18 @@ priv fn exec_hash_aggregate_set(
                                     dfn == "ARRAY_DISTANCE" || dfn == "ARRAY_COSINE_DISTANCE" || dfn == "ARRAY_NEGATIVE_INNER_PRODUCT"
                                 _ => false
                             }
-                            if is_arr_dist && stmt.from is .Some(ftr_h) {
-                                if arena.table_refs[ftr_h.raw.to_u64()] is .Table { name: htn, .. } {
-                                    let htk = resolve_table_key(eng, htn)
-                                    hnsw_rev_rows = eng.hnsw_indexes.contains(htk) || for ik in eng.indexes.keys_view() {
-                                        if eng.indexes.get_view(ik) is .Some(idef) && resolve_table_key(eng, idef.table) == htk {
-                                            if eng.settings.lookup("__DDL_INDEX__$ik") is .Some(ddl)
-                                                && sqlparser.to_upper_ascii(ddl).contains("USING HNSW")
-                                            {
-                                                break true
-                                            }
-                                        }
-                                    } else { false }
-                                }
+                            if is_arr_dist && stmt.from is .Some(ftr_h)
+                                && arena.table_refs[ftr_h.raw.to_u64()] is .Table { name: htn, .. }
+                            {
+                                let htk = resolve_table_key(eng, htn)
+                                hnsw_rev_rows = eng.hnsw_indexes.contains(htk) || for ik in eng.indexes.keys_view() {
+                                    if eng.indexes.get_view(ik) is .Some(idef) && resolve_table_key(eng, idef.table) == htk
+                                        && eng.settings.lookup("__DDL_INDEX__$ik") is .Some(ddl)
+                                        && sqlparser.to_upper_ascii(ddl).contains("USING HNSW")
+                                    {
+                                        break true
+                                    }
+                                } else { false }
                             }
                         }
                         for r_idx in 0..ch.row_count {
@@ -290,15 +329,7 @@ priv fn exec_hash_aggregate_set(
                     } else if sp.star_arg {
                         states[ai].count += ch.row_count
                     } else if sp.arg_expr is .Some(ae) {
-                        let strip_coll_u2 = sp.name == "LIST" || sp.name == "ARRAY_AGG"
-                            || sp.name == "STRING_AGG" || sp.name == "GROUP_CONCAT"
-                            || sp.name == "FIRST" || sp.name == "LAST" || sp.name == "ANY_VALUE" || sp.name == "ARBITRARY"
-                        let eval_ae = if strip_coll_u2 && arena.exprs[ae.raw.to_u64()] is .Collate { expr: inner_ce, collation: ce_c } {
-                            engine_expr.validate_collation_name_v2(ce_c)?
-                            inner_ce
-                        } else {
-                            ae
-                        }
+                        let eval_ae = a1_strip_agg_arg_collate(arena, sp.name, ae)?
                         let arg_col = agg_eval_expr_chunk_seq(mut eng, arena, eval_ae, scope, ch, sq_cache, .None, ctes, outer_vals, corr_queries)?
                         if !fast_update_global_agg_nullable(mut states[ai], sp, arg_col) {
                             simd_update_global_agg(mut states[ai], arg_col, false)
@@ -311,8 +342,10 @@ priv fn exec_hash_aggregate_set(
                         {
                             let n = std.num.max(states[ai].nums.len(), states[ai].all_vals.len())
                             if n > 0 {
-                                let est_bytes = engine_expr.strict_w22_estimate_quantile_bytes(n, agg_next_pow2(n))
-                                engine_expr.strict_w22_check_agg_memory_limit(est_bytes, mem_limit_opt)?
+                                engine_expr.strict_w22_check_agg_memory_limit(
+                                    engine_expr.strict_w22_estimate_quantile_bytes(n, agg_next_pow2(n)),
+                                    mem_limit_opt,
+                                )?
                             }
                         }
                     }
@@ -321,17 +354,12 @@ priv fn exec_hash_aggregate_set(
         }
         groups.push(GroupEntry { keys: [], aggs: move states })
     } else {
-        // Vectorized Hash Group-By (with full column & expression COLLATE support)!
         let gb_alias_colls: Map<str, str> = Map.new()
-        if stmt.from is .Some(ftr) {
-            collect_from_alias_colls(eng, arena, ftr, mut gb_alias_colls, 0u32)
-        }
+        if stmt.from is .Some(ftr) { collect_from_alias_colls(eng, arena, ftr, mut gb_alias_colls, 0u32) }
         for it_ac in stmt.items {
             if !it_ac.alias.is_empty() && !engine_expr.exec_expr_has_aggregate(arena, it_ac.expr) {
                 let ac_it = lookup_col_collation_with_aliases(eng, scope, it_ac.expr, arena, gb_alias_colls)
-                if !ac_it.is_empty() && ac_it != "C" && ac_it != "BINARY" && ac_it != "POSIX" {
-                    gb_alias_colls.insert(sqlparser.to_upper_ascii(it_ac.alias), move ac_it)
-                }
+                if a1_is_custom_collation(ac_it) { gb_alias_colls.insert(sqlparser.to_upper_ascii(it_ac.alias), move ac_it) }
             }
         }
         let group_colls: Vec<str> = Vec.with_capacity(ngroups)
@@ -355,8 +383,7 @@ priv fn exec_hash_aggregate_set(
             let is_nested = gth_up.contains("STRUCT") || gth_up.contains("TUPLE")
                 || gth_up.contains("LIST") || gth_up.ends_with("]")
                 || gth_up.contains("MAP(") || gth_up == "MAP"
-            if is_iv || is_nested { any_group_coll = true }
-            if !gc.is_empty() && gc != "C" && gc != "BINARY" && gc != "POSIX" { any_group_coll = true }
+            if is_iv || is_nested || a1_is_custom_collation(gc) { any_group_coll = true }
             group_colls.push(move gc)
             group_is_interval.push(is_iv)
             group_is_nested.push(is_nested)
@@ -369,51 +396,23 @@ priv fn exec_hash_aggregate_set(
         )? is .Some(spill_agg_res) {
             return spill_agg_res
         }
-        // Fast typed vectorized + parallel partition-and-merge hash aggregation!
-        // Covers single-key (Int64/Date/Timestamp/Float64/Varchar), 2-key Int64, and N-key
-        // GROUP BY with COUNT(*)/COUNT(col)/SUM/AVG/MEAN/MIN/MAX (and 0-agg DISTINCT GROUP BY).
         if try_exec_fast_grouped_agg(
-            mut eng,
-            arena,
-            stmt,
-            scope,
-            chunks,
-            fts_indexes,
-            sq_cache,
-            eff_group_by.view_of(),
-            all_group_exprs,
-            agg_specs.view_of(),
-            mask_all_items,
-            active_items,
-            named_gb_aliases,
-            collect_ord_rows,
-            apply_sort_now,
-            any_group_coll || w26_tk_gi.is_some(),
-            mem_limit_opt,
-            corr_queries,
+            mut eng, arena, stmt, scope, chunks, fts_indexes, sq_cache,
+            eff_group_by.view_of(), all_group_exprs, agg_specs.view_of(),
+            mask_all_items, active_items, named_gb_aliases, collect_ord_rows, apply_sort_now,
+            any_group_coll || w26_tk_gi.is_some(), mem_limit_opt, corr_queries,
         )? is .Some(fast_res) {
             return fast_res
         }
-        // Ultra-fast zero-alloc flat open-addressing Int64/Date/Timestamp single-key GROUP BY (no aggs, no HAVING)!
-        // Turns `SELECT k FROM t GROUP BY k` on 8M rows -> 2M unique keys from >3000ms into ~100ms!
-        let can_fast_i64_distinct_gb = ngroups == 1
-            && naggs == 0
-            && !any_group_coll
-            && corr_queries.is_empty()
-            && stmt.having.is_none()
-            && stmt.items.len() == 1
-            && !stmt.order_by_all
-            && stmt.order_by.is_empty()
-            && !chunks.is_empty()
-            && {
-                let it0 = arena.exprs[stmt.items[0].expr.raw.to_u64()]
-                let gb0 = arena.exprs[eff_group_by[0].raw.to_u64()]
-                match (it0, gb0) {
-                    (.ColumnRef { table: t1, name: n1 }, .ColumnRef { table: t2, name: n2 }) =>
-                        sqlparser.to_upper_ascii(t1) == sqlparser.to_upper_ascii(t2)
-                            && sqlparser.to_upper_ascii(n1) == sqlparser.to_upper_ascii(n2)
-                    _ => false
-                }
+        // Ultra-fast flat open-addressing Int64/Date/Timestamp single-key GROUP BY (no aggs, no HAVING)
+        let can_fast_i64_distinct_gb = ngroups == 1 && naggs == 0 && !any_group_coll
+            && corr_queries.is_empty() && stmt.having.is_none() && stmt.items.len() == 1
+            && !stmt.order_by_all && stmt.order_by.is_empty() && !chunks.is_empty()
+            && match (arena.exprs[stmt.items[0].expr.raw.to_u64()], arena.exprs[eff_group_by[0].raw.to_u64()]) {
+                (.ColumnRef { table: t1, name: n1 }, .ColumnRef { table: t2, name: n2 }) =>
+                    sqlparser.to_upper_ascii(t1) == sqlparser.to_upper_ascii(t2)
+                        && sqlparser.to_upper_ascii(n1) == sqlparser.to_upper_ascii(n2)
+                _ => false
             }
         if can_fast_i64_distinct_gb {
             let first_ci: u64 = chunks.len()
@@ -425,127 +424,35 @@ priv fn exec_hash_aggregate_set(
                     break
                 }
             }
-            if first_kc_opt is .Some(fkc)
-                && (fkc.ty is .Int64 || fkc.ty is .Date || fkc.ty is .Timestamp)
-            {
+            if first_kc_opt is .Some(fkc) && (fkc.ty is .Int64 || fkc.ty is .Date || fkc.ty is .Timestamp) {
                 let key_ty = fkc.ty
                 let cap: u64 = 1024
                 let mask: u64 = cap - 1
-                let ht_keys: Vec<i64> = Vec.with_capacity(cap)
-                let ht_used: Vec<u8> = Vec.with_capacity(cap)
-                for _i in 0..cap {
-                    ht_keys.push(0i64)
-                    ht_used.push(0u8)
-                }
+                let ht_keys: Vec<i64> = Vec.filled(cap, 0i64)
+                let ht_used: Vec<u8> = Vec.filled(cap, 0u8)
                 let out_vals: Vec<i64> = []
                 let has_null = false
                 let n_used: u64 = 0
                 let weak_hash_d = engine_core.weak_hash_tags_enabled(eng.settings)
-                let f_all_v = fkc.validity.all_valid
-                for r in 0..fkc.len {
-                    if !f_all_v && !fkc.validity.is_valid(r) {
-                        has_null = true
-                        continue
-                    }
-                    let v = fkc.ints[r]
-                    let slot = engine_core.weak_hash_tag(weak_hash_d, columnar.hash_u64_mix(v.to_u64())) & mask
-                    loop {
-                        if ht_used[slot] == 0u8 {
-                            ht_used[slot] = 1u8
-                            ht_keys[slot] = v
-                            out_vals.push(v)
-                            n_used += 1
-                            if n_used * 10 >= cap * 6 {
-                                let new_cap = cap * 2
-                                let new_mask = new_cap - 1
-                                let new_keys: Vec<i64> = Vec.with_capacity(new_cap)
-                                let new_used: Vec<u8> = Vec.with_capacity(new_cap)
-                                for _j in 0..new_cap {
-                                    new_keys.push(0i64)
-                                    new_used.push(0u8)
-                                }
-                                for j in 0..cap {
-                                    if ht_used[j] != 0u8 {
-                                        let kv = ht_keys[j]
-                                        let ns = engine_core.weak_hash_tag(weak_hash_d, columnar.hash_u64_mix(kv.to_u64())) & new_mask
-                                        while new_used[ns] != 0u8 { ns = (ns + 1) & new_mask }
-                                        new_used[ns] = 1u8
-                                        new_keys[ns] = kv
-                                    }
-                                }
-                                ht_keys = move new_keys
-                                ht_used = move new_used
-                                cap = new_cap
-                                mask = new_mask
-                            }
-                            break
-                        }
-                        if ht_keys[slot] == v { break }
-                        slot = (slot + 1) & mask
-                    }
-                }
+                let (c0, m0, hn0, nu0) = a1_distinct_i64_ingest_col(
+                    fkc, mut ht_keys, mut ht_used, mut out_vals, true, cap, mask, has_null, n_used, weak_hash_d, .None,
+                )?
+                cap = c0; mask = m0; has_null = hn0; n_used = nu0
                 for ci in (first_ci + 1)..chunks.len() {
                     let ch = chunks[ci]
                     if ch.row_count == 0 { continue }
                     let kc = engine_expr.eval_expr_chunk_full(arena, eff_group_by[0], scope, ch, fts_indexes, sq_cache)?
-                    let all_v = kc.validity.all_valid
-                    for r in 0..kc.len {
-                        if !all_v && !kc.validity.is_valid(r) {
-                            has_null = true
-                            continue
-                        }
-                        let v = kc.ints[r]
-                        let slot = engine_core.weak_hash_tag(weak_hash_d, columnar.hash_u64_mix(v.to_u64())) & mask
-                        loop {
-                            if ht_used[slot] == 0u8 {
-                                ht_used[slot] = 1u8
-                                ht_keys[slot] = v
-                                out_vals.push(v)
-                                n_used += 1
-                                if n_used * 10 >= cap * 6 {
-                                    let new_cap = cap * 2
-                                    let new_mask = new_cap - 1
-                                    let new_keys: Vec<i64> = Vec.with_capacity(new_cap)
-                                    let new_used: Vec<u8> = Vec.with_capacity(new_cap)
-                                    for _j in 0..new_cap {
-                                        new_keys.push(0i64)
-                                        new_used.push(0u8)
-                                    }
-                                    for j in 0..cap {
-                                        if ht_used[j] != 0u8 {
-                                            let kv = ht_keys[j]
-                                            let ns = engine_core.weak_hash_tag(weak_hash_d, columnar.hash_u64_mix(kv.to_u64())) & new_mask
-                                            while new_used[ns] != 0u8 { ns = (ns + 1) & new_mask }
-                                            new_used[ns] = 1u8
-                                            new_keys[ns] = kv
-                                        }
-                                    }
-                                    ht_keys = move new_keys
-                                    ht_used = move new_used
-                                    cap = new_cap
-                                    mask = new_mask
-                                    if mem_limit_opt is .Some(lim) {
-                                        engine_expr.strict_w22_check_agg_memory_limit(cap.saturating_mul(16u64), .Some(lim))?
-                                    }
-                                }
-                                break
-                            }
-                            if ht_keys[slot] == v { break }
-                            slot = (slot + 1) & mask
-                        }
-                    }
+                    let (c1, m1, hn1, nu1) = a1_distinct_i64_ingest_col(
+                        kc, mut ht_keys, mut ht_used, mut out_vals, true, cap, mask, has_null, n_used, weak_hash_d, mem_limit_opt,
+                    )?
+                    cap = c1; mask = m1; has_null = hn1; n_used = nu1
                 }
-                let out_name = if !stmt.items[0].alias.is_empty() {
-                    stmt.items[0].alias.clone()
-                } else {
-                    expr_default_name(arena, stmt.items[0].expr, 0)
-                }
+                let out_name = if !stmt.items[0].alias.is_empty() { stmt.items[0].alias.clone() } else { expr_default_name(arena, stmt.items[0].expr, 0) }
                 let out_schema = columnar.Schema.new([columnar.ColumnDef { name: move out_name, ty: key_ty }])
                 let out_chunks: Vec<columnar.DataChunk> = []
                 let off: u64 = 0
-                let nv_len = out_vals.len()
-                while off < nv_len {
-                    let take = std.num.min(columnar.STANDARD_VECTOR_SIZE, nv_len - off)
+                while off < out_vals.len() {
+                    let take = std.num.min(columnar.STANDARD_VECTOR_SIZE, out_vals.len() - off)
                     let col = columnar.ColumnVector.with_capacity(key_ty, take)
                     for k in off..(off + take) { col.push_i64(out_vals[k]) }
                     out_chunks.push(columnar.DataChunk.from_columns([move col]))
@@ -568,9 +475,7 @@ priv fn exec_hash_aggregate_set(
         let ran_par_groups = if move par_groups_opt is .Some(pg) { groups = move pg; true } else { false }
         if ran_par_groups && mem_limit_opt is .Some(lim_par) {
             let per_g_par: u64 = ngroups.saturating_mul(24u64).saturating_add(64u64)
-            for sp_p in agg_specs {
-                if sp_p.name == "APPROX_QUANTILE" { per_g_par = per_g_par.saturating_add(640u64) }
-            }
+            for sp_p in agg_specs { if sp_p.name == "APPROX_QUANTILE" { per_g_par = per_g_par.saturating_add(640u64) } }
             engine_expr.strict_w22_check_agg_memory_limit(groups.len().saturating_mul(per_g_par), .Some(lim_par))?
         }
         let ht_cap: u64 = if ran_par_groups { 1 } else { 1024 }
@@ -581,7 +486,7 @@ priv fn exec_hash_aggregate_set(
         let group_norm_keys: Vec<Vec<columnar.Value>> = []
         let nested_norm_cache: Map<str, str> = Map.new()
         let agg_mem_bytes: u64 = 0
-        let hist_bin_bytes_per_grp: Vec<u64> = Vec.with_capacity(naggs)
+        let hist_bin_bytes_per_grp: Vec<u64> = Vec.filled(naggs, 0u64)
         let bitstring_bytes_per_grp: Vec<u64> = Vec.with_capacity(naggs)
         let agg_is_res_q: Vec<bool> = Vec.with_capacity(naggs)
         let agg_is_bit_op: Vec<bool> = Vec.with_capacity(naggs)
@@ -592,19 +497,14 @@ priv fn exec_hash_aggregate_set(
             let bs_b: u64 = if nm == "BITSTRING_AGG" && agg_specs[ai].bit_has_bounds
                 && agg_specs[ai].bit_max_i64 >= agg_specs[ai].bit_min_i64
             {
-                let span = (agg_specs[ai].bit_max_i64.wrapping_sub(agg_specs[ai].bit_min_i64)).to_u64().saturating_add(1u64)
-                (span / 8u64).saturating_add(16u64)
-            } else if nm == "APPROX_QUANTILE" {
-                640u64
-            } else {
-                0u64
-            }
+                ((agg_specs[ai].bit_max_i64.wrapping_sub(agg_specs[ai].bit_min_i64)).to_u64().saturating_add(1u64) / 8u64).saturating_add(16u64)
+            } else if nm == "APPROX_QUANTILE" { 640u64 } else { 0u64 }
             bitstring_bytes_per_grp.push(bs_b)
-            hist_bin_bytes_per_grp.push(0u64)
             agg_is_res_q.push(nm == "RESERVOIR_QUANTILE")
             agg_is_bit_op.push(nm == "BIT_AND" || nm == "BIT_OR" || nm == "BIT_XOR")
             agg_is_binned_hist.push(nm == "HISTOGRAM_EXACT" || (nm == "HISTOGRAM" && agg_specs[ai].arg2_expr.is_some()))
-            agg_fast_med_mad.push(agg_specs[ai].arg2_expr.is_none() && !agg_specs[ai].distinct && (nm == "MEDIAN" || nm == "MAD") && (agg_specs[ai].type_hint.is_empty() || engine_expr.parse_decimal_type_width_scale(agg_specs[ai].type_hint).is_none()))
+            agg_fast_med_mad.push(agg_specs[ai].arg2_expr.is_none() && !agg_specs[ai].distinct && (nm == "MEDIAN" || nm == "MAD")
+                && (agg_specs[ai].type_hint.is_empty() || engine_expr.parse_decimal_type_width_scale(agg_specs[ai].type_hint).is_none()))
         }
         let base_grp_bytes: u64 = ngroups.saturating_mul(24u64).saturating_add(64u64)
         for ai in 0..naggs { base_grp_bytes = base_grp_bytes.saturating_add(bitstring_bytes_per_grp[ai]) }
@@ -619,11 +519,7 @@ priv fn exec_hash_aggregate_set(
             let hashes: Vec<u64> = []
             for gi in 0..ngroups {
                 let raw_gb_e = eff_group_by[gi]
-                let kc_e = if arena.exprs[raw_gb_e.raw.to_u64()] is .Collate { expr: inner_c, .. } {
-                    inner_c
-                } else {
-                    raw_gb_e
-                }
+                let kc_e = if arena.exprs[raw_gb_e.raw.to_u64()] is .Collate { expr: inner_c, .. } { inner_c } else { raw_gb_e }
                 let kc_outer: Option<columnar.ColumnVector> = if !corr_queries.is_empty() && gi > 0 && stmt.group_by_all {
                     let kc_refs = collect_expr_subquery_refs(arena, kc_e)
                     if has_any_corr(kc_refs, corr_queries) {
@@ -639,17 +535,12 @@ priv fn exec_hash_aggregate_set(
                                 }
                             }
                             let rsq_g = eval_row_corr_sq(mut eng, arena, kc_refs, corr_queries, ctes, ro_g, sq_cache)?
-                            let rch_g = ch.slice_rows(r_g, 1)
-                            let rv_g = eval_expr_chunk_seq_safe(mut eng, arena, kc_e, scope, rch_g, rsq_g)?
+                            let rv_g = eval_expr_chunk_seq_safe(mut eng, arena, kc_e, scope, ch.slice_rows(r_g, 1), rsq_g)?
                             rvals_g.push(rv_g.get_value(0))
                         }
                         .Some(engine_expr.values_to_column(rvals_g.view_of(), engine_expr.infer_expr_type(arena, kc_e, scope)))
-                    } else {
-                        .None
-                    }
-                } else {
-                    .None
-                }
+                    } else { .None }
+                } else { .None }
                 let kc = match move kc_outer {
                     .Some(col_g) => move col_g
                     .None => agg_eval_expr_chunk_seq(mut eng, arena, kc_e, scope, ch, sq_cache, .None, ctes, outer_vals, corr_queries)?
@@ -660,10 +551,7 @@ priv fn exec_hash_aggregate_set(
                         let nkc = columnar.ColumnVector.with_capacity(.Varchar, kc.len)
                         for r in 0..kc.len {
                             match kc.get_value(r) {
-                                .Varchar(sv) => match engine_expr.agg_normalize_interval_key(sv) {
-                                    .Some(ik) => nkc.push_str(ik)
-                                    .None => nkc.push_str(sv)
-                                }
+                                .Varchar(sv) => nkc.push_str(engine_expr.agg_normalize_interval_key(sv) ?? sv)
                                 other => nkc.push_value(other)
                             }
                         }
@@ -673,7 +561,7 @@ priv fn exec_hash_aggregate_set(
                         let fcols_gb: Map<str, str> = Map.new()
                         let tcols_gb: Map<u64, str> = Map.new()
                         engine_expr.collect_nested_collations_depth(arena, eff_group_by[gi], scope, sq_cache, mut fcols_gb, mut tcols_gb, 0u32)?
-                        let use_gc_n = !gc.is_empty() && gc != "C" && gc != "BINARY" && gc != "POSIX"
+                        let use_gc_n = a1_is_custom_collation(gc)
                         let nkc = columnar.ColumnVector.with_capacity(.Varchar, kc.len)
                         for r in 0..kc.len {
                             match kc.get_value(r) {
@@ -683,9 +571,7 @@ priv fn exec_hash_aggregate_set(
                                             .Varchar(cs) => cs
                                             _ => sv.clone()
                                         }
-                                    } else {
-                                        sv.clone()
-                                    }
+                                    } else { sv.clone() }
                                     if nested_norm_cache.get_view(eff_sv) is .Some(cached_n) {
                                         nkc.push_str(cached_n.to_owned())
                                     } else {
@@ -699,7 +585,7 @@ priv fn exec_hash_aggregate_set(
                         }
                         columnar.hash_column_into(nkc, mut hashes, gi > 0)
                         norm_key_cols.push(move nkc)
-                    } else if !gc.is_empty() && gc != "C" && gc != "BINARY" && gc != "POSIX" && kc.ty is .Varchar {
+                    } else if a1_is_custom_collation(gc) && kc.ty is .Varchar {
                         let nkc = columnar.ColumnVector.with_capacity(.Varchar, kc.len)
                         for r in 0..kc.len {
                             match kc.get_value(r) {
@@ -722,50 +608,29 @@ priv fn exec_hash_aggregate_set(
             let arg2_cols: Vec<Option<columnar.ColumnVector>> = Vec.with_capacity(naggs)
             let filter_cols: Vec<Option<columnar.ColumnVector>> = Vec.with_capacity(naggs)
             let ob_col_lists: Vec<Vec<columnar.ColumnVector>> = Vec.with_capacity(naggs)
+            let top_n_cols: Vec<Option<columnar.ColumnVector>> = Vec.with_capacity(naggs)
             for ai in 0..naggs {
-                let fcol_g: Option<columnar.ColumnVector> = if agg_specs[ai].filter_expr is .Some(fe) {
+                let sp_g = agg_specs[ai]
+                let fcol_g: Option<columnar.ColumnVector> = if sp_g.filter_expr is .Some(fe) {
                     .Some(agg_eval_expr_chunk_seq(mut eng, arena, fe, scope, ch, sq_cache, .None, ctes, outer_vals, corr_queries)?)
-                } else {
-                    .None
-                }
-                if agg_specs[ai].star_arg {
-                    arg_cols.push(.None)
-                } else if agg_specs[ai].arg_expr is .Some(ae) {
-                    let sp_g = agg_specs[ai]
-                    let strip_coll_g = sp_g.name == "LIST" || sp_g.name == "ARRAY_AGG"
-                        || sp_g.name == "STRING_AGG" || sp_g.name == "GROUP_CONCAT"
-                        || sp_g.name == "FIRST" || sp_g.name == "LAST" || sp_g.name == "ANY_VALUE" || sp_g.name == "ARBITRARY"
-                    let eval_ae = if strip_coll_g && arena.exprs[ae.raw.to_u64()] is .Collate { expr: inner_ce, collation: ce_c } {
-                        engine_expr.validate_collation_name_v2(ce_c)?
-                        inner_ce
-                    } else {
-                        ae
-                    }
+                } else { .None }
+                if !sp_g.star_arg && sp_g.arg_expr is .Some(ae) {
+                    let eval_ae = a1_strip_agg_arg_collate(arena, sp_g.name, ae)?
                     arg_cols.push(.Some(agg_eval_expr_chunk_seq(mut eng, arena, eval_ae, scope, ch, sq_cache, fcol_g, ctes, outer_vals, corr_queries)?))
-                } else {
-                    arg_cols.push(.None)
-                }
-                if agg_specs[ai].arg2_expr is .Some(ae2) {
+                } else { arg_cols.push(.None) }
+                if sp_g.arg2_expr is .Some(ae2) {
                     arg2_cols.push(.Some(agg_eval_expr_chunk_seq(mut eng, arena, ae2, scope, ch, sq_cache, fcol_g, ctes, outer_vals, corr_queries)?))
-                } else {
-                    arg2_cols.push(.None)
-                }
+                } else { arg2_cols.push(.None) }
                 filter_cols.push(move fcol_g)
-                let obc: Vec<columnar.ColumnVector> = Vec.with_capacity(agg_specs[ai].order_by.len())
-                for o in agg_specs[ai].order_by {
+                let obc: Vec<columnar.ColumnVector> = Vec.with_capacity(sp_g.order_by.len())
+                for o in sp_g.order_by {
                     let oc0 = agg_eval_expr_chunk_seq(mut eng, arena, o.expr, scope, ch, sq_cache, .None, ctes, outer_vals, corr_queries)?
                     obc.push(agg_eval_order_by_col_variant_aware(arena, o.expr, scope, sq_cache, move oc0))
                 }
                 ob_col_lists.push(move obc)
-            }
-
-            let top_n_cols: Vec<Option<columnar.ColumnVector>> = Vec.with_capacity(naggs)
-            for ai in 0..naggs {
-                if agg_specs[ai].top_n_expr is .Some(tne) {
+                if sp_g.top_n_expr is .Some(tne) {
                     top_n_cols.push(.Some(engine_expr.eval_expr_chunk_full(arena, tne, scope, ch, fts_indexes, sq_cache)?))
-                } else {
-                    top_n_cols.push(.None)
-                }
+                } else { top_n_cols.push(.None) }
             }
 
             let fast_one_key = ngroups == 1 && !any_group_coll
@@ -773,95 +638,16 @@ priv fn exec_hash_aggregate_set(
             for r in 0..ch.row_count {
                 let h = engine_core.weak_hash_tag(weak_hash_g, hashes[r])
                 let found_gid: u64 = std.u64.MAX
+                let new_keys: Vec<columnar.Value> = []
+                let new_norm: Vec<columnar.Value> = []
                 if fast_one_key {
                     let rk0 = key_cols[0].get_value(r)
                     let cur_g = ht_head[h & ht_mask]
                     while cur_g != std.u64.MAX {
-                        if ht_hashes[cur_g] == h && groups[cur_g].keys[0].key_eq(rk0) {
-                            found_gid = cur_g
-                            break
-                        }
+                        if ht_hashes[cur_g] == h && groups[cur_g].keys[0].key_eq(rk0) { found_gid = cur_g; break }
                         cur_g = ht_next[cur_g]
                     }
-                    if found_gid == std.u64.MAX {
-                        found_gid = groups.len()
-                        let init_aggs: Vec<engine_expr.AggState> = Vec.with_capacity(naggs)
-                        for ai in 0..naggs {
-                            let st = engine_expr.agg_state_new(
-                                agg_specs[ai].name,
-                                agg_specs[ai].distinct,
-                                agg_specs[ai].sep,
-                                agg_specs[ai].mvt_extent,
-                                agg_specs[ai].quantile_q,
-                                agg_specs[ai].order_by.view_of(),
-                            )
-                            st.has_arg2 = agg_specs[ai].arg2_expr.is_some()
-                            st.quantile_qs = agg_specs[ai].quantile_qs.clone()
-                            st.star_arg = agg_specs[ai].star_arg
-                            st.sep_is_null = agg_specs[ai].sep_is_null
-                            st.top_n = agg_specs[ai].top_n
-                            st.bit_has_bounds = agg_specs[ai].bit_has_bounds
-                            st.bit_min_i64 = agg_specs[ai].bit_min_i64
-                            st.bit_max_i64 = agg_specs[ai].bit_max_i64
-                            st.hist_arg2_is_str_lit_list = hist_arg2_meta[ai].all_str_lits
-                            st.hist_arg2_is_double = hist_arg2_meta[ai].has_double_cast
-                            st.hist_bin_special_floats = hist_arg2_meta[ai].specials.clone()
-                            st.hist_bin_exact_strs = hist_arg2_meta[ai].exact_dec_strs.clone()
-                            st.hist_arg2_type_hint = hist_arg2_meta[ai].type_hint.clone()
-                            if (agg_specs[ai].name == "LIST" || agg_specs[ai].name == "ARRAY_AGG")
-                                && agg_specs[ai].arg_expr is .Some(lae)
-                                && engine_expr.expr_is_json_in_scope(arena, lae, scope, sq_cache)
-                            {
-                                st.is_json_list = true
-                            }
-                            if (agg_specs[ai].distinct || agg_specs[ai].name == "MIN" || agg_specs[ai].name == "MAX") && agg_specs[ai].arg_expr is .Some(ae) {
-                                let ac = lookup_col_collation(eng, scope, ae, arena)
-                                if !ac.is_empty() && ac != "C" && ac != "BINARY" && ac != "POSIX" {
-                                    st.collation = ac
-                                }
-                            }
-                            if !agg_specs[ai].type_hint.is_empty() {
-                                st.hist_type_hint = agg_specs[ai].type_hint.clone()
-                            }
-                            init_aggs.push(move st)
-                        }
-                        let r_rep: Vec<columnar.Value> = if !corr_queries.is_empty() {
-                            let rv: Vec<columnar.Value> = Vec.with_capacity(ch.columns.len())
-                            for sci in 0..ch.columns.len() { rv.push(ch.columns[sci].get_value(r)) }
-                            rv
-                        } else {
-                            []
-                        }
-                        groups.push(GroupEntry { keys: [move rk0], aggs: move init_aggs, rep_vals: move r_rep })
-                        let slot = h & ht_mask
-                        ht_next.push(ht_head[slot])
-                        ht_hashes.push(h)
-                        ht_head[slot] = found_gid
-                        if groups.len() * 2 >= ht_cap {
-                            let new_cap = ht_cap * 2
-                            let new_mask = new_cap - 1
-                            let new_head: Vec<u64> = Vec.with_capacity(new_cap)
-                            for _j in 0..new_cap { new_head.push(std.u64.MAX) }
-                            for gid_i in 0..groups.len() {
-                                let ns = ht_hashes[gid_i] & new_mask
-                                ht_next[gid_i] = new_head[ns]
-                                new_head[ns] = gid_i
-                            }
-                            ht_head = move new_head
-                            ht_cap = new_cap
-                            ht_mask = new_mask
-                        }
-                        if mem_limit_opt is .Some(lim) {
-                            agg_mem_bytes = agg_mem_bytes.saturating_add(base_grp_bytes)
-                            for ai in 0..naggs {
-                                agg_mem_bytes = agg_mem_bytes.saturating_add(hist_bin_bytes_per_grp[ai])
-                            }
-                            if (groups.len() & 511u64) == 0u64 {
-                                let tracked = agg_tracked_mem_bytes(agg_mem_bytes, agg_max_chunk_bytes, groups.len())
-                                engine_expr.strict_w22_check_agg_memory_limit(tracked, .Some(lim))?
-                            }
-                        }
-                    }
+                    if found_gid == std.u64.MAX { new_keys = [move rk0] }
                 } else {
                     let row_keys: Vec<columnar.Value> = Vec.with_capacity(ngroups)
                     let row_norm: Vec<columnar.Value> = Vec.with_capacity(if any_group_coll { ngroups } else { 0 })
@@ -879,116 +665,59 @@ priv fn exec_hash_aggregate_set(
                                     groups[cur_g].keys[gi].key_eq(row_keys[gi])
                                 }
                                 if !eq_k { break false }
-                            } else {
-                                true
-                            }
-                            if same {
-                                found_gid = cur_g
-                                break
-                            }
+                            } else { true }
+                            if same { found_gid = cur_g; break }
                         }
                         cur_g = ht_next[cur_g]
                     }
                     if found_gid == std.u64.MAX {
-                        found_gid = groups.len()
-                        let init_aggs: Vec<engine_expr.AggState> = Vec.with_capacity(naggs)
-                        for ai in 0..naggs {
-                            let st = engine_expr.agg_state_new(
-                                agg_specs[ai].name,
-                                agg_specs[ai].distinct,
-                                agg_specs[ai].sep,
-                                agg_specs[ai].mvt_extent,
-                                agg_specs[ai].quantile_q,
-                                agg_specs[ai].order_by.view_of(),
-                            )
-                            st.has_arg2 = agg_specs[ai].arg2_expr.is_some()
-                            st.quantile_qs = agg_specs[ai].quantile_qs.clone()
-                            st.star_arg = agg_specs[ai].star_arg
-                            st.sep_is_null = agg_specs[ai].sep_is_null
-                            st.top_n = agg_specs[ai].top_n
-                            st.bit_has_bounds = agg_specs[ai].bit_has_bounds
-                            st.bit_min_i64 = agg_specs[ai].bit_min_i64
-                            st.bit_max_i64 = agg_specs[ai].bit_max_i64
-                            st.hist_arg2_is_str_lit_list = hist_arg2_meta[ai].all_str_lits
-                            st.hist_arg2_is_double = hist_arg2_meta[ai].has_double_cast
-                            st.hist_bin_special_floats = hist_arg2_meta[ai].specials.clone()
-                            st.hist_bin_exact_strs = hist_arg2_meta[ai].exact_dec_strs.clone()
-                            st.hist_arg2_type_hint = hist_arg2_meta[ai].type_hint.clone()
-                            if (agg_specs[ai].name == "LIST" || agg_specs[ai].name == "ARRAY_AGG")
-                                && agg_specs[ai].arg_expr is .Some(lae)
-                                && engine_expr.expr_is_json_in_scope(arena, lae, scope, sq_cache)
-                            {
-                                st.is_json_list = true
-                            }
-                            if (agg_specs[ai].distinct || agg_specs[ai].name == "MIN" || agg_specs[ai].name == "MAX") && agg_specs[ai].arg_expr is .Some(ae) {
-                                let ac = lookup_col_collation(eng, scope, ae, arena)
-                                if !ac.is_empty() && ac != "C" && ac != "BINARY" && ac != "POSIX" {
-                                    st.collation = ac
-                                }
-                            }
-                            if !agg_specs[ai].type_hint.is_empty() {
-                                st.hist_type_hint = agg_specs[ai].type_hint.clone()
-                            }
-                            init_aggs.push(move st)
+                        new_keys = move row_keys
+                        if any_group_coll { new_norm = move row_norm }
+                    }
+                }
+                if found_gid == std.u64.MAX {
+                    found_gid = groups.len()
+                    let init_aggs = a1_init_agg_states(eng, arena, scope, sq_cache, agg_specs.view_of(), hist_arg2_meta.view_of(), false)
+                    let r_rep: Vec<columnar.Value> = if !corr_queries.is_empty() {
+                        let rv: Vec<columnar.Value> = Vec.with_capacity(ch.columns.len())
+                        for sci in 0..ch.columns.len() { rv.push(ch.columns[sci].get_value(r)) }
+                        rv
+                    } else { [] }
+                    groups.push(GroupEntry { keys: move new_keys, aggs: move init_aggs, rep_vals: move r_rep })
+                    if any_group_coll { group_norm_keys.push(move new_norm) }
+                    let slot = h & ht_mask
+                    ht_next.push(ht_head[slot])
+                    ht_hashes.push(h)
+                    ht_head[slot] = found_gid
+                    if groups.len() * 2 >= ht_cap {
+                        let new_cap = ht_cap * 2
+                        let new_mask = new_cap - 1
+                        let new_head: Vec<u64> = Vec.filled(new_cap, std.u64.MAX)
+                        for gid_i in 0..groups.len() {
+                            let ns = ht_hashes[gid_i] & new_mask
+                            ht_next[gid_i] = new_head[ns]
+                            new_head[ns] = gid_i
                         }
-                        let r_rep: Vec<columnar.Value> = if !corr_queries.is_empty() {
-                            let rv: Vec<columnar.Value> = Vec.with_capacity(ch.columns.len())
-                            for sci in 0..ch.columns.len() { rv.push(ch.columns[sci].get_value(r)) }
-                            rv
-                        } else {
-                            []
-                        }
-                        groups.push(GroupEntry { keys: move row_keys, aggs: move init_aggs, rep_vals: move r_rep })
-                        if any_group_coll { group_norm_keys.push(move row_norm) }
-                        let slot = h & ht_mask
-                        ht_next.push(ht_head[slot])
-                        ht_hashes.push(h)
-                        ht_head[slot] = found_gid
-                        if groups.len() * 2 >= ht_cap {
-                            let new_cap = ht_cap * 2
-                            let new_mask = new_cap - 1
-                            let new_head: Vec<u64> = Vec.with_capacity(new_cap)
-                            for _j in 0..new_cap { new_head.push(std.u64.MAX) }
-                            for gid_i in 0..groups.len() {
-                                let ns = ht_hashes[gid_i] & new_mask
-                                ht_next[gid_i] = new_head[ns]
-                                new_head[ns] = gid_i
-                            }
-                            ht_head = move new_head
-                            ht_cap = new_cap
-                            ht_mask = new_mask
-                        }
-                        if mem_limit_opt is .Some(lim) {
-                            agg_mem_bytes = agg_mem_bytes.saturating_add(base_grp_bytes)
-                            for ai in 0..naggs {
-                                agg_mem_bytes = agg_mem_bytes.saturating_add(hist_bin_bytes_per_grp[ai])
-                            }
-                            if (groups.len() & 511u64) == 0u64 {
-                                let tracked = agg_tracked_mem_bytes(agg_mem_bytes, agg_max_chunk_bytes, groups.len())
-                                engine_expr.strict_w22_check_agg_memory_limit(tracked, .Some(lim))?
-                            }
-                        }
+                        ht_head = move new_head; ht_cap = new_cap; ht_mask = new_mask
+                    }
+                    if mem_limit_opt.is_some() {
+                        agg_mem_bytes = agg_mem_bytes.saturating_add(base_grp_bytes)
+                        for ai in 0..naggs { agg_mem_bytes = agg_mem_bytes.saturating_add(hist_bin_bytes_per_grp[ai]) }
+                        if (groups.len() & 511u64) == 0u64 { a1_check_agg_mem(agg_mem_bytes, agg_max_chunk_bytes, groups.len(), mem_limit_opt)? }
                     }
                 }
                 total_rows_seen += 1
                 for ai in 0..naggs {
-                    if filter_cols[ai] is .Some(fc) {
-                        if !agg_val_is_truthy(fc.get_value(r)) { continue }
-                    }
+                    if filter_cols[ai] is .Some(fc) && !agg_val_is_truthy(fc.get_value(r)) { continue }
                     if top_n_cols[ai] is .Some(tnc) {
-                        let nv = agg_validate_runtime_top_n(agg_specs[ai].name, tnc.get_value(r))?
-                        groups[found_gid].aggs[ai].top_n = nv
+                        groups[found_gid].aggs[ai].top_n = agg_validate_runtime_top_n(agg_specs[ai].name, tnc.get_value(r))?
                     }
                     if !agg_specs[ai].order_by.is_empty() {
                         let v1: columnar.Value = if arg_cols[ai] is .Some(ac) { ac.get_value(r) } else { .Null }
                         let v2: columnar.Value = if arg2_cols[ai] is .Some(ac2) { ac2.get_value(r) } else { .Null }
                         let ok: Vec<columnar.Value> = Vec.with_capacity(ob_col_lists[ai].len())
                         for oc in ob_col_lists[ai] { ok.push(oc.get_value(r)) }
-                        groups[found_gid].aggs[ai].ordered_rows.push(engine_expr.OrderedAggRow {
-                            val1: move v1
-                            val2: move v2
-                            order_keys: move ok
-                        })
+                        groups[found_gid].aggs[ai].ordered_rows.push(engine_expr.OrderedAggRow { val1: move v1, val2: move v2, order_keys: move ok })
                     } else if agg_specs[ai].star_arg {
                         groups[found_gid].aggs[ai].count += 1
                     } else if arg_cols[ai] is .Some(ac) {
@@ -997,22 +726,17 @@ priv fn exec_hash_aggregate_set(
                                 match ac.ty {
                                     .Int64 => {
                                         groups[found_gid].aggs[ai].nums.push(ac.ints[r].to_f64())
-                                        groups[found_gid].aggs[ai].count += 1
-                                        groups[found_gid].aggs[ai].has_val = true
+                                        groups[found_gid].aggs[ai].count += 1; groups[found_gid].aggs[ai].has_val = true
                                     }
                                     .Float64 => {
                                         groups[found_gid].aggs[ai].nums.push(ac.floats[r])
-                                        groups[found_gid].aggs[ai].count += 1
-                                        groups[found_gid].aggs[ai].has_val = true
+                                        groups[found_gid].aggs[ai].count += 1; groups[found_gid].aggs[ai].has_val = true
                                     }
                                     .Varchar => {
                                         groups[found_gid].aggs[ai].all_vals.push(.Varchar(engine_expr.col_str_row(ac, r)))
-                                        groups[found_gid].aggs[ai].count += 1
-                                        groups[found_gid].aggs[ai].has_val = true
+                                        groups[found_gid].aggs[ai].count += 1; groups[found_gid].aggs[ai].has_val = true
                                     }
-                                    _ => {
-                                        engine_expr.agg_state_update_pair(mut groups[found_gid].aggs[ai], ac.get_value(r), .Null, false)
-                                    }
+                                    _ => engine_expr.agg_state_update_pair(mut groups[found_gid].aggs[ai], ac.get_value(r), .Null, false)
                                 }
                             }
                         } else {
@@ -1036,17 +760,11 @@ priv fn exec_hash_aggregate_set(
                         }
                     }
                 }
-                if (total_rows_seen & 4095u64) == 0u64 && mem_limit_opt.is_some() {
-                    let tracked = agg_tracked_mem_bytes(agg_mem_bytes, agg_max_chunk_bytes, groups.len())
-                    engine_expr.strict_w22_check_agg_memory_limit(tracked, mem_limit_opt)?
-                }
+                if (total_rows_seen & 4095u64) == 0u64 { a1_check_agg_mem(agg_mem_bytes, agg_max_chunk_bytes, groups.len(), mem_limit_opt)? }
             }
-            if mem_limit_opt.is_some() {
-                let tracked = agg_tracked_mem_bytes(agg_mem_bytes, agg_max_chunk_bytes, groups.len())
-                engine_expr.strict_w22_check_agg_memory_limit(tracked, mem_limit_opt)?
-            }
+            a1_check_agg_mem(agg_mem_bytes, agg_max_chunk_bytes, groups.len(), mem_limit_opt)?
         }
-        // Propagate global column min/max bounds to grouped `BITSTRING_AGG` states when explicit bounds were not given
+        // Propagate global column min/max bounds to grouped `BITSTRING_AGG` states
         for ai in 0..naggs {
             if agg_specs[ai].name == "BITSTRING_AGG" && !agg_specs[ai].bit_has_bounds && !groups.is_empty() {
                 let has_any = false
@@ -1056,32 +774,22 @@ priv fn exec_hash_aggregate_set(
                 for gid in 0..groups.len() {
                     for v in groups[gid].aggs[ai].all_vals {
                         match v {
-                            .Int64(x) => {
-                                has_any = true
-                                if x < glo { glo = x }
-                                if x > ghi { ghi = x }
-                            }
+                            .Int64(x) => { has_any = true; if x < glo { glo = x }; if x > ghi { ghi = x } }
                             .Null => {}
-                            _ => {
-                                all_i64 = false
-                                break
-                            }
+                            _ => { all_i64 = false; break }
                         }
                     }
                     if !all_i64 { break }
                 }
                 if all_i64 && has_any {
                     for g in mut groups {
-                        g.aggs[ai].bit_has_bounds = true
-                        g.aggs[ai].bit_min_i64 = glo
-                        g.aggs[ai].bit_max_i64 = ghi
+                        g.aggs[ai].bit_has_bounds = true; g.aggs[ai].bit_min_i64 = glo; g.aggs[ai].bit_max_i64 = ghi
                     }
                 }
             }
         }
     }
 
-    // Build output schema and project finalized aggregate rows (applying HAVING & aggregate ORDER BY).
     let nitems = stmt.items.len()
     let (out_defs, out_cols, col_typed) = agg_init_output_cols(arena, stmt, scope, groups.len())
     let resolved_ob = engine_expr.resolve_order_items(sq_cache.settings, stmt.order_by.view_of())
@@ -1092,28 +800,17 @@ priv fn exec_hash_aggregate_set(
     let post_meta = agg_build_post_meta(eng, arena, stmt, scope, named_gb_aliases)
 
     if ngroups > 0 && groups.is_empty() && !stmt.group_by_all {
-        engine_expr.strict_w22_validate_select_ungrouped(
-            arena,
-            stmt.items.view_of(),
-            eff_group_by.view_of(),
-            all_group_exprs,
-            scope,
-        )?
+        engine_expr.strict_w22_validate_select_ungrouped(arena, stmt.items.view_of(), eff_group_by.view_of(), all_group_exprs, scope)?
     }
 
     let pre_fin_aggs = agg_pre_finalize_heavy_parallel(groups.view_of(), agg_specs.view_of())?
     let all_ge_vec: Vec<sqlparser.ExprId> = Vec.with_capacity(all_group_exprs.len())
     for ge_a in all_group_exprs { all_ge_vec.push(ge_a) }
     let post_ctx = AggPostEvalCtx {
-        select_items: stmt.items.clone()
-        eff_group_by: eff_group_by.clone()
-        all_group_exprs: move all_ge_vec
-        agg_specs: agg_specs.clone()
-        sq_cache: sq_cache.clone()
-        post_meta: post_meta.clone()
-        has_corr
-        corr_queries: if has_corr { corr_queries.clone() } else { Set.new() }
-        ctes: if has_corr { ctes.clone() } else { Map.new() }
+        select_items: stmt.items.clone(), eff_group_by: eff_group_by.clone(), all_group_exprs: move all_ge_vec,
+        agg_specs: agg_specs.clone(), sq_cache: sq_cache.clone(), post_meta: post_meta.clone(),
+        has_corr, corr_queries: if has_corr { corr_queries.clone() } else { Set.new() },
+        ctes: if has_corr { ctes.clone() } else { Map.new() },
     }
     for gid in 0..groups.len() {
         let fin_aggs: Vec<columnar.Value> = if !pre_fin_aggs.is_empty() {
@@ -1131,17 +828,13 @@ priv fn exec_hash_aggregate_set(
         }
         let grp_outer = if has_corr {
             agg_build_group_outer_with_aliases(arena, scope, stmt, eff_group_by.view_of(), groups[gid], outer_vals)
-        } else {
-            Map.new()
-        }
+        } else { Map.new() }
         if stmt.having is .Some(hav_id) {
             let hv = agg_eval_post_expr_ctx(mut eng, arena, hav_id, post_ctx, groups[gid].keys.view_of(), fin_aggs.view_of(), grp_outer)?
             if !agg_val_is_truthy(hv) { continue }
         }
-        if w26_tk_gi is .Some(gi_tk) {
-            if gi_tk < groups[gid].keys.len() {
-                tk_key_rows.push([groups[gid].keys[gi_tk].clone()])
-            }
+        if w26_tk_gi is .Some(gi_tk) && gi_tk < groups[gid].keys.len() {
+            tk_key_rows.push([groups[gid].keys[gi_tk].clone()])
         }
         let proj_vals: Vec<columnar.Value> = Vec.with_capacity(nitems)
         for i in 0..nitems {
@@ -1153,17 +846,7 @@ priv fn exec_hash_aggregate_set(
             if has_corr && !stmt.items[i].alias.is_empty() {
                 grp_outer.insert(sqlparser.to_upper_ascii(stmt.items[i].alias), v.clone())
             }
-            if !col_typed[i] && !(v is .Null) {
-                col_typed[i] = true
-                if v.ty() != out_defs[i].ty {
-                    let prev_len = out_cols[i].len
-                    out_defs[i].ty = v.ty()
-                    let rebuilt = columnar.ColumnVector.with_capacity(v.ty(), groups.len())
-                    for _k in 0..prev_len { rebuilt.push_null() }
-                    out_cols[i] = move rebuilt
-                }
-            }
-            out_cols[i].push_value(v)
+            col_typed[i] = a1_push_typed_val(mut out_cols[i], mut out_defs[i], col_typed[i], groups.len(), v, false)
             proj_vals.push(move v)
         }
         if do_sort_here {
@@ -1172,18 +855,7 @@ priv fn exec_hash_aggregate_set(
         }
     }
     agg_sort_and_finalize_chunk(
-        sq_cache,
-        arena,
-        stmt,
-        scope,
-        eff_group_by.view_of(),
-        resolved_ob.view_of(),
-        apply_sort_now,
-        do_sort_here,
-        w26_tk_gi,
-        move out_defs,
-        move out_cols,
-        move ord_rows,
-        tk_key_rows.view_of(),
+        sq_cache, arena, stmt, scope, eff_group_by.view_of(), resolved_ob.view_of(),
+        apply_sort_now, do_sort_here, w26_tk_gi, move out_defs, move out_cols, move ord_rows, tk_key_rows.view_of(),
     )
 }

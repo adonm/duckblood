@@ -1,22 +1,7 @@
 namespace duckblood.engine
 
-// ============================================================================
-// Chunked Parallel Multi-Key Equi-Join Fast Path (INNER / LEFT / SEMI / ANTI)
-// Avoids flattening large left probe inputs (e.g., H2O 500K x 10K 2-key VARCHAR
-// LEFT JOIN) by building a compact right-side FlatHashTable once and probing
-// left chunks in parallel with zero-alloc StringView/primitive key equality.
-// ============================================================================
-
-priv fn multi_join_key_ty_supported(ty: columnar.LogicalType) -> bool {
-    match ty {
-        .Int64 | .Date | .Timestamp | .Float64 | .Varchar | .Bool => true
-        _ => false
-    }
-}
-
-
 @inline(always)
-priv fn multi_join_keys_eq(
+priv fn j1_multi_join_keys_eq(
     lch: columnar.DataChunk,
     rchunk: columnar.DataChunk,
     lkeys: [u64],
@@ -34,40 +19,29 @@ priv fn multi_join_keys_eq(
             if !(null_safe[ki] && !lv && !rv) { return false }
             continue
         }
-        match lc.ty {
-            .Int64 | .Date | .Timestamp => {
-                if lc.ints[lr] != rc.ints[rr] { return false }
-            }
-            .Float64 => {
-                if columnar.canonical_f64_bits(lc.floats[lr]) != columnar.canonical_f64_bits(rc.floats[rr]) {
-                    return false
-                }
-            }
-            .Bool => {
-                if lc.bools[lr] != rc.bools[rr] { return false }
-            }
-            .Varchar => {
-                if !join_varchar_rows_eq(lc, lr, rc, rr) { return false }
-            }
-            _ => {
-                if !lc.get_value(lr).key_eq(rc.get_value(rr)) { return false }
-            }
+        let eq = match lc.ty {
+            .Int64 | .Date | .Timestamp => lc.ints[lr] == rc.ints[rr]
+            .Float64 => columnar.canonical_f64_bits(lc.floats[lr]) == columnar.canonical_f64_bits(rc.floats[rr])
+            .Bool => lc.bools[lr] == rc.bools[rr]
+            .Varchar => join_varchar_rows_eq(lc, lr, rc, rr)
+            _ => lc.get_value(lr).key_eq(rc.get_value(rr))
         }
+        if !eq { return false }
     }
     true
 }
 
-priv fn multi_join_hash_chunk_keys(
-    ch: columnar.DataChunk,
-    keys: [u64],
-    mut hashes: Vec<u64>,
-) {
-    let n = ch.row_count
+priv fn j1_multi_join_hash_chunk_keys(ch: columnar.DataChunk, keys: [u64], mut hashes: Vec<u64>) {
     hashes.clear()
-    hashes.reserve(n)
+    hashes.reserve(ch.row_count)
+    for ki in 0..keys.len() { fast_hash_col_unboxed(ch.columns[keys[ki]], mut hashes, ki > 0u64) }
+}
+
+priv fn j1_chunk_keys_may_null(ch: columnar.DataChunk, keys: [u64], null_safe: [bool]) -> bool {
     for ki in 0..keys.len() {
-        fast_hash_col_unboxed(ch.columns[keys[ki]], mut hashes, ki > 0u64)
+        if !null_safe[ki] && !ch.columns[keys[ki]].validity.all_valid { return true }
     }
+    false
 }
 
 priv fn try_exec_fast_multi_equi_join(
@@ -87,26 +61,23 @@ priv fn try_exec_fast_multi_equi_join(
 ) -> Option<ScanOutput> needs { std.tasks.Tasks } {
     let n_hk = lkeys.len()
     if n_hk < 2u64 || ln == 0u64 || rn == 0u64 { return .None }
-    let is_supported = eff_kind is .Inner || eff_kind is .Left || eff_kind is .Semi || eff_kind is .Anti
-    if !is_supported { return .None }
+    if !(eff_kind is .Inner || eff_kind is .Left || eff_kind is .Semi || eff_kind is .Anti) { return .None }
     let l_chunks = lscan.chunks.view_of()
     let n_chunks = l_chunks.len()
     let n_threads = std.tasks.Tasks.width()
-    let allow_par = engine_core.shortcut_enabled(settings, "parallel_scan")
-    if !allow_par || n_threads <= 1u64 || n_chunks < 2u64 || ln < PAR_JOIN_PROBE_ROW_THRESHOLD {
+    if !engine_core.shortcut_enabled(settings, "parallel_scan") || n_threads <= 1u64 || n_chunks < 2u64 || ln < PAR_JOIN_PROBE_ROW_THRESHOLD {
         return .None
     }
-    // For INNER, only build-right when right is not much larger than left.
     if eff_kind is .Inner && rn > ln && rn > 1024u64 { return .None }
 
-    // Validate all key pairs have matching plain types and no semantic string/decimal traps.
     for ki in 0..n_hk {
         let lk = lkeys[ki]
         let rk = rkeys[ki]
         if lk >= l_scope.schema.len() || rk >= r_scope.schema.len() { return .None }
         let lty = l_scope.schema.columns[lk].ty
         let rty = r_scope.schema.columns[rk].ty
-        if lty != rty || !multi_join_key_ty_supported(lty) { return .None }
+        let ty_ok = lty is .Int64 || lty is .Date || lty is .Timestamp || lty is .Float64 || lty is .Varchar || lty is .Bool
+        if lty != rty || !ty_ok { return .None }
         if join_resolve_dec128_scale(settings, l_scope, lk, r_scope, rk).is_some() { return .None }
         if lty is .Varchar {
             let (ls, li) = w35_scope_col_is_interval_or_nested(settings, l_scope, lk)
@@ -120,30 +91,20 @@ priv fn try_exec_fast_multi_equi_join(
     for ki in 0..n_hk {
         if rchunk.columns[rkeys[ki]].ty != r_scope.schema.columns[rkeys[ki]].ty { return .None }
     }
-    // Check plain varchar safety on build side + probe chunks (in parallel for probe chunks!).
+    let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16u64)
+    let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
     for ki in 0..n_hk {
         let rk = rkeys[ki]
         if rchunk.columns[rk].ty is .Varchar {
             let ns = null_safe[ki]
-            if (!ns && engine_expr.col_has_union_tag_prefix(rchunk.columns[rk], rn) && col_has_union_active_null(rchunk.columns[rk]))
-                || join_col_needs_semantic_str_key(rchunk.columns[rk], false)
-            {
-                return .None
-            }
+            if j1_str_col_is_special(rchunk.columns[rk], rn, ns) { return .None }
             let lk = lkeys[ki]
-            let n_chk_w = std.num.min(std.num.min(n_threads, n_chunks), 16u64)
-            let chk_ranges = make_worker_chunk_ranges(n_chunks, n_chk_w)
             let bad_vec = std.tasks.run_workers(
-                n_chk_w,
+                n_workers,
                 { wid =>
-                    let (cs, ce) = chk_ranges[wid]
+                    let (cs, ce) = ranges[wid]
                     for ci in cs..ce {
-                        let col = l_chunks[ci].columns[lk]
-                        if (!ns && engine_expr.col_has_union_tag_prefix(col, l_chunks[ci].row_count) && col_has_union_active_null(col))
-                            || join_col_needs_semantic_str_key(col, false)
-                        {
-                            return true
-                        }
+                        if j1_str_col_is_special(l_chunks[ci].columns[lk], l_chunks[ci].row_count, ns) { return true }
                     }
                     false
                 },
@@ -154,25 +115,13 @@ priv fn try_exec_fast_multi_equi_join(
 
     let is_semi_anti = eff_kind is .Semi || eff_kind is .Anti
     let out_scope = out_scope_in.clone()
-    let r_new_pq: Vec<str> = if !is_semi_anti && eff_kind is .Left {
-        collect_missing_present_quals(r_scope)
-    } else {
-        []
-    }
-    for rq in r_new_pq {
-        out_scope.schema.columns.push(columnar.ColumnDef { name: "__virt_present", ty: .Bool })
-        out_scope.qualifiers.push(rq.clone())
-    }
+    let r_new_pq: Vec<str> = if !is_semi_anti && eff_kind is .Left { collect_missing_present_quals(r_scope) } else { [] }
+    j1_append_present_quals(mut out_scope, r_new_pq.view_of())
     let r_present_cnt = r_new_pq.len()
 
-    // Build right hash table once
     let r_hashes: Vec<u64> = Vec.with_capacity(rn)
-    multi_join_hash_chunk_keys(rchunk, rkeys, mut r_hashes)
-    let r_may_null = for ki in 0..n_hk {
-        if !null_safe[ki] && !rchunk.columns[rkeys[ki]].validity.all_valid { break true }
-    } else {
-        false
-    }
+    j1_multi_join_hash_chunk_keys(rchunk, rkeys, mut r_hashes)
+    let r_may_null = j1_chunk_keys_may_null(rchunk, rkeys, null_safe)
     let ht = flat_ht_new_empty(rn, move r_hashes)
     let ri = rn
     while ri > 0u64 {
@@ -181,9 +130,6 @@ priv fn try_exec_fast_multi_equi_join(
         flat_ht_insert_row(mut ht, ri)
     }
 
-    // Parallel probe over left chunks without flattening left side!
-    let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16u64)
-    let ranges = make_worker_chunk_ranges(n_chunks, n_workers)
     let w_res: Vec<Vec<columnar.DataChunk>> = std.tasks.run_workers(
         n_workers,
         { wid =>
@@ -199,44 +145,28 @@ priv fn try_exec_fast_multi_equi_join(
                 p_rows.clear()
                 b_rows.clear()
                 let r_has_nulls = false
-                let l_may_null = for ki in 0..n_hk {
-                    if !null_safe[ki] && !lch.columns[lkeys[ki]].validity.all_valid { break true }
-                } else {
-                    false
-                }
-                multi_join_hash_chunk_keys(lch, lkeys, mut l_hashes)
+                let l_may_null = j1_chunk_keys_may_null(lch, lkeys, null_safe)
+                j1_multi_join_hash_chunk_keys(lch, lkeys, mut l_hashes)
                 for l in 0..lrc {
                     let lu = l.to_u32()
-                    let l_ok = !l_may_null || !spill_part_row_has_null_key(lch, lkeys, null_safe, l)
                     let matched = false
-                    if l_ok {
+                    if !l_may_null || !spill_part_row_has_null_key(lch, lkeys, null_safe, l) {
                         let lh = l_hashes[l]
                         let cur = ht.head[flat_ht_slot(ht, lh)]
                         while cur != JOIN_HT_EMPTY {
                             let r = cur.to_u64()
-                            if ht.hashes[r] == lh && multi_join_keys_eq(lch, rchunk, lkeys, rkeys, null_safe, l, r) {
+                            if ht.hashes[r] == lh && j1_multi_join_keys_eq(lch, rchunk, lkeys, rkeys, null_safe, l, r) {
                                 matched = true
-                                if eff_kind is .Semi {
-                                    p_rows.push(lu)
-                                    break
-                                } else if eff_kind is .Anti {
-                                    break
-                                } else {
-                                    p_rows.push(lu)
-                                    b_rows.push(cur)
-                                }
+                                if eff_kind is .Semi { p_rows.push(lu); break }
+                                if eff_kind is .Anti { break }
+                                p_rows.push(lu); b_rows.push(cur)
                             }
                             cur = ht.next[r]
                         }
                     }
                     if !matched {
-                        if eff_kind is .Anti {
-                            p_rows.push(lu)
-                        } else if eff_kind is .Left {
-                            r_has_nulls = true
-                            p_rows.push(lu)
-                            b_rows.push(JOIN_NO_ROW)
-                        }
+                        if eff_kind is .Anti { p_rows.push(lu) }
+                        else if eff_kind is .Left { r_has_nulls = true; p_rows.push(lu); b_rows.push(JOIN_NO_ROW) }
                     }
                 }
                 if !p_rows.is_empty() {
@@ -249,17 +179,9 @@ priv fn try_exec_fast_multi_equi_join(
             local_out
         },
     )
-    let out_chunks: Vec<columnar.DataChunk> = []
-    for wi in 0..w_res.len() {
-        let wlen = w_res[wi].len()
-        for k in 0..wlen {
-            let ch = (try w_res[wi].replace(k, columnar.DataChunk { columns: [], row_count: 0 })).ok() ?? w_res[wi][k].clone()
-            out_chunks.push(move ch)
-        }
-    }
     .Some(ScanOutput {
         scope: out_scope
-        chunks: move out_chunks
+        chunks: j1_collect_worker_chunks(mut w_res)
         stats: merge_stats(lscan.stats, rscan.stats)
     })
 }
