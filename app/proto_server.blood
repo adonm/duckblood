@@ -38,8 +38,6 @@ pub struct ProtoServerConfig {
     pub workers: u64 = 16
 }
 
-pub fn ProtoServerConfig.default() -> ProtoServerConfig { ProtoServerConfig {} }
-
 /// Shared runtime state protected by atomics and `std.sync.Mutex` across all server workers.
 pub struct ProtoServerState {
     pub config: ProtoServerConfig
@@ -53,20 +51,20 @@ pub struct ProtoServerState {
     pub req_prefix: str
 }
 
-pub fn ProtoServerState.new(cfg: ProtoServerConfig, move eng: duckblood.engine.Engine, req_prefix: str) -> ProtoServerState {
+pub fn ProtoServerState.new(config: ProtoServerConfig, move eng: duckblood.engine.Engine, req_prefix: str) -> ProtoServerState {
     let q_srv = duckblood.quack.Server.with_config(
         move eng,
-        duckblood.quack.ServerConfig { auth_token: cfg.token.clone(), require_auth: !cfg.no_auth && !cfg.token.is_empty() },
+        duckblood.quack.ServerConfig { auth_token: config.token.clone(), require_auth: !config.no_auth && !config.token.is_empty() },
     )
     let cw_srv = duckblood.chargewire.Server.new(duckblood.chargewire.CwConfig {
-        username: cfg.username.clone(), password: cfg.password.clone(), no_auth: cfg.no_auth,
-        default_catalog: cfg.default_catalog.clone(), server_version: "0.17.0",
-        idle_timeout_s: cfg.session_idle_timeout_seconds, token_lifetime_s: cfg.token_lifetime_seconds,
-        result_retention_s: cfg.result_retention_seconds, draining: false,
-        cors_origin: cfg.cors_origin.clone(), max_json_body_bytes: cfg.max_json_body_bytes,
+        username: config.username.clone(), password: config.password.clone(), no_auth: config.no_auth,
+        default_catalog: config.default_catalog.clone(), server_version: "0.17.0",
+        idle_timeout_s: config.session_idle_timeout_seconds, token_lifetime_s: config.token_lifetime_seconds,
+        result_retention_s: config.result_retention_seconds, draining: false,
+        cors_origin: config.cors_origin.clone(), max_json_body_bytes: config.max_json_body_bytes,
     })
     ProtoServerState {
-        config: cfg.clone(), quack: std.sync.Mutex.new(move q_srv), chargewire: std.sync.Mutex.new(move cw_srv),
+        config: config.clone(), quack: std.sync.Mutex.new(move q_srv), chargewire: std.sync.Mutex.new(move cw_srv),
         stop: std.sync.Atomic.new(false), active_conns: std.sync.Atomic.new(0u64),
         active_requests: std.sync.Atomic.new(0u64), total_requests: std.sync.Atomic.new(0u64),
         req_seq: std.sync.Atomic.new(0u64), req_prefix: req_prefix.clone(),
@@ -411,6 +409,58 @@ priv fn sweep_expired_idle_conns(
     }
 }
 
+priv fn b7_reactor_handle_event(
+    ev: std.sys.PollEvent, listener: std.os.Fd, mut poller: std.sys.Poller,
+    work_ch: std.sync.Channel<ActiveConn>, state: std.sync.Shared<ProtoServerState>, has_sig_fd: bool,
+    mut idle_slots: Vec<Option<IdleConn>>, mut free_slots: Vec<u64>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let raw_tok = ev.token.raw
+    if raw_tok == TOKEN_LISTENER { accept_all_pending(listener, work_ch, state) }
+    else if raw_tok == TOKEN_WAKER {}
+    else if has_sig_fd && raw_tok == TOKEN_SIGNAL { state.with { s => s.request_shutdown() } }
+    else if raw_tok >= TOKEN_CONN_BASE {
+        let slot_id = raw_tok - TOKEN_CONN_BASE
+        if slot_id < idle_slots.len_linear() {
+            if std.mem.replace(mut idle_slots[slot_id], .None) is .Some(ic) {
+                b7_poll_dereg(mut poller, ic.fd.borrow())
+                free_slots.push(slot_id)
+                if ev.error && !ev.readable {
+                    close_idle_conn(move ic, state)
+                } else {
+                    let IdleConn { fd, buf, parked_ns: _ } = move ic
+                    let _ = b7_send_or_close(work_ch, ActiveConn { fd: move fd, buf: move buf }, state)
+                }
+            }
+        }
+    }
+}
+
+priv fn b7_reactor_close_idle_slots(
+    mut poller: std.sys.Poller, move idle_slots: Vec<Option<IdleConn>>, state: std.sync.Shared<ProtoServerState>,
+) needs { std.sys.Net, std.sys.Poll } {
+    std.Vec.drain_with(move idle_slots) { move slot =>
+        if move slot is .Some(ic) {
+            b7_poll_dereg(mut poller, ic.fd.borrow())
+            close_idle_conn(move ic, state)
+        }
+    }
+}
+
+priv fn b7_reactor_drain_active(
+    mut poller: std.sys.Poller, idle_ch: std.sync.Channel<ActiveConn>,
+    state: std.sync.Shared<ProtoServerState>, drain_deadline: u64, mut events: Vec<std.sys.PollEvent>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        while idle_ch.try_recv() is .Ok(c) { close_active_conn(move c, state) }
+        if (state.with { s => s.active_requests.load(.Acquire) }) == 0 { break }
+        let now = std.sys.Clock.now()
+        if now >= drain_deadline { break }
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(drain_deadline - now, 20_000_000u64)))?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
 priv fn run_reactor_loop(
     move listener: std.os.Fd,
     mut poller: std.sys.Poller,
@@ -431,25 +481,7 @@ priv fn run_reactor_loop(
 
         for ei in 0..n_ev {
             let ev = events[ei]
-            let raw_tok = ev.token.raw
-            if raw_tok == TOKEN_LISTENER { accept_all_pending(listener, work_ch, state) }
-            else if raw_tok == TOKEN_WAKER {}
-            else if has_sig_fd && raw_tok == TOKEN_SIGNAL { state.with { s => s.request_shutdown() } }
-            else if raw_tok >= TOKEN_CONN_BASE {
-                let slot_id = raw_tok - TOKEN_CONN_BASE
-                if slot_id < idle_slots.len_linear() {
-                    if std.mem.replace(mut idle_slots[slot_id], .None) is .Some(ic) {
-                        b7_poll_dereg(mut poller, ic.fd.borrow())
-                        free_slots.push(slot_id)
-                        if ev.error && !ev.readable {
-                            close_idle_conn(move ic, state)
-                        } else {
-                            let IdleConn { fd, buf, parked_ns: _ } = move ic
-                            let _ = b7_send_or_close(work_ch, ActiveConn { fd: move fd, buf: move buf }, state)
-                        }
-                    }
-                }
-            }
+            b7_reactor_handle_event(ev, listener, mut poller, work_ch, state, has_sig_fd, mut idle_slots, mut free_slots)
         }
         let now = std.sys.Clock.now()
         if now >= last_sweep_ns + 5_000_000_000u64 {
@@ -460,23 +492,10 @@ priv fn run_reactor_loop(
 
     b7_poll_dereg(mut poller, listener.borrow())
     std.sys.Net.close_quiet(move listener)
-    std.Vec.drain_with(move idle_slots) { move slot =>
-        if move slot is .Some(ic) {
-            b7_poll_dereg(mut poller, ic.fd.borrow())
-            close_idle_conn(move ic, state)
-        }
-    }
+    b7_reactor_close_idle_slots(mut poller, move idle_slots, state)
 
     let drain_deadline = std.sys.Clock.now() + state.with { s => s.config.drain_seconds } * 1_000_000_000u64
-    loop {
-        while idle_ch.try_recv() is .Ok(c) { close_active_conn(move c, state) }
-        if (state.with { s => s.active_requests.load(.Acquire) }) == 0 { break }
-        let now = std.sys.Clock.now()
-        if now >= drain_deadline { break }
-        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(drain_deadline - now, 20_000_000u64)))?; true } catch {
-            std.sys.IoError { .. } => false
-        }
-    }
+    b7_reactor_drain_active(mut poller, idle_ch, state, drain_deadline, mut events)
 }
 
 priv fn make_req_prefix() -> str needs { std.sys.Random, std.sys.Clock } {
@@ -495,15 +514,15 @@ priv fn make_req_prefix() -> str needs { std.sys.Random, std.sys.Clock } {
     out.to_str() ?? "000000000000"
 }
 
-pub fn run_proto_server(cfg: ProtoServerConfig, move eng: duckblood.engine.Engine) -> u8 needs {
+pub fn run_proto_server(config: ProtoServerConfig, move eng: duckblood.engine.Engine) -> u8 needs {
     s3fifo.ObjectStore, duckblood.engine.HostExt, std.sys.Net, std.sys.Poll,
     std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
 } {
-    let addr = match (try parse_bind_addr(cfg.host, cfg.port)) {
+    let addr = match (try parse_bind_addr(config.host, config.port)) {
         .Ok(a) => a
         .Err(_) => {
             duckblood.engine.Engine.release(move eng)
-            std.sys.Stdio.eprintln("Error: invalid listen host '${cfg.host}'")
+            std.sys.Stdio.eprintln("Error: invalid listen host '${config.host}'")
             return 1u8
         }
     }
@@ -511,11 +530,11 @@ pub fn run_proto_server(cfg: ProtoServerConfig, move eng: duckblood.engine.Engin
         .Ok(fd) => fd
         .Err(e) => {
             duckblood.engine.Engine.release(move eng)
-            std.sys.Stdio.eprintln("Error: failed to bind ${cfg.host}:${cfg.port}: ${std.text.show(e)}")
+            std.sys.Stdio.eprintln("Error: failed to bind ${config.host}:${config.port}: ${std.text.show(e)}")
             return 1u8
         }
     }
-    let bound_port = (try std.sys.Net.local_port(listener)).ok() ?? cfg.port
+    let bound_port = (try std.sys.Net.local_port(listener)).ok() ?? config.port
     let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
 
     let poller = match (try std.sys.Poll.open()) {
@@ -551,8 +570,8 @@ pub fn run_proto_server(cfg: ProtoServerConfig, move eng: duckblood.engine.Engin
         b7_poll_reg(mut poller, sfd, TOKEN_SIGNAL)
     } else { false }
 
-    let worker_count = std.num.clamp(cfg.workers, 2u64, 32u64)
-    let state = std.sync.Shared.new(ProtoServerState.new(cfg, move eng, make_req_prefix()))
+    let worker_count = std.num.clamp(config.workers, 2u64, 32u64)
+    let state = std.sync.Shared.new(ProtoServerState.new(config, move eng, make_req_prefix()))
     let work_ch: std.sync.Channel<ActiveConn> = std.sync.Channel.new(0)
     let idle_ch: std.sync.Channel<ActiveConn> = std.sync.Channel.new(0)
 
