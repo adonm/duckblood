@@ -56,11 +56,7 @@ sha256_file() {
 }
 
 file_size_bytes() {
-    if stat -c '%s' "$1" >/dev/null 2>&1; then
-        stat -c '%s' "$1"
-    else
-        stat -f '%z' "$1"
-    fi
+    wc -c < "$1" | tr -d '[:space:]'
 }
 
 deterministic_tar() {
