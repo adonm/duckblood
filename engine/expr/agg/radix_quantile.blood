@@ -1,0 +1,197 @@
+namespace engine_expr
+
+// ============================================================================
+// Bounded-Memory Out-of-Core Radix Selection for Exact MEDIAN / QUANTILE_DISC
+// ============================================================================
+// Kernel: 8-pass MSB radix selection over order-preserving f64 -> u64 keys,
+//   scanning the input slice per pass with a bounded 256-bin histogram held in
+//   std.mem.Arena scratch (no O(n) sort buffer). Row-group min/max tile bounds
+//   prune whole tiles once the active key prefix narrows.
+// Reference: DuckDB quantile_cont / quantile_disc / median semantics;
+//   IEEE-754 order-preserving bit transform (negative: ~bits, positive: bits |
+//   sign), canonical NaN mapped above +infinity, -0.0/+0.0 kept distinct and
+//   reversible.
+// Test: in-file @budget + verify.check differential tests against full sort
+//   (engine/expr/agg/radix_quantile.blood).
+
+pub const RADIX_QUANTILE_MIN_N: u64 = 256u64
+
+@derive(Copy)
+pub struct RadixTileBounds {
+    pub min_key: u64
+    pub max_key: u64
+}
+
+@inline(always)
+pub fn radix_f64_to_key(x: f64) -> u64 {
+    if std.f64.is_nan(x) { return std.u64.MAX }
+    let bits = std.f64.to_bits(x)
+    if (bits >> 63u64) != 0u64 { ~bits } else { bits | 0x8000_0000_0000_0000u64 }
+}
+
+@inline(always)
+pub fn radix_key_to_f64(k: u64) -> f64 {
+    if k == std.u64.MAX { return std.f64.from_bits(0x7FF8_0000_0000_0000u64) }
+    if (k >> 63u64) != 0u64 {
+        std.f64.from_bits(k ^ 0x8000_0000_0000_0000u64)
+    } else {
+        std.f64.from_bits(~k)
+    }
+}
+
+@inline(always)
+priv fn radix_is_neg_sign(x: f64) -> bool {
+    (std.f64.to_bits(x) >> 63u64) == 1u64
+}
+
+/// Min/max order-key bounds for one row-group tile slice (pruning metadata).
+pub fn radix_tile_bounds(vals: [f64], start: u64, end: u64) -> RadixTileBounds {
+    let (lo, hi) = simd_f64_tile_key_bounds(vals, start, end)
+    RadixTileBounds { min_key: lo, max_key: hi }
+}
+
+/// True when a tile's [min_key, max_key] cannot intersect the radix bucket
+/// at byte position `shift` covering `bucket`.
+pub fn radix_tile_prunable(t: RadixTileBounds, bucket: u64, shift: u64) -> bool {
+    let lo = bucket << shift
+    let hi = lo | ((1u64 << shift) - 1u64)
+    t.max_key < lo || t.min_key > hi
+}
+
+pub fn radix_disc_index(n: u64, q_in: f64) -> u64 {
+    if n == 0u64 { return 0u64 }
+    let p = if q_in < 0.0 { 0.0 } else if q_in > 1.0 { 1.0 } else { q_in }
+    if p <= 0.0 { return 0u64 }
+    let c = std.f64.ceil(p * n.to_f64()).to_u64()
+    if c == 0u64 { return 0u64 }
+    std.num.min(c - 1u64, n - 1u64)
+}
+
+/// Select the `k`-th smallest value (0-based, clamped) without sorting.
+pub fn radix_select_kth(nums: [f64], k_in: u64) -> f64 {
+    let n = nums.len()
+    if n == 0u64 { return std.f64.NAN }
+    if nums[0] != 0.0 && radix_count_in_range(nums, nums[0], nums[0]) == n {
+        return nums[0]
+    }
+    let tr = std.num.max(256u64, (n + 63u64) / 64u64)
+    radix_select_kth_tiled(nums, tr, k_in)
+}
+
+/// Select the `k`-th smallest value using row-group tile min/max pruning.
+pub fn radix_select_kth_tiled(nums: [f64], tile_rows_in: u64, k_in: u64) -> f64 {
+    let n = nums.len()
+    if n == 0u64 { return std.f64.NAN }
+    let k = std.num.min(k_in, n - 1u64)
+    let tr = std.num.max(1u64, tile_rows_in)
+    let ntiles = (n + tr - 1u64) / tr
+    provide { std.mem.Arena } {
+        let hist = std.slice.new<u64>(256u64, 0u64)
+        let tmin = std.slice.new<u64>(ntiles, 0u64)
+        let tmax = std.slice.new<u64>(ntiles, 0u64)
+        for ti in 0u64..ntiles {
+            let s = ti * tr
+            let e = std.num.min(n, s + tr)
+            let tb = radix_tile_bounds(nums, s, e)
+            tmin[ti] = tb.min_key
+            tmax[ti] = tb.max_key
+        }
+        let prefix: u64 = 0u64
+        let rank = k
+        let pass: u64 = 0u64
+        while pass < 8u64 {
+            let shift = 56u64 - pass * 8u64
+            let span_shift = shift + 8u64
+            let want_hi: u64 = if span_shift >= 64u64 { 0u64 } else { prefix >> span_shift }
+            for bi in 0u64..256u64 { hist[bi] = 0u64 }
+            for ti in 0u64..ntiles {
+                if pass > 0u64 && radix_tile_prunable(
+                    RadixTileBounds { min_key: tmin[ti], max_key: tmax[ti] },
+                    prefix >> span_shift,
+                    span_shift,
+                ) {
+                    continue
+                }
+                let s = ti * tr
+                let e = std.num.min(n, s + tr)
+                for idx in s..e {
+                    let key = radix_f64_to_key(nums[idx])
+                    if pass == 0u64 || (key >> span_shift) == want_hi {
+                        let b = (key >> shift) & 0xFFu64
+                        hist[b] = hist[b] + 1u64
+                    }
+                }
+            }
+            let bucket: u64 = 0u64
+            let acc: u64 = 0u64
+            while bucket < 256u64 {
+                let c = hist[bucket]
+                if acc + c > rank { break }
+                acc = acc + c
+                bucket = bucket + 1u64
+            }
+            let chosen = if bucket >= 256u64 { 255u64 } else { bucket }
+            rank = rank - acc
+            let clear_mask = ~(0xFFu64 << shift)
+            prefix = (prefix & clear_mask) | (chosen << shift)
+            pass = pass + 1u64
+        }
+        radix_key_to_f64(prefix)
+    }
+}
+
+/// Continuous quantile matching `quantile_from_sorted_f64` (clamped q).
+pub fn radix_quantile_cont(nums: [f64], q_in: f64) -> f64 {
+    let n = nums.len()
+    if n == 0u64 { return std.f64.NAN }
+    if n == 1u64 { return nums[0] }
+    let q = if q_in < 0.0 { 0.0 } else if q_in > 1.0 { 1.0 } else { q_in }
+    let pos = q * (n - 1u64).to_f64()
+    let lo_i = std.f64.floor(pos).to_u64()
+    let hi_i = std.f64.ceil(pos).to_u64()
+    let lo_r = std.num.min(lo_i, n - 1u64)
+    let hi_r = std.num.min(hi_i, n - 1u64)
+    let lo_v = radix_select_kth(nums, lo_r)
+    let hi_v = if hi_r == lo_r { lo_v } else { radix_select_kth(nums, hi_r) }
+    radix_interp(lo_v, hi_v, lo_r == hi_r, pos - lo_i.to_f64())
+}
+
+/// Continuous quantile matching `agg_cont_pick_sorted` (incl. negative/reversed q).
+pub fn radix_quantile_cont_ord(nums: [f64], q_in: f64, desc: bool) -> f64 {
+    let n = nums.len()
+    if n == 0u64 { return std.f64.NAN }
+    if n == 1u64 { return nums[0] }
+    let p = std.f64.min(q_in.abs(), 1.0)
+    let q_eff = if radix_is_neg_sign(q_in) { 1.0 - p } else { p }
+    let pos = q_eff * (n - 1u64).to_f64()
+    let lo_i = std.num.min(std.f64.floor(pos).to_u64(), n - 1u64)
+    let hi_i = std.num.min(std.f64.ceil(pos).to_u64(), n - 1u64)
+    let lo_r = if desc { n - 1u64 - lo_i } else { lo_i }
+    let hi_r = if desc { n - 1u64 - hi_i } else { hi_i }
+    let lo_v = radix_select_kth(nums, lo_r)
+    let hi_v = if hi_r == lo_r { lo_v } else { radix_select_kth(nums, hi_r) }
+    radix_interp(lo_v, hi_v, lo_r == hi_r, pos - lo_i.to_f64())
+}
+
+priv fn radix_interp(lo_v: f64, hi_v: f64, same_rank: bool, frac: f64) -> f64 {
+    if same_rank || lo_v == hi_v || frac == 0.0 { return lo_v }
+    if frac == 1.0 { return hi_v }
+    if std.f64.is_infinite(lo_v) || std.f64.is_infinite(hi_v) {
+        return (1.0 - frac) * lo_v + frac * hi_v
+    }
+    lo_v + frac * (hi_v - lo_v)
+}
+
+/// Discrete quantile matching `agg_disc_quantile_f64_value` in asc or desc order.
+pub fn radix_select_disc(nums: [f64], q_in: f64, desc: bool) -> f64 {
+    let n = nums.len()
+    if n == 0u64 { return std.f64.NAN }
+    let idx = radix_disc_index(n, q_in)
+    let rank = if desc { n - 1u64 - idx } else { idx }
+    radix_select_kth(nums, rank)
+}
+
+/// Number of values inside the closed range [lo, hi] via the SIMD eval path.
+pub fn radix_count_in_range(vals: [f64], lo: f64, hi: f64) -> u64 {
+    simd_f64_range_count(vals, lo, hi)
+}
