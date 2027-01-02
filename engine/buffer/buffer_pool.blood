@@ -1,0 +1,572 @@
+namespace engine_buffer
+
+// ============================================================================
+// Wave 41E — LeanStore/Umbra-inspired Swizzled Buffer Pool with Linear Guards
+// Kernel: BufferPool.try_pin_resident / BufferPool.pin / cooling eviction
+// Reference: LeanStore swizzled buffer pool + S3FIFO cooling queue
+// Test: buffer_pool_tests.blood, buffer_pool_verify_tests.blood
+// ============================================================================
+
+pub const BUFFER_INVALID_PAGE: u64 = std.u64.MAX
+pub const FRAME_FLAG_FREE: u8 = 0u8
+pub const FRAME_FLAG_RESIDENT: u8 = 1u8
+pub const FRAME_FLAG_DIRTY: u8 = 2u8
+pub const FRAME_FLAG_WRITING: u8 = 4u8
+pub const COOLING_STAGE_HOT: u8 = 0u8
+pub const COOLING_STAGE_WARM: u8 = 1u8
+pub const COOLING_STAGE_COOL: u8 = 2u8
+pub const COOLING_STAGE_COLD: u8 = 3u8
+
+/// Hot frame descriptor row in Structure-of-Arrays layout (`FrameTable.SoA`).
+@derive(Copy, Eq, std.SoA)
+pub struct FrameTable {
+    pub page_id: u64
+    pub epoch: u32
+    pub pin_count: u32
+    pub flags: u8
+    pub stage: u8
+    pub touches: u32
+}
+
+/// Cooling-stage metadata row in Structure-of-Arrays layout (`CoolingQueue.SoA`).
+@derive(Copy, Eq, std.SoA)
+pub struct CoolingQueue {
+    pub frame_id: u32
+    pub page_id: u64
+    pub stage: u8
+    pub ref_bit: u8
+    pub eviction_rank: u32
+}
+
+/// Per-pool false-sharing-free atomic counters (`CachePadded` padded to cache lines).
+pub struct PoolCounters {
+    pub hits: std.sync.CachePadded<u64>
+    pub misses: std.sync.CachePadded<u64>
+    pub evictions: std.sync.CachePadded<u64>
+    pub flushes: std.sync.CachePadded<u64>
+    pub swizzled_hits: std.sync.CachePadded<u64>
+    pub commits: std.sync.CachePadded<u64>
+    pub aborts: std.sync.CachePadded<u64>
+}
+
+priv fn buffer_padded_u64() -> std.sync.CachePadded<u64> {
+    std.sync.CachePadded.new(0u64)
+}
+
+priv fn buffer_counter_bump(mut c: std.sync.CachePadded<u64>) {
+    c.value += 1u64
+}
+
+priv fn buffer_counter_value(c: std.sync.CachePadded<u64>) -> u64 { c.value }
+
+priv fn buffer_counters_new() -> PoolCounters {
+    PoolCounters {
+        hits: buffer_padded_u64()
+        misses: buffer_padded_u64()
+        evictions: buffer_padded_u64()
+        flushes: buffer_padded_u64()
+        swizzled_hits: buffer_padded_u64()
+        commits: buffer_padded_u64()
+        aborts: buffer_padded_u64()
+    }
+}
+
+/// Point-in-time buffer-pool telemetry snapshot.
+@derive(Eq, Show)
+pub struct PoolStats {
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+    pub flushes: u64
+    pub swizzled_hits: u64
+    pub commits: u64
+    pub aborts: u64
+    pub resident_frames: u64
+    pub active_pins: u64
+    pub dirty_frames: u64
+    pub epoch: u64
+}
+
+/// Swizzled in-memory page frame pool backed by a pluggable `BlockDevice`.
+pub struct BufferPool {
+    pub page_size: u64
+    pub frame_count: u64
+    pub frames: FrameTable.SoA
+    pub cooling: CoolingQueue.SoA
+    pub data: Vec<u8>
+    pub page_map: Map<u64, u64>
+    pub version: VersionLock
+    pub epoch: u64
+    pub clock_hand: u64
+    pub counters: PoolCounters
+}
+
+/// Shared read pin guard; linear ownership proves every pin is released exactly once.
+pub linear struct PageGuard {
+    pub frame_id: u32
+    pub page_id: u64
+    pub epoch: u32
+}
+
+/// Exclusive dirty-tracking write pin; linear ownership proves commit/abort consumption.
+pub linear struct WritePageGuard {
+    pub frame_id: u32
+    pub page_id: u64
+    pub epoch: u32
+    pub dirty: bool
+    pub bytes_written: u64
+}
+
+pub fn BufferPool.new(frame_count: u64, page_size: u64) -> BufferPool {
+    let ps = std.num.max(page_size, 1u64)
+    let fnc = std.num.max(frame_count, 1u64)
+    let frames = FrameTable.SoA.with_capacity(fnc)
+    let cooling = CoolingQueue.SoA.with_capacity(fnc)
+    for i in 0..fnc {
+        frames.push(FrameTable {
+            page_id: BUFFER_INVALID_PAGE
+            epoch: 0u32
+            pin_count: 0u32
+            flags: FRAME_FLAG_FREE
+            stage: COOLING_STAGE_COLD
+            touches: 0u32
+        })
+        cooling.push(CoolingQueue {
+            frame_id: i.to_u32()
+            page_id: BUFFER_INVALID_PAGE
+            stage: COOLING_STAGE_COLD
+            ref_bit: 0u8
+            eviction_rank: i.to_u32()
+        })
+    }
+    BufferPool {
+        page_size: ps
+        frame_count: fnc
+        frames
+        cooling
+        data: Vec.filled(fnc * ps, 0u8)
+        page_map: Map.new()
+        version: VersionLock.new()
+        epoch: 0u64
+        clock_hand: 0u64
+        counters: buffer_counters_new()
+    }
+}
+
+priv fn buffer_lock(mut l: VersionLock) -> VersionToken {
+    loop {
+        if VersionLock.try_write_lock(mut l) is .Some(t) { return t }
+    }
+    VersionToken { seq: 0u64 }
+}
+
+priv fn buffer_frame_flags(pool: BufferPool, fid: u64) -> u8 {
+    let f = pool.frames.flags.view_of()
+    f[fid]
+}
+
+priv fn buffer_set_frame_flags(mut pool: BufferPool, fid: u64, flags: u8) {
+    let f = pool.frames.flags.view_of_mut()
+    f[fid] = flags
+}
+
+priv fn buffer_frame_pins(pool: BufferPool, fid: u64) -> u32 {
+    let p = pool.frames.pin_count.view_of()
+    p[fid]
+}
+
+priv fn buffer_set_frame_pins(mut pool: BufferPool, fid: u64, pins: u32) {
+    let p = pool.frames.pin_count.view_of_mut()
+    p[fid] = pins
+}
+
+priv fn buffer_set_frame_page(mut pool: BufferPool, fid: u64, page_id: u64, epoch: u32) {
+    let pid = pool.frames.page_id.view_of_mut()
+    let ep = pool.frames.epoch.view_of_mut()
+    pid[fid] = page_id
+    ep[fid] = epoch
+}
+
+priv fn buffer_set_cooling(mut pool: BufferPool, fid: u64, page_id: u64, stage: u8, ref_bit: u8) {
+    let st = pool.cooling.stage.view_of_mut()
+    let pid = pool.cooling.page_id.view_of_mut()
+    let rb = pool.cooling.ref_bit.view_of_mut()
+    st[fid] = stage
+    pid[fid] = page_id
+    rb[fid] = ref_bit
+    let fs = pool.frames.stage.view_of_mut()
+    fs[fid] = stage
+}
+
+priv fn buffer_frame_data_copy(pool: BufferPool, fid: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(pool.page_size)
+    let base = fid * pool.page_size
+    let dv = pool.data.view_of()
+    for i in 0..pool.page_size { out.push(dv[base + i]) }
+    out
+}
+
+priv fn buffer_frame_data_set(mut pool: BufferPool, fid: u64, bytes: [u8], offset: u64, max_len: u64) -> u64 {
+    let base = fid * pool.page_size
+    let n = std.num.min(bytes.len(), max_len)
+    let dv = pool.data.view_of_mut()
+    for i in 0..n { dv[base + offset + i] = bytes[i] }
+    n
+}
+
+@inline(always)
+pub fn BufferPool.frame_byte(pool: BufferPool, frame_id: u32, offset: u64) -> u8 {
+    if offset >= pool.page_size { return 0u8 }
+    let idx = frame_id.to_u64() * pool.page_size + offset
+    let dv = pool.data.view_of()
+    dv[idx]
+}
+
+@inline(always)
+pub fn PageGuard.frame(g: PageGuard) -> u32 { g.frame_id }
+
+@inline(always)
+pub fn PageGuard.page(g: PageGuard) -> u64 { g.page_id }
+
+@inline(always)
+pub fn WritePageGuard.page(g: WritePageGuard) -> u64 { g.page_id }
+
+@inline(always)
+pub fn WritePageGuard.is_dirty(g: WritePageGuard) -> bool { g.dirty }
+
+/// Latch-free optimistic metadata read validation (retries only on version change).
+pub fn BufferPool.lookup_page_optimistic(pool: BufferPool, page_id: u64) -> Option<u64> {
+    let attempts: u64 = 0u64
+    while attempts < 64u64 {
+        let t = VersionLock.read_begin(pool.version)
+        let observed = pool.page_map.get_view(page_id)
+        if VersionLock.validate(pool.version, t) {
+            match observed {
+                .Some(fid) => return .Some(fid)
+                .None => return .None
+            }
+        }
+        attempts += 1u64
+    }
+    .None
+}
+
+/// Pin a resident frame without device I/O and with zero heap allocations.
+pub fn BufferPool.try_pin_resident(mut pool: BufferPool, page_id: u64) -> Option<PageGuard> {
+    let tok = buffer_lock(mut pool.version)
+    let .Some(fid_v) = pool.page_map.get_view(page_id) else {
+        VersionLock.unlock_write(mut pool.version, tok)
+        return .None
+    }
+    let fid = fid_v
+    if fid >= pool.frame_count || (buffer_frame_flags(pool, fid) & FRAME_FLAG_RESIDENT) == 0u8 {
+        VersionLock.unlock_write(mut pool.version, tok)
+        return .None
+    }
+    let fep = pool.frames.epoch.view_of()
+    let epoch = fep[fid]
+    let pins = buffer_frame_pins(pool, fid)
+    buffer_set_frame_pins(mut pool, fid, pins + 1u32)
+    let touches = pool.frames.touches.view_of()
+    let ntouch = touches[fid] + 1u32
+    let tp = pool.frames.touches.view_of_mut()
+    tp[fid] = ntouch
+    buffer_set_cooling(mut pool, fid, page_id, COOLING_STAGE_HOT, 1u8)
+    let _ = buffer_counter_bump(mut pool.counters.hits)
+    VersionLock.unlock_write(mut pool.version, tok)
+    .Some(PageGuard { frame_id: fid.to_u32(), page_id, epoch })
+}
+
+/// Pick a victim frame: first free frame, else lowest cooling-stage unpinned frame.
+pub fn BufferPool.select_victim(pool: BufferPool) -> Option<u64> {
+    let free: Option<u64> = .None
+    for i in 0..pool.frame_count {
+        if (buffer_frame_flags(pool, i) & FRAME_FLAG_RESIDENT) == 0u8 {
+            free = .Some(i)
+            break
+        }
+    }
+    if free is .Some(_) { return free }
+    let best: Option<u64> = .None
+    let best_stage: u8 = 255u8
+    let stages = pool.cooling.stage.view_of()
+    for i in 0..pool.frame_count {
+        let flags = buffer_frame_flags(pool, i)
+        let pins = buffer_frame_pins(pool, i)
+        if pins != 0u32 || (flags & FRAME_FLAG_WRITING) != 0u8 { continue }
+        let st = stages[i]
+        if best is .None || st < best_stage {
+            best = .Some(i)
+            best_stage = st
+        }
+    }
+    best
+}
+
+/// Flush a dirty frame to the backing device and clear its dirty bit.
+pub fn BufferPool.flush_frame(mut pool: BufferPool, fid: u64) -> () needs { BlockDevice } fails { DeviceError } {
+    if fid >= pool.frame_count { fail .OutOfBounds }
+    let flags = buffer_frame_flags(pool, fid)
+    if (flags & FRAME_FLAG_DIRTY) == 0u8 { return }
+    let pid_v = pool.frames.page_id.view_of()
+    let page_id = pid_v[fid]
+    if page_id == BUFFER_INVALID_PAGE { return }
+    let bytes = buffer_frame_data_copy(pool, fid)
+    BlockDevice.write_page(page_id, bytes.view_of())?
+    let tok = buffer_lock(mut pool.version)
+    let cur = buffer_frame_flags(pool, fid)
+    buffer_set_frame_flags(mut pool, fid, cur & ~FRAME_FLAG_DIRTY)
+    let _ = buffer_counter_bump(mut pool.counters.flushes)
+    VersionLock.unlock_write(mut pool.version, tok)
+}
+
+/// Install a page cleanly into a free or evictable frame without device I/O.
+pub fn BufferPool.install_page(mut pool: BufferPool, page_id: u64, data: [u8]) -> bool {
+    if data.len() != pool.page_size { return false }
+    let tok = buffer_lock(mut pool.version)
+    let .Some(fid) = BufferPool.select_victim(pool) else {
+        VersionLock.unlock_write(mut pool.version, tok)
+        return false
+    }
+    let cur_flags = buffer_frame_flags(pool, fid)
+    if (cur_flags & FRAME_FLAG_RESIDENT) != 0u8 {
+        if (cur_flags & FRAME_FLAG_DIRTY) != 0u8 {
+            VersionLock.unlock_write(mut pool.version, tok)
+            return false
+        }
+        let old_pid = pool.frames.page_id.view_of()[fid]
+        if (try_ignore(pool.page_map.remove(old_pid))).is_some() {}
+    }
+    pool.epoch = (pool.epoch + 1u64) & PAGE_REF_MAX_EPOCH
+    let ep = pool.epoch.to_u32()
+    buffer_set_frame_page(mut pool, fid, page_id, ep)
+    buffer_set_frame_pins(mut pool, fid, 0u32)
+    buffer_set_frame_flags(mut pool, fid, FRAME_FLAG_RESIDENT)
+    let tp = pool.frames.touches.view_of_mut()
+    tp[fid] = 0u32
+    let _ = buffer_frame_data_set(mut pool, fid, data, 0u64, pool.page_size)
+    buffer_set_cooling(mut pool, fid, page_id, COOLING_STAGE_COOL, 0u8)
+    pool.page_map.insert(page_id, fid)
+    VersionLock.unlock_write(mut pool.version, tok)
+    true
+}
+
+priv fn try_ignore<T>(_v: T) -> Option<T> { .None }
+
+/// Pin a page, loading it from `BlockDevice` on a miss and flushing dirty victims.
+pub fn BufferPool.pin(mut pool: BufferPool, page_id: u64) -> PageGuard needs { BlockDevice } fails { DeviceError } {
+    let page_count = BlockDevice.page_count()
+    if page_id >= page_count { fail .OutOfBounds }
+    if pool.try_pin_resident(page_id) is .Some(g) { return g }
+    let _ = buffer_counter_bump(mut pool.counters.misses)
+
+    // Select and prepare a victim under the metadata latch.
+    let tok = buffer_lock(mut pool.version)
+    let .Some(fid) = BufferPool.select_victim(pool) else {
+        VersionLock.unlock_write(mut pool.version, tok)
+        fail .Backpressure
+    }
+    let cur_flags = buffer_frame_flags(pool, fid)
+    let resident = (cur_flags & FRAME_FLAG_RESIDENT) != 0u8
+    let dirty = (cur_flags & FRAME_FLAG_DIRTY) != 0u8
+    let old_pid = pool.frames.page_id.view_of()[fid]
+    if resident {
+        let _ = buffer_counter_bump(mut pool.counters.evictions)
+        pool.clock_hand = (fid + 1u64) % pool.frame_count
+    }
+    let page_bytes = if dirty { buffer_frame_data_copy(pool, fid) } else { Vec.filled(pool.page_size, 0u8) }
+    VersionLock.unlock_write(mut pool.version, tok)
+
+    if dirty && resident {
+        BlockDevice.write_page(old_pid, page_bytes.view_of())?
+        let _ = buffer_counter_bump(mut pool.counters.flushes)
+    }
+
+    let loaded = BlockDevice.read_page(page_id)?
+    let tok2 = buffer_lock(mut pool.version)
+    if resident {
+        let _ = try_ignore(pool.page_map.remove(old_pid))
+    }
+    pool.epoch = (pool.epoch + 1u64) & PAGE_REF_MAX_EPOCH
+    let ep = pool.epoch.to_u32()
+    buffer_set_frame_page(mut pool, fid, page_id, ep)
+    buffer_set_frame_pins(mut pool, fid, 1u32)
+    buffer_set_frame_flags(mut pool, fid, FRAME_FLAG_RESIDENT)
+    let tp = pool.frames.touches.view_of_mut()
+    tp[fid] = 1u32
+    let _ = buffer_frame_data_set(mut pool, fid, loaded.view_of(), 0u64, pool.page_size)
+    buffer_set_cooling(mut pool, fid, page_id, COOLING_STAGE_HOT, 1u8)
+    pool.page_map.insert(page_id, fid)
+    VersionLock.unlock_write(mut pool.version, tok2)
+    PageGuard { frame_id: fid.to_u32(), page_id, epoch: ep }
+}
+
+/// Release a shared read pin; linear guard is consumed exactly once.
+pub fn PageGuard.release(move g: PageGuard, mut pool: BufferPool) {
+    let PageGuard { frame_id, .. } = move g
+    let fid = frame_id.to_u64()
+    if fid >= pool.frame_count { return }
+    let tok = buffer_lock(mut pool.version)
+    let pins = buffer_frame_pins(pool, fid)
+    if pins > 0u32 { buffer_set_frame_pins(mut pool, fid, pins - 1u32) }
+    if pins <= 1u32 {
+        let touches = pool.frames.touches.view_of()[fid]
+        let stage = if touches > 1u32 { COOLING_STAGE_WARM } else { COOLING_STAGE_COOL }
+        let pid = pool.frames.page_id.view_of()[fid]
+        buffer_set_cooling(mut pool, fid, pid, stage, 0u8)
+    }
+    VersionLock.unlock_write(mut pool.version, tok)
+}
+
+/// Acquire an exclusive dirty-tracking write pin for `page_id`.
+pub fn BufferPool.pin_write(mut pool: BufferPool, page_id: u64) -> WritePageGuard needs { BlockDevice } fails { DeviceError } {
+    let pg = pool.pin(page_id)?
+    let PageGuard { frame_id, page_id: pid, epoch } = move pg
+    let tok = buffer_lock(mut pool.version)
+    let fid = frame_id.to_u64()
+    let flags = buffer_frame_flags(pool, fid)
+    buffer_set_frame_flags(mut pool, fid, flags | FRAME_FLAG_WRITING)
+    buffer_set_cooling(mut pool, fid, pid, COOLING_STAGE_HOT, 1u8)
+    VersionLock.unlock_write(mut pool.version, tok)
+    WritePageGuard { frame_id, page_id: pid, epoch, dirty: false, bytes_written: 0u64 }
+}
+
+/// Copy bytes into the pinned frame at `offset` and mark the guard dirty.
+pub fn WritePageGuard.write_bytes(mut g: WritePageGuard, mut pool: BufferPool, offset: u64, bytes: [u8]) -> bool {
+    let fid = g.frame_id.to_u64()
+    if fid >= pool.frame_count || offset > pool.page_size || bytes.len() > pool.page_size - offset { return false }
+    let n = buffer_frame_data_set(mut pool, fid, bytes, offset, bytes.len())
+    g.bytes_written += n
+    if n > 0u64 { g.dirty = true }
+    true
+}
+
+/// Commit dirty frame bytes write-back (marks frame dirty) and release the exclusive pin.
+pub fn WritePageGuard.commit(move g: WritePageGuard, mut pool: BufferPool) {
+    let WritePageGuard { frame_id, page_id, epoch: _, dirty, bytes_written: _ } = move g
+    let fid = frame_id.to_u64()
+    if fid >= pool.frame_count { return }
+    let tok = buffer_lock(mut pool.version)
+    let cur = buffer_frame_flags(pool, fid)
+    let next_flags = if dirty {
+        (cur | FRAME_FLAG_RESIDENT | FRAME_FLAG_DIRTY) & ~FRAME_FLAG_WRITING
+    } else {
+        (cur | FRAME_FLAG_RESIDENT) & ~(FRAME_FLAG_WRITING | FRAME_FLAG_DIRTY)
+    }
+    buffer_set_frame_flags(mut pool, fid, next_flags)
+    let pins = buffer_frame_pins(pool, fid)
+    if pins > 0u32 { buffer_set_frame_pins(mut pool, fid, pins - 1u32) }
+    if dirty { let _ = buffer_counter_bump(mut pool.counters.commits) }
+    buffer_set_cooling(mut pool, fid, page_id, COOLING_STAGE_WARM, 0u8)
+    VersionLock.unlock_write(mut pool.version, tok)
+}
+
+priv fn buffer_abort_guard(mut pool: BufferPool, fid: u64, page_id: u64) {
+    let tok = buffer_lock(mut pool.version)
+    let _ = try_ignore(pool.page_map.remove(page_id))
+    buffer_set_frame_flags(mut pool, fid, FRAME_FLAG_FREE)
+    buffer_set_frame_pins(mut pool, fid, 0u32)
+    buffer_set_frame_page(mut pool, fid, BUFFER_INVALID_PAGE, 0u32)
+    buffer_set_cooling(mut pool, fid, BUFFER_INVALID_PAGE, COOLING_STAGE_COLD, 0u8)
+    let _ = buffer_counter_bump(mut pool.counters.aborts)
+    VersionLock.unlock_write(mut pool.version, tok)
+}
+
+/// Discard uncommitted write bytes, invalidate the frame, and release the pin.
+pub fn WritePageGuard.abort(move g: WritePageGuard, mut pool: BufferPool) {
+    let WritePageGuard { frame_id, page_id, .. } = move g
+    let fid = frame_id.to_u64()
+    if fid >= pool.frame_count { return }
+    buffer_abort_guard(mut pool, fid, page_id)
+}
+
+/// Resolve a swizzled `PageRef` against resident frames, counting swizzled hits.
+pub fn BufferPool.resolve_swizzled(mut pool: BufferPool, r: PageRef) -> Option<u64> {
+    let .Some(fidx) = r.frame_index() else { return .None }
+    if fidx >= pool.frame_count { return .None }
+    if (buffer_frame_flags(pool, fidx) & FRAME_FLAG_RESIDENT) == 0u8 { return .None }
+    let fep = pool.frames.epoch.view_of()
+    let frame_epoch = fep[fidx]
+    if (frame_epoch.to_u64() & PAGE_REF_EPOCH_MASK) != r.epoch() { return .None }
+    let _ = buffer_counter_bump(mut pool.counters.swizzled_hits)
+    .Some(fidx)
+}
+
+/// Produce a swizzled `PageRef` for a currently resident page.
+pub fn BufferPool.swizzle_page(pool: BufferPool, page_id: u64) -> Option<PageRef> {
+    let .Some(fid) = pool.lookup_page_optimistic(page_id) else { return .None }
+    let fep = pool.frames.epoch.view_of()
+    PageRef.swizzled(fid, fep[fid].to_u64())
+}
+
+/// Release a frame without device I/O (used by model traces and clean eviction).
+pub fn BufferPool.evict_clean_frame(mut pool: BufferPool, fid: u64) -> bool {
+    if fid >= pool.frame_count { return false }
+    if buffer_frame_pins(pool, fid) != 0u32 { return false }
+    let flags = buffer_frame_flags(pool, fid)
+    if (flags & FRAME_FLAG_DIRTY) != 0u8 || (flags & FRAME_FLAG_WRITING) != 0u8 { return false }
+    let tok = buffer_lock(mut pool.version)
+    if (flags & FRAME_FLAG_RESIDENT) != 0u8 {
+        let old_pid = pool.frames.page_id.view_of()[fid]
+        let _ = try_ignore(pool.page_map.remove(old_pid))
+    }
+    buffer_set_frame_flags(mut pool, fid, FRAME_FLAG_FREE)
+    buffer_set_frame_page(mut pool, fid, BUFFER_INVALID_PAGE, 0u32)
+    buffer_set_cooling(mut pool, fid, BUFFER_INVALID_PAGE, COOLING_STAGE_COLD, 0u8)
+    let _ = buffer_counter_bump(mut pool.counters.evictions)
+    VersionLock.unlock_write(mut pool.version, tok)
+    true
+}
+
+
+pub fn BufferPool.frame_stage(pool: BufferPool, frame_id: u32) -> u8 {
+    let stages = pool.frames.stage.view_of()
+    let fid = frame_id.to_u64()
+    if fid >= pool.frame_count { return COOLING_STAGE_COLD }
+    stages[fid]
+}
+
+
+/// Drop a clean, unpinned resident page from the pool (rollback helper).
+pub fn BufferPool.drop_page(mut pool: BufferPool, page_id: u64) -> bool {
+    let .Some(fid) = BufferPool.lookup_page_optimistic(pool, page_id) else { return false }
+    BufferPool.evict_clean_frame(mut pool, fid)
+}
+
+pub fn BufferPool.active_pins(pool: BufferPool) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..pool.frame_count { total += buffer_frame_pins(pool, i).to_u64() }
+    total
+}
+
+pub fn BufferPool.resident_pages(pool: BufferPool) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..pool.frame_count {
+        if (buffer_frame_flags(pool, i) & FRAME_FLAG_RESIDENT) != 0u8 { total += 1u64 }
+    }
+    total
+}
+
+pub fn BufferPool.dirty_pages(pool: BufferPool) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..pool.frame_count {
+        if (buffer_frame_flags(pool, i) & FRAME_FLAG_DIRTY) != 0u8 { total += 1u64 }
+    }
+    total
+}
+
+pub fn BufferPool.snapshot(pool: BufferPool) -> PoolStats {
+    PoolStats {
+        hits: buffer_counter_value(pool.counters.hits)
+        misses: buffer_counter_value(pool.counters.misses)
+        evictions: buffer_counter_value(pool.counters.evictions)
+        flushes: buffer_counter_value(pool.counters.flushes)
+        swizzled_hits: buffer_counter_value(pool.counters.swizzled_hits)
+        commits: buffer_counter_value(pool.counters.commits)
+        aborts: buffer_counter_value(pool.counters.aborts)
+        resident_frames: pool.resident_pages()
+        active_pins: pool.active_pins()
+        dirty_frames: pool.dirty_pages()
+        epoch: pool.epoch
+    }
+}

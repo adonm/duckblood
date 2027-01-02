@@ -1,0 +1,297 @@
+namespace engine_core
+
+// ============================================================================
+// Wave 41E — Async/Batched Spill Queue v2, Linear Memory/Batch Guards, and
+// Poll/Uring Readiness Abstraction (SimNvme-backed fault verification)
+// Kernel: SpillAsyncQueue.enqueue / SpillBatchGuard.commit
+// Reference: Wave 39B deterministic spill fault matrix + io_uring/poll readiness
+// Test: spill_async_verify_tests.blood, spill_async_tests.blood
+// ============================================================================
+
+/// Spill async failure taxonomy wrapping device faults and queue/memory limits.
+@derive(Eq, Copy, Show)
+pub enum SpillAsyncError {
+    Device(engine_buffer.DeviceError)
+    BatchMissing
+}
+
+/// Readiness backend selector for batched spill flushes.
+@derive(Eq, Copy, Show)
+pub enum SpillReadyBackend {
+    Poll
+    Uring
+}
+
+/// Linear operator-memory reservation; consumed exactly once by release.
+pub linear struct MemoryReservation {
+    pub bytes: u64
+}
+
+/// Linear in-flight spill batch ownership; consumed by commit or abort.
+pub linear struct SpillBatchGuard {
+    pub batch_id: u64
+    pub rows: u64
+    pub bytes: u64
+    pub reservation: MemoryReservation
+}
+
+priv struct SpillBatch {
+    pub id: u64
+    pub rows: u64
+    pub bytes: u64
+    pub payload: Vec<u8>
+}
+
+/// Point-in-time async spill queue telemetry.
+@derive(Eq, Copy, Show)
+pub struct SpillQueueStats {
+    pub enqueued: u64
+    pub committed: u64
+    pub aborted: u64
+    pub backpressure_hits: u64
+    pub poll_waits: u64
+    pub device_errors: u64
+    pub bytes_in_flight: u64
+    pub bytes_committed: u64
+}
+
+/// Batched async spill queue with linear batch guards and bounded memory admission.
+pub struct SpillAsyncQueue {
+    pub batches: Vec<SpillBatch>
+    pub next_id: u64
+    pub max_batches: u64
+    pub max_bytes: u64
+    pub ready_backend: SpillReadyBackend
+    pub enqueued: u64
+    pub committed: u64
+    pub aborted: u64
+    pub backpressure_hits: u64
+    pub poll_waits: u64
+    pub device_errors: u64
+    pub bytes_in_flight: u64
+    pub bytes_committed: u64
+}
+
+/// Acquire a linear reservation against the engine memory pool.
+pub fn MemoryReservation.acquire(
+    pool: MemoryPool,
+    bytes: u64,
+) -> Option<MemoryReservation> {
+    match pool.try_reserve_operator(bytes) {
+        .Granted => .Some(MemoryReservation { bytes })
+        .ShrinkCache { target_cache_bytes: _ } => .None
+        .NeedSpill => .None
+        .Exceeded => .None
+    }
+}
+
+/// Release a linear reservation back to the memory pool, returning its byte count.
+pub fn MemoryReservation.release(move r: MemoryReservation, pool: MemoryPool) -> u64 {
+    let MemoryReservation { bytes, .. } = move r
+    pool.release_operator(bytes)
+    bytes
+}
+
+@inline(always)
+pub fn SpillBatchGuard.id(g: SpillBatchGuard) -> u64 { g.batch_id }
+
+@inline(always)
+pub fn SpillBatchGuard.rows(g: SpillBatchGuard) -> u64 { g.rows }
+
+@inline(always)
+pub fn SpillBatchGuard.bytes(g: SpillBatchGuard) -> u64 { g.bytes }
+
+pub fn SpillAsyncQueue.new(
+    max_batches: u64,
+    max_bytes: u64,
+    ready_backend: SpillReadyBackend,
+) -> SpillAsyncQueue {
+    SpillAsyncQueue {
+        batches: []
+        next_id: 1u64
+        max_batches
+        max_bytes
+        ready_backend
+        enqueued: 0u64
+        committed: 0u64
+        aborted: 0u64
+        backpressure_hits: 0u64
+        poll_waits: 0u64
+        device_errors: 0u64
+        bytes_in_flight: 0u64
+        bytes_committed: 0u64
+    }
+}
+
+pub fn SpillAsyncQueue.stats(q: SpillAsyncQueue) -> SpillQueueStats {
+    SpillQueueStats {
+        enqueued: q.enqueued
+        committed: q.committed
+        aborted: q.aborted
+        backpressure_hits: q.backpressure_hits
+        poll_waits: q.poll_waits
+        device_errors: q.device_errors
+        bytes_in_flight: q.bytes_in_flight
+        bytes_committed: q.bytes_committed
+    }
+}
+
+pub fn SpillAsyncQueue.in_flight(q: SpillAsyncQueue) -> u64 { q.batches.len() }
+
+priv fn spill_async_copy_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0..data.len() { out.push(data[i]) }
+    out
+}
+
+priv fn spill_async_find(q: SpillAsyncQueue, batch_id: u64) -> Option<u64> {
+    for i in 0..q.batches.len() {
+        if q.batches[i].id == batch_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Admit a spill batch with linear memory reservation; returns None on backpressure.
+pub fn SpillAsyncQueue.enqueue(
+    mut q: SpillAsyncQueue,
+    pool: MemoryPool,
+    rows: u64,
+    payload: [u8],
+) -> Option<SpillBatchGuard> {
+    if q.batches.len() >= q.max_batches
+        || payload.len() > q.max_bytes
+        || q.bytes_in_flight + payload.len() > q.max_bytes
+    {
+        q.backpressure_hits += 1u64
+        return .None
+    }
+    let batch_id = q.next_id
+    let .Some(reservation) = MemoryReservation.acquire(pool, payload.len()) else {
+        q.backpressure_hits += 1u64
+        return .None
+    }
+    let body = spill_async_copy_bytes(payload)
+    q.batches.push(SpillBatch { id: batch_id, rows, bytes: payload.len(), payload: move body })
+    q.next_id += 1u64
+    q.enqueued += 1u64
+    q.bytes_in_flight += payload.len()
+    .Some(SpillBatchGuard {
+        batch_id
+        rows
+        bytes: payload.len()
+        reservation
+    })
+}
+
+priv fn spill_async_write_stable(
+    mut q: SpillAsyncQueue,
+    slot: u64,
+    payload: Vec<u8>,
+) -> () needs { engine_buffer.BlockDevice } fails { SpillAsyncError } {
+    errdefer { q.device_errors += 1u64 }
+    let res: Result<bool, engine_buffer.DeviceError> = try {
+        engine_buffer.BlockDevice.write_page(slot, payload.view_of())?
+        engine_buffer.BlockDevice.sync(.Stable)?
+        Result<bool, engine_buffer.DeviceError>.Ok(true)
+    } catch {
+        e => Result<bool, engine_buffer.DeviceError>.Err(e)
+    }
+    match move res {
+        .Ok(_) => {}
+        .Err(e) => fail .Device(e)
+    }
+}
+
+/// Commit an in-flight spill batch to a durable SimNvme slot and release memory.
+pub fn SpillBatchGuard.commit(
+    move g: SpillBatchGuard,
+    mut q: SpillAsyncQueue,
+    pool: MemoryPool,
+    device_slot: u64,
+) -> u64 needs { engine_buffer.BlockDevice } fails { SpillAsyncError } {
+    let SpillBatchGuard { batch_id, rows, bytes, reservation } = move g
+    let .Some(idx) = spill_async_find(q, batch_id) else {
+        let _ = MemoryReservation.release(move reservation, pool)
+        q.aborted += 1u64
+        fail .BatchMissing
+    }
+    let payload = spill_async_copy_bytes(q.batches[idx].payload.view_of())
+    let write_res = try spill_async_write_stable(mut q, device_slot, payload)
+    match move write_res {
+        .Ok(_) => {
+            let _ = q.batches.try_remove(idx)
+            let _ = MemoryReservation.release(move reservation, pool)
+            q.bytes_in_flight -= bytes
+            q.bytes_committed += bytes
+            q.committed += 1u64
+            rows
+        }
+        .Err(e) => {
+            let _ = q.batches.try_remove(idx)
+            let _ = MemoryReservation.release(move reservation, pool)
+            q.bytes_in_flight -= bytes
+            q.aborted += 1u64
+            fail e
+        }
+    }
+}
+
+/// Abort an in-flight spill batch, removing it and releasing its linear reservation.
+pub fn SpillBatchGuard.abort(
+    move g: SpillBatchGuard,
+    mut q: SpillAsyncQueue,
+    pool: MemoryPool,
+) -> u64 {
+    let SpillBatchGuard { batch_id, rows: _, bytes, reservation } = move g
+    if spill_async_find(q, batch_id) is .Some(idx) {
+        let _ = q.batches.try_remove(idx)
+    }
+    let _ = MemoryReservation.release(move reservation, pool)
+    q.bytes_in_flight -= bytes
+    q.aborted += 1u64
+    bytes
+}
+
+/// Uring CQE batch continuation flag helper (same readiness contract as Poll).
+@inline(always)
+pub fn spill_uring_batch_continue(cqe_flags: u32) -> bool {
+    (cqe_flags & std.sys.URING_CQE_F_MORE) != 0u32
+}
+
+/// Extract the readiness token from a PollEvent for either backend.
+@inline(always)
+pub fn spill_ready_token(backend: SpillReadyBackend, ev: std.sys.PollEvent) -> u64 {
+    match backend {
+        .Poll => ev.token.raw
+        .Uring => ev.token.raw
+    }
+}
+
+/// Wait for registered batch-completion readiness on the active backend queue.
+pub fn spill_await_batch(
+    backend: SpillReadyBackend,
+    mut poller: std.sys.Poller,
+    fd: i32,
+    token_raw: u64,
+    timeout_ns: Option<u64>,
+    mut out: Vec<std.sys.PollEvent>,
+) -> u64 needs { std.sys.Poll } fails { std.sys.IoError } {
+    let _ = backend
+    let _ = fd
+    let _ = token_raw
+    std.sys.Poll.wait(mut poller, mut out, timeout_ns)?
+}
+
+/// Poll the spill readiness queue for a completed batch; records wait telemetry.
+pub fn SpillAsyncQueue.poll_ready(
+    mut q: SpillAsyncQueue,
+    mut poller: std.sys.Poller,
+    fd: i32,
+    token_raw: u64,
+    timeout_ns: Option<u64>,
+    mut out: Vec<std.sys.PollEvent>,
+) -> u64 needs { std.sys.Poll } fails { std.sys.IoError } {
+    let n = spill_await_batch(q.ready_backend, mut poller, fd, token_raw, timeout_ns, mut out)?
+    q.poll_waits += 1u64
+    n
+}
