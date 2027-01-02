@@ -1,7 +1,7 @@
 # DuckBlood Benchmarks & Conformance
 
 - **Historical microbenchmarks (Sections 1–3):** Measured on **Intel Core Ultra X7 358H** (16 cores, Linux `x86_64`) against official **DuckDB `v2.0.1 (Cyanoptera)`** and **`geoparquet-io` (`gpio`) `v1.8.0`** (preserved from `v0.3`–`v0.8` runs; Wave 37 refreshes steady-state OLAP parity via `blood bench`, `blood profile`, and `xtask bench-gate`).
-- **Conformance scoreboard (Section 4):** Machine-verified **Wave 40 (`422559f`, Blood `v0.0.30`)** results from [`baselines/wave-history.json`](baselines/wave-history.json) and [`baselines/slt/`](baselines/slt/).
+- **Conformance scoreboard (Section 4):** Machine-verified **Wave 41 (`e129d24`, Blood `v0.0.30`)** results from [`baselines/wave-history.json`](baselines/wave-history.json) and [`baselines/slt/`](baselines/slt/).
 
 ## How to Reproduce (Blood `v0.0.30`)
 
@@ -131,13 +131,13 @@ DuckBlood completes the 5-query HTTP session **3.32× faster** with **5× fewer 
 
 ---
 
-## 4. Conformance & Live Service Verification (Wave 40 — `422559f`)
+## 4. Conformance & Live Service Verification (Wave 41 — `e129d24`)
 
-- **All 19 Upstream DuckDB Core & Extension SLT Suites (`just ext-sweep`, Blood `v0.0.30`):** **8,143 / 11,769 PASS (+7 net assertions vs Wave 39: `core-sql` +3, `ducklake` +4)** (**93.66% assertions**, **80.46% runnable**, **13 of 19 suites at 100% runnable**, **0 crashes**, **0 timeouts**, **0 regressions**). With local harnesses (`--enable-local-harnesses`): **8,531+ / 11,769 PASS** — `iceberg` **427/1,202** (467 skip, 88.22% asserts), `httpfs` **103/116** (5 skip), `aws` **53/93** (36 skip). Source of truth: [`baselines/wave-history.json`](baselines/wave-history.json) and [`baselines/slt/*.json`](baselines/slt/).
-- **Wave 40 Pinned-Core OLAP Perf (`xtask bench-versus`, 15 rounds, cores 0–3, 4 threads, THP, `422559f` vs Wave 39 base vs DuckDB v2.0.1):** **+7.2% geomean faster** than Wave 39 base (6/8 faster, 8/8 result parity) and **2.8×–6.3× faster than DuckDB v2.0.1** while cutting **−149,993 LOC (−23.95%)** and shrinking the release binary **−7.2%** (68.8 MB → 63.8 MB): `agg_i64_low_card_500k` **15.5 ms** (**1.10×** W39 / 0.36× DuckDB), `agg_i64_high_card_300k` **12.6 ms** (**1.03×** / 0.19×), `agg_i64_runs_500k` **15.3 ms** (**1.08×** / 0.27×), `agg_case_filter_500k` **17.0 ms** (**1.01×** / 0.32×), `join_i64_200kx50k` **11.8 ms** (**1.30×** / 0.20×), `join_selective_400kx5k` **9.6 ms** (0.95× / 0.23×), `topn_i64_500k` **14.9 ms** (0.97× / 0.32×), `window_200k` **13.2 ms** (**1.14×** / 0.16×).
+- **All 19 Upstream DuckDB Core & Extension SLT Suites (`just ext-sweep`, Blood `v0.0.30`):** **8,191 / 11,769 PASS (+48 vs Wave 40: `core-sql` +24, `ducklake` +22, `iceberg` +2)** (**93.84% assertions**, **80.93% runnable**, **13 of 19 suites at 100% runnable**, **0 crashes**, **0 timeouts**, **0 regressions**). With local harnesses (`--enable-local-harnesses`, powered by **`blood-floci v0.6.0`** strict SigV4 + `--iceberg-mock`): **8,581 / 11,769 PASS** — `iceberg` **430/1,202** (467 skip, 88.4% asserts), `httpfs` **103/116** (5 skip, 99.6% asserts), `aws` **53/93** (36 skip, 87.0% asserts). Source of truth: [`baselines/wave-history.json`](baselines/wave-history.json) and [`baselines/slt/*.json`](baselines/slt/).
+- **Wave 41 Pinned-Core OLAP Perf (`xtask bench-versus`, 5 rounds, cores 0–3, 4 threads, THP, `e129d24` vs DuckDB v2.0.1):** **8/8 result parity** and **2.6×–5.6× faster than DuckDB v2.0.1** (`0.18×–0.38×`, release binary **64.3 MB** linking `libc.so.6` + `libm.so.6` only): `agg_i64_low_card_500k` **19.6 ms** (0.38× DuckDB), `agg_i64_high_card_300k` **12.2 ms** (0.23×), `agg_i64_runs_500k` **12.3 ms** (0.27×), `agg_case_filter_500k` **12.9 ms** (0.26×), `join_i64_200kx50k` **10.9 ms** (0.21×), `join_selective_400kx5k` **7.7 ms** (0.18×), `topn_i64_500k` **13.0 ms** (0.29×), `window_200k` **12.7 ms** (0.20×).
 - **Track 37H OLAP Perf (`xtask bench-gate`, warm ABBA, SF=1, 4 threads, cores 0–3, `605729a`):** **14/14 faster** vs Wave 36 base (`tpch_q1` **4.45×**, `tpch_q3` **21.76×**, `tpch_q6` **7.16×**, `tpch_q12` **16.28×**, `cb_str_groupby` **1.74×**, `cb_str_filter_topn` **5.14×** [0.99× DuckDB], `cb_count_distinct` **6.86×** [0.61× DuckDB], H2O **1.24×–1.70×**, Parquet **1.18×–1.63×**, TPC-H RSS **−800 MiB**).
 
-| Suite | Pass / Total | Skip | Fail | Timeout | Assert % | Runnable % | Delta vs W37 |
+| Suite | Pass / Total | Skip | Fail | Timeout | Assert % | Runnable % | Delta vs W40 |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `core-geoparquet` | **9 / 9** | 0 | 0 | 0 | 100.00% | **100.00%** | +0 |
 | `spatial` | **159 / 159** | 0 | 0 | 0 | 100.00% | **100.00%** | +0 |
@@ -152,16 +152,16 @@ DuckBlood completes the 5-query HTTP session **3.32× faster** with **5× fewer 
 | `core-extension` | **33 / 44** | 11 | 0 | 0 | 100.00% | **100.00%** | +0 |
 | `sqlite` | **87 / 136** | 49 | 0 | 0 | 100.00% | **100.00%** | +0 |
 | `postgres` | **11 / 239** | 228 | 0 | 0 | 100.00% | **100.00%** | +0 |
-| `core-parquet` | **135 / 136** | 0 | 1 | 0 | 99.96% | 99.26% | +1 |
-| `aws` | **39 / 93** *(53 live)* | 51 | 3 | 0 | 84.61% | 92.86% | +0 *(+14 live)* |
-| `core-sql` | **5,482 / 6,156** | 39 | 635 | 0 | 98.18% | 89.62% | +47 |
-| `httpfs` | **45 / 116** *(103 live)* | 43 | 28 | 0 | 90.06% | 61.64% | +0 *(+58 live)* |
-| `ducklake` | **850 / 2,247** | 218 | 1,179 | 0 | 85.60% | 41.89% | +100 *(+4 asserts W40)* |
-| `iceberg` | **110 / 1,202** *(427 live)* | 960 | 132 | 0 | 81.89% | 45.45% | +22 *(+339 live)* |
-| **ALL 19 SUITES** | **8,143 / 11,769** *(8,531+ live)* | **1,648** | **1,978** | **0** | **93.66%** | **80.46%** | **+170** *(+7 asserts W40)* |
+| `core-parquet` | **135 / 136** | 0 | 1 | 0 | 99.96% | 99.26% | +0 |
+| `aws` | **39 / 93** *(53 live)* | 51 | 3 | 0 | 84.61% | 92.86% | +0 |
+| `core-sql` | **5,506 / 6,156** | 39 | 611 | 0 | **98.30%** | **90.01%** | **+24** |
+| `httpfs` | **45 / 116** *(103 live)* | 43 | 28 | 0 | 90.06% | 61.64% | +0 |
+| `ducklake` | **872 / 2,247** | 218 | 1,157 | 0 | 85.96% | 42.98% | **+22** |
+| `iceberg` | **112 / 1,202** *(430 live)* | 960 | 130 | 0 | 82.00% | 46.28% | **+2** |
+| **ALL 19 SUITES** | **8,191 / 11,769** *(8,581 live)* | **1,648** | **1,930** | **0** | **93.84%** | **80.93%** | **+48** |
 
+- **Workspace & Binding Tests:** **835/835** native workspace tests, **133/133** pure VM tests, **39** `pkg/verify` suites, **33** `@budget` files, **4/4** live Go driver tests (`CGO_ENABLED=0`), and **23/23** (+1 optional ADBC skip) Python DB-API tests.
 - **Pure-Blood Differential Conformance (`.tmp/duckblood --conformance-vs-duckdb`):** **161/161 (100.0%)** against official **DuckDB v2.0.1** (`spatial`/GDAL/PROJ, `iceberg`, `ducklake`) and **`gpio` 1.8.0**.
-- **Built-In Conformance & SQLLogicTest (`.tmp/duckblood --conformance`, `--slt`):** **27/27 (100.0%)** built-in conformance and **125/125 (100.0%)** across 8 built-in SLT suites.
-- **Pure-Go Driver (`bindings/go`):** **4/4 Go test suites passing** (`CGO_ENABLED=0`, live `database/sql` + binary `Appender` + 100ms context cancellation against `.tmp/duckblood --serve-ipc`).
+- **Built-In Conformance & SQLancer:** **27/27 (100.0%)** built-in conformance and **160/160 (32 seeds, 0 failures)** `xtask sqlancer`.
 - **AWS S3 & Amazon S3 Tables (`floci`, SigV4 `AWS4-HMAC-SHA256`):** End-to-end `CREATE SECRET` → S3 Parquet R/W → `glob('s3://...')` → Iceberg v2 2-snapshot write → `ATTACH 'arn:aws:s3tables:...' AS s3t (TYPE iceberg)` → selective query (**`10.27 ms`, `RGs 1/2`, `4 KiB` origin I/O**).
 - **PostgreSQL 19 DuckLake (`pkg/pg` + `floci` S3):** Two-process persistence verified across fresh sessions (`CREATE TABLE`, `INSERT`, positional `DELETE`, `AT (VERSION => 2)` time travel).

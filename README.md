@@ -2,9 +2,9 @@
 
 A vectorized columnar SQL OLAP & geospatial engine written **100% in [Blood](https://github.com/anomalyco/blood)** — combining DuckDB-style vectorized query execution (`DataChunk`, SIMD/SWAR kernels, morsel parallelism, Parquet/CSV/JSON/Arrow IPC), **compile-time embedded pure-Blood extensions** (**GeoParquet 2.0 / 1.1 / `parquet-geo-only` + `geoparquet.io` (`gpio`) CLI**, **native GDAL/GIS Tier 1 R/W drivers**, **CRS `ST_Transform`**, BM25 FTS, Apache Iceberg v2, DuckLake + PostgreSQL, AWS SigV4/S3/S3 Tables — zero C++ and zero dynamic `dlopen` plugins!), and a **[`pgvs3`](https://github.com/adonm/pgvs3)-inspired object caching data plane** (sharded S3-FIFO scan-resistant block cache, aligned range-chunk coalescing, singleflight `HEAD`/fill deduplication, cached Parquet footers & dictionaries, and zero-extraction archive virtual folders).
 
-> **Status (Wave 40 — `422559f`, Blood `v0.0.30`, `bandage v0.3.2`, `bloody v0.3.3`, Thorn):** 20-package **100% pure-Blood** workspace (**476,383 LOC / 938 files — −149,993 net LOC / −23.95% vs Wave 39**; `engine/{derive,types,core,runtime,fts,expr,plan,opt,sql}`, `adapters/{arrow_abi,sqlite_ext,slt,slt_cli,bench,quack,chargewire}`, `app`, `bindings/{adbc,capi}`, `tools/xtask` + pure-Go `bindings/go`) with **0 unset-`caps` packages**, **7 pure `caps: []` leaf packages** (`derive`, `types`, `fts`, `plan`, `opt`, `core`, `arrow_abi`), and **0 raw `/tmp/` test files**, powered by Blood `v0.0.30` compile-time metaprogramming (`@deriver` **193** `SqlRow`/`SqlOptions`/`LeCodec`, `@derive(cli.Command, std.Json, std.Enum, std.BitFlags, std.Draw)`, `std.meta.derive_dispatch`), built-in packages (`bsqlite`, `decimal`, `sketch`, `time`, `uint`, `pg`, `http`, `csv`, `arrow`, `snappy`, `lz4`, `std.compress.brotli`, `bitmap`, `xml`, `regex`, `verify`), and **8 Apache-2.0 `blood-*` ecosystem repos** — zero `unsafe`, zero Python, zero C++/FFI.
+> **Status (Wave 41 — `e129d24`, Blood `v0.0.30`, `bandage v0.3.2`, `bloody v0.3.3`, Thorn):** 23-package **100% pure-Blood** workspace (**491,125 LOC / 1,003 files**; `engine/{derive,types,core,runtime,fts,codecs,buffer,expr,plan,opt,sql}`, `adapters/{arrow_abi,pgwire,sqlite_ext,slt,slt_cli,bench,quack,chargewire}`, `app`, `bindings/{adbc,capi}`, `tools/xtask` + pure-Go `bindings/go` & Python DB-API `bindings/python`) with **0 unset-`caps` packages**, **10 pure `caps: []` VM-testable leaves** (`derive`, `types`, `core`, `fts`, `codecs`, `buffer`, `plan`, `opt`, `arrow_abi`, `pgwire`), and **0 raw `/tmp/` test files**, powered by Blood `v0.0.30` compile-time metaprogramming (`@deriver` `SqlRow`/`SqlOptions`/`LeCodec`, `@derive(cli.Command, std.Json, std.Enum, std.BitFlags, std.Draw)`), built-in packages (`bsqlite`, `decimal`, `sketch`, `time`, `uint`, `pg`, `http`, `csv`, `arrow`, `snappy`, `lz4`, `std.compress.brotli`, `bitmap`, `xml`, `regex`, `verify`), `blood-floci v0.6.0` strict SigV4 harness, and **8 Apache-2.0 `blood-*` ecosystem repos** — zero `unsafe`, zero C++/FFI.
 >
-> **Machine-Verified Wave 40 Conformance & Perf (`baselines/wave-history.json`):** **8,143 / 11,769 PASS (+7 net assertions vs Wave 39, 0 regressions)** across all **19 upstream DuckDB core & extension SLT suites** (**93.66% assertions**, **80.46% runnable**, **0 crashes**, **0 timeouts**; **8,531+** with `--enable-local-harnesses`). Default highlights: **5,482 / 6,156 `core-sql` (+3 asserts, 98.18%)**, **850 / 2,247 `ducklake` (+4 asserts)**, **135 / 136 `core-parquet` (99.96% assertions, `std.compress.brotli`)**, **110 / 1,202 `iceberg`**, and **13 of 19 suites at 100% runnable** (`core-fuzzer` 280/280, `core-issues` 252/252, `spatial` 159/159, `core-geoparquet` 9/9, `excel` 36/36, `fts` 35/35, `vss` 17/17, `inet` 12/12, `core-optimizer` 477/477, `delta` 74/74, `core-extension` 33/33, `sqlite` 87/87, `postgres` 11/11). Also verified: **756/756** workspace tests (**80/80** pure VM tests, **29** `pkg/verify` suites, **26** `@budget` files), **161/161 (100%)** differential conformance vs DuckDB v2.0.1, **27/27** built-in conformance, **125/125** built-in SLT, **160/160** `sqlancer` (0 failures), **4/4** pure-Go driver tests, **+7.2% geomean faster** than Wave 39 across pinned-core `bench-versus` (**2.8×–6.3× faster** than DuckDB v2.0.1, release binary **−7.2%** to 63.8 MB), **0** `bandage` / `arch-check` errors (**0** warnings vs refreshed baseline, **1.64%** duplication down from 4.93%, **0** duplicate functions, **0** non-test files >1,200 LOC), zero-`unsafe` Arrow C Data Interface + ADBC 1.1 (`adapters/arrow_abi`, `bindings/adbc`), compressed-domain execution & branchless SIMD kernels, drop-in CLI REPL, distroless OCI + SLSA L2, Swarm OS v1, dual-protocol **Chargewire 1.0 + DuckDB Quack v3** server (`--serve`), pure-Go `CGO_ENABLED=0` `database/sql` + binary `Appender`, and zero-`unsafe` C-ABI v2 `libduckblood.so`. Links **solely against `libc.so.6` + `libm.so.6`**.
+> **Machine-Verified Wave 41 Conformance & Perf (`baselines/wave-history.json`):** **8,191 / 11,769 PASS (+48 vs Wave 40, 0 regressions)** across all **19 upstream DuckDB core & extension SLT suites** (**93.84% assertions**, **80.93% runnable**, **0 crashes**, **0 timeouts**; **8,581 / 11,769** with `--enable-local-harnesses` via `blood-floci v0.6.0` + `--iceberg-mock`). Default highlights: **5,506 / 6,156 `core-sql` (+24, 98.30% asserts, 90.01% runnable)**, **872 / 2,247 `ducklake` (+22)**, **135 / 136 `core-parquet` (99.96%)**, **112 / 1,202 `iceberg` (430 live)**, **103 / 116 `httpfs` live**, and **13 of 19 suites at 100% runnable** (`core-fuzzer` 280/280, `core-issues` 252/252, `spatial` 159/159, `core-geoparquet` 9/9, `excel` 36/36, `fts` 35/35, `vss` 17/17, `inet` 12/12, `core-optimizer` 477/477, `delta` 74/74, `core-extension` 33/33, `sqlite` 87/87, `postgres` 11/11). Also verified: **835/835** workspace tests (**133/133** pure VM tests, **39** `pkg/verify` suites, **33** `@budget` files), **161/161 (100%)** differential conformance vs DuckDB v2.0.1, **27/27** built-in conformance, **160/160** `sqlancer` (0 failures), **4/4** live Go driver tests, **23/23** (+1 optional ADBC skip) Python DB-API tests, **2.6×–5.6× faster** than DuckDB v2.0.1 across pinned-core OLAP `bench-versus` (`0.18×–0.38×`), **0** `bandage` / `arch-check` errors (**0** warnings vs refreshed baseline, **1.7%** duplication, **0** non-test files >1,200 LOC), swizzled `engine/buffer` + BtrBlocks2/ALP/FSST2 `engine/codecs`, pure-Blood PGWire v3 server (`--serve-pg`), dual-protocol **Chargewire 1.0 + DuckDB Quack v3** (`--serve`), zero-`unsafe` Arrow C Data Interface + ADBC 1.1 (`adapters/arrow_abi`, `bindings/adbc`), and C-ABI v2 `libduckblood.so`. Release binary (**64.3 MB**) links **solely against `libc.so.6` + `libm.so.6`**.
 
 > **Pre-alpha note:** Blood itself is pre-1.0 (`v0.0.30`), and Blood's `std.crypto` / `pkg/tls` / `pkg/http` / `pkg/pg` stack is unaudited. Treat DuckBlood as an experimental analytical/geospatial engine and object-caching platform, not a production database.
 
@@ -60,7 +60,7 @@ Measured on Linux `x86_64` (Intel Core Ultra X7 358H, Blood `v0.0.25`, official 
 | **FTS BM25 + Roaring search (5K docs, conjunctive top-10)** | **13.78 µs/query** (72.5K QPS) | — | Positional + Roaring intersection |
 | **Hardware SIMD reduction (1M × 20)** | **`i64` 35.3 GiB/s · `f64x4` 36.5 GiB/s** | — | Native AVX2 `std.simd` |
 
-See [`BENCHMARKS.md`](BENCHMARKS.md) for full reproduction steps, live `floci` AWS S3 + S3 Tables verification, and live PostgreSQL 19 DuckLake results, and [`ROADMAP.md`](ROADMAP.md) for the Wave 37–50+ conformance, Blood `v0.0.30` alignment, and 10× horizon roadmap.
+See [`BENCHMARKS.md`](BENCHMARKS.md) for full reproduction steps, live `floci` AWS S3 + S3 Tables verification, and live PostgreSQL 19 DuckLake results, and [`ROADMAP.md`](ROADMAP.md) for the Wave 42–47 sprint to DuckBlood 2.0 GA.
 
 ## Quickstart
 
@@ -164,25 +164,26 @@ ln -sf "$(pwd)/.tmp/duckblood" .tmp/ogr2ogr   # BusyBox-style argv[0] multi-call
 
 | Path | Package | Caps | Role |
 |---|---|---|---|
+| `engine/derive` | `duckblood_engine_derive` | `[]` (pure) | Compile-time `@deriver` macros (`SqlRow`, `SqlOptions`, `LeCodec` → Wave 42: 6 derivers) |
 | `engine/types` | `duckblood_engine_types` | `[]` (pure) | Interned `TypeArena`, `Decimal128`, `cast_rules`, `TypeCatalog`, collations |
+| `engine/core` | `duckblood_engine_core` | `[]` (pure) | `ByteSize`, `CachePadded` `MemoryPool`, `MorselDispatcher`, scratch keys |
 | `engine/fts` | `duckblood_engine_fts` | `[]` (pure) | Pure BM25 tokenization, stemming, stopwords, and regex query matching |
-| `engine/plan` | `duckblood_engine_plan` | `[]` (pure) | Flat `PlanArena`, `LogicalOp`, `StatsProp`, `PhysPlan`, `explain_render` |
+| `engine/codecs` | `duckblood_engine_codecs` | `[]` (pure) | Pure BtrBlocks2, ALP floats, FSST2 strings, SIMD compressed filters |
+| `engine/buffer` | `duckblood_engine_buffer` | `[]` (pure) | Pure swizzled `BufferPool`, `VersionLock`, linear `PageRef`, `BlockDevice` service |
+| `engine/plan` | `duckblood_engine_plan` | `[]` (pure) | Flat `PlanArena`, `LogicalOp`, `StatsProp`, `PhysPlan`, `encoding_ir`, `explain_render` |
 | `engine/opt` | `duckblood_engine_opt` | `[]` (pure) | Pure logical optimizer passes, `OptPassId`, rewrite rules |
-| `engine/core` | `duckblood_engine_core` | host* | Engine errors, settings metadata, `VerifyModes`/shortcuts, `MemoryPool`, `MorselDispatcher` |
-| `engine/runtime` | `duckblood_engine_runtime` | host | Detoxed runtime (5 deps): linear `ObjectSpillWriter`/`ObjectSpillReader`, object-store & cache helpers |
-| `engine/expr` | `duckblood_engine_expr` | host* | Vectorized expression evaluation, `StringViewCol`/`Decimal128Col`, scalar/agg/window kernels, TZ/ICU |
-| `engine/sql` | `duckblood_engine` | host | Binder, planner, vectorized operators, `.db`/WAL/MVCC/ART storage, catalog TVFs, lakehouse & embedded extensions |
-| `adapters/sqlite_ext` | `duckblood_sqlite_ext` | host | Sole `bsqlite` boundary (`bandage.toml` `only_from`), DuckDB SQLite/GeoPackage `.gpkg` integration |
-| `adapters/slt` | `duckblood_slt` | host | Pure-Blood SQLLogicTest runner & multi-connection MVCC upstream harness |
-| `adapters/slt_cli` | `duckblood_slt_cli` | host | Thin fast-build SLT binary (`duckblood.slt.main`) |
-| `adapters/quack` | `duckblood_quack` | host | Pure-Blood DuckDB Quack v3 binary wire protocol server adapter |
-| `adapters/chargewire` | `duckblood_chargewire` | host | Pure-Blood Chargewire 1.0 Arrow IPC protocol server adapter |
+| `adapters/arrow_abi` | `duckblood_arrow_abi` | `[]` (pure) | Zero-`unsafe` Apache Arrow C Data / Stream Interface descriptors |
+| `adapters/pgwire` | `duckblood_pgwire` | `[]` (pure) | Pure PostgreSQL v3 wire protocol codec, catalog SQL, COPY text (`--serve-pg`) |
+| `engine/runtime` | `duckblood_engine_runtime` | host | Linear `ObjectSpillWriter`/`Reader`, async spill v2, verify toggles |
+| `engine/expr` | `duckblood_engine_expr` | host *(W42 → `[]`)* | Vectorized/scalar expression, aggregate & window kernels, `StringViewCol`/`Decimal128Col`, TZ/ICU |
+| `engine/sql` | `duckblood_engine` | host *(W42 → split)* | Binder, planner, vectorized operators, `.db`/WAL/MVCC/ART storage, catalog TVFs, lakehouse & embedded extensions |
+| `adapters/sqlite_ext` | `duckblood_sqlite_ext` | host | Sole `bsqlite` boundary (`bandage.toml`), DuckDB SQLite/GeoPackage `.gpkg` integration |
+| `adapters/slt` / `slt_cli` | `duckblood_slt*` | host | Pure-Blood SQLLogicTest runner, MVCC harness & thin fast-build CLI (`duckblood.slt.main`) |
+| `adapters/quack` / `chargewire` | `duckblood_{quack,chargewire}` | host | Pure-Blood DuckDB Quack v3 binary & Chargewire 1.0 Arrow IPC server adapters |
 | `adapters/bench` | `duckblood_bench` | host | Offline conformance scoreboard + 10-workload Speed-of-Light benchmark suite |
-| `app/` | `duckblood` | host | CLI/REPL, `LiveObjectStore` (S3/HTTP/NVMe), `LiveHostExt`, `ProtoRouter`, `--serve`, `duckblood geo` (`gpio`), GDAL/OGR multi-call CLI, `s3sim` |
-| `bindings/capi` (+ `bindings/go`) | `duckblood_capi` | FFI + host | Zero-`unsafe` C-ABI v2 shared library (`libduckblood.so` + `duckblood.h`) & pure-Go `CGO_ENABLED=0` `database/sql` driver |
-| `tools/xtask` | `duckblood_xtask` | std-only host | Pure-Blood workspace task runner (`arch-check`, `ext-sweep`, `slt-sweep`, `sqlancer`, `bench-gate`, `verify-*`, `ecosystem`) |
-
-*\*Wave 37 tightens `engine/core` and pure `engine/expr` kernels to `caps: []` and adds explicit `caps` manifests to `app`, `adapters/slt_cli`, and `bindings/capi`.*
+| `app/` | `duckblood` | host | CLI/REPL, `LiveObjectStore`, `VfsRouter`, `--serve` / `--serve-pg`, `duckblood geo` (`gpio`), GDAL/OGR multi-call CLI |
+| `bindings/adbc` / `capi` (+ `go`, `python`) | `duckblood_{adbc,capi}` | host | Zero-`unsafe` ADBC 1.1 & C-ABI v2 shared libraries (`libduckblood.so`, `duckblood.h`), pure-Go & Python DB-API drivers |
+| `tools/xtask` | `duckblood_xtask` | std-only host | Pure-Blood task runner (`arch-check`, `ext-sweep` + `blood-floci v0.6.0`, `sqlancer`, `bench-versus`, `verify-rolling`) |
 
 ### External Pure-Blood Ecosystem (3 Monorepos + 5 Standalone Leaf Primitives)
 
@@ -203,9 +204,9 @@ Cross-repo maintenance (status, verification, and Blood toolchain bumps across a
 
 - **[`docs/`](docs/bloody.json)** — In-repo **[Bloody](https://bloodydocs.com/)** static docs site (`just docs-dev`, `just docs-check`, `just docs-build`, includes client-side search & `llms.txt`).
 
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — Wave 37 system invariants, 20-package Blood `v0.0.30` capability/service/linear model, `bandage` & `arch-check` governance, and subsystem architecture.
-- [`ROADMAP.md`](ROADMAP.md) — Wave 37 verified baseline, Blood alignment scorecard, and the Wave 38–50+ 10× Horizon roadmap.
-- [`BENCHMARKS.md`](BENCHMARKS.md) — Blood-native benchmarking/profiling workflows, paired DuckDB v2.0.1 + `gpio` 1.8.0 benchmarks, and Wave 37 19-suite conformance results.
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — Core invariants, Wave 41 23-package Blood `v0.0.30` workspace, Wave 42 unification plan (−155K LOC, 6 `@deriver` engines), and v2 DAG.
+- [`ROADMAP.md`](ROADMAP.md) — Wave 41 verified baseline and the hyper-aggressive 6-wave sprint (Waves 42–47 → DuckBlood 2.0 GA).
+- [`BENCHMARKS.md`](BENCHMARKS.md) — Blood-native benchmarking/profiling workflows, paired DuckDB v2.0.1 + `gpio` 1.8.0 benchmarks, and Wave 41 19-suite conformance results.
 - [`docs/content/docs/engineering/blood-notes.md`](docs/content/docs/engineering/blood-notes.md) — Blood `v0.0.30` engineering guide (capabilities, services, linear handles, `Arena`/`SoA`/`SIMD`, `pkg/verify`, and gotchas).
 - [`AGENTS.md`](AGENTS.md) — contributor/agent workflow, Blood-way test/lint/arch gates, and code quality standards.
 

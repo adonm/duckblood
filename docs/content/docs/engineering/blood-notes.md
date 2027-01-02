@@ -1,9 +1,9 @@
 ---
-title: Blood v0.0.28 Engineering Notes
+title: Blood v0.0.30 Engineering Notes
 description: Capabilities, services, linear lifecycles, ownership clone ladder, SIMD/Arena/SoA primitives, pkg/verify, and traps for DuckBlood.
 ---
 
-Working rules for writing, reviewing, profiling, and verifying DuckBlood on **Blood `v0.0.28`** (`#de7e0ab5`) + **`bandage v0.3.2`**. Always verify unfamiliar stdlib/package signatures against live code via `blood map --sig '<pattern>'`, `blood show --docs <sym>`, and `blood guide <topic>`.
+Working rules for writing, reviewing, profiling, and verifying DuckBlood on **Blood `v0.0.30`** (`#b47e811c`) + **`bandage v0.3.2`**. Always verify unfamiliar stdlib/package signatures against live code via `blood map --sig '<pattern>'`, `blood show --docs <sym>`, and `blood guide <topic>`.
 
 ## 1. Capabilities, Packages & API Hygiene
 
@@ -55,7 +55,7 @@ Measure before optimizing. Follow Blood's clone ladder: **borrow first → `move
 - **Data layout & multicore hygiene:** Use `@derive(std.SoA)` for columnar operator state, pad contended cross-thread atomics with `std.sync.CachePadded<T>` or `@align(128)`, and parallelize CPU work via `std.tasks.par_for_chunks_mut` / `par_map_dynamic` over `PoolTasks`.
 - **Native I/O & kernel probes:** Use `std.sys.Uring.open` on Linux with `std.sys.Poll` fallback, check kernel features via `std.sys.caps_snapshot()`, and use `std.os.SyncMode.Stable` for durable WAL/checkpoint flushes.
 
-## 4. Blood `v0.0.28` Traps & Gotchas
+## 4. Blood `v0.0.30` Traps & Gotchas
 
 | Pitfall | Fix |
 |---|---|

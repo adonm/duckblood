@@ -17,9 +17,9 @@ Pure-Blood (`v0.0.30`), zero-`unsafe`, zero-FFI vectorized columnar SQL OLAP, ge
 
 - **100% pure Blood:** zero `unsafe`, zero FFI, zero C/C++ dynamic library creep (`ldd .tmp/duckblood` links only `libc` and `libm`). All host side effects flow through capability-typed Blood services (`ObjectStore`, `CatalogConn`, `HostExt`, `std.sys.*`, `std.tasks`, `std.sim`).
 - **Top-down acyclic DAG (`bandage.toml` + `xtask arch-check`):**
-  - `engine/types` -> `engine/core` -> `engine/runtime` -> `engine/fts` -> `engine/expr` -> `engine/plan` -> `engine/opt` -> `engine/sql`
-  - `adapters/{sqlite_ext,slt,slt_cli,bench,quack,chargewire}` -> `app` (`duckblood`)
-  - `bindings/{capi,go}` and `tools/xtask` (`duckblood_xtask`, depends only on Blood `std`)
+  - `engine/derive` -> `engine/{types,core,fts,codecs,buffer}` -> `engine/runtime` -> `engine/{expr,plan,opt}` -> `engine/sql`
+  - `adapters/{arrow_abi,pgwire,sqlite_ext,slt,slt_cli,bench,quack,chargewire}` -> `app` (`duckblood`)
+  - `bindings/{adbc,capi,go,python}` and `tools/xtask` (`duckblood_xtask`, depends only on Blood `std`)
 - **Pure-Blood tooling:** write developer, benchmark, and verification tooling in `tools/xtask` (Blood `std` only), not new `.sh` or `.py` scripts. Keep `.github/workflows/*.yml` thin. (`scripts/pack-oci.sh` is the sole OCI tar-packing helper invoked by `thorn/image.js`.)
 - **Native Blood scheduling & warm build receipts:** invoke `blood` directly so `~/.blood/bin/blood` and Blood's RAM-aware parallelism (`BLOOD_JOBS`, `BLOOD_THREADS`) manage concurrency natively — no shell lock wrappers or arbitrary job caps. Keep build profile outputs separated under `.tmp/build/{dev,default,opt3-thin,slt-dev,slt-opt1}` so finished-build receipts stay warm.
 
