@@ -606,10 +606,11 @@ priv fn maybe_write_profiling_output(
     elapsed_ns: u64,
     bytes_read_delta: u64,
     bytes_written_delta: u64,
-    log_was_on: bool,
+    snap: ProfExecSnapshot,
 ) needs {
     s3fifo.ObjectStore,
     std.sys.Clock,
+    std.tasks.Tasks,
 } fails { engine_core.Error } {
     let cov_up = sqlparser.to_upper_ascii(se_get_or(eng, "PROFILING_COVERAGE", "SELECT").trim())
     match parsed.stmt {
@@ -618,68 +619,54 @@ priv fn maybe_write_profiling_output(
         _ => {}
     }
     let prof_up = sqlparser.to_upper_ascii(se_get(eng, "ENABLE_PROFILING").trim())
-    if prof_up.is_empty() || prof_up == "OFF" || prof_up == "FALSE" || prof_up == "0" || prof_up == "NO_OUTPUT" { return }
-    let out_path = se_get(eng, "PROFILING_OUTPUT").trim()
-    if out_path.is_empty() { return }
-    check_file_path_allowed(eng, out_path)?
-    let logged_sql = postgres_sql_for_log(sql_text)
-
-    let rg_tot = qres.stats.row_groups_total
-    let rg_scanned = if rg_tot >= qres.stats.row_groups_pruned { rg_tot - qres.stats.row_groups_pruned } else { 0 }
+    if prof_up.is_empty() || prof_up == "OFF" || prof_up == "FALSE" || prof_up == "0" { return }
+    let logged_sql = prof_format_logged_sql(sql_text)
     let lat_f = (if elapsed_ns == 0 { 1000 } else { elapsed_ns }).to_f64() / 1_000_000_000.0
     let lat_s = columnar.format_f64_clean(lat_f)
+    let tracked = prof_parse_tracked_metrics(eng.settings)
+    prof_emit_metric_logs(mut eng, snap.log_was_on, tracked, logged_sql, lat_s, elapsed_ns, snap.start_us)
+    let out_path = se_get(eng, "PROFILING_OUTPUT").trim()
+    if prof_up != "NO_OUTPUT" {
+        if out_path.is_empty() { return }
+        check_file_path_allowed(eng, out_path)?
+    }
+    let scan_metrics = prof_compute_parsed_scan_metrics(mut eng, parsed)
+    let rg_tot = if scan_metrics.has_scans { scan_metrics.total_rg_total } else { qres.stats.row_groups_total }
+    let rg_scanned = if scan_metrics.has_scans { scan_metrics.total_rg_scanned }
+        else if rg_tot >= qres.stats.row_groups_pruned { rg_tot - qres.stats.row_groups_pruned } else { 0 }
     let rows_out = qres.row_count()
     let acc_scanned = se_u64(eng, "${scratch_key("QUERY_ROWS_SCANNED")}", 0u64)
-    let rows_scanned = if acc_scanned > 0 { acc_scanned } else if rows_out > 0 { rows_out } else { qres.stats.rows_returned }
-    let bytes_scanned = if bytes_read_delta > 0 { bytes_read_delta } else { engine_runtime.estimate_chunks_bytes(qres.chunks.view_of()) }
+    let rows_scanned = if acc_scanned > 0 { acc_scanned } else { scan_metrics.total_rows_scanned }
     let inter_bytes = engine_runtime.estimate_chunks_bytes(qres.chunks.view_of())
-    let prof_combine = prof_query_uses_combine_aggr(eng, parsed)
-    if log_was_on && eng.logging_enabled {
-        let mode_up = sqlparser.to_upper_ascii(se_get_or(eng, "LOGGING_MODE", "LEVEL_ONLY"))
-        let en_up = sqlparser.to_upper_ascii(se_get(eng, "ENABLED_LOG_TYPES"))
-        let dis_up = sqlparser.to_upper_ascii(se_get(eng, "DISABLED_LOG_TYPES"))
-        let allow_metrics = if mode_up == "ENABLE_SELECTED" { en_up.contains("METRICS") }
-            else if mode_up == "DISABLE_SELECTED" { !dis_up.contains("METRICS") }
-            else { en_up.is_empty() || en_up.contains("METRICS") }
-        if allow_metrics {
-            eng.logs.push(LogEntry {
-                log_type: "Metrics", log_level: "INFO",
-                message: std.json.encode(ProfMetricLogMsg { metric: "query.cpu_time", value: lat_s.clone() }),
-            })
-        }
+    let attached_read = prof_attached_read_bytes(mut eng, parsed.arena, parsed.stmt)
+    let eff_scan_bytes = scan_metrics.total_bytes ?? 0u64
+    let eff_bytes_read = std.num.max(std.num.max(bytes_read_delta, eff_scan_bytes), attached_read)
+    let checkpoint_happened = prof_checkpoint_happened(eng, snap)
+    let spilled_now = if eng.spilled_bytes >= snap.spilled_before { eng.spilled_bytes - snap.spilled_before } else { 0u64 }
+    let vals = ProfBuildValues {
+        lat_f, lat_s: lat_s.clone(), rows_out, rows_scanned,
+        bytes_scanned: scan_metrics.total_bytes, inter_bytes,
+        rg_scanned, rg_tot, eff_bytes_read, bytes_written: bytes_written_delta,
+        spilled_bytes: spilled_now, checkpoint_happened, is_error: false,
     }
+    if prof_up == "NO_OUTPUT" { return }
     let payload = if prof_up == "HTML" {
         let html_nodes: Vec<ProfHtmlNode> = [ProfHtmlNode { name: "RESULT_COLLECTOR", rows: rows_out }]
-        "<!DOCTYPE html><html><body><pre>${prof_highlight_sql_html(logged_sql)}</pre><script>var data = ${std.json.encode(html_nodes)};</script></body></html>"
+        "<!DOCTYPE html><html><body><pre>${prof_highlight_sql_html(sql_text.trim())}</pre><script>var data = ${std.json.encode(html_nodes)};</script></body></html>"
     } else if prof_up == "COMPACT" {
         let rw_parts: Vec<str> = []
-        if bytes_read_delta > 0 || parsed.stmt is .Query(_) { rw_parts.push("read=$bytes_scanned") }
-        if bytes_written_delta > 0 || parsed.stmt is .CopyTo {
-            let bw = if bytes_written_delta > 0 { bytes_written_delta } else { rows_out * 8 + 1 }
+        if eff_bytes_read > 0u64 || parsed.stmt is .Query(_) { rw_parts.push("read=$eff_scan_bytes") }
+        if bytes_written_delta > 0u64 || parsed.stmt is .CopyTo || checkpoint_happened {
+            let bw = if bytes_written_delta > 0u64 { bytes_written_delta }
+                else if checkpoint_happened { 1024u64 } else { rows_out * 8 + 1 }
             rw_parts.push("written=$bw")
         }
         "EXPLAIN_ANALYZE (rows=$rows_out, time=${lat_s}s, ${std.text.join(rw_parts, ", ")})\n  TABLE_SCAN (rows=$rows_scanned)"
     } else if copy_opt_is_true(se_get_or(eng, "LEGACY_METRICS_FORMAT", "false")) {
-        prof_json_single_line_spaced(std.json.encode(ProfLegacyDoc {
-            latency: lat_s.clone(), cpu_time: lat_s.clone(), query_name: logged_sql.clone(),
-            cumulative_cardinality: rows_out, cumulative_rows_scanned: rows_scanned, rows_returned: rows_out,
-            children: [ProfLegacyOpNode {
-                operator_type: "TABLE_SCAN", operator_timing: lat_s.clone(),
-                operator_cardinality: rows_out, operator_rows_scanned: rows_scanned,
-                row_groups_scanned: rg_scanned, total_row_groups_to_scan: rg_tot,
-                extra_info: "{}", children: "[]",
-            }],
-        }))
+        prof_build_legacy_doc(vals, logged_sql, rg_scanned, rg_tot)
     } else {
-        let eff_bytes_read = bytes_read_delta
-        let lm_br_opt = eng.parquet_state.lm_bytes_read
-        eng.parquet_state.lm_bytes_read = .None
-        if lm_br_opt is .Some(lm_br) && lm_br > 0u64 && lm_br < eff_bytes_read { eff_bytes_read = lm_br }
-        prof_build_modern_json(
-            eng, parsed, qres, prof_parse_tracked_metrics(eng.settings), logged_sql, lat_f, lat_s, rows_out, rows_scanned,
-            bytes_scanned, inter_bytes, rg_scanned, rg_tot, prof_combine, eff_bytes_read, bytes_written_delta,
-        )
+        prof_build_modern_json(mut eng, parsed, qres, tracked, logged_sql, vals)
     }
-    let payload_final = if engine_expr.to_lower_ascii(out_path).ends_with(".txt") { "Total Time: ${lat_s}s\n$payload" } else { payload }
-    let _ = try eng.cache.put(out_path, std.bytes.of_str(payload_final).view_of())
+    prof_write_output_file(mut eng, out_path, payload, lat_s)?
 }
+
