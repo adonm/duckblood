@@ -62,6 +62,7 @@ extern uint8_t duckblood_adbc_database_new(uint64_t *out_db);
 extern uint8_t duckblood_adbc_database_release(uint64_t db);
 extern uint8_t duckblood_adbc_database_set_option(uint64_t db, const uint8_t *key_ptr, size_t key_len, const uint8_t *val_ptr, size_t val_len);
 extern int32_t duckblood_adbc_driver_version(void);
+extern uint8_t duckblood_adbc_result_arrow_stream(uint64_t conn, const uint8_t *sql_ptr, size_t sql_len, uint64_t *out_stream);
 extern uint8_t duckblood_adbc_schema_field_count(uint64_t schema, uint64_t *out_count);
 extern uint8_t duckblood_adbc_schema_field_flags(uint64_t schema, uint64_t col, int64_t *out_flags);
 extern uint8_t duckblood_adbc_schema_field_format(uint64_t schema, uint64_t col, uint8_t *out_buf_ptr, size_t out_buf_len, uint64_t *out_needed);
