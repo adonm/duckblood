@@ -1,0 +1,181 @@
+namespace engine_core
+
+// ============================================================================
+// Wave 41E — Async Spill Queue, Linear Reservation/Guard, Poll Readiness,
+// and SimNvme-backed Spill Fault Tests (native)
+// ============================================================================
+
+test "SpillAsyncQueue linear reservations, commit, abort, backpressure, and Poll readiness" {
+    provide { std.sys.Poll.Test, engine_buffer.SimNvme(4096u64, 16u64) } {
+        let pool = MemoryPool.new(64u64 * 1024u64)
+        let q = SpillAsyncQueue.new(2u64, 128u64, .Poll)
+
+        let payload: [u8] = [1u8, 2u8, 3u8, 4u8]
+        let g = SpillAsyncQueue.enqueue(mut q, pool, 5u64, payload)
+        assert g is .Some
+        let guard = match g { .Some(v) => v, .None => { assert false; return } }
+        assert guard.id() == 1u64 && guard.bytes() == 4u64 && guard.rows() == 5u64
+        assert pool.snapshot().operator_bytes == 4u64
+        assert q.stats().enqueued == 1u64 && q.stats().bytes_in_flight == 4u64
+        assert q.in_flight() == 1u64
+        let rows = guard.commit(mut q, pool, 1u64)?
+        assert rows == 5u64
+        assert pool.snapshot().operator_bytes == 0u64
+        assert q.stats().committed == 1u64 && q.stats().bytes_committed == 4u64
+        assert q.in_flight() == 0u64
+        let stored = engine_buffer.BlockDevice.read_page(1u64)?
+        assert stored[0] == 1u8 && stored[1] == 2u8 && stored[2] == 3u8 && stored[3] == 4u8
+
+        // Abort consumes a linear guard and releases the reservation.
+        let p2: [u8] = [7u8, 8u8, 9u8]
+        let g2 = SpillAsyncQueue.enqueue(mut q, pool, 3u64, p2)
+        assert g2 is .Some
+        let guard2 = match g2 { .Some(v) => v, .None => { assert false; return } }
+        let aborted_bytes = guard2.abort(mut q, pool)
+        assert aborted_bytes == 3u64 && q.stats().aborted == 1u64
+        assert pool.snapshot().operator_bytes == 0u64 && q.in_flight() == 0u64
+
+        // Byte-budget backpressure rejects stage admission without leaking reservation.
+        let big: [u8] = [5u8; 200]
+        match SpillAsyncQueue.enqueue(mut q, pool, 1u64, big) {
+            .Some(v) => {
+                let _ = v.abort(mut q, pool)
+                assert false
+            }
+            .None => {}
+        }
+        assert q.stats().backpressure_hits == 1u64 && pool.snapshot().operator_bytes == 0u64
+
+        // Batch-count backpressure rejects the third in-flight batch.
+        let small: [u8] = [1u8, 2u8]
+        let ga = SpillAsyncQueue.enqueue(mut q, pool, 1u64, small)
+        let gb = SpillAsyncQueue.enqueue(mut q, pool, 1u64, small)
+        match SpillAsyncQueue.enqueue(mut q, pool, 1u64, small) {
+            .Some(v) => {
+                let _ = v.abort(mut q, pool)
+                assert false
+            }
+            .None => {}
+        }
+        assert q.stats().backpressure_hits == 2u64
+        let ga_v = match ga { .Some(v) => v, .None => { assert false; return } }
+        let gb_v = match gb { .Some(v) => v, .None => { assert false; return } }
+        let _ = ga_v.abort(mut q, pool)
+        let _ = gb_v.abort(mut q, pool)
+        assert pool.snapshot().operator_bytes == 0u64 && q.in_flight() == 0u64
+
+        // Poll readiness abstraction drives batch completion waits.
+        let poller = std.sys.Poll.open()?
+        std.sys.Poll.register(mut poller, 100i32, std.sys.Token { raw: 7u64 }, std.sys.Interest.of(.Readable))?
+        std.sys.test_poll_ready(mut poller, 100i32, std.sys.ReadySet.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = Vec.new<std.sys.PollEvent>()
+        let ready_n = q.poll_ready(mut poller, 100i32, 7u64, .Some(0u64), mut events)?
+        assert ready_n == 1u64 && events.len() == 1u64
+        assert spill_ready_token(.Poll, events[0u64]) == 7u64
+        assert spill_ready_token(.Uring, events[0u64]) == 7u64
+        assert q.stats().poll_waits == 1u64
+        assert spill_uring_batch_continue(std.sys.URING_CQE_F_MORE)
+        assert !spill_uring_batch_continue(0u32)
+        std.sys.Poll.close(mut poller)?
+    }
+}
+
+test "SimNvme-backed spill commit surfaces torn writes, backpressure, and recovers cleanly" {
+    provide { engine_buffer.SimNvme(64u64, 8u64) } {
+        let pool = MemoryPool.new(4096u64)
+        let q = SpillAsyncQueue.new(4u64, 1024u64, .Poll)
+        let payload: [u8] = [9u8, 9u8, 9u8, 9u8]
+
+        // Torn write makes Stable barrier fail; guard error path releases reservation.
+        let g1 = SpillAsyncQueue.enqueue(mut q, pool, 2u64, payload)
+        let guard1 = match g1 { .Some(v) => v, .None => { assert false; return } }
+        engine_buffer.BlockDevice.set_fault(.TornWrite { page_id: 2u64 }, 1u64)
+        let res1 = try guard1.commit(mut q, pool, 2u64)
+        let torn_err = match move res1 {
+            .Ok(_) => false
+            .Err(e) => match e {
+                .Device(inner) => inner is .TornWrite
+                _ => false
+            }
+        }
+        assert torn_err
+        assert q.stats().aborted == 1u64 && q.stats().device_errors == 1u64
+        assert pool.snapshot().operator_bytes == 0u64 && q.in_flight() == 0u64
+        let rec = engine_buffer.BlockDevice.crash_recover()
+        assert rec.torn_writes == 1u64 && rec.recovered_pages >= 1u64
+        let rolled = engine_buffer.BlockDevice.read_page(2u64)?
+        assert rolled[0] == 0u8
+
+        // Backpressure failure also releases reservations; a later retry succeeds.
+        engine_buffer.BlockDevice.set_fault(.Backpressure { ops: 1u32 }, 1u64)
+        let g2 = SpillAsyncQueue.enqueue(mut q, pool, 3u64, payload)
+        let guard2 = match g2 { .Some(v) => v, .None => { assert false; return } }
+        let res2 = try guard2.commit(mut q, pool, 3u64)
+        let bp_err = match move res2 {
+            .Ok(_) => false
+            .Err(e) => match e {
+                .Device(inner) => inner is .Backpressure
+                _ => false
+            }
+        }
+        assert bp_err
+        assert q.stats().aborted == 2u64 && pool.snapshot().operator_bytes == 0u64
+        engine_buffer.BlockDevice.clear_fault()
+        let g3 = SpillAsyncQueue.enqueue(mut q, pool, 4u64, payload)
+        let guard3 = match g3 { .Some(v) => v, .None => { assert false; return } }
+        let rows = guard3.commit(mut q, pool, 3u64)?
+        assert rows == 4u64 && q.stats().committed == 1u64
+        assert pool.snapshot().operator_bytes == 0u64
+        let durable = engine_buffer.BlockDevice.read_page(3u64)?
+        assert durable[0] == 9u8 && durable[3] == 9u8
+
+        // PowerLoss on Stable barrier fails commit and rolls back to prior stable.
+        engine_buffer.BlockDevice.set_fault(.PowerLoss, 1u64)
+        let g4 = SpillAsyncQueue.enqueue(mut q, pool, 1u64, payload)
+        let guard4 = match g4 { .Some(v) => v, .None => { assert false; return } }
+        let res4 = try guard4.commit(mut q, pool, 4u64)
+        let pl_err = match move res4 {
+            .Ok(_) => false
+            .Err(e) => match e {
+                .Device(inner) => inner is .PowerLoss
+                _ => false
+            }
+        }
+        assert pl_err && q.stats().aborted == 3u64 && pool.snapshot().operator_bytes == 0u64
+        engine_buffer.BlockDevice.clear_fault()
+    }
+}
+
+test "engine_buffer SimNvme layer backs swizzled BufferPool write-back and dirty eviction" {
+    provide { engine_buffer.SimNvme(64u64, 8u64) } {
+        let pool = engine_buffer.BufferPool.new(2u64, 64u64)
+        let wg = engine_buffer.BufferPool.pin_write(mut pool, 1u64)?
+        let bytes: [u8] = [4u8, 5u8, 6u8, 7u8]
+        assert wg.write_bytes(mut pool, 0u64, bytes)
+        engine_buffer.WritePageGuard.commit(move wg, mut pool)
+        engine_buffer.BufferPool.flush_frame(mut pool, 0u64)?
+        let persisted = engine_buffer.BlockDevice.read_page(1u64)?
+        assert persisted[0] == 4u8 && persisted[3] == 7u8
+        let hold = engine_buffer.BufferPool.pin(mut pool, 1u64)?
+        let w2r = try engine_buffer.BufferPool.pin_write(mut pool, 2u64)
+        let w2 = match move w2r {
+            .Ok(v) => v
+            .Err(e) => {
+                engine_buffer.PageGuard.release(move hold, mut pool)
+                fail e
+            }
+        }
+        engine_buffer.WritePageGuard.commit(move w2, mut pool)
+        let p3r = try engine_buffer.BufferPool.pin(mut pool, 3u64)
+        let p3 = match move p3r {
+            .Ok(v) => v
+            .Err(e) => {
+                engine_buffer.PageGuard.release(move hold, mut pool)
+                fail e
+            }
+        }
+        assert pool.snapshot().evictions >= 1u64
+        engine_buffer.PageGuard.release(move p3, mut pool)
+        engine_buffer.PageGuard.release(move hold, mut pool)
+    }
+}
