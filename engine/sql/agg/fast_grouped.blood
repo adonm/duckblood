@@ -126,6 +126,131 @@ priv fn a1_push_typed_val(
     next_typed
 }
 
+priv fn fast_grouped_worker_loop(
+    disp: engine_core.MorselDispatcher, sq_cache_core: engine_expr.SubqueryCacheCore,
+    key_mode: u8, key_tys: [columnar.LogicalType], agg_kinds: [u8], agg_out_tys: [columnar.LogicalType],
+    w_init_cap: u64, weak_hash: bool, key_dec_scale: u32, agg_dec_scales: [u32],
+    arena: sqlparser.AstArena, scope: engine_expr.EvalScope, chunks: [columnar.DataChunk],
+    fts_indexes: Map<str, bm25.Index>, gb_exprs_vec: [sqlparser.ExprId],
+    arg_tys: [Option<columnar.LogicalType>], arg_exprs: [Option<sqlparser.ExprId>],
+    direct_key_ci: Option<u64>, direct_arg_cis: [Option<u64>], key_runs_on: bool,
+    eff_mem_limit_opt: Option<u64>,
+) -> FastGroupWorkerRes {
+    let w_sq = sq_cache_core.with_hook(sql_host_crs_transform_xy)
+    let tbl = a1_gt_new_configured(
+        key_mode, key_tys, agg_kinds, agg_out_tys,
+        w_init_cap, weak_hash, key_dec_scale, agg_dec_scales,
+    )
+    let row_gids: Vec<u64> = Vec.filled(columnar.STANDARD_VECTOR_SIZE, 0u64)
+    let scratch_hashes: Vec<u64> = []
+    let status: u8 = 0u8
+    let err_opt: Option<engine_core.Error> = .None
+    while disp.next_morsel() is .Some(mr) {
+        for ci in mr.start..mr.end {
+            match try a1_fast_grouped_ingest_one(
+                mut tbl, arena, scope, chunks[ci], fts_indexes, w_sq,
+                gb_exprs_vec, key_tys, arg_tys, arg_exprs,
+                direct_key_ci, direct_arg_cis, key_runs_on, mut row_gids, mut scratch_hashes,
+            ) {
+                .Ok(ok) => if !ok { status = 1u8 }
+                .Err(e) => { status = 2u8; err_opt = .Some(move e) }
+            }
+            if status != 0u8 { break }
+        }
+        disp.complete_rows(mr.len())
+        if status != 0u8 { break }
+        if eff_mem_limit_opt is .Some(lim) && fast_gt_est_bytes(tbl) > lim {
+            status = 2u8
+            err_opt = .Some(.Exec { message: "Out of Memory Error: memory_limit exceeded" })
+            break
+        }
+    }
+    if status == 2u8 {
+        if move err_opt is .Some(e) { .Err(move e) } else { .TypeMismatch }
+    } else if status == 1u8 { .TypeMismatch } else { .Ok(move tbl) }
+}
+
+priv fn fast_grouped_run_workers(
+    n_workers: u64, disp: engine_core.MorselDispatcher, w_init_cap: u64, weak_hash: bool,
+    key_mode: u8, key_tys: [columnar.LogicalType], agg_kinds: [u8], agg_out_tys: [columnar.LogicalType],
+    key_dec_scale: u32, agg_dec_scales: [u32], arena: sqlparser.AstArena, scope: engine_expr.EvalScope,
+    chunks: [columnar.DataChunk], fts_indexes: Map<str, bm25.Index>, sq_cache: engine_expr.SubqueryCache,
+    gb_exprs_vec: [sqlparser.ExprId], arg_tys: [Option<columnar.LogicalType>],
+    arg_exprs: [Option<sqlparser.ExprId>], direct_key_ci: Option<u64>, direct_arg_cis: [Option<u64>],
+    key_runs_on: bool, eff_mem_limit_opt: Option<u64>,
+) -> Option<(Vec<FastGroupTable>, u64)> needs { std.tasks.Tasks } fails { engine_core.Error } {
+    let sq_cache_core = sq_cache.worker_core()
+    let w_results: Vec<FastGroupWorkerRes> = std.tasks.run_workers(
+        n_workers,
+        { _wid =>
+            fast_grouped_worker_loop(
+                disp, sq_cache_core, key_mode, key_tys, agg_kinds, agg_out_tys,
+                w_init_cap, weak_hash, key_dec_scale, agg_dec_scales, arena, scope,
+                chunks, fts_indexes, gb_exprs_vec, arg_tys, arg_exprs, direct_key_ci, direct_arg_cis,
+                key_runs_on, eff_mem_limit_opt,
+            )
+        },
+    )
+    let local_tables: Vec<FastGroupTable> = Vec.with_capacity(n_workers)
+    let sum_local_groups: u64 = 0
+    for w_res in move w_results {
+        match move w_res {
+            .Err(e) => fail e
+            .TypeMismatch => return .None
+            .Ok(t) => if t.n_groups > 0 { sum_local_groups += t.n_groups; local_tables.push(move t) }
+        }
+    }
+    if local_tables.is_empty() { return .None }
+    .Some((move local_tables, sum_local_groups))
+}
+
+priv fn fast_grouped_parallel_parts(
+    chunks: [columnar.DataChunk], fts_indexes: Map<str, bm25.Index>, arena: sqlparser.AstArena,
+    scope: engine_expr.EvalScope, eff_group_by: [sqlparser.ExprId], ngroups: u64,
+    key_mode: u8, key_tys: [columnar.LogicalType], agg_kinds: [u8], agg_out_tys: [columnar.LogicalType],
+    arg_tys: [Option<columnar.LogicalType>], arg_exprs: [Option<sqlparser.ExprId>],
+    direct_key_ci: Option<u64>, direct_arg_cis: [Option<u64>], key_runs_on: bool,
+    weak_hash: bool, key_dec_scale: u32, agg_dec_scales: [u32], eff_mem_limit_opt: Option<u64>,
+    total_rows: u64, first_kc0: columnar.ColumnVector, n_threads: u64, sq_cache: engine_expr.SubqueryCache,
+) -> Option<Vec<FastGroupTable>> needs { std.tasks.Tasks } fails { engine_core.Error } {
+    let n_chunks = chunks.len()
+    let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
+    let disp = engine_core.MorselDispatcher.new(n_chunks, std.num.max(n_chunks / (n_workers * 4u64), 1u64))
+    let w_init_cap = if eff_mem_limit_opt.is_some() { 64u64 }
+        else if key_runs_on { w24_estimate_group_capacity(first_kc0, total_rows, n_workers) }
+        else { agg_next_pow2(std.num.min(std.num.max(total_rows / (n_workers * 4), 64), 32768)) }
+    let gb_exprs_vec: Vec<sqlparser.ExprId> = [eff_group_by[gi] for gi in 0..ngroups]
+    let .Some((local_tables, sum_local_groups)) = fast_grouped_run_workers(
+        n_workers, disp, w_init_cap, weak_hash, key_mode, key_tys, agg_kinds, agg_out_tys,
+        key_dec_scale, agg_dec_scales, arena, scope, chunks, fts_indexes, sq_cache,
+        gb_exprs_vec.view_of(), arg_tys, arg_exprs, direct_key_ci, direct_arg_cis, key_runs_on, eff_mem_limit_opt,
+    )? else { return .None }
+    let out: Vec<FastGroupTable> = []
+    if local_tables.len() == 1 {
+        out = move local_tables
+    } else if sum_local_groups < 8192u64 {
+        let .Ok(merged) = try local_tables.pop() else { return .None }
+        for wi in 0..local_tables.len() { fast_gt_merge_into(mut merged, local_tables[wi], 0u64, 1u64) }
+        out.push(move merged)
+    } else {
+        let n_parts: u64 = 1
+        while n_parts * 2 <= n_workers { n_parts = n_parts * 2 }
+        let part_cap = agg_next_pow2(std.num.max((sum_local_groups / n_parts) * 2, 64))
+        out = std.tasks.run_workers(
+            n_parts,
+            { pid =>
+                let ptbl = a1_gt_new_configured(
+                    key_mode, key_tys, agg_kinds, agg_out_tys,
+                    part_cap, weak_hash, key_dec_scale, agg_dec_scales,
+                )
+                for wi in 0..local_tables.len() { fast_gt_merge_into(mut ptbl, local_tables[wi], pid, n_parts) }
+                ptbl
+            },
+        )
+    }
+    .Some(move out)
+}
+
 priv fn try_exec_fast_grouped_agg(
     mut eng: Engine,
     arena: sqlparser.AstArena,
@@ -315,84 +440,15 @@ priv fn try_exec_fast_grouped_agg(
         fast_gt_check_mem_limit(tbl, eff_mem_limit_opt)?
         parts.push(move tbl)
     } else if !ran_dense {
-        let n_chunks = chunks.len()
-        let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16)
-        let disp = engine_core.MorselDispatcher.new(n_chunks, std.num.max(n_chunks / (n_workers * 4u64), 1u64))
-        let w_init_cap = if mem_limit_opt.is_some() { 64u64 }
-            else if key_runs_on { w24_estimate_group_capacity(first_kcs[0], total_rows, n_workers) }
-            else { agg_next_pow2(std.num.min(std.num.max(total_rows / (n_workers * 4), 64), 32768)) }
-        let gb_exprs_vec: Vec<sqlparser.ExprId> = [eff_group_by[gi] for gi in 0..ngroups]
-
-        let w_results: Vec<FastGroupWorkerRes> = std.tasks.run_workers(
-            n_workers,
-            { _wid =>
-                let tbl = a1_gt_new_configured(
-                    key_mode, key_tys.view_of(), agg_kinds.view_of(), agg_out_tys.view_of(),
-                    w_init_cap, weak_hash, key_dec_scale, agg_dec_scales.view_of(),
-                )
-                let row_gids: Vec<u64> = Vec.filled(columnar.STANDARD_VECTOR_SIZE, 0u64)
-                let scratch_hashes: Vec<u64> = []
-                let status: u8 = 0u8
-                let err_opt: Option<engine_core.Error> = .None
-                while disp.next_morsel() is .Some(mr) {
-                    for ci in mr.start..mr.end {
-                        match try a1_fast_grouped_ingest_one(
-                            mut tbl, arena, scope, chunks[ci], fts_indexes, sq_cache,
-                            gb_exprs_vec.view_of(), key_tys.view_of(), arg_tys.view_of(), arg_exprs.view_of(),
-                            direct_key_ci, direct_arg_cis.view_of(), key_runs_on, mut row_gids, mut scratch_hashes,
-                        ) {
-                            .Ok(ok) => if !ok { status = 1u8 }
-                            .Err(e) => { status = 2u8; err_opt = .Some(move e) }
-                        }
-                        if status != 0u8 { break }
-                    }
-                    disp.complete_rows(mr.len())
-                    if status != 0u8 { break }
-                    if eff_mem_limit_opt is .Some(lim) && fast_gt_est_bytes(tbl) > lim {
-                        status = 2u8
-                        err_opt = .Some(.Exec { message: "Out of Memory Error: memory_limit exceeded" })
-                        break
-                    }
-                }
-                if status == 2u8 {
-                    if move err_opt is .Some(e) { .Err(move e) } else { .TypeMismatch }
-                } else if status == 1u8 { .TypeMismatch } else { .Ok(move tbl) }
-            },
-        )
-        let local_tables: Vec<FastGroupTable> = Vec.with_capacity(n_workers)
-        let sum_local_groups: u64 = 0
-        for w_res in move w_results {
-            match move w_res {
-                .Err(e) => fail e
-                .TypeMismatch => return .None
-                .Ok(t) => if t.n_groups > 0 { sum_local_groups += t.n_groups; local_tables.push(move t) }
-            }
-        }
-        if local_tables.is_empty() { return .None }
-        if local_tables.len() == 1 {
-            parts = move local_tables
-        } else if sum_local_groups < 8192u64 {
-            let .Ok(merged) = try local_tables.pop() else { return .None }
-            for wi in 0..local_tables.len() { fast_gt_merge_into(mut merged, local_tables[wi], 0u64, 1u64) }
-            parts.push(move merged)
-        } else {
-            let n_parts: u64 = 1
-            while n_parts * 2 <= n_workers { n_parts = n_parts * 2 }
-            let part_cap = agg_next_pow2(std.num.max((sum_local_groups / n_parts) * 2, 64))
-            parts = std.tasks.run_workers(
-                n_parts,
-                { pid =>
-                    let ptbl = a1_gt_new_configured(
-                        key_mode, key_tys.view_of(), agg_kinds.view_of(), agg_out_tys.view_of(),
-                        part_cap, weak_hash, key_dec_scale, agg_dec_scales.view_of(),
-                    )
-                    for wi in 0..local_tables.len() { fast_gt_merge_into(mut ptbl, local_tables[wi], pid, n_parts) }
-                    ptbl
-                },
-            )
-        }
+        let .Some(p_parts) = fast_grouped_parallel_parts(
+            chunks, fts_indexes, arena, scope, eff_group_by, ngroups,
+            key_mode, key_tys.view_of(), agg_kinds.view_of(), agg_out_tys.view_of(),
+            arg_tys.view_of(), arg_exprs.view_of(), direct_key_ci, direct_arg_cis.view_of(), key_runs_on,
+            weak_hash, key_dec_scale, agg_dec_scales.view_of(), eff_mem_limit_opt,
+            total_rows, first_kcs[0], n_threads, sq_cache,
+        )? else { return .None }
+        parts = move p_parts
     }
-
     let total_groups: u64 = 0
     let total_fgt_bytes: u64 = 0
     for pi in 0..parts.len() {
