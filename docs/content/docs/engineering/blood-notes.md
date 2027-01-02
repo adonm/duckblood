@@ -23,7 +23,7 @@ Working rules for writing, reviewing, profiling, and verifying DuckBlood on **Bl
   - Name concrete implementations `Service.Impl` (`ObjectStore.Live`, `HostExt.Live`, `HostExt.Fake`) and compose layers at `main` or `test` roots with `provide { ... }`.
   - Keep `needs` lists lean: avoid taking `std.sys.Host` inside libraries; request only the narrow capability needed.
 - **Linear handles + `defer` / `errdefer`:**
-  - Make resource-owning structs `linear struct` (`SpillWriter`, `SpillReader`, `SqliteCatalogHandle`, `MemoryReservation`, `TxGuard`, `WalWriter`) so forgetting cleanup on an early `?` is a compile error (`linear_not_consumed`).
+  - Make resource-owning structs `linear struct` (`ObjectSpillWriter`, `ObjectSpillReader`, `MemoryReservation`, `TxGuard`, `WalWriter`) so forgetting cleanup on an early `?` is a compile error (`linear_not_consumed`).
   - Use `errdefer close(move h)` for failure-only rollback (remember `errdefer` cannot fail).
   - For collections of linear handles, use `Vec.new_linear<T>()`, `push_linear`, and `Vec.drain_with(move v) { move x => ... }`.
 

@@ -25,9 +25,10 @@ All figures below are machine-verified from [baselines/wave-history.json](baseli
 | **W36 (`a213ce9`)** | `0.0.26` | 7,447 / 11,769 | 91.51% | 73.58% | 5,265 / 6,156 | 477 / 482 | 492 / 2,247 | 0 | 0 |
 | **W37 (`e73a16a`)** | `0.0.28` | 7,973 / 11,769 | 92.85% | 78.78% | 5,435 / 6,156 | 477 / 482 | 750 / 2,247 | 0 | 0 |
 | **W38 (`f131b9b`)** | `0.0.28` | 8,142 / 11,769 *(8,531 live)* | 93.66% | 80.45% | 5,482 / 6,156 | 477 / 482 | 849 / 2,247 | 0 | 0 |
-| **W39 (`ffcc54a`)** | `0.0.28` | **8,143 / 11,769** | **93.66%** | **80.46%** | **5,482 / 6,156** | **477 / 482** | **850 / 2,247** | **0** | **0** |
+| **W39 (`ffcc54a`)** | `0.0.28` | 8,143 / 11,769 | 93.66% | 80.46% | 5,482 / 6,156 | 477 / 482 | 850 / 2,247 | 0 | 0 |
+| **W40 (`422559f`)** | `0.0.30` | **8,143 / 11,769** | **93.66%** | **80.46%** | **5,482 / 6,156** | **477 / 482** | **850 / 2,247** | **0** | **0** |
 
-### Per-Suite Ground Truth at Wave 39 (`ffcc54a`)
+### Per-Suite Ground Truth at Wave 40 (`422559f`)
 
 | Suite | Pass | Total | Skip | Fail | Timeout | Assert % | Runnable % | Status / Primary Remaining Gap |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
@@ -46,27 +47,27 @@ All figures below are machine-verified from [baselines/wave-history.json](baseli
 | `postgres` | 11 | 239 | 228 | 0 | 0 | 100.00% | **100.00%** | All runnable pass (228 skip: live PG harness) |
 | `core-parquet` | **135** | 136 | 0 | 1 | 0 | 99.96% | 99.26% | +1 in W38 (pure-Blood RFC 7932 Brotli); 1 fail remaining |
 | `aws` | **39** *(53 live)* | 93 | 51 | 3 | 0 | 84.61% | 92.86% | **53/93 (+14)** with `--enable-local-harnesses` (36 skip) |
-| `core-sql` | **5,482** | 6,156 | 39 | 635 | 0 | 98.18% | 89.62% | +47 in W38; remaining tail across copy/parquet, sql_export, parser, struct |
+| `core-sql` | **5,482** | 6,156 | 39 | 635 | 0 | 98.18% | 89.62% | +3 asserts in W40 (142,304 pass); remaining tail across copy/parquet, sql_export, parser, struct |
 | `httpfs` | **45** *(103 live)* | 116 | 43 | 28 | 0 | 90.06% | 61.64% | **103/116 (+58)** with `--enable-local-harnesses` (5 skip) |
-| `ducklake` | **850** | 2,247 | 218 | 1,179 | 0 | 85.60% | 41.89% | +1 in W39 (+100 since W37) |
+| `ducklake` | **850** | 2,247 | 218 | 1,179 | 0 | 85.60% | 41.89% | +4 asserts in W40 (76,711 pass); +100 files since W37 |
 | `iceberg` | **110** *(427 live)* | 1,202 | 960 | 132 | 0 | 81.89% | 45.45% | +22 default; **427/1,202 (+339 vs W37)** with `--enable-local-harnesses` (467 skip, 88.22% asserts) |
-| **TOTAL (All 19)** | **8,143** | **11,769** | **1,648** | **1,978** | **0** | **93.66%** | **80.46%** | **+1 vs W38 (0 regressions); 0 crashes, 0 timeouts, 13/19 suites at 100% runnable** |
+| **TOTAL (All 19)** | **8,143** | **11,769** | **1,648** | **1,978** | **0** | **93.66%** | **80.46%** | **+7 net asserts vs W39 (0 regressions); 0 crashes, 0 timeouts, 13/19 suites at 100% runnable** |
 
-### Architectural Health & Blood `v0.0.28` Alignment Scorecard (Wave 39)
+### Architectural Health & Blood `v0.0.30` Alignment Scorecard (Wave 40)
 
-| Dimension | Wave 38 (`f131b9b`) | Wave 39 (`ffcc54a`) | Wave 40 Target |
+| Dimension | Wave 39 (`ffcc54a`) | Wave 40 (`422559f`) | Wave 41 Target |
 |---|---:|---:|---:|
-| **Workspace packages** | 19 Blood pkgs + Go driver | **20 Blood pkgs + Go driver** (added `engine/derive`) | ≥22 (modularization + `engine/buffer`) |
-| **Codebase size** | 622,079 LOC / 914 files | **626,376 LOC / 930 files** | Net-negative via modularization |
-| **File monoliths (`>1,200` LOC)** | **0** (all ≤1,200 LOC) | **0** (all ≤1,200 LOC!) | **0** (hold 1,200 LOC cap) |
-| **Pure `caps: []` packages** | 6 (`types`, `fts`, `plan`, `opt`, `core`, `arrow_abi`) | **7** (added `engine/derive`!) | **≥8** (pure `expr`, pure codecs) |
+| **Workspace packages** | 20 Blood pkgs + Go driver | **20 Blood pkgs + Go driver** (7 `caps: []`) | ≥22 (modularization + `engine/buffer`) |
+| **Codebase size** | 626,376 LOC / 930 files | **476,383 LOC / 938 files (−149,993 LOC / −23.95%)** | Hold ≤500K LOC while expanding conformance |
+| **File monoliths (`>1,200` LOC)** | **0** (all ≤1,200 LOC) | **0** (all ≤1,189 LOC!) | **0** (hold 1,200 LOC cap) |
+| **Pure `caps: []` packages** | 7 (`derive`, `types`, `fts`, `plan`, `opt`, `core`, `arrow_abi`) | **7** (all leaf packages pure) | **≥8** (pure `expr`, pure codecs) |
 | **Packages with unset `caps`** | **0** | **0** (explicit `caps` everywhere!) | **0** |
-| **`bandage` errors / warnings / dup %** | 0 / 278 / 5.3% cap | **0 / 278 / 4.93%** (**0** new audit findings, dup fns **3 → 1**) | **0 / ≤100 / ≤4.5%** |
-| **`bandage` baseline hits / stale / >25 complexity** | 4,009 / 103 stale / 530 | **3,846 (-163) / 249 gone / 520 (-10)** | **0 stale / ≤350** |
-| **Blood `v0.0.28` derives & metaprogramming** | — | **217** `std.Json`, **91** `SqlRow`, **11** `SqlOptions`, **16** `LeCodec`, **76** `std.Draw`, **29** `cli.Command`, **28** `std.Enum`, **4** `BitFlags` | Expand across remaining adapters/codecs |
-| **Blood services / linear types / `errdefer` files** | 3 services / 15 linear / 4 `errdefer` | **3 services / 16 linear / 4 `errdefer`** | **≥7 services / ≥20 linear / ≥25 `errdefer`** |
-| **Blood `0.0.28` perf primitives** (`Arena` / `SoA` / `CachePadded` / `std.simd` / `// Kernel:`) | 4 / 6 / 2 / 6 / 5 | **4 / 6 / 2 / 6 / 5** | **≥8 Arena / ≥8 SoA / ≥4 CachePadded / ≥10 SIMD / ≥10 `// Kernel:`** |
-| **Blood-native benches & budgets** (`*_bench` / `@budget` / `pkg/verify`) | 13 / 25 / 16 | **14 / 32 / 21** (+7 `@budget`, +5 `pkg/verify`) | **≥16 bench / ≥35 `@budget` / ≥25 `pkg/verify`** |
+| **`bandage` errors / warnings / dup %** | 0 / 278 / 4.93% | **0 / 0 vs refreshed baseline (253 pre-refresh) / 1.64%** (**0** dup fns!) | **0 / 0 / ≤1.5%** |
+| **`bandage` baseline findings / stale** | 4,216 / 249 gone | **3,077 (−1,139 / −27.0%) / 0 stale** (1,904 burned down) | **≤2,500 / 0 stale** |
+| **Blood `v0.0.30` derives & metaprogramming** | 214 `Json`, 88 `SqlRow`, 13 `LeCodec`, 70 `Draw`, 28 `cli.Command` | **219** `std.Json`, **193 (+105)** `SqlRow`, **11** `LeCodec`, **67** `std.Draw`, **29** `cli.Command`, **29** `std.Enum`, **4** `BitFlags` | Expand across remaining codecs/options |
+| **Blood services / linear types / `errdefer` files** | 3 services / 15 linear / 4 `errdefer` | **3 services / 13 linear / 3 `errdefer`** (legacy block spill retired; +1 ADBC linear) | **≥7 services / ≥20 linear / ≥25 `errdefer`** |
+| **Blood `0.0.30` perf primitives** (`Arena` / `SoA` / `CachePadded` / `std.simd`) | 4 / 3 / 2 / 5 | **4 / 3 / 2 / 5** (**+7.2%** geomean OLAP speedup vs W39) | **≥8 Arena / ≥8 SoA / ≥4 CachePadded / ≥10 SIMD** |
+| **Blood-native benches, budgets & verify** (`*_bench` / `@budget` / `pkg/verify` / tests) | 14 / 26 / 22 / 676 tests | **14 / 26 / 29 (+7) / 756 tests (+80; 80/80 VM)** | **≥16 bench / ≥35 `@budget` / ≥35 `pkg/verify`** |
 | **Hermetic tests** (test files with raw `/tmp/`) | **0** | **0** (100% `MemFs` / `TempDir` / `Clock.Test`!) | **0** |
 | **`blood-lint.json` `lexicon`** | `false` | `false` | Audited & enabled (`true`) on leaf/public packages |
 
@@ -82,6 +83,7 @@ All figures below are machine-verified from [baselines/wave-history.json](baseli
 - **Wave 37 (`e73a16a`, 8 parallel tracks + Blood `v0.0.28` / `bandage v0.3.2` / `bloody v0.3.3` alignment):** Reached **7,973 / 11,769 PASS (+526)** (**92.85% assertions**, **78.78% runnable**, **0 regressions**, **0 timeouts**, **0 crashes**); closed **4 more suites to 100% runnable** (`core-fuzzer` **280/280**, `core-issues` **252/252**, `delta` **74/74 runnable**, `core-extension` **33/33 runnable** — now **13/19 suites at 100% runnable**); pushed `ducklake` **+258 → 750/2,247**, `core-sql` **+170 → 5,435/6,156**, `aws` **+19 → 39/93**, `httpfs` **+11 → 45/116**, `core-parquet` **+7 → 134/136**, `iceberg` **+4 → 88/1,202**; landed Track 37H fused scan/filter/join/agg/Top-N + StringView perf (**1.18×–21.76×** on `bench-gate`, TPC-H RSS **−800 MiB**); tightened `engine/core` to `caps: []` (**0 unset-`caps` packages**), cleared all `bandage v0.3.2` errors / unused exports / duplicate functions, and launched the Bloody docs site.
 - **Wave 38 (`f131b9b`, Compressed Execution, SIMD, Arrow/ADBC, OCI/REPL/Swarm OS & Lakehouse Push):** Reached **8,142 / 11,769 PASS (+169 vs W37, 80.45% runnable, 93.66% assertions, 0 regressions, 0 timeouts, 0 crashes)** and **8,531 / 11,769 PASS (+558 vs W37)** with `--enable-local-harnesses` (`iceberg` **427/1,202**, `httpfs` **103/116**, `aws` **53/93**); pushed `ducklake` **+99 → 849/2,247**, `core-sql` **+47 → 5,482/6,156**, `iceberg` **+22 → 110/1,202** (Iceberg COPY v2/v3 7/7, `iceberg_scan_tasks`, DuckDB v2.0.1 Avro interop), and `core-parquet` **+1 → 135/136 (99.96% asserts, pure-Blood RFC 7932 Brotli)**; shipped compressed-domain execution (`Bitpack`/`RLE`/`Dict` + `SelectionMask` + encoding-propagating late materialization), branchless `std.simd` SwissTable/SBBF/ALP/ALPRD/FSST2 codecs, zero-`unsafe` Arrow C Data Interface (`adapters/arrow_abi`, `caps: []`) + ADBC 1.1 (`bindings/adbc`), drop-in CLI REPL, multi-arch distroless OCI + SLSA L2, Swarm OS v1 (`tools/xtask/wave_sched.blood`, `baselines/schema.json`), `terrio-blood`/`terrio-crs-blood` geo upgrade, **0** raw `/tmp/` test files, **161/161** DuckDB v2.0.1 differential conformance, **27/27** built-in conformance, and **125/125** built-in SLT.
 - **Wave 39 (`ffcc54a`, Blood `v0.0.28` Metaprogramming, Custom `@deriver` & `pkg/verify` Modernization — 7 Parallel Tracks):** Added pure `caps: []` `engine/derive` (`duckblood_engine_derive`, 20th workspace package, 7th pure package) providing compile-time `@deriver` macros for `SqlRow` (**91** structs), `SqlOptions` (**11**), and `LeCodec` (**16**); adopted `@derive(cli.Command)` (**29** CLI/GDAL commands), `@derive(std.Json)` DTOs (**217**) + `std.json.Cursor`, `@derive(std.Enum)` (**28**) + `@derive(std.BitFlags)` (**4**) + `std.bytes.Reader` + `std.meta.derive_dispatch`; expanded `@derive(std.Draw)` (**76**) and stateful/differential `pkg/verify` suites across core/expr/fts/plan/opt/MVCC/index/WAL (**21** verify files, **32** `@budget` files, **14** bench files, zero-alloc WAL checksum); reached **8,143 / 11,769 PASS (+1: `ducklake` 850/2,247, 0 regressions, 0 timeouts, 0 crashes)**, **676/676** workspace tests (**63/63** VM), **161/161** differential conformance, **0** new `bandage` findings (**4.93%** duplication, **−163** baseline hits, **−10** complex functions, duplicate functions **3 → 1**).
+- **Wave 40 (`422559f`, Blood `v0.0.30` Upgrade, −150K LOC Codebase Diet & Hygiene):** Upgraded workspace to Blood `v0.0.30`; cut **−149,993 net LOC (−23.95%)** from 626,376 → **476,383 LOC** across **938 files** (**0** non-test files >1,200 LOC, max 1,189 LOC; release binary **68.8 MB → 63.8 MB / −7.2%**); burned `bandage` duplication from **4.93% → 1.64%**, eliminated all `duplicate-function` (**1 → 0**), `test-only-dependency` (**1 → 0**), `unused-needs` (**3 → 0**), and **1,904** stale baseline entries (refreshed `bandage-baseline.json` **4,216 → 3,077** findings, **0** errors, **0** warnings); replaced custom Brotli with `std.compress.brotli` and adopted `pkg/lz4` in runtime spill, list comprehensions, `blood rewrite` passes (`bare-match-variant`, `leading-dot`), AST visit/rewrite combinators, and **193** `@derive(SqlRow)` structs (**+105**); expanded `pkg/verify` suites (**22 → 29**) with anti-vacuity `verify.check`/`ReachTracker` and mutation gates (**756/756** workspace tests, **+80**; **80/80** pure VM tests, **+17**); preserved **8,143 / 11,769 PASS (+7 net assertions: `core-sql` +3, `ducklake` +4; 0 regressions, 0 timeouts, 0 crashes)**, **161/161** differential conformance, **27/27** built-in conformance, **125/125** built-in SLT, **160/160** `sqlancer`, **4/4** pure-Go driver tests, and **+7.2% geomean speedup** across pinned-core OLAP `bench-versus` (**2.8×–6.3× faster** than DuckDB v2.0.1).
 
 ---
 

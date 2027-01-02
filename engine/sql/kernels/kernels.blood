@@ -1,48 +1,69 @@
 namespace duckblood.engine
 
-// ============================================================================
-// Wave 24 Track C: High-Performance Analytical Execution Kernels
-//   1. Shared `CASE WHEN c THEN x [ELSE NULL] END` -> `agg(x) FILTER (WHERE c)`
-//      Rewrite & Single-Pass Deduplicated Chunk Filter Evaluation (`case_filter`)
-//   2. Adaptive `HashAgg` with Adjacent Equal-Key Run Reduction (`key_runs`)
-//      & Cardinality Pre-Sizing + Unique-Hash Bitmap Estimation
-//   3. Sample-Partitioned 64-Bit Prefix LSD Radix Sort (`radix_sort`)
-//      (Zero Final Merge Parallel Driver + Stability Preservation)
-//   4. Row-Major Packed Build-Side Join Payload (`W24PackedJoinRows`) &
-//      Lock-Free Atomic Dynamic Mid-Flight Morsel Work-Stealing (`W24MorselQueue`)
-// ============================================================================
-
 priv const W24_KEY_RUNS_MIN_REPEAT_PCT: u64 = 15u64
 
-// ----------------------------------------------------------------------------
-// 1. Shared `CASE WHEN c THEN x [ELSE NULL] END` -> `FILTER (WHERE c)`
-//    & Single-Pass Chunk Filter Evaluation (`case_filter`)
-// ----------------------------------------------------------------------------
+@inline(always)
+priv fn ks_f64_better(x: f64, cur: f64, is_min: bool) -> bool {
+    if is_min { !std.f64.is_nan(x) && (x < cur || std.f64.is_nan(cur)) } else { x > cur || std.f64.is_nan(x) }
+}
 
-/// Conservative non-fallible check for `THEN` branches: rejects div/mod/power/shifts/casts/calls
-/// so evaluating `THEN` on rows where `WHEN` is false can NEVER trap.
+@inline(always)
+priv fn ks_fast_agg_add_i64(mut acc: FastAggState, g: u64, x: i64) {
+    if !acc.i128_active {
+        let prev = acc.i64_v[g]
+        let next = prev.wrapping_add(x)
+        if ((prev ^ next) & (x ^ next)) < 0i64 {
+            fast_agg_ensure_i128(mut acc)
+            let (nh, nl) = engine_expr.agg_i128_add(acc.i128_hi[g], prev.to_u64(), x)
+            acc.i128_hi[g] = nh; acc.i64_v[g] = nl.to_i64()
+        } else {
+            acc.i64_v[g] = next
+        }
+    } else {
+        let (nh, nl) = engine_expr.agg_i128_add(acc.i128_hi[g], acc.i64_v[g].to_u64(), x)
+        acc.i128_hi[g] = nh; acc.i64_v[g] = nl.to_i64()
+    }
+}
+
+priv fn ks_par_plan(settings: Map<str, str>, total_rows: u64, n_chunks: u64) -> (bool, u64) needs { std.tasks.Tasks } {
+    let n_threads = std.tasks.Tasks.width()
+    let use_par = total_rows >= PAR_HASH_AGG_ROW_THRESHOLD && n_chunks >= 2u64
+        && n_threads > 1u64 && engine_core.shortcut_enabled(settings, "parallel_scan")
+    (use_par, if use_par { std.num.min(std.num.min(n_threads, n_chunks), 16u64) } else { 1u64 })
+}
+
+priv fn ks_eval_filter_masks(
+    arena: sqlparser.AstArena, scope: engine_expr.EvalScope, ch: columnar.DataChunk,
+    fts_indexes: Map<str, bm25.Index>, sq_cache: engine_expr.SubqueryCache,
+    unique_conds: [sqlparser.ExprId], mut sel_masks: Vec<Vec<u32>>, mut err_opt: Option<engine_core.Error>,
+) -> u8 {
+    for ui in 0..unique_conds.len() {
+        match try engine_expr.eval_expr_chunk_full(arena, unique_conds[ui], scope, ch, fts_indexes, sq_cache) {
+            .Ok(fc) => {
+                if !(fc.ty is .Bool) { return 1u8 }
+                w24_bool_col_to_sel(fc, mut sel_masks[ui])
+            }
+            .Err(e) => { err_opt = .Some(move e); return 2u8 }
+        }
+    }
+    0u8
+}
+
 priv fn w24_expr_is_non_fallible(arena: sqlparser.AstArena, eid: sqlparser.ExprId, depth: u32) -> bool {
     if depth >= 24u32 { return false }
     let nd = depth + 1u32
     match arena.exprs[eid.raw.to_u64()] {
         .LiteralNull | .LiteralBool(_) | .LiteralInt(_) | .LiteralFloat(_)
-            | .LiteralStr(_) | .LiteralDate(_) | .LiteralTimestamp(_) | .ColumnRef { .. } => true
-        .Unary { op, expr } => {
-            let safe = op is .Not || op is .IsNull || op is .IsNotNull || op is .IsTrue || op is .IsNotTrue
-                || op is .IsFalse || op is .IsNotFalse || op is .IsUnknown || op is .IsNotUnknown || op is .BitNot
-            safe && w24_expr_is_non_fallible(arena, expr, nd)
-        }
-        .Binary { op, left, right } => {
-            let safe = op is .Concat
-                || op is .BitAnd || op is .BitOr || op is .BitXor
-                || op is .Eq || op is .Ne || op is .Lt || op is .Le || op is .Gt || op is .Ge
-                || op is .And || op is .Or || op is .IsDistinctFrom || op is .IsNotDistinctFrom
-            safe && w24_expr_is_non_fallible(arena, left, nd) && w24_expr_is_non_fallible(arena, right, nd)
-        }
-        .Between { expr, lo, hi, .. } =>
-            w24_expr_is_non_fallible(arena, expr, nd)
-                && w24_expr_is_non_fallible(arena, lo, nd)
-                && w24_expr_is_non_fallible(arena, hi, nd)
+            | .LiteralStr(_) | .LiteralDate(_) | .LiteralTimestamp(_) | .ColumnRef => true
+        .Unary { op, expr } => (op is .Not || op is .IsNull || op is .IsNotNull || op is .IsTrue || op is .IsNotTrue
+            || op is .IsFalse || op is .IsNotFalse || op is .IsUnknown || op is .IsNotUnknown || op is .BitNot)
+            && w24_expr_is_non_fallible(arena, expr, nd)
+        .Binary { op, left, right } => (op is .Concat || op is .BitAnd || op is .BitOr || op is .BitXor
+            || op is .Eq || op is .Ne || op is .Lt || op is .Le || op is .Gt || op is .Ge
+            || op is .And || op is .Or || op is .IsDistinctFrom || op is .IsNotDistinctFrom)
+            && w24_expr_is_non_fallible(arena, left, nd) && w24_expr_is_non_fallible(arena, right, nd)
+        .Between { expr, lo, hi, .. } => w24_expr_is_non_fallible(arena, expr, nd)
+            && w24_expr_is_non_fallible(arena, lo, nd) && w24_expr_is_non_fallible(arena, hi, nd)
         _ => false
     }
 }
@@ -55,45 +76,25 @@ priv fn w24_expr_is_non_null_literal(arena: sqlparser.AstArena, eid: sqlparser.E
     }
 }
 
-@inline(always)
-priv fn w24_is_case_filter_agg_name(name: str) -> bool {
-    name == "COUNT" || name == "SUM" || name == "MIN" || name == "MAX" || name == "AVG" || name == "MEAN"
-}
-
-/// Safely rewrites eligible `agg(CASE WHEN cond THEN val [ELSE NULL] END)` specs
-/// into `agg(val) FILTER (WHERE cond)` in place while preserving `expr_id`.
 priv fn w24_rewrite_case_filter_specs(
-    settings: Map<str, str>,
-    arena: sqlparser.AstArena,
-    scope: engine_expr.EvalScope,
-    mut specs: Vec<engine_expr.AggSpec>,
+    settings: Map<str, str>, arena: sqlparser.AstArena, scope: engine_expr.EvalScope, mut specs: Vec<engine_expr.AggSpec>,
 ) -> u64 {
     if !engine_core.shortcut_enabled(settings, "case_filter") { return 0u64 }
     let rewritten: u64 = 0u64
     for ai in 0..specs.len() {
         let sp = specs[ai]
-        if !w24_is_case_filter_agg_name(sp.name) { continue }
-        if sp.distinct || sp.star_arg || sp.filter_expr.is_some()
+        let ok_name = sp.name == "COUNT" || sp.name == "SUM" || sp.name == "MIN"
+            || sp.name == "MAX" || sp.name == "AVG" || sp.name == "MEAN"
+        if !ok_name || sp.distinct || sp.star_arg || sp.filter_expr.is_some()
             || !sp.order_by.is_empty() || sp.arg2_expr.is_some()
-            || sp.export_state || sp.top_n > 0u64 || sp.top_n_expr.is_some()
-        {
-            continue
-        }
+            || sp.export_state || sp.top_n > 0u64 || sp.top_n_expr.is_some() { continue }
         let .Some(ae) = sp.arg_expr else { continue }
         let .Case { operand, whens, else_expr } = arena.exprs[ae.raw.to_u64()] else { continue }
         if operand.is_some() || whens.len() != 1u64 { continue }
-        let else_is_null = match else_expr {
-            .None => true
-            .Some(el) => arena.exprs[el.raw.to_u64()] is .LiteralNull
-        }
-        if !else_is_null { continue }
-        let cond_eid = whens[0].0
-        let then_eid = whens[0].1
-        if arena.exprs[then_eid.raw.to_u64()] is .LiteralNull { continue }
-        if !w24_expr_is_non_fallible(arena, then_eid, 0u32) { continue }
-        if !fast_agg_expr_is_pure(settings, arena, cond_eid) || !fast_agg_expr_is_pure(settings, arena, then_eid) {
-            continue
-        }
+        if else_expr is .Some(el) && !(arena.exprs[el.raw.to_u64()] is .LiteralNull) { continue }
+        let (cond_eid, then_eid) = (whens[0].0, whens[0].1)
+        if arena.exprs[then_eid.raw.to_u64()] is .LiteralNull || !w24_expr_is_non_fallible(arena, then_eid, 0u32) { continue }
+        if !fast_agg_expr_is_pure(settings, arena, cond_eid) || !fast_agg_expr_is_pure(settings, arena, then_eid) { continue }
         if !(engine_expr.infer_expr_type(arena, cond_eid, scope) is .Bool) { continue }
         specs[ai].arg_expr = .Some(then_eid)
         specs[ai].filter_expr = .Some(cond_eid)
@@ -102,50 +103,32 @@ priv fn w24_rewrite_case_filter_specs(
     rewritten
 }
 
-/// Deduplicates structurally identical `FILTER` condition expressions across sibling aggregates.
 priv fn w24_dedup_filter_exprs(
-    arena: sqlparser.AstArena,
-    specs: [engine_expr.AggSpec],
+    arena: sqlparser.AstArena, specs: [engine_expr.AggSpec],
 ) -> (Vec<sqlparser.ExprId>, Vec<Option<u64>>) {
     let unique_conds: Vec<sqlparser.ExprId> = []
     let mapping: Vec<Option<u64>> = Vec.with_capacity(specs.len())
     for ai in 0..specs.len() {
-        if specs[ai].filter_expr is .Some(fe) {
-            let found: Option<u64> = .None
-            for ui in 0..unique_conds.len() {
-                if engine_expr.expr_structurally_eq(arena, unique_conds[ui], fe, 0u32) {
-                    found = .Some(ui)
-                    break
-                }
-            }
-            if found is .Some(ui) {
-                mapping.push(.Some(ui))
-            } else {
-                let ui = unique_conds.len()
-                unique_conds.push(fe)
-                mapping.push(.Some(ui))
-            }
+        let .Some(fe) = specs[ai].filter_expr else { mapping.push(.None); continue }
+        let idx = for ui in 0..unique_conds.len() {
+            if engine_expr.expr_structurally_eq(arena, unique_conds[ui], fe, 0u32) { break ui }
         } else {
-            mapping.push(.None)
+            let ui = unique_conds.len()
+            unique_conds.push(fe)
+            ui
         }
+        mapping.push(.Some(idx))
     }
     (move unique_conds, move mapping)
 }
 
-/// Extracts all row indices where boolean column `fcol` is valid and true into `sel`.
-/// Uses the Wave 38C 32-wide `u8x32` SIMD fast path when `fcol.validity.all_valid`.
 priv fn w24_bool_col_to_sel(fcol: columnar.ColumnVector, mut sel: Vec<u32>) {
     let n = fcol.len
     sel.clear()
     if n == 0u64 { return }
     let fb = fcol.bools.view_of()
-    if fcol.validity.all_valid {
-        simd_bool_u8_to_sel(fb[0..n], mut sel)
-    } else {
-        for r in 0..n {
-            if fcol.validity.is_valid(r) && fb[r] != 0u8 { sel.push(r.to_u32()) }
-        }
-    }
+    if fcol.validity.all_valid { simd_bool_u8_to_sel(fb[0..n], mut sel) }
+    else { for r in 0..n { if fcol.validity.is_valid(r) && fb[r] != 0u8 { sel.push(r.to_u32()) } } }
 }
 
 @inline(always)
@@ -154,173 +137,92 @@ priv fn w24_sel_is_dense_full(sel: [u32], col_len: u64) -> bool {
     m == col_len && m >= 8u64 && sel[0] == 0u32 && sel[m - 1u64] == (m - 1u64).to_u32()
 }
 
-priv fn w24_global_update_sum_f64(mut acc: FastGlobalAcc, ac: columnar.ColumnVector, sel: [u32]) {
-    let m = sel.len()
-    let flts = ac.floats.view_of()
-    let s = acc.f64_v
-    let c: u64 = 0u64
-    if ac.validity.all_valid {
-        if w24_sel_is_dense_full(sel, ac.len) { s += simd_sum_f64(flts[0..m]) }
-        else { for i in 0..m { s += flts[sel[i].to_u64()] } }
-        c = m
-    } else {
-        for i in 0..m {
-            let r = sel[i].to_u64()
-            if ac.validity.is_valid(r) { s += flts[r]; c += 1u64 }
-        }
-    }
-    if c > 0u64 { acc.f64_v = s; acc.cnt += c; acc.has_val = true }
-}
-
-priv fn w24_global_update_minmax_i64(mut acc: FastGlobalAcc, ac: columnar.ColumnVector, sel: [u32], is_min: bool) {
-    let m = sel.len()
-    let ints = ac.ints.view_of()
-    let all_v = ac.validity.all_valid
-    if all_v && w24_sel_is_dense_full(sel, ac.len) {
-        let (_, lo, hi) = simd_minmax_i64(ints[0..m])
-        let x = if is_min { lo } else { hi }
-        acc.i64_v = if !acc.has_val { x } else if is_min { std.num.min(acc.i64_v, x) } else { std.num.max(acc.i64_v, x) }
-        acc.has_val = true
-        return
-    }
-    for i in 0..m {
-        let r = sel[i].to_u64()
-        if !all_v && !ac.validity.is_valid(r) { continue }
-        let x = ints[r]
-        if !acc.has_val || (if is_min { x < acc.i64_v } else { x > acc.i64_v }) {
-            acc.i64_v = x
-            acc.has_val = true
-        }
-    }
-}
-
-/// Updates a global aggregate accumulator from borrowed column `ac` over selection mask `sel`.
-priv fn w24_global_update_col_with_sel(
-    mut acc: FastGlobalAcc,
-    ac: columnar.ColumnVector,
-    sel: [u32],
-) {
+priv fn w24_global_update_col_with_sel(mut acc: FastGlobalAcc, ac: columnar.ColumnVector, sel: [u32]) {
     let m = sel.len()
     if m == 0u64 { return }
-    let kind = acc.kind
-    let all_v = ac.validity.all_valid
+    let kind = acc.kind; let all_v = ac.validity.all_valid
     if kind == FAST_AGG_COUNT_COL {
         if all_v { acc.cnt += m; return }
         let c: u64 = 0u64
         for i in 0..m { if ac.validity.is_valid(sel[i].to_u64()) { c += 1u64 } }
         acc.cnt += c
-        return
-    }
-    if kind == FAST_AGG_SUM_I64 || kind == FAST_AGG_AVG_I64 {
-        let is_avg = kind == FAST_AGG_AVG_I64
-        let ints = ac.ints.view_of()
-        if all_v {
-            for i in 0..m { fast_global_add_i64_val(mut acc, ints[sel[i].to_u64()]) }
-            if is_avg { acc.cnt += m }
+    } else if kind == FAST_AGG_SUM_I64 || kind == FAST_AGG_AVG_I64 {
+        let is_avg = kind == FAST_AGG_AVG_I64; let ints = ac.ints.view_of()
+        for i in 0..m {
+            let r = sel[i].to_u64()
+            if !all_v && !ac.validity.is_valid(r) { continue }
+            fast_global_add_i64_val(mut acc, ints[r])
+            if is_avg { acc.cnt += 1u64 }
             acc.has_val = true
-        } else {
-            for i in 0..m {
-                let r = sel[i].to_u64()
-                if ac.validity.is_valid(r) {
-                    fast_global_add_i64_val(mut acc, ints[r])
-                    if is_avg { acc.cnt += 1u64 }
-                    acc.has_val = true
-                }
-            }
         }
-        return
-    }
-    if kind == FAST_AGG_SUM_F64 || kind == FAST_AGG_AVG_F64 {
-        w24_global_update_sum_f64(mut acc, ac, sel)
-        return
-    }
-    if kind == FAST_AGG_MIN_I64 || kind == FAST_AGG_MAX_I64 {
-        w24_global_update_minmax_i64(mut acc, ac, sel, kind == FAST_AGG_MIN_I64)
-        return
-    }
-    if kind == FAST_AGG_MIN_F64 || kind == FAST_AGG_MAX_F64 {
-        let is_min = kind == FAST_AGG_MIN_F64
-        let flts = ac.floats.view_of()
+    } else if kind == FAST_AGG_SUM_F64 || kind == FAST_AGG_AVG_F64 {
+        let flts = ac.floats.view_of(); let s = acc.f64_v; let c: u64 = 0u64
+        if all_v {
+            if w24_sel_is_dense_full(sel, ac.len) { s += simd_sum_f64(flts[0..m]) }
+            else { for i in 0..m { s += flts[sel[i].to_u64()] } }
+            c = m
+        } else {
+            for i in 0..m { let r = sel[i].to_u64(); if ac.validity.is_valid(r) { s += flts[r]; c += 1u64 } }
+        }
+        if c > 0u64 { acc.f64_v = s; acc.cnt += c; acc.has_val = true }
+    } else if kind == FAST_AGG_MIN_I64 || kind == FAST_AGG_MAX_I64 {
+        let is_min = kind == FAST_AGG_MIN_I64; let ints = ac.ints.view_of()
+        if all_v && w24_sel_is_dense_full(sel, ac.len) {
+            let (_, lo, hi) = simd_minmax_i64(ints[0..m])
+            let x = if is_min { lo } else { hi }
+            acc.i64_v = if !acc.has_val { x } else if is_min { std.num.min(acc.i64_v, x) } else { std.num.max(acc.i64_v, x) }
+            acc.has_val = true
+            return
+        }
+        for i in 0..m {
+            let r = sel[i].to_u64()
+            if !all_v && !ac.validity.is_valid(r) { continue }
+            let x = ints[r]
+            if !acc.has_val || (if is_min { x < acc.i64_v } else { x > acc.i64_v }) { acc.i64_v = x; acc.has_val = true }
+        }
+    } else if kind == FAST_AGG_MIN_F64 || kind == FAST_AGG_MAX_F64 {
+        let is_min = kind == FAST_AGG_MIN_F64; let flts = ac.floats.view_of()
         for i in 0..m {
             let r = sel[i].to_u64()
             if !all_v && !ac.validity.is_valid(r) { continue }
             let x = flts[r]
-            if !acc.has_val {
-                acc.f64_v = x; acc.has_val = true
-            } else if is_min {
-                if !std.f64.is_nan(x) && (x < acc.f64_v || std.f64.is_nan(acc.f64_v)) { acc.f64_v = x }
-            } else {
-                if x > acc.f64_v || std.f64.is_nan(x) { acc.f64_v = x }
-            }
+            if !acc.has_val || ks_f64_better(x, acc.f64_v, is_min) { acc.f64_v = x; acc.has_val = true }
         }
     }
 }
 
 priv fn w24_eval_shared_filter_global_range(
-    arena: sqlparser.AstArena,
-    scope: engine_expr.EvalScope,
-    chunks: [columnar.DataChunk],
-    c_start: u64,
-    c_end: u64,
-    fts_indexes: Map<str, bm25.Index>,
-    sq_cache: engine_expr.SubqueryCache,
-    unique_conds: [sqlparser.ExprId],
-    spec_to_cond: [Option<u64>],
-    agg_kinds: [u8],
-    agg_out_tys: [columnar.LogicalType],
-    arg_tys: [Option<columnar.LogicalType>],
-    arg_exprs: [Option<sqlparser.ExprId>],
-    arg_col_idxs: [Option<u64>],
+    arena: sqlparser.AstArena, scope: engine_expr.EvalScope, chunks: [columnar.DataChunk],
+    c_start: u64, c_end: u64, fts_indexes: Map<str, bm25.Index>, sq_cache: engine_expr.SubqueryCache,
+    unique_conds: [sqlparser.ExprId], spec_to_cond: [Option<u64>],
+    agg_kinds: [u8], agg_out_tys: [columnar.LogicalType],
+    arg_tys: [Option<columnar.LogicalType>], arg_exprs: [Option<sqlparser.ExprId>], arg_col_idxs: [Option<u64>],
 ) -> FastGlobalWorkerRes {
-    let naggs = agg_kinds.len()
-    let n_uconds = unique_conds.len()
-    let accs: Vec<FastGlobalAcc> = Vec.with_capacity(naggs)
-    for ai in 0..naggs { accs.push(FastGlobalAcc { kind: agg_kinds[ai], out_ty: agg_out_tys[ai] }) }
-    let sel_masks: Vec<Vec<u32>> = Vec.with_capacity(n_uconds)
-    for _u in 0..n_uconds { sel_masks.push(Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)) }
+    let naggs = agg_kinds.len(); let n_uconds = unique_conds.len()
+    let accs: Vec<FastGlobalAcc> = [FastGlobalAcc { kind: agg_kinds[ai], out_ty: agg_out_tys[ai] } for ai in 0..naggs]
+    let sel_masks: Vec<Vec<u32>> = [Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE) for _u in 0..n_uconds]
     let status: u8 = 0u8
     let err_opt: Option<engine_core.Error> = .None
     for ci in c_start..c_end {
         let ch = chunks[ci]
         if ch.row_count == 0u64 { continue }
-        for ui in 0..n_uconds {
-            match try engine_expr.eval_expr_chunk_full(arena, unique_conds[ui], scope, ch, fts_indexes, sq_cache) {
-                .Ok(fc) => {
-                    if !(fc.ty is .Bool) { status = 1u8; break }
-                    w24_bool_col_to_sel(fc, mut sel_masks[ui])
-                }
-                .Err(e) => { status = 2u8; err_opt = .Some(move e); break }
-            }
-        }
+        status = ks_eval_filter_masks(arena, scope, ch, fts_indexes, sq_cache, unique_conds, mut sel_masks, mut err_opt)
         if status != 0u8 { break }
         for ai in 0..naggs {
-            if spec_to_cond[ai] is .Some(ui) {
-                let s_view = sel_masks[ui].view_of()
-                if s_view.is_empty() { continue }
-                if agg_kinds[ai] == FAST_AGG_COUNT_STAR {
-                    accs[ai].cnt += s_view.len()
-                } else if arg_col_idxs[ai] is .Some(col_i) && col_i < ch.columns.len() {
-                    if arg_tys[ai] is .Some(ety) && ch.columns[col_i].ty != ety { status = 1u8; break }
-                    w24_global_update_col_with_sel(mut accs[ai], ch.columns[col_i], s_view)
-                } else if arg_exprs[ai] is .Some(ae) {
-                    match try engine_expr.eval_expr_chunk_full(arena, ae, scope, ch, fts_indexes, sq_cache) {
-                        .Ok(ac) => {
-                            if arg_tys[ai] is .Some(ety) && ac.ty != ety { status = 1u8; break }
-                            w24_global_update_col_with_sel(mut accs[ai], ac, s_view)
-                        }
-                        .Err(e) => { status = 2u8; err_opt = .Some(move e); break }
-                    }
-                }
-            } else if agg_kinds[ai] == FAST_AGG_COUNT_STAR {
-                accs[ai].cnt += ch.row_count
+            let s_opt = spec_to_cond[ai]
+            if s_opt is .Some(ui) && sel_masks[ui].is_empty() { continue }
+            if agg_kinds[ai] == FAST_AGG_COUNT_STAR {
+                accs[ai].cnt += if s_opt is .Some(ui) { sel_masks[ui].len() } else { ch.row_count }
             } else if arg_col_idxs[ai] is .Some(col_i) && col_i < ch.columns.len() {
                 if arg_tys[ai] is .Some(ety) && ch.columns[col_i].ty != ety { status = 1u8; break }
-                fast_global_update_col(mut accs[ai], ch.columns[col_i])
+                if s_opt is .Some(ui) { w24_global_update_col_with_sel(mut accs[ai], ch.columns[col_i], sel_masks[ui].view_of()) }
+                else { fast_global_update_col(mut accs[ai], ch.columns[col_i]) }
             } else if arg_exprs[ai] is .Some(ae) {
                 match try engine_expr.eval_expr_chunk_full(arena, ae, scope, ch, fts_indexes, sq_cache) {
                     .Ok(ac) => {
                         if arg_tys[ai] is .Some(ety) && ac.ty != ety { status = 1u8; break }
-                        fast_global_update_col(mut accs[ai], ac)
+                        if s_opt is .Some(ui) { w24_global_update_col_with_sel(mut accs[ai], ac, sel_masks[ui].view_of()) }
+                        else { fast_global_update_col(mut accs[ai], ac) }
                     }
                     .Err(e) => { status = 2u8; err_opt = .Some(move e); break }
                 }
@@ -328,36 +230,25 @@ priv fn w24_eval_shared_filter_global_range(
         }
         if status != 0u8 { break }
     }
-    if status == 1u8 { FastGlobalWorkerRes.TypeMismatch }
+    if status == 1u8 { .TypeMismatch }
     else if status == 2u8 {
-        let .Some(e) = err_opt else { return FastGlobalWorkerRes.TypeMismatch }
-        FastGlobalWorkerRes.Err(move e)
-    } else { FastGlobalWorkerRes.Ok(move accs) }
+        let .Some(e) = err_opt else { return .TypeMismatch }
+        .Err(move e)
+    } else { .Ok(move accs) }
 }
 
-/// Evaluates all unique `FILTER` conditions ONCE per chunk into selection masks and
-/// drives all sibling global aggregate accumulators (serial or parallel).
 priv fn w24_try_exec_shared_filter_global_agg(
-    settings: Map<str, str>,
-    arena: sqlparser.AstArena,
-    scope: engine_expr.EvalScope,
-    chunks: [columnar.DataChunk],
-    fts_indexes: Map<str, bm25.Index>,
-    sq_cache: engine_expr.SubqueryCache,
-    agg_specs: [engine_expr.AggSpec],
-    corr_queries: Set<sqlparser.QueryId>,
-    mem_limit_opt: Option<u64>,
+    settings: Map<str, str>, arena: sqlparser.AstArena, scope: engine_expr.EvalScope,
+    chunks: [columnar.DataChunk], fts_indexes: Map<str, bm25.Index>, sq_cache: engine_expr.SubqueryCache,
+    agg_specs: [engine_expr.AggSpec], corr_queries: Set<sqlparser.QueryId>, mem_limit_opt: Option<u64>,
     mut states: Vec<engine_expr.AggState>,
 ) -> bool needs { std.tasks.Tasks } fails { engine_core.Error } {
     if !engine_core.shortcut_enabled(settings, "case_filter") { return false }
     let naggs = agg_specs.len()
     if naggs == 0u64 || chunks.is_empty() || !corr_queries.is_empty() || mem_limit_opt.is_some() { return false }
     let (unique_conds, spec_to_cond) = w24_dedup_filter_exprs(arena, agg_specs)
-    let n_uconds = unique_conds.len()
-    if n_uconds == 0u64 { return false }
-
-    let total_rows: u64 = 0u64
-    let first_ci: u64 = chunks.len()
+    if unique_conds.is_empty() { return false }
+    let total_rows: u64 = 0u64; let first_ci: u64 = chunks.len()
     for ci in 0..chunks.len() {
         let rc = chunks[ci].row_count
         if rc > 0u64 && first_ci == chunks.len() { first_ci = ci }
@@ -373,11 +264,9 @@ priv fn w24_try_exec_shared_filter_global_agg(
         if agg_specs[ai].filter_expr is .Some(fe) && !fast_agg_expr_is_pure(settings, arena, fe) { return false }
     }
     let first_ch = chunks[first_ci]
-    for ui in 0..n_uconds {
-        let fc = engine_expr.eval_expr_chunk_full(arena, unique_conds[ui], scope, first_ch, fts_indexes, sq_cache)?
-        if !(fc.ty is .Bool) { return false }
+    for uc in unique_conds {
+        if !(engine_expr.eval_expr_chunk_full(arena, uc, scope, first_ch, fts_indexes, sq_cache)?.ty is .Bool) { return false }
     }
-
     let agg_kinds: Vec<u8> = Vec.with_capacity(naggs)
     let agg_out_tys: Vec<columnar.LogicalType> = Vec.with_capacity(naggs)
     let arg_tys: Vec<Option<columnar.LogicalType>> = Vec.with_capacity(naggs)
@@ -391,22 +280,15 @@ priv fn w24_try_exec_shared_filter_global_agg(
         } else {
             let .Some(ae) = sp.arg_expr else { return false }
             let ac = engine_expr.eval_expr_chunk_full(arena, ae, scope, first_ch, fts_indexes, sq_cache)?
-            let sp_nf = sp.clone()
-            sp_nf.filter_expr = .None
+            let sp_nf = sp.clone(); sp_nf.filter_expr = .None
             let .Some((fk, oty)) = fast_agg_classify_spec(sp_nf, .Some(ac.ty)) else { return false }
             if fk >= FAST_AGG_SUM_DEC128 { return false }
-            agg_kinds.push(fk); agg_out_tys.push(oty)
-            arg_tys.push(.Some(ac.ty)); arg_exprs.push(.Some(ae))
-            arg_col_idxs.push(dense_resolve_direct_col_idx(arena, scope, ae))
+            agg_kinds.push(fk); agg_out_tys.push(oty); arg_tys.push(.Some(ac.ty))
+            arg_exprs.push(.Some(ae)); arg_col_idxs.push(dense_resolve_direct_col_idx(arena, scope, ae))
         }
     }
-
     let n_chunks = chunks.len()
-    let n_threads = std.tasks.Tasks.width()
-    let use_par = total_rows >= PAR_HASH_AGG_ROW_THRESHOLD
-        && n_chunks >= 2u64
-        && n_threads > 1u64
-        && engine_core.shortcut_enabled(settings, "parallel_scan")
+    let (use_par, n_workers) = ks_par_plan(settings, total_rows, n_chunks)
     let w_results: Vec<FastGlobalWorkerRes> = if !use_par {
         [w24_eval_shared_filter_global_range(
             arena, scope, chunks, 0u64, n_chunks, fts_indexes, sq_cache,
@@ -414,11 +296,9 @@ priv fn w24_try_exec_shared_filter_global_agg(
             agg_kinds.view_of(), agg_out_tys.view_of(), arg_tys.view_of(), arg_exprs.view_of(), arg_col_idxs.view_of(),
         )]
     } else {
-        let n_workers = std.num.min(std.num.min(n_threads, n_chunks), 16u64)
         let disp = engine_core.MorselDispatcher.new(n_chunks, std.num.max(n_chunks / (n_workers * 4u64), 1u64))
         std.tasks.run_workers(n_workers, { _wid =>
-            let accs: Vec<FastGlobalAcc> = Vec.with_capacity(naggs)
-            for ai in 0..naggs { accs.push(FastGlobalAcc { kind: agg_kinds[ai], out_ty: agg_out_tys[ai] }) }
+            let accs: Vec<FastGlobalAcc> = [FastGlobalAcc { kind: agg_kinds[ai], out_ty: agg_out_tys[ai] } for ai in 0..naggs]
             while disp.next_morsel() is .Some(mr) {
                 let res = w24_eval_shared_filter_global_range(
                     arena, scope, chunks, mr.start, mr.end, fts_indexes, sq_cache,
@@ -428,78 +308,45 @@ priv fn w24_try_exec_shared_filter_global_agg(
                 disp.complete_rows(mr.len())
                 match move res {
                     .Ok(m_accs) => { for ai in 0..naggs { fast_global_merge(mut accs[ai], m_accs[ai]) } }
-                    .TypeMismatch => return FastGlobalWorkerRes.TypeMismatch
-                    .Err(e) => return FastGlobalWorkerRes.Err(move e)
+                    .TypeMismatch => return .TypeMismatch
+                    .Err(e) => return .Err(move e)
                 }
             }
-            FastGlobalWorkerRes.Ok(move accs)
+            .Ok(move accs)
         })
     }
-    for wi in 0..w_results.len() {
-        match w_results[wi] {
-            .Err(e) => fail e.clone()
+    let merged: Vec<FastGlobalAcc> = [FastGlobalAcc { kind: agg_kinds[ai], out_ty: agg_out_tys[ai] } for ai in 0..naggs]
+    for w_res in move w_results {
+        match move w_res {
+            .Err(e) => fail e
             .TypeMismatch => return false
-            .Ok(_) => {}
-        }
-    }
-    let merged: Vec<FastGlobalAcc> = Vec.with_capacity(naggs)
-    for ai in 0..naggs { merged.push(FastGlobalAcc { kind: agg_kinds[ai], out_ty: agg_out_tys[ai] }) }
-    for wi in 0..w_results.len() {
-        if w_results[wi] is .Ok(w_accs) {
-            for ai in 0..naggs { fast_global_merge(mut merged[ai], w_accs[ai]) }
+            .Ok(w_accs) => { for ai in 0..naggs { fast_global_merge(mut merged[ai], w_accs[ai]) } }
         }
     }
     for ai in 0..naggs { fast_global_write_into_state(merged[ai], mut states[ai]) }
     true
 }
 
-/// Scatters filtered rows (via selection mask `sel`) from borrowed `ac` into grouped `FastAggState`.
-priv fn w24_fast_agg_scatter_col_with_sel(
-    mut acc: FastAggState,
-    row_gids: [u64],
-    ac: columnar.ColumnVector,
-    sel: [u32],
-) {
+priv fn w24_fast_agg_scatter_col_with_sel(mut acc: FastAggState, row_gids: [u64], ac: columnar.ColumnVector, sel: [u32]) {
     let m = sel.len()
     if m == 0u64 { return }
     let kind = acc.kind
-    if kind >= FAST_AGG_SUM_DEC128 {
-        fast_dec128_agg_scatter_sel(mut acc, row_gids, ac, sel)
-        return
-    }
+    if kind >= FAST_AGG_SUM_DEC128 { fast_dec128_agg_scatter_sel(mut acc, row_gids, ac, sel); return }
     let all_v = ac.validity.all_valid
     if kind == FAST_AGG_COUNT_COL {
         if all_v { for i in 0..m { acc.cnt[row_gids[sel[i].to_u64()]] += 1u64 } }
         else { for i in 0..m { let r = sel[i].to_u64(); if ac.validity.is_valid(r) { acc.cnt[row_gids[r]] += 1u64 } } }
-        return
-    }
-    if kind == FAST_AGG_SUM_I64 || kind == FAST_AGG_AVG_I64 {
-        let is_avg = kind == FAST_AGG_AVG_I64
-        let ints = ac.ints.view_of()
+    } else if kind == FAST_AGG_SUM_I64 || kind == FAST_AGG_AVG_I64 {
+        let is_avg = kind == FAST_AGG_AVG_I64; let ints = ac.ints.view_of()
         for i in 0..m {
             let r = sel[i].to_u64()
             if !all_v && !ac.validity.is_valid(r) { continue }
             let g = row_gids[r]
-            let x = ints[r]
-            if !acc.i128_active {
-                let prev = acc.i64_v[g]
-                let next = prev.wrapping_add(x)
-                if ((prev ^ next) & (x ^ next)) < 0i64 {
-                    fast_agg_ensure_i128(mut acc)
-                    let (nh, nl) = engine_expr.agg_i128_add(acc.i128_hi[g], prev.to_u64(), x)
-                    acc.i128_hi[g] = nh; acc.i64_v[g] = nl.to_i64()
-                } else { acc.i64_v[g] = next }
-            } else {
-                let (nh, nl) = engine_expr.agg_i128_add(acc.i128_hi[g], acc.i64_v[g].to_u64(), x)
-                acc.i128_hi[g] = nh; acc.i64_v[g] = nl.to_i64()
-            }
+            ks_fast_agg_add_i64(mut acc, g, ints[r])
             if is_avg { acc.cnt[g] += 1u64 } else { acc.has_val[g] = 1u8 }
         }
-        return
-    }
-    if kind == FAST_AGG_SUM_F64 || kind == FAST_AGG_AVG_F64 {
-        let is_avg = kind == FAST_AGG_AVG_F64
-        let flts = ac.floats.view_of()
+    } else if kind == FAST_AGG_SUM_F64 || kind == FAST_AGG_AVG_F64 {
+        let is_avg = kind == FAST_AGG_AVG_F64; let flts = ac.floats.view_of()
         for i in 0..m {
             let r = sel[i].to_u64()
             if !all_v && !ac.validity.is_valid(r) { continue }
@@ -507,70 +354,42 @@ priv fn w24_fast_agg_scatter_col_with_sel(
             acc.f64_v[g] += flts[r]
             if is_avg { acc.cnt[g] += 1u64 } else { acc.has_val[g] = 1u8 }
         }
-        return
-    }
-    if kind == FAST_AGG_MIN_I64 || kind == FAST_AGG_MAX_I64 {
-        let is_min = kind == FAST_AGG_MIN_I64
-        let ints = ac.ints.view_of()
+    } else if kind == FAST_AGG_MIN_I64 || kind == FAST_AGG_MAX_I64 {
+        let is_min = kind == FAST_AGG_MIN_I64; let ints = ac.ints.view_of()
         for i in 0..m {
             let r = sel[i].to_u64()
             if !all_v && !ac.validity.is_valid(r) { continue }
-            let g = row_gids[r]
-            let x = ints[r]
+            let g = row_gids[r]; let x = ints[r]
             if acc.has_val[g] == 0u8 || (if is_min { x < acc.i64_v[g] } else { x > acc.i64_v[g] }) {
                 acc.i64_v[g] = x; acc.has_val[g] = 1u8
             }
         }
-        return
-    }
-    if kind == FAST_AGG_MIN_F64 || kind == FAST_AGG_MAX_F64 {
-        let is_min = kind == FAST_AGG_MIN_F64
-        let flts = ac.floats.view_of()
+    } else if kind == FAST_AGG_MIN_F64 || kind == FAST_AGG_MAX_F64 {
+        let is_min = kind == FAST_AGG_MIN_F64; let flts = ac.floats.view_of()
         for i in 0..m {
             let r = sel[i].to_u64()
             if !all_v && !ac.validity.is_valid(r) { continue }
-            let g = row_gids[r]
-            let x = flts[r]
-            if acc.has_val[g] == 0u8 { acc.f64_v[g] = x; acc.has_val[g] = 1u8 }
-            else if is_min {
-                if !std.f64.is_nan(x) && (x < acc.f64_v[g] || std.f64.is_nan(acc.f64_v[g])) { acc.f64_v[g] = x }
-            } else {
-                if x > acc.f64_v[g] || std.f64.is_nan(x) { acc.f64_v[g] = x }
-            }
+            let g = row_gids[r]; let x = flts[r]
+            if acc.has_val[g] == 0u8 || ks_f64_better(x, acc.f64_v[g], is_min) { acc.f64_v[g] = x; acc.has_val[g] = 1u8 }
         }
     }
 }
 
 priv fn w24_eval_shared_filter_grouped_range(
-    arena: sqlparser.AstArena,
-    scope: engine_expr.EvalScope,
-    chunks: [columnar.DataChunk],
-    c_start: u64,
-    c_end: u64,
-    fts_indexes: Map<str, bm25.Index>,
-    sq_cache: engine_expr.SubqueryCache,
-    gb_exprs: [sqlparser.ExprId],
-    key_mode: u8,
-    key_tys: [columnar.LogicalType],
-    unique_conds: [sqlparser.ExprId],
-    spec_to_cond: [Option<u64>],
-    agg_kinds: [u8],
-    agg_out_tys: [columnar.LogicalType],
-    arg_tys: [Option<columnar.LogicalType>],
-    arg_exprs: [Option<sqlparser.ExprId>],
-    arg_col_idxs: [Option<u64>],
-    init_cap: u64,
-    weak_hash: bool,
+    arena: sqlparser.AstArena, scope: engine_expr.EvalScope, chunks: [columnar.DataChunk],
+    c_start: u64, c_end: u64, fts_indexes: Map<str, bm25.Index>, sq_cache: engine_expr.SubqueryCache,
+    gb_exprs: [sqlparser.ExprId], key_mode: u8, key_tys: [columnar.LogicalType],
+    unique_conds: [sqlparser.ExprId], spec_to_cond: [Option<u64>],
+    agg_kinds: [u8], agg_out_tys: [columnar.LogicalType],
+    arg_tys: [Option<columnar.LogicalType>], arg_exprs: [Option<sqlparser.ExprId>],
+    arg_col_idxs: [Option<u64>], init_cap: u64, weak_hash: bool,
 ) -> FastGroupWorkerRes {
-    let ngroups = gb_exprs.len()
-    let naggs = agg_kinds.len()
-    let n_uconds = unique_conds.len()
+    let ngroups = gb_exprs.len(); let naggs = agg_kinds.len(); let n_uconds = unique_conds.len()
     let tbl = fast_gt_new(key_mode, key_tys, agg_kinds, agg_out_tys, init_cap)
     tbl.weak_hash = weak_hash
     let row_gids: Vec<u64> = Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)
     let scratch_hashes: Vec<u64> = []
-    let sel_masks: Vec<Vec<u32>> = Vec.with_capacity(n_uconds)
-    for _u in 0..n_uconds { sel_masks.push(Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE)) }
+    let sel_masks: Vec<Vec<u32>> = [Vec.with_capacity(columnar.STANDARD_VECTOR_SIZE) for _u in 0..n_uconds]
     let status: u8 = 0u8
     let err_opt: Option<engine_core.Error> = .None
     for ci in c_start..c_end {
@@ -579,54 +398,35 @@ priv fn w24_eval_shared_filter_grouped_range(
         let kcs: Vec<columnar.ColumnVector> = Vec.with_capacity(ngroups)
         for gi in 0..ngroups {
             match try engine_expr.eval_expr_chunk_full(arena, gb_exprs[gi], scope, ch, fts_indexes, sq_cache) {
-                .Ok(kc) => {
-                    if kc.ty != key_tys[gi] { status = 1u8; break }
-                    kcs.push(move kc)
-                }
+                .Ok(kc) => { if kc.ty != key_tys[gi] { status = 1u8; break }; kcs.push(move kc) }
                 .Err(e) => { status = 2u8; err_opt = .Some(move e); break }
             }
         }
         if status != 0u8 { break }
-        for ui in 0..n_uconds {
-            match try engine_expr.eval_expr_chunk_full(arena, unique_conds[ui], scope, ch, fts_indexes, sq_cache) {
-                .Ok(fc) => {
-                    if !(fc.ty is .Bool) { status = 1u8; break }
-                    w24_bool_col_to_sel(fc, mut sel_masks[ui])
-                }
-                .Err(e) => { status = 2u8; err_opt = .Some(move e); break }
-            }
-        }
+        status = ks_eval_filter_masks(arena, scope, ch, fts_indexes, sq_cache, unique_conds, mut sel_masks, mut err_opt)
         if status != 0u8 { break }
         fast_gt_probe_chunk(mut tbl, kcs.view_of(), ch.row_count, mut row_gids, mut scratch_hashes)
         let rg_v = row_gids.view_of()
         for ai in 0..naggs {
-            if spec_to_cond[ai] is .Some(ui) {
-                let s_view = sel_masks[ui].view_of()
-                if s_view.is_empty() { continue }
-                if agg_kinds[ai] == FAST_AGG_COUNT_STAR {
-                    for i in 0..s_view.len() { tbl.aggs[ai].cnt[rg_v[s_view[i].to_u64()]] += 1u64 }
-                } else if arg_col_idxs[ai] is .Some(col_i) && col_i < ch.columns.len() {
-                    if arg_tys[ai] is .Some(ety) && ch.columns[col_i].ty != ety { status = 1u8; break }
-                    w24_fast_agg_scatter_col_with_sel(mut tbl.aggs[ai], rg_v, ch.columns[col_i], s_view)
-                } else if arg_exprs[ai] is .Some(ae) {
-                    match try engine_expr.eval_expr_chunk_full(arena, ae, scope, ch, fts_indexes, sq_cache) {
-                        .Ok(ac) => {
-                            if arg_tys[ai] is .Some(ety) && ac.ty != ety { status = 1u8; break }
-                            w24_fast_agg_scatter_col_with_sel(mut tbl.aggs[ai], rg_v, ac, s_view)
-                        }
-                        .Err(e) => { status = 2u8; err_opt = .Some(move e); break }
-                    }
+            let s_opt = spec_to_cond[ai]
+            if s_opt is .Some(ui) && sel_masks[ui].is_empty() { continue }
+            if agg_kinds[ai] == FAST_AGG_COUNT_STAR {
+                if s_opt is .Some(ui) {
+                    let sv = sel_masks[ui].view_of()
+                    for i in 0..sv.len() { tbl.aggs[ai].cnt[rg_v[sv[i].to_u64()]] += 1u64 }
+                } else {
+                    fast_agg_scatter_chunk(mut tbl.aggs[ai], rg_v, .None)
                 }
-            } else if agg_kinds[ai] == FAST_AGG_COUNT_STAR {
-                fast_agg_scatter_chunk(mut tbl.aggs[ai], rg_v, .None)
             } else if arg_col_idxs[ai] is .Some(col_i) && col_i < ch.columns.len() {
                 if arg_tys[ai] is .Some(ety) && ch.columns[col_i].ty != ety { status = 1u8; break }
-                dense_scatter_col_direct(mut tbl.aggs[ai], rg_v, ch.columns[col_i])
+                if s_opt is .Some(ui) { w24_fast_agg_scatter_col_with_sel(mut tbl.aggs[ai], rg_v, ch.columns[col_i], sel_masks[ui].view_of()) }
+                else { dense_scatter_col_direct(mut tbl.aggs[ai], rg_v, ch.columns[col_i]) }
             } else if arg_exprs[ai] is .Some(ae) {
                 match try engine_expr.eval_expr_chunk_full(arena, ae, scope, ch, fts_indexes, sq_cache) {
                     .Ok(ac) => {
                         if arg_tys[ai] is .Some(ety) && ac.ty != ety { status = 1u8; break }
-                        dense_scatter_col_direct(mut tbl.aggs[ai], rg_v, ac)
+                        if s_opt is .Some(ui) { w24_fast_agg_scatter_col_with_sel(mut tbl.aggs[ai], rg_v, ac, sel_masks[ui].view_of()) }
+                        else { dense_scatter_col_direct(mut tbl.aggs[ai], rg_v, ac) }
                     }
                     .Err(e) => { status = 2u8; err_opt = .Some(move e); break }
                 }
@@ -634,146 +434,113 @@ priv fn w24_eval_shared_filter_grouped_range(
         }
         if status != 0u8 { break }
     }
-    if status == 1u8 { FastGroupWorkerRes.TypeMismatch }
+    if status == 1u8 { .TypeMismatch }
     else if status == 2u8 {
-        let .Some(e) = err_opt else { return FastGroupWorkerRes.TypeMismatch }
-        FastGroupWorkerRes.Err(move e)
-    } else { FastGroupWorkerRes.Ok(move tbl) }
+        let .Some(e) = err_opt else { return .TypeMismatch }
+        .Err(move e)
+    } else { .Ok(move tbl) }
 }
 
-/// Evaluates unique `FILTER` masks once per chunk for grouped hash aggregation
-/// and returns `Some(parts)` ready for emission in `try_exec_fast_grouped_agg`.
+priv fn ks_try_dense_shared_filter_grouped(
+    arena: sqlparser.AstArena, scope: engine_expr.EvalScope, chunks: [columnar.DataChunk],
+    fts_indexes: Map<str, bm25.Index>, sq_cache: engine_expr.SubqueryCache,
+    gb0: sqlparser.ExprId, key_ty0: columnar.LogicalType,
+    unique_conds: [sqlparser.ExprId], spec_to_cond: [Option<u64>],
+    agg_kinds: [u8], agg_out_tys: [columnar.LogicalType],
+    arg_tys: [Option<columnar.LogicalType>], arg_col_idxs: [Option<u64>],
+    use_par: bool, n_workers: u64,
+) -> Option<Vec<FastGroupTable>> needs { std.tasks.Tasks } fails { engine_core.Error } {
+    for ai in 0..agg_kinds.len() {
+        if spec_to_cond[ai].is_none() || (agg_kinds[ai] != FAST_AGG_COUNT_STAR && arg_col_idxs[ai].is_none()) { return .None }
+    }
+    let key_ci = dense_resolve_direct_col_idx(arena, scope, gb0) ?? std.u64.MAX
+    let no_ranges: Vec<(u64, u64)> = []
+    let .Some(inputs) = w31_dense_prepare_inputs(
+        arena, scope, chunks, fts_indexes, sq_cache, gb0, key_ty0, key_ci,
+        arg_col_idxs, arg_tys, false, 1u64, no_ranges.view_of(),
+    ) else { return .None }
+    let span = if inputs.has_nn {
+        let diff = i64_u64_diff(inputs.max_k, inputs.min_k)
+        if diff >= W23_DENSE_AGG_MAX_SPAN { return .None }
+        diff + 1u64
+    } else { 0u64 }
+    let n_slots = span + 1u64
+    if n_slots > 65536u64 { return .None }
+    let min_k = inputs.min_k; let key_cache = inputs.key_cache; let n_chunks = chunks.len()
+    let w_results: Vec<W24DenseWorkerRes> = if !use_par {
+        [w24_eval_shared_filter_grouped_dense_range(
+            arena, scope, chunks, 0u64, n_chunks, fts_indexes, sq_cache, key_ci, key_cache.view_of(), key_ty0,
+            min_k, span, n_slots, unique_conds, spec_to_cond, agg_kinds, agg_out_tys, arg_col_idxs,
+        )]
+    } else {
+        let disp = engine_core.MorselDispatcher.new(n_chunks, std.num.max(n_chunks / (n_workers * 4u64), 1u64))
+        std.tasks.run_workers(n_workers, { _wid =>
+            let acc_st_opt: Option<DenseI64WorkerState> = .None
+            while disp.next_morsel() is .Some(mr) {
+                let res = w24_eval_shared_filter_grouped_dense_range(
+                    arena, scope, chunks, mr.start, mr.end, fts_indexes, sq_cache, key_ci, key_cache.view_of(), key_ty0,
+                    min_k, span, n_slots, unique_conds, spec_to_cond, agg_kinds, agg_out_tys, arg_col_idxs,
+                )
+                disp.complete_rows(mr.len())
+                match move res {
+                    .Err(e) => return .Err(move e)
+                    .TypeMismatch => return .TypeMismatch
+                    .Ok(st) => {
+                        if move acc_st_opt is .Some(prev) {
+                            w24_merge_dense_worker_states(mut prev, st, n_slots)
+                            acc_st_opt = .Some(move prev)
+                        } else { acc_st_opt = .Some(move st) }
+                    }
+                }
+            }
+            if move acc_st_opt is .Some(st) { .Ok(move st) } else {
+                let aggs: Vec<FastAggState> = Vec.with_capacity(agg_kinds.len())
+                for ai in 0..agg_kinds.len() { aggs.push(dense_agg_state_new(agg_kinds[ai], agg_out_tys[ai], n_slots)) }
+                .Ok(DenseI64WorkerState { present: Vec.filled(n_slots, 0u8), aggs: move aggs })
+            }
+        })
+    }
+    let states: Vec<DenseI64WorkerState> = Vec.with_capacity(n_workers)
+    for w_res in move w_results {
+        match move w_res { .Err(e) => fail e, .TypeMismatch => return .None, .Ok(st) => states.push(move st) }
+    }
+    if states.is_empty() { return .None }
+    let key_tys_vec: Vec<columnar.LogicalType> = [key_ty0]
+    let gt = fast_gt_new(FAST_KEY_I64, key_tys_vec.view_of(), agg_kinds, agg_out_tys, 16u64)
+    gt.keys_i64.reserve(n_slots)
+    for sl in 0..n_slots { dense_merge_slot_into_gt(mut gt, sl, min_k, span, states.view_of()) }
+    if gt.n_groups > 0u64 { .Some([move gt]) } else { .None }
+}
+
 priv fn w24_try_exec_shared_filter_grouped_parts(
-    settings: Map<str, str>,
-    arena: sqlparser.AstArena,
-    scope: engine_expr.EvalScope,
-    chunks: [columnar.DataChunk],
-    fts_indexes: Map<str, bm25.Index>,
-    sq_cache: engine_expr.SubqueryCache,
-    eff_group_by: [sqlparser.ExprId],
-    key_mode: u8,
-    key_tys: [columnar.LogicalType],
-    agg_specs: [engine_expr.AggSpec],
-    agg_kinds: [u8],
-    agg_out_tys: [columnar.LogicalType],
-    arg_tys: [Option<columnar.LogicalType>],
-    arg_exprs: [Option<sqlparser.ExprId>],
-    first_kc0: columnar.ColumnVector,
-    total_rows: u64,
+    settings: Map<str, str>, arena: sqlparser.AstArena, scope: engine_expr.EvalScope,
+    chunks: [columnar.DataChunk], fts_indexes: Map<str, bm25.Index>, sq_cache: engine_expr.SubqueryCache,
+    eff_group_by: [sqlparser.ExprId], key_mode: u8, key_tys: [columnar.LogicalType],
+    agg_specs: [engine_expr.AggSpec], agg_kinds: [u8], agg_out_tys: [columnar.LogicalType],
+    arg_tys: [Option<columnar.LogicalType>], arg_exprs: [Option<sqlparser.ExprId>],
+    first_kc0: columnar.ColumnVector, total_rows: u64,
 ) -> Option<Vec<FastGroupTable>> needs { std.tasks.Tasks } fails { engine_core.Error } {
     if !engine_core.shortcut_enabled(settings, "case_filter") { return .None }
     for ak in agg_kinds { if ak >= FAST_AGG_SUM_DEC128 { return .None } }
     let (unique_conds, spec_to_cond) = w24_dedup_filter_exprs(arena, agg_specs)
     if unique_conds.is_empty() { return .None }
     let naggs = agg_specs.len()
-    let arg_col_idxs: Vec<Option<u64>> = Vec.with_capacity(naggs)
-    for ai in 0..naggs {
-        if arg_exprs[ai] is .Some(ae) { arg_col_idxs.push(dense_resolve_direct_col_idx(arena, scope, ae)) }
-        else { arg_col_idxs.push(.None) }
-    }
+    let arg_col_idxs: Vec<Option<u64>> = [if arg_exprs[ai] is .Some(ae) { dense_resolve_direct_col_idx(arena, scope, ae) } else { .None } for ai in 0..naggs]
     let n_chunks = chunks.len()
-    let n_threads = std.tasks.Tasks.width()
-    let use_par = total_rows >= PAR_HASH_AGG_ROW_THRESHOLD
-        && n_chunks >= 2u64
-        && n_threads > 1u64
-        && engine_core.shortcut_enabled(settings, "parallel_scan")
+    let (use_par, n_workers) = ks_par_plan(settings, total_rows, n_chunks)
     let weak_hash = engine_core.weak_hash_tags_enabled(settings)
-    let n_workers = if use_par { std.num.min(std.num.min(n_threads, n_chunks), 16u64) } else { 1u64 }
-    // Dense i64 slot fast path for low-cardinality filtered GROUP BY (no hash probing per row).
     if key_mode == FAST_KEY_I64 && eff_group_by.len() == 1u64 && !weak_hash
         && total_rows >= 4096u64 && engine_core.shortcut_enabled(settings, "dense_agg")
     {
-        let dense_ok = for ai in 0..naggs {
-            if spec_to_cond[ai].is_none() { break false }
-            if agg_kinds[ai] != FAST_AGG_COUNT_STAR && arg_col_idxs[ai].is_none() { break false }
-        } else {
-            true
-        }
-        if dense_ok {
-            let key_ci = dense_resolve_direct_col_idx(arena, scope, eff_group_by[0]) ?? std.u64.MAX
-            let no_ranges: Vec<(u64, u64)> = []
-            if w31_dense_prepare_inputs(
-                arena, scope, chunks, fts_indexes, sq_cache,
-                eff_group_by[0], key_tys[0], key_ci, arg_col_idxs.view_of(), arg_tys,
-                false, 1u64, no_ranges.view_of(),
-            ) is .Some(inputs) {
-                let span_opt: Option<u64> = if inputs.has_nn {
-                    let diff = i64_u64_diff(inputs.max_k, inputs.min_k)
-                    if diff >= W23_DENSE_AGG_MAX_SPAN { .None } else { .Some(diff + 1u64) }
-                } else {
-                    .Some(0u64)
-                }
-                if span_opt is .Some(span) {
-                    let null_slot = span
-                    let n_slots = span + 1u64
-                    if n_slots <= 65536u64 {
-                        let min_k = inputs.min_k
-                        let key_cache = inputs.key_cache
-                        let w_results: Vec<W24DenseWorkerRes> = if !use_par {
-                            [w24_eval_shared_filter_grouped_dense_range(
-                                arena, scope, chunks, 0u64, n_chunks, fts_indexes, sq_cache,
-                                key_ci, key_cache.view_of(), key_tys[0], min_k, null_slot, n_slots,
-                                unique_conds.view_of(), spec_to_cond.view_of(),
-                                agg_kinds, agg_out_tys, arg_col_idxs.view_of(),
-                            )]
-                        } else {
-                            let disp = engine_core.MorselDispatcher.new(n_chunks, std.num.max(n_chunks / (n_workers * 4u64), 1u64))
-                            std.tasks.run_workers(n_workers, { _wid =>
-                                let acc_st_opt: Option<DenseI64WorkerState> = .None
-                                while disp.next_morsel() is .Some(mr) {
-                                    let res = w24_eval_shared_filter_grouped_dense_range(
-                                        arena, scope, chunks, mr.start, mr.end, fts_indexes, sq_cache,
-                                        key_ci, key_cache.view_of(), key_tys[0], min_k, null_slot, n_slots,
-                                        unique_conds.view_of(), spec_to_cond.view_of(),
-                                        agg_kinds, agg_out_tys, arg_col_idxs.view_of(),
-                                    )
-                                    disp.complete_rows(mr.len())
-                                    match move res {
-                                        .Err(e) => return W24DenseWorkerRes.Err(move e)
-                                        .TypeMismatch => return W24DenseWorkerRes.TypeMismatch
-                                        .Ok(st) => {
-                                            if move acc_st_opt is .Some(prev) {
-                                                w24_merge_dense_worker_states(mut prev, st, n_slots)
-                                                acc_st_opt = .Some(move prev)
-                                            } else {
-                                                acc_st_opt = .Some(move st)
-                                            }
-                                        }
-                                    }
-                                }
-                                if move acc_st_opt is .Some(st) { W24DenseWorkerRes.Ok(move st) } else {
-                                    let aggs: Vec<FastAggState> = Vec.with_capacity(agg_kinds.len())
-                                    for ai in 0..agg_kinds.len() { aggs.push(dense_agg_state_new(agg_kinds[ai], agg_out_tys[ai], n_slots)) }
-                                    W24DenseWorkerRes.Ok(DenseI64WorkerState { present: Vec.filled(n_slots, 0u8), aggs: move aggs })
-                                }
-                            })
-                        }
-                        let states: Vec<DenseI64WorkerState> = Vec.with_capacity(n_workers)
-                        for w_res in move w_results {
-                            match move w_res {
-                                .Err(e) => fail e
-                                .TypeMismatch => return .None
-                                .Ok(st) => states.push(move st)
-                            }
-                        }
-                        if !states.is_empty() {
-                            let key_tys_vec: Vec<columnar.LogicalType> = [key_tys[0]]
-                            let gt = fast_gt_new(FAST_KEY_I64, key_tys_vec.view_of(), agg_kinds, agg_out_tys, 16u64)
-                            gt.keys_i64.reserve(n_slots)
-                            for sl in 0..n_slots {
-                                dense_merge_slot_into_gt(mut gt, sl, min_k, null_slot, states.view_of())
-                            }
-                            if gt.n_groups > 0u64 { return .Some([move gt]) }
-                        }
-                    }
-                }
-            }
-        }
+        if ks_try_dense_shared_filter_grouped(
+            arena, scope, chunks, fts_indexes, sq_cache, eff_group_by[0], key_tys[0],
+            unique_conds.view_of(), spec_to_cond.view_of(), agg_kinds, agg_out_tys,
+            arg_tys, arg_col_idxs.view_of(), use_par, n_workers,
+        )? is .Some(res) { return .Some(move res) }
     }
     let init_cap = w24_estimate_group_capacity(first_kc0, total_rows, n_workers)
     let gb_vec: Vec<sqlparser.ExprId> = Vec.with_capacity(eff_group_by.len())
     for gi in 0..eff_group_by.len() { gb_vec.push(eff_group_by[gi]) }
-
     let w_results: Vec<FastGroupWorkerRes> = if !use_par {
         [w24_eval_shared_filter_grouped_range(
             arena, scope, chunks, 0u64, n_chunks, fts_indexes, sq_cache,
@@ -793,12 +560,12 @@ priv fn w24_try_exec_shared_filter_grouped_parts(
                 )
                 disp.complete_rows(mr.len())
                 match move res {
-                    .Err(e) => return FastGroupWorkerRes.Err(move e)
-                    .TypeMismatch => return FastGroupWorkerRes.TypeMismatch
+                    .Err(e) => return .Err(move e)
+                    .TypeMismatch => return .TypeMismatch
                     .Ok(mt) => { if mt.n_groups > 0u64 { fast_gt_merge_into(mut acc_tbl, mt, 0u64, 1u64) } }
                 }
             }
-            FastGroupWorkerRes.Ok(move acc_tbl)
+            .Ok(move acc_tbl)
         })
     }
     let local_tables: Vec<FastGroupTable> = Vec.with_capacity(n_workers)
@@ -829,23 +596,13 @@ priv fn w24_try_exec_shared_filter_grouped_parts(
     .Some(move parts)
 }
 
-// ----------------------------------------------------------------------------
-// 2. Adaptive `HashAgg` with Adjacent Equal-Key Run Reduction (`key_runs`)
-//    & Cardinality Pre-Sizing + Unique-Hash Bitmap Estimation
-// ----------------------------------------------------------------------------
-
-/// Fast 1024-bit (16-word) unique-hash bitmap estimator on the first up-to-512 rows.
-/// Returns `(sample_n, est_distinct, all_unique_in_sample)`.
 @overflow(wrap)
 priv fn w24_unique_hash_bitmap_estimate(kc: columnar.ColumnVector) -> (u64, u64, bool) {
     let n = kc.len
     if n == 0u64 { return (0u64, 0u64, false) }
     let sample_n = std.num.min(n, 512u64)
-    let bits = Vec.filled(16u64, 0u64)
-    let bslice = bits.view_of_mut()
-    let distinct: u64 = 0u64
-    let collisions: u64 = 0u64
-    let all_v = kc.validity.all_valid
+    let bits = Vec.filled(16u64, 0u64); let bslice = bits.view_of_mut()
+    let distinct: u64 = 0u64; let collisions: u64 = 0u64; let all_v = kc.validity.all_valid
     for r in 0..sample_n {
         let h: u64 = if !all_v && !kc.validity.is_valid(r) {
             0x517cc1b727220a95u64
@@ -853,53 +610,38 @@ priv fn w24_unique_hash_bitmap_estimate(kc: columnar.ColumnVector) -> (u64, u64,
             match kc.ty {
                 .Int64 | .Date | .Timestamp => columnar.hash_u64_mix(kc.ints[r].to_u64())
                 .Float64 => columnar.hash_u64_mix(columnar.canonical_f64_bits(kc.floats[r]))
-                .Varchar => if kc.strs.is_empty() && kc.str_views is .Some(sv) { sv.arena.hash_view(sv.views[r]) } else { let sb: [u8] = kc.strs[r]; columnar.hash_bytes_fnv(sb) }
+                .Varchar => if kc.strs.is_empty() && kc.str_views is .Some(sv) { sv.arena.hash_view(sv.views[r]) }
+                    else { let sb: [u8] = kc.strs[r]; columnar.hash_bytes_fnv(sb) }
                 .Bool => if kc.bools[r] != 0u8 { 0x100000001b3u64 } else { 0x100000001b2u64 }
                 _ => r
             }
         }
-        let bit_idx = h & 1023u64
-        let word_idx = bit_idx >> 6u64
-        let mask = 1u64 << (bit_idx & 63u64)
+        let bit_idx = h & 1023u64; let word_idx = bit_idx >> 6u64; let mask = 1u64 << (bit_idx & 63u64)
         let w = bslice[word_idx]
-        if (w & mask) == 0u64 { bslice[word_idx] = w | mask; distinct += 1u64 }
-        else { collisions += 1u64 }
+        if (w & mask) == 0u64 { bslice[word_idx] = w | mask; distinct += 1u64 } else { collisions += 1u64 }
     }
     (sample_n, distinct, collisions == 0u64 && sample_n >= 16u64)
 }
 
-/// Estimates initial hash table capacity using the unique-hash bitmap sample.
 priv fn w24_estimate_group_capacity(first_kc: columnar.ColumnVector, total_rows: u64, n_workers: u64) -> u64 {
     let per_worker = std.num.max(total_rows / std.num.max(n_workers, 1u64), 1u64)
     let (sample_n, est_distinct, all_unique) = w24_unique_hash_bitmap_estimate(first_kc)
     if sample_n == 0u64 { return 64u64 }
-    let est_groups: u64 = if all_unique || est_distinct * 10u64 >= sample_n * 8u64 {
-        per_worker
-    } else {
-        std.num.max((per_worker * est_distinct) / sample_n, est_distinct * 2u64)
-    }
+    let est_groups = if all_unique || est_distinct * 10u64 >= sample_n * 8u64 { per_worker }
+        else { std.num.max((per_worker * est_distinct) / sample_n, est_distinct * 2u64) }
     agg_next_pow2(std.num.min(std.num.max(est_groups * 2u64, 64u64), 524288u64))
 }
 
-/// Returns `true` iff an `i64` key chunk has >= 15% adjacent equal keys on a quick 128-row probe.
 priv fn w24_i64_chunk_repeat_rate_ok(kc: columnar.ColumnVector, row_count: u64) -> bool {
     if row_count < 8u64 { return false }
-    let probe_n = std.num.min(row_count, 128u64)
-    let ints = kc.ints.view_of()
-    let adj_eq: u64 = 0u64
+    let probe_n = std.num.min(row_count, 128u64); let ints = kc.ints.view_of(); let adj_eq: u64 = 0u64
     if kc.validity.all_valid {
         let prev = ints[0]
-        for r in 1..probe_n {
-            let cur = ints[r]
-            if cur == prev { adj_eq += 1u64 }
-            prev = cur
-        }
+        for r in 1..probe_n { let cur = ints[r]; if cur == prev { adj_eq += 1u64 }; prev = cur }
     } else {
-        let prev_v = kc.validity.is_valid(0u64)
-        let prev = if prev_v { ints[0] } else { 0i64 }
+        let prev_v = kc.validity.is_valid(0u64); let prev = if prev_v { ints[0] } else { 0i64 }
         for r in 1..probe_n {
-            let cur_v = kc.validity.is_valid(r)
-            let cur = if cur_v { ints[r] } else { 0i64 }
+            let cur_v = kc.validity.is_valid(r); let cur = if cur_v { ints[r] } else { 0i64 }
             if cur_v == prev_v && (!cur_v || cur == prev) { adj_eq += 1u64 }
             prev_v = cur_v; prev = cur
         }
@@ -911,10 +653,7 @@ priv fn w24_i64_chunk_repeat_rate_ok(kc: columnar.ColumnVector, row_count: u64) 
 priv fn w24_gt_probe_one_i64(mut tbl: FastGroupTable, is_null: bool, v: i64) -> u64 {
     if is_null {
         if tbl.null_gid == std.u64.MAX {
-            let ng = tbl.n_groups
-            tbl.null_gid = ng
-            tbl.keys_i64.push(0i64)
-            tbl.n_groups = ng + 1u64
+            tbl.null_gid = tbl.n_groups; tbl.keys_i64.push(0i64); tbl.n_groups += 1u64
             fast_aggs_push_empty(mut tbl.aggs)
         }
         return tbl.null_gid
@@ -925,10 +664,7 @@ priv fn w24_gt_probe_one_i64(mut tbl: FastGroupTable, is_null: bool, v: i64) -> 
         let g = tbl.ht_gids[slot]
         if g == std.u64.MAX {
             let ng = tbl.n_groups
-            tbl.ht_gids[slot] = ng
-            tbl.ht_i64_k0[slot] = v
-            tbl.keys_i64.push(v)
-            tbl.n_groups = ng + 1u64
+            tbl.ht_gids[slot] = ng; tbl.ht_i64_k0[slot] = v; tbl.keys_i64.push(v); tbl.n_groups = ng + 1u64
             fast_aggs_push_empty(mut tbl.aggs)
             if tbl.n_groups * 10u64 >= tbl.ht_cap * 6u64 { fast_gt_grow_i64(mut tbl) }
             return ng
@@ -944,8 +680,7 @@ priv fn w24_run_add_i64(mut r_sum: i64, mut r_hi: i64, mut r_i128: bool, x: i64)
         let next = r_sum.wrapping_add(x)
         if ((r_sum ^ next) & (x ^ next)) < 0i64 {
             r_i128 = true
-            let p_hi: i64 = if r_sum < 0i64 { -1i64 } else { 0i64 }
-            let (nh, nl) = engine_expr.agg_i128_add(p_hi, r_sum.to_u64(), x)
+            let (nh, nl) = engine_expr.agg_i128_add(if r_sum < 0i64 { -1i64 } else { 0i64 }, r_sum.to_u64(), x)
             r_hi = nh; r_sum = nl.to_i64()
         } else { r_sum = next }
     } else {
@@ -954,16 +689,10 @@ priv fn w24_run_add_i64(mut r_sum: i64, mut r_hi: i64, mut r_i128: bool, x: i64)
     }
 }
 
-/// Pre-accumulates a consecutive equal-key run `[r_start, r_end)` in registers and merges once into `g`.
 priv fn w24_apply_i64_run_to_agg(
-    mut acc: FastAggState,
-    g: u64,
-    ac_opt: Option<columnar.ColumnVector>,
-    r_start: u64,
-    r_end: u64,
+    mut acc: FastAggState, g: u64, ac_opt: Option<columnar.ColumnVector>, r_start: u64, r_end: u64,
 ) {
-    let run_len = r_end - r_start
-    let kind = acc.kind
+    let run_len = r_end - r_start; let kind = acc.kind
     if kind == FAST_AGG_COUNT_STAR { acc.cnt[g] += run_len; return }
     let .Some(ac) = ac_opt else { return }
     let all_v = ac.validity.all_valid
@@ -972,53 +701,29 @@ priv fn w24_apply_i64_run_to_agg(
         let c: u64 = 0u64
         for r in r_start..r_end { if ac.validity.is_valid(r) { c += 1u64 } }
         acc.cnt[g] += c
-        return
-    }
-    if kind == FAST_AGG_SUM_I64 || kind == FAST_AGG_AVG_I64 {
-        let is_avg = kind == FAST_AGG_AVG_I64
-        let ints = ac.ints.view_of()
-        let r_sum: i64 = 0i64
-        let r_hi: i64 = 0i64
-        let r_i128 = false
-        let r_cnt: u64 = 0u64
+    } else if kind == FAST_AGG_SUM_I64 || kind == FAST_AGG_AVG_I64 {
+        let ints = ac.ints.view_of(); let r_sum: i64 = 0i64; let r_hi: i64 = 0i64; let r_i128 = false; let r_cnt: u64 = 0u64
         if all_v {
             for r in r_start..r_end { w24_run_add_i64(mut r_sum, mut r_hi, mut r_i128, ints[r]) }
             r_cnt = run_len
         } else {
-            for r in r_start..r_end {
-                if ac.validity.is_valid(r) { r_cnt += 1u64; w24_run_add_i64(mut r_sum, mut r_hi, mut r_i128, ints[r]) }
-            }
+            for r in r_start..r_end { if ac.validity.is_valid(r) { r_cnt += 1u64; w24_run_add_i64(mut r_sum, mut r_hi, mut r_i128, ints[r]) } }
         }
         if r_cnt == 0u64 { return }
+        let s_hi: i64 = if r_i128 { r_hi } else if r_sum < 0i64 { -1i64 } else { 0i64 }
         if !acc.i128_active && !r_i128 {
-            let prev = acc.i64_v[g]
-            let next = prev.wrapping_add(r_sum)
-            if ((prev ^ next) & (r_sum ^ next)) < 0i64 {
-                fast_agg_add_i128_at(mut acc, g, if r_sum < 0i64 { -1i64 } else { 0i64 }, r_sum.to_u64())
-            } else { acc.i64_v[g] = next }
-        } else if r_i128 {
-            fast_agg_add_i128_at(mut acc, g, r_hi, r_sum.to_u64())
-        } else {
-            fast_agg_add_i128_at(mut acc, g, if r_sum < 0i64 { -1i64 } else { 0i64 }, r_sum.to_u64())
-        }
-        if is_avg { acc.cnt[g] += r_cnt } else { acc.has_val[g] = 1u8 }
-        return
-    }
-    if kind == FAST_AGG_SUM_F64 || kind == FAST_AGG_AVG_F64 {
-        let is_avg = kind == FAST_AGG_AVG_F64
-        let flts = ac.floats.view_of()
-        let s = 0.0
-        let c: u64 = 0u64
+            let prev = acc.i64_v[g]; let next = prev.wrapping_add(r_sum)
+            if ((prev ^ next) & (r_sum ^ next)) < 0i64 { fast_agg_add_i128_at(mut acc, g, s_hi, r_sum.to_u64()) }
+            else { acc.i64_v[g] = next }
+        } else { fast_agg_add_i128_at(mut acc, g, s_hi, r_sum.to_u64()) }
+        if kind == FAST_AGG_AVG_I64 { acc.cnt[g] += r_cnt } else { acc.has_val[g] = 1u8 }
+    } else if kind == FAST_AGG_SUM_F64 || kind == FAST_AGG_AVG_F64 {
+        let flts = ac.floats.view_of(); let s = 0.0; let c: u64 = 0u64
         if all_v { for r in r_start..r_end { s += flts[r] }; c = run_len }
         else { for r in r_start..r_end { if ac.validity.is_valid(r) { s += flts[r]; c += 1u64 } } }
-        if c > 0u64 { acc.f64_v[g] += s; if is_avg { acc.cnt[g] += c } else { acc.has_val[g] = 1u8 } }
-        return
-    }
-    if kind == FAST_AGG_MIN_I64 || kind == FAST_AGG_MAX_I64 {
-        let is_min = kind == FAST_AGG_MIN_I64
-        let ints = ac.ints.view_of()
-        let found = false
-        let best: i64 = 0i64
+        if c > 0u64 { acc.f64_v[g] += s; if kind == FAST_AGG_AVG_F64 { acc.cnt[g] += c } else { acc.has_val[g] = 1u8 } }
+    } else if kind == FAST_AGG_MIN_I64 || kind == FAST_AGG_MAX_I64 {
+        let is_min = kind == FAST_AGG_MIN_I64; let ints = ac.ints.view_of(); let found = false; let best: i64 = 0i64
         for r in r_start..r_end {
             if !all_v && !ac.validity.is_valid(r) { continue }
             let x = ints[r]
@@ -1027,57 +732,36 @@ priv fn w24_apply_i64_run_to_agg(
         if found && (acc.has_val[g] == 0u8 || (if is_min { best < acc.i64_v[g] } else { best > acc.i64_v[g] })) {
             acc.i64_v[g] = best; acc.has_val[g] = 1u8
         }
-        return
-    }
-    if kind == FAST_AGG_MIN_F64 || kind == FAST_AGG_MAX_F64 {
-        let is_min = kind == FAST_AGG_MIN_F64
-        let flts = ac.floats.view_of()
-        let found = false
-        let best = 0.0
+    } else if kind == FAST_AGG_MIN_F64 || kind == FAST_AGG_MAX_F64 {
+        let is_min = kind == FAST_AGG_MIN_F64; let flts = ac.floats.view_of(); let found = false; let best = 0.0
         for r in r_start..r_end {
             if !all_v && !ac.validity.is_valid(r) { continue }
             let x = flts[r]
-            if !found { best = x; found = true }
-            else if is_min { if !std.f64.is_nan(x) && (x < best || std.f64.is_nan(best)) { best = x } }
-            else { if x > best || std.f64.is_nan(x) { best = x } }
+            if !found || ks_f64_better(x, best, is_min) { best = x; found = true }
         }
-        if found {
-            if acc.has_val[g] == 0u8 { acc.f64_v[g] = best; acc.has_val[g] = 1u8 }
-            else if is_min { if !std.f64.is_nan(best) && (best < acc.f64_v[g] || std.f64.is_nan(acc.f64_v[g])) { acc.f64_v[g] = best } }
-            else { if best > acc.f64_v[g] || std.f64.is_nan(best) { acc.f64_v[g] = best } }
+        if found && (acc.has_val[g] == 0u8 || ks_f64_better(best, acc.f64_v[g], is_min)) {
+            acc.f64_v[g] = best; acc.has_val[g] = 1u8
         }
     }
 }
 
-/// Detects adjacent equal-key runs on an `i64` key column, pre-accumulates aggregates per run,
-/// and probes the hash table once per run. Auto-disables (<15% repeat rate) and returns `false`.
 priv fn w24_collapse_i64_key_runs(
-    mut tbl: FastGroupTable,
-    kc: columnar.ColumnVector,
-    arg_cols: [Option<columnar.ColumnVector>],
-    row_count: u64,
+    mut tbl: FastGroupTable, kc: columnar.ColumnVector, arg_cols: [Option<columnar.ColumnVector>], row_count: u64,
 ) -> bool {
     if row_count < 8u64 || tbl.key_mode != FAST_KEY_I64 { return false }
     for ai in 0..tbl.aggs.len() { if tbl.aggs[ai].kind >= FAST_AGG_SUM_DEC128 { return false } }
     if !w24_i64_chunk_repeat_rate_ok(kc, row_count) { return false }
-    let ints = kc.ints.view_of()
-    let naggs = tbl.aggs.len()
-    let r: u64 = 0u64
+    let ints = kc.ints.view_of(); let naggs = tbl.aggs.len(); let r: u64 = 0u64
     if kc.validity.all_valid {
         while r < row_count {
-            let k = ints[r]
-            let r_start = r
-            r += 1u64
+            let k = ints[r]; let r_start = r; r += 1u64
             while r < row_count && ints[r] == k { r += 1u64 }
             let g = w24_gt_probe_one_i64(mut tbl, false, k)
             for ai in 0..naggs { w24_apply_i64_run_to_agg(mut tbl.aggs[ai], g, arg_cols[ai], r_start, r) }
         }
     } else {
         while r < row_count {
-            let is_v = kc.validity.is_valid(r)
-            let k = if is_v { ints[r] } else { 0i64 }
-            let r_start = r
-            r += 1u64
+            let is_v = kc.validity.is_valid(r); let k = if is_v { ints[r] } else { 0i64 }; let r_start = r; r += 1u64
             if is_v { while r < row_count && kc.validity.is_valid(r) && ints[r] == k { r += 1u64 } }
             else { while r < row_count && !kc.validity.is_valid(r) { r += 1u64 } }
             let g = w24_gt_probe_one_i64(mut tbl, !is_v, k)
@@ -1088,21 +772,11 @@ priv fn w24_collapse_i64_key_runs(
 }
 
 priv fn w24_ingest_chunk_adaptive(
-    key_runs_on: bool,
-    mut tbl: FastGroupTable,
-    key_cols: [columnar.ColumnVector],
-    arg_cols: [Option<columnar.ColumnVector>],
-    row_count: u64,
-    mut row_gids: Vec<u64>,
-    mut scratch_hashes: Vec<u64>,
+    key_runs_on: bool, mut tbl: FastGroupTable, key_cols: [columnar.ColumnVector],
+    arg_cols: [Option<columnar.ColumnVector>], row_count: u64, mut row_gids: Vec<u64>, mut scratch_hashes: Vec<u64>,
 ) {
     if key_runs_on && tbl.key_mode == FAST_KEY_I64 && key_cols.len() == 1u64 {
         if w24_collapse_i64_key_runs(mut tbl, key_cols[0], arg_cols, row_count) { return }
     }
     fast_gt_ingest_chunk(mut tbl, key_cols, arg_cols, row_count, mut row_gids, mut scratch_hashes)
 }
-
-
-// ----------------------------------------------------------------------------
-// Wave 31: Dense i64 Grouped Aggregation Helpers (computed keys + fused scatter)
-// ----------------------------------------------------------------------------
