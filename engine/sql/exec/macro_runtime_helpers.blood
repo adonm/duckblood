@@ -684,3 +684,274 @@ priv fn expand_scoped_macros_in_select(
     if stmt.where_expr is .Some(w) { stmt.where_expr = .Some(expand_scoped_macros_in_expr(settings, mut arena, w, 0u32)?) }
     if stmt.having is .Some(h) { stmt.having = .Some(expand_scoped_macros_in_expr(settings, mut arena, h, 0u32)?) }
 }
+
+priv fn explain_parse_dec_ps(ty_up: str) -> Option<(u64, u64)> {
+    if !ty_up.starts_with("DECIMAL(") || !ty_up.ends_with(")") { return .None }
+    let inner = ty_up[8..(ty_up.len() - 1)].trim()
+    let parts = inner.split(",")
+    if parts.len() != 2 { return .None }
+    let p = (try std.num.parse_u64(parts[0].trim())).ok()?
+    let s = (try std.num.parse_u64(parts[1].trim())).ok()?
+    .Some((p, s))
+}
+
+priv fn try_push_equi_where_into_cross_joins(
+    eng: Engine,
+    mut arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    where_eid: sqlparser.ExprId,
+) {
+    let conjs = opt_and_conjuncts(arena, where_eid)
+    if conjs.is_empty() { return }
+    let _ = try_reorder_star_cross_joins(mut arena, tr_id, conjs.view_of())
+    w22_optimize_from_where(eng, mut arena, tr_id, where_eid)
+    push_equi_conjs_rec(eng, mut arena, tr_id, conjs.view_of(), 0u32)
+}
+
+priv fn build_row_memo_key(ch: columnar.DataChunk, r: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for ci in 0..ch.columns.len() {
+        if ci > 0 { b.push_byte(0x1Fu8) }
+        match ch.columns[ci].get_value(r) {
+            .Null => b.push_str("\x00")
+            .Int64(v) => b.push_i64(v)
+            .Bool(v) => b.push_str(if v { "T" } else { "F" })
+            .Varchar(s) => b.push_str(s)
+            other => b.push_str(other.to_display_str())
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn validate_empty_expr_col_refs(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: engine_expr.EvalScope,
+    outer_vals: Map<str, columnar.Value>,
+    aliases: Set<str>,
+    depth: u32,
+) fails { engine_core.Error } {
+    if depth >= 32u32 { return }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { table, name } => {
+            if name.is_empty() || name == "__virt_rowid" || name == "__virt_filename" || name == "__MARK_JOIN_MARKER" { return }
+            let up_n = sqlparser.to_upper_ascii(name)
+            if up_n == "ROWID" || up_n == "FILENAME" || scope.resolve_column(table, name).is_some() { return }
+            if table.is_empty() {
+                if aliases.contains(up_n) || outer_vals.contains(up_n)
+                    || scope.schema.find_column(name).is_some() || scope_has_qualifier(scope, name)
+                {
+                    return
+                }
+                fail .Bind { message: "Binder Error: Referenced column \"$name\" not found in FROM clause!" }
+            }
+            let up_t = sqlparser.to_upper_ascii(table)
+            if outer_vals.contains("$up_t.$up_n") || scope.resolve_column("", table).is_some() { return }
+            fail .Bind { message: "Binder Error: Referenced column \"$table.$name\" not found in FROM clause!" }
+        }
+        .FieldAccess { expr, .. } => {
+            if arena.exprs[expr.raw.to_u64()] is .ColumnRef { table: st, name: sn }
+                && !st.is_empty() && (scope_has_qualifier(scope, "$st.$sn") || scope_has_qualifier(scope, sn))
+            {
+                return
+            }
+            validate_empty_expr_col_refs(arena, expr, scope, outer_vals, aliases, nd)?
+        }
+        .FuncCall { args, named_args, filter, .. } => {
+            let start_idx: u64 = if !args.is_empty()
+                && arena.exprs[args[0].raw.to_u64()] is .ColumnRef { table: ct, name: cn }
+                && sqlparser.to_upper_ascii(ct) == "SYSTEM"
+            {
+                let cnu = sqlparser.to_upper_ascii(cn)
+                if cnu == "COLLATIONS" || cnu == "ENCODINGS" || cnu == "COMPRESSION" { 1 } else { 0 }
+            } else { 0 }
+            for ai in start_idx..args.len() { validate_empty_expr_col_refs(arena, args[ai], scope, outer_vals, aliases, nd)? }
+            for na in named_args { validate_empty_expr_col_refs(arena, na.1, scope, outer_vals, aliases, nd)? }
+            if filter is .Some(f) { validate_empty_expr_col_refs(arena, f, scope, outer_vals, aliases, nd)? }
+        }
+        .Window { func, .. } => validate_empty_expr_col_refs(arena, func, scope, outer_vals, aliases, nd)?
+        .Subquery(_) | .Exists | .InSubquery | .QuantifiedCmp | .Lambda | .ListComprehension => {}
+        _ => visit_expr_children(arena, eid) { c => validate_empty_expr_col_refs(arena, c, scope, outer_vals, aliases, nd)? }?
+    }
+}
+
+priv fn promote_positional_schema_with_nulls(
+    a: columnar.Schema,
+    a_chunks: [columnar.DataChunk],
+    b: columnar.Schema,
+    b_chunks: [columnar.DataChunk],
+) -> columnar.Schema {
+    let defs = a.columns.clone()
+    for i in 0..std.num.min(defs.len(), b.len()) {
+        let ta = defs[i].ty
+        let tb = b.columns[i].ty
+        if ta != tb {
+            if tb is .Varchar && chunks_col_all_null(b_chunks, i) && !(ta is .Null) { defs[i].ty = ta }
+            else if ta is .Varchar && chunks_col_all_null(a_chunks, i) && !(tb is .Null) { defs[i].ty = tb }
+            else { defs[i].ty = promote_logical_type(ta, tb) }
+        }
+    }
+    columnar.Schema.new(move defs)
+}
+
+priv fn validate_query_no_cte_at_clause(
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+    active_ctes: Set<str>,
+    depth: u32,
+) fails { engine_core.Error } {
+    if depth >= 32u32 { return }
+    if depth == 0u32 { w32_validate_prepared_query(arena, qid, 0u32)? }
+    let nd = depth + 1u32
+    match arena.queries[qid.raw.to_u64()] {
+        .Select(st) => {
+            let cur_ctes = active_ctes.clone()
+            for c in st.ctes {
+                if c.is_macro { continue }
+                let ck = Engine.table_key(c.name)
+                if c.recursive { let _ = cur_ctes.insert(ck.clone()) }
+                if c.copy_sql.is_empty() { validate_query_no_cte_at_clause(arena, c.query, cur_ctes, nd)? }
+                let _ = cur_ctes.insert(ck)
+            }
+            if st.from is .Some(tr) { validate_tr_no_cte_at_clause(arena, tr, cur_ctes, nd)? }
+        }
+        .SetOp { left, right, .. } => {
+            validate_query_no_cte_at_clause(arena, left, active_ctes, nd)?
+            validate_query_no_cte_at_clause(arena, right, active_ctes, nd)?
+        }
+        _ => {}
+    }
+}
+
+priv fn expr_refs_ident_up(arena: sqlparser.AstArena, eid: sqlparser.ExprId, target_up: str, _depth: u32) -> bool {
+    any_expr(arena, eid) { id =>
+        arena.exprs[id.raw.to_u64()] is .ColumnRef { table, name }
+            && table.is_empty() && sqlparser.to_upper_ascii(name) == target_up
+    }
+}
+
+priv fn is_secure_view_key(eng: Engine, vk: str) -> bool {
+    if eng.settings.contains("__SECURE_VIEW__$vk") { return true }
+    let .Some(vsql) = eng.settings.get_view("__VIEW_SQL__$vk") else { return false }
+    let up = sqlparser.to_upper_ascii(vsql.to_owned().trim())
+    let pfxs = [
+        "CREATE SECURE VIEW ", "CREATE OR REPLACE SECURE VIEW ",
+        "CREATE TEMP SECURE VIEW ", "CREATE TEMPORARY SECURE VIEW ",
+        "CREATE OR REPLACE TEMP SECURE VIEW ", "CREATE OR REPLACE TEMPORARY SECURE VIEW ",
+    ]
+    for p in pfxs { if up.starts_with(p) { return true } }
+    false
+}
+
+priv fn patch_duckdb_views_sql(eng: Engine, move scan: ScanOutput) -> ScanOutput {
+    let .Some(vn_ci) = scan.scope.schema.find_column("view_name") else { return scan }
+    let .Some(sql_ci) = scan.scope.schema.find_column("sql") else { return scan }
+    let db_ci_opt = scan.scope.schema.find_column("database_name")
+    let sc_ci_opt = scan.scope.schema.find_column("schema_name")
+    let out_chunks: Vec<columnar.DataChunk> = Vec.with_capacity(scan.chunks.len())
+    for ch in move scan.chunks {
+        let n = ch.row_count
+        let new_sql = columnar.ColumnVector.with_capacity(.Varchar, n)
+        for r in 0..n {
+            let cur_v = ch.columns[sql_ci].get_value(r)
+            let cur_s = if cur_v is .Varchar(s) { s } else { "" }
+            let cur_trim = cur_s.trim()
+            let vn = ch.columns[vn_ci].get_value(r).to_display_str()
+            let sc = if sc_ci_opt is .Some(sci) { ch.columns[sci].get_value(r).to_display_str() } else { "" }
+            let vk_sc = if !sc.is_empty() && sqlparser.to_upper_ascii(sc) != "MAIN" {
+                Engine.table_key("$sc.$vn")
+            } else {
+                Engine.table_key(vn)
+            }
+            let vk_plain = Engine.table_key(vn)
+            if !cur_trim.is_empty() && !cur_trim.ends_with("AS ...") {
+                let db_n = if db_ci_opt is .Some(dci) { ch.columns[dci].get_value(r).to_display_str() } else { "" }
+                let vk_ex = if !db_n.is_empty() && db_n != "memory" { "${Engine.table_key(db_n)}.$vk_sc" } else { vk_sc.clone() }
+                let norm = if eng.storage_rt.view_sql_exact.contains(vk_ex) || eng.storage_rt.view_sql_exact.contains(vk_sc) {
+                    cur_s.clone()
+                } else {
+                    normalize_view_sql_collate_subscripts(normalize_view_sql_quoted_db_refs(cur_s, db_n))
+                }
+                if (is_secure_view_key(eng, vk_sc) || is_secure_view_key(eng, vk_plain))
+                    && sqlparser.to_upper_ascii(norm).starts_with("CREATE VIEW ")
+                {
+                    let rest_v: view str = norm[12..norm.len()]
+                    new_sql.push_str("CREATE SECURE VIEW ${rest_v.to_owned()}")
+                } else {
+                    new_sql.push_str(move norm)
+                }
+            } else if eng.settings.get_view("__VIEW_SQL__$vk_sc") is .Some(ov_sql) {
+                new_sql.push_str(normalize_view_sql_collate_subscripts(ov_sql.to_owned()))
+            } else {
+                new_sql.push_value(cur_v)
+            }
+        }
+        let ncols = ch.columns.clone()
+        ncols[sql_ci] = move new_sql
+        out_chunks.push(columnar.DataChunk { columns: move ncols, row_count: n })
+    }
+    ScanOutput { scope: scan.scope, chunks: move out_chunks, stats: scan.stats }
+}
+
+priv fn expand_regex_repl_no_caps(tpl: str, cname: str) -> str {
+    let b: [u8] = tpl
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' && i + 1 < b.len() {
+            let nxt = b[i + 1]
+            if nxt == '\\' { out.push_byte('\\'); i += 2; continue }
+            if nxt == '0' { out.push_str(cname); i += 2; continue }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    out.to_str() ?? tpl
+}
+
+priv fn exec_use_schema_with_main_stem(mut eng: Engine, name: str) -> QueryResult fails { engine_core.Error } {
+    if eng.settings.get_view("__ATTACH_URI__MAIN") is .Some(uri_v) {
+        let uri = uri_v.to_owned().trim()
+        if !uri.is_empty() && uri != ":memory:" {
+            let last_slash: u64 = 0
+            let has_slash = false
+            for i in 0..uri.len() {
+                if uri.byte(i) == '/' || uri.byte(i) == '\\' {
+                    last_slash = i
+                    has_slash = true
+                }
+            }
+            let fname = if has_slash { uri[(last_slash + 1)..uri.len()].clone() } else { uri.clone() }
+            let fn_up = sqlparser.to_upper_ascii(fname)
+            let stem_raw = if fn_up.ends_with(".DUCKDB") {
+                fname[0..(fname.len() - 7)].clone()
+            } else if fn_up.ends_with(".DB") {
+                fname[0..(fname.len() - 3)].clone()
+            } else {
+                fname
+            }
+            let stem_up = sqlparser.to_upper_ascii(stem_raw)
+            let clean = name.trim()
+            let direct_up = sqlparser.to_upper_ascii(clean)
+            if !stem_up.is_empty() {
+                if direct_up == stem_up {
+                    eng.current_schema = "main"
+                    eng.settings.insert("__DATABASE__", stem_raw)
+                    return make_status_result("status", "Using schema main")
+                }
+                if direct_up.starts_with("$stem_up.") {
+                    let rest = clean[(stem_up.len() + 1)..clean.len()].clone()
+                    if sqlparser.to_upper_ascii(rest.trim()) == "MAIN" {
+                        eng.current_schema = "main"
+                        eng.settings.insert("__DATABASE__", stem_raw)
+                        return make_status_result("status", "Using schema main")
+                    }
+                    eng.settings.insert("__DATABASE__", stem_raw)
+                    return exec_use_schema(mut eng, rest)?
+                }
+            }
+        }
+    }
+    exec_use_schema(mut eng, name)?
+}
