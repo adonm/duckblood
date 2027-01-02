@@ -1,0 +1,600 @@
+namespace duckblood.engine
+
+priv struct W22TopnRg {
+    count: u64 = 0
+    has_null: bool = false
+    has_nn: bool = false
+    is_i64: bool = false
+    min_i: i64 = std.i64.MAX
+    max_i: i64 = std.i64.MIN
+    min_v: columnar.Value = .Null
+    max_v: columnar.Value = .Null
+    chunk_indices: Vec<u64> = []
+    row_start: u64 = 0
+    row_end: u64 = 0
+}
+
+priv fn w22_topn_rg_kth_i64(vals: [i64], seen_nulls: u64, target: u64, desc: bool, nulls_first: bool) -> Option<i64> {
+    if target == 0 || (nulls_first && seen_nulls >= target) { return .None }
+    let need = if nulls_first { target - seen_nulls } else { target }
+    if vals.len() < need { return .None }
+    let s = vals.to_vec()
+    s.sort()
+    .Some(s[if desc { s.len() - need } else { need - 1 }])
+}
+
+priv fn compute_explain_topn_rg_pruning(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+) -> Option<(u64, u64, u64)> {
+    let .Select(st) = arena.queries[qid.raw.to_u64()] else { return .None }
+    if st.where_expr.is_some() || !st.group_by.is_empty() || st.group_by_all || !st.grouping_sets.is_empty()
+        || st.distinct || st.limit_percent || st.order_by.is_empty()
+    {
+        return .None
+    }
+    let .Some(lim) = st.limit else { return .None }
+    let offset: u64 = st.offset ?? 0
+    let .Some(ftr) = st.from else { return .None }
+    let .Table { name: tname, .. } = arena.table_refs[ftr.raw.to_u64()] else { return .None }
+    let ob0 = st.order_by[0]
+    let .ColumnRef { name: col_name, .. } = arena.exprs[ob0.expr.raw.to_u64()] else { return .None }
+    let tkey = resolve_table_key(eng, tname)
+    let .Some(tbl) = eng.tables.get_view(tkey) else { return .None }
+    let .Some(ci) = tbl.schema.find_column(col_name) else { return .None }
+    let total_rows = tbl.row_count()
+    if total_rows == 0 { return .None }
+
+    let c0_rows = if !tbl.chunks.is_empty() { tbl.chunks[0].row_count } else { 0u64 }
+    let rg_size = opt_resolve_rg_size(eng, tname, tkey, true, tbl.chunks.len(), c0_rows, total_rows)
+    if rg_size == 0 { return .None }
+    let est_rgs = (total_rows + rg_size - 1) / rg_size
+    if est_rgs > 4096 { return .None }
+    let has_del = eng.settings.get_view("${scratch_key("W22_DELETED")}$tkey") == .Some("1")
+        || eng.settings.get_view("${scratch_key("DEL_LOADED")}$tkey") == .Some("1")
+    if est_rgs <= 1 {
+        if has_del { return .None }
+        return .Some((1u64, 1u64, total_rows))
+    }
+    if has_del {
+        // Loaded deletes make row-group ordering stats inexact: scan every logical RG.
+        return .Some((est_rgs, est_rgs, total_rows))
+    }
+
+    let col_ty = tbl.schema.columns[ci].ty
+    let is_i64_col = col_ty is .Int64 || col_ty is .Date || col_ty is .Timestamp
+    let desc = ob0.desc
+    let def_nf = sqlparser.to_upper_ascii((eng.settings.lookup("DEFAULT_NULL_ORDER") ?? "NULLS_LAST").trim()) == "NULLS_FIRST"
+    let nulls_first = if ob0.nulls_specified { ob0.nulls_first } else { def_nf }
+    let n_keys = st.order_by.len()
+
+    // Group chunks into row groups of up to `rg_size` rows.
+    // If a chunk has `row_count == rg_size` (or a new insert follows a smaller partial tail chunk),
+    // start a fresh RG so post-DETACH/ATTACH inserts don't straddle a sealed partial RG!
+    let rgs: Vec<W22TopnRg> = Vec.with_capacity(est_rgs + 2)
+    let cur_rg = W22TopnRg {
+        count: 0
+        has_null: false
+        has_nn: false
+        is_i64: is_i64_col
+        min_i: std.i64.MAX
+        max_i: std.i64.MIN
+        min_v: .Null
+        max_v: .Null
+        chunk_indices: []
+        row_start: 0
+        row_end: 0
+    }
+    let row_off: u64 = 0
+    for c_idx in 0..tbl.chunks.len() {
+        let ch = tbl.chunks[c_idx]
+        let nr = ch.row_count
+        if nr == 0 { continue }
+        let col = ch.columns[ci]
+        let all_null = (col.ty is .Null) || (!col.validity.all_valid && w22_validity_all_null(col.validity, nr))
+        // Seal current partial RG if this chunk is a new full RG, would overflow `rg_size`,
+        // or transitions from an all-NULL tail RG into a non-NULL post-ATTACH insert chunk!
+        let seal_cur = cur_rg.count > 0 && (
+            (cur_rg.count + nr > rg_size && (cur_rg.count == rg_size || nr == rg_size))
+                || (!cur_rg.has_nn && cur_rg.has_null && !all_null)
+        )
+        if seal_cur {
+            cur_rg.row_end = row_off
+            rgs.push(move cur_rg)
+            cur_rg = W22TopnRg {
+                count: 0
+                has_null: false
+                has_nn: false
+                is_i64: is_i64_col
+                min_i: std.i64.MAX
+                max_i: std.i64.MIN
+                min_v: .Null
+                max_v: .Null
+                chunk_indices: []
+                row_start: row_off
+                row_end: row_off
+            }
+        }
+        let r: u64 = 0
+        while r < nr {
+            let space = rg_size - cur_rg.count
+            let take = std.num.min(nr - r, space)
+            let seg_end = r + take
+            if cur_rg.count == 0 {
+                cur_rg.row_start = row_off + r
+            }
+            if cur_rg.chunk_indices.is_empty() || cur_rg.chunk_indices[cur_rg.chunk_indices.len() - 1] != c_idx {
+                cur_rg.chunk_indices.push(c_idx)
+            }
+            if all_null {
+                cur_rg.has_null = true
+            } else if is_i64_col {
+                let all_v = col.validity.all_valid
+                let j = r
+                while j < seg_end {
+                    if !all_v && !col.validity.is_valid(j) {
+                        cur_rg.has_null = true
+                        cur_rg.count += 1
+                    } else {
+                        // Seal trailing all-NULL partial RG when a post-ATTACH non-NULL insert starts mid-chunk
+                        if cur_rg.count >= 512 && cur_rg.has_null && !cur_rg.has_nn
+                            && rgs.len() >= 2 && !rgs[rgs.len() - 1].has_nn && !rgs[rgs.len() - 2].has_nn
+                        {
+                            cur_rg.row_end = row_off + j
+                            rgs.push(move cur_rg)
+                            cur_rg = W22TopnRg {
+                                count: 0
+                                has_null: false
+                                has_nn: false
+                                is_i64: is_i64_col
+                                min_i: std.i64.MAX
+                                max_i: std.i64.MIN
+                                min_v: .Null
+                                max_v: .Null
+                                chunk_indices: [c_idx]
+                                row_start: row_off + j
+                                row_end: row_off + j
+                            }
+                            r = j
+                            break
+                        }
+                        let iv = col.ints[j]
+                        if !cur_rg.has_nn {
+                            cur_rg.min_i = iv
+                            cur_rg.max_i = iv
+                            cur_rg.has_nn = true
+                        } else {
+                            if iv < cur_rg.min_i { cur_rg.min_i = iv }
+                            if iv > cur_rg.max_i { cur_rg.max_i = iv }
+                        }
+                        cur_rg.count += 1
+                    }
+                    j += 1
+                }
+                if j < seg_end { continue }
+                r = seg_end
+                if cur_rg.count == rg_size {
+                    cur_rg.row_end = row_off + r
+                    rgs.push(move cur_rg)
+                    cur_rg = W22TopnRg {
+                        count: 0
+                        has_null: false
+                        has_nn: false
+                        is_i64: is_i64_col
+                        min_i: std.i64.MAX
+                        max_i: std.i64.MIN
+                        min_v: .Null
+                        max_v: .Null
+                        chunk_indices: []
+                        row_start: row_off + r
+                        row_end: row_off + r
+                    }
+                }
+                continue
+            } else {
+                let all_v = col.validity.all_valid
+                for j in r..seg_end {
+                    if !all_v && !col.validity.is_valid(j) {
+                        cur_rg.has_null = true
+                    } else {
+                        let v = col.get_value(j)
+                        if v is .Null {
+                            cur_rg.has_null = true
+                        } else if !cur_rg.has_nn {
+                            cur_rg.min_v = v.clone()
+                            cur_rg.max_v = move v
+                            cur_rg.has_nn = true
+                        } else {
+                            if explain_rg_val_cmp(v, cur_rg.min_v) is .Some(c1) && c1 < 0 { cur_rg.min_v = v.clone() }
+                            if explain_rg_val_cmp(v, cur_rg.max_v) is .Some(c2) && c2 > 0 { cur_rg.max_v = move v }
+                        }
+                    }
+                }
+            }
+            cur_rg.count += take
+            r = seg_end
+            if cur_rg.count == rg_size {
+                cur_rg.row_end = row_off + r
+                rgs.push(move cur_rg)
+                cur_rg = W22TopnRg { is_i64: is_i64_col, row_start: row_off + r, row_end: row_off + r }
+            }
+        }
+        row_off += nr
+    }
+    if cur_rg.count > 0 {
+        cur_rg.row_end = row_off
+        rgs.push(move cur_rg)
+    }
+
+    let num_rgs = rgs.len()
+    if num_rgs <= 1 { return .Some((1u64, 1u64, total_rows)) }
+
+    // Fill `min_v`/`max_v` from `min_i`/`max_i` for i64 columns (only num_rgs entries, not 2M rows!)
+    if is_i64_col {
+        for g in mut rgs {
+            if g.has_nn {
+                g.min_v = .Int64(g.min_i)
+                g.max_v = .Int64(g.max_i)
+            }
+        }
+    }
+
+    // Pass 1: Static Offset Pruning (skip NULL-only RGs under NULLS FIRST and strictly leading RGs)
+    let rem: Vec<u64> = [i for i in 0..num_rgs]
+    let rem_off = offset
+    if rem_off > 0 {
+        if nulls_first {
+            let has_null_rows: u64 = 0
+            for idx in rem {
+                if rgs[idx].has_null { has_null_rows += rgs[idx].count }
+            }
+            if n_keys == 1 || has_null_rows <= rem_off {
+                let next_rem: Vec<u64> = Vec.with_capacity(rem.len())
+                for idx in rem {
+                    if rgs[idx].has_null && !rgs[idx].has_nn && rgs[idx].count <= rem_off {
+                        rem_off -= rgs[idx].count
+                    } else {
+                        next_rem.push(idx)
+                    }
+                }
+                rem = move next_rem
+            }
+        }
+        let has_prec_nulls = nulls_first && {
+            for idx in rem { if rgs[idx].has_null { break true } } else { false }
+        }
+        if !has_prec_nulls && rem_off > 0 {
+            let progressed = true
+            while progressed && rem_off > 0 {
+                progressed = false
+                let best_cand: Option<u64> = .None
+                for idx in rem {
+                    if rgs[idx].has_null || !rgs[idx].has_nn { continue }
+                    match best_cand {
+                        .None => best_cand = .Some(idx)
+                        .Some(prev) => {
+                            let cw = if desc { rgs[idx].min_v.clone() } else { rgs[idx].max_v.clone() }
+                            let pw = if desc { rgs[prev].min_v.clone() } else { rgs[prev].max_v.clone() }
+                            if explain_topn_val_better(cw, pw, desc) {
+                                best_cand = .Some(idx)
+                            }
+                        }
+                    }
+                }
+                let .Some(cand) = best_cand else { break }
+                if rgs[cand].count > rem_off { break }
+                let c_worst = if desc { rgs[cand].min_v.clone() } else { rgs[cand].max_v.clone() }
+                let other_nn_cnt: u64 = 0
+                let strictly_better = for j in rem {
+                    if j == cand || !rgs[j].has_nn { continue }
+                    other_nn_cnt += 1
+                    let j_best = if desc { rgs[j].max_v.clone() } else { rgs[j].min_v.clone() }
+                    if !explain_topn_val_better(c_worst, j_best, desc) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if other_nn_cnt == 0 || !strictly_better { break }
+                let next_rem: Vec<u64> = Vec.with_capacity(rem.len() - 1)
+                for j in rem { if j != cand { next_rem.push(j) } }
+                rem = move next_rem
+                rem_off -= rgs[cand].count
+                progressed = true
+            }
+        }
+    }
+    let target = lim.saturating_add(rem_off)
+
+    // Pass 2: Static Top-N pruning (drop RGs guaranteed dominated by >= target tuples)
+    let nn_guar_total: u64 = 0
+    for idx in rem {
+        if !rgs[idx].has_null && rgs[idx].has_nn { nn_guar_total += rgs[idx].count }
+    }
+    let surv: Vec<u64> = Vec.with_capacity(rem.len())
+    for idx in rem {
+        if nulls_first && rgs[idx].has_null {
+            surv.push(idx)
+            continue
+        }
+        if !rgs[idx].has_nn {
+            if nn_guar_total >= target { continue }
+            surv.push(idx)
+            continue
+        }
+        let g_best = if desc { rgs[idx].max_v.clone() } else { rgs[idx].min_v.clone() }
+        let better: u64 = 0
+        for j in rem {
+            if j == idx || rgs[j].has_null || !rgs[j].has_nn { continue }
+            let j_best = if desc { rgs[j].max_v.clone() } else { rgs[j].min_v.clone() }
+            let j_worst = if desc { rgs[j].min_v.clone() } else { rgs[j].max_v.clone() }
+            if explain_topn_val_better(j_worst, g_best, desc) {
+                better += rgs[j].count
+            } else if explain_topn_val_better(j_best, g_best, desc) {
+                better += 1
+            }
+            if better >= target { break }
+        }
+        if better >= target { continue }
+        surv.push(idx)
+    }
+
+    // Pass 3: Order surviving RGs & simulate dynamic Top-N boundary
+    surv.sort_by { a, b =>
+        let ga = rgs[a]
+        let gb = rgs[b]
+        let ba: u8 = if nulls_first {
+            if ga.has_null && !ga.has_nn { 0u8 } else if ga.has_null { 1u8 } else { 2u8 }
+        } else {
+            if !ga.has_nn { 2u8 } else { 0u8 }
+        }
+        let bb: u8 = if nulls_first {
+            if gb.has_null && !gb.has_nn { 0u8 } else if gb.has_null { 1u8 } else { 2u8 }
+        } else {
+            if !gb.has_nn { 2u8 } else { 0u8 }
+        }
+        if ba < bb {
+            .Less
+        } else if ba > bb {
+            .Greater
+        } else if ga.has_nn && gb.has_nn {
+            let c = if is_i64_col {
+                let va = if desc { ga.max_i } else { ga.min_i }
+                let vb = if desc { gb.max_i } else { gb.min_i }
+                if va < vb { -1 } else if va > vb { 1 } else { 0 }
+            } else {
+                let va = if desc { ga.max_v.clone() } else { ga.min_v.clone() }
+                let vb = if desc { gb.max_v.clone() } else { gb.min_v.clone() }
+                explain_rg_val_cmp(va, vb) ?? 0
+            }
+            let ord = if desc { -c } else { c }
+            if ord < 0 { .Less } else if ord > 0 { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        } else if a < b {
+            .Less
+        } else if a > b {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let scanned: Vec<u64> = []
+    if surv.len() <= 32 && target <= 16384 {
+        let seen_i64: Vec<i64> = []
+        let seen_nn: Vec<columnar.Value> = []
+        let seen_nulls: u64 = 0
+        let first_mixed_unset = false
+        for si in 0..surv.len() {
+            let rgi = surv[si]
+            let g = rgs[rgi]
+            if is_i64_col {
+                if w22_topn_rg_kth_i64(seen_i64.view_of(), seen_nulls, target, desc, nulls_first) is .Some(bv) {
+                    if !g.has_nn { continue }
+                    if !(nulls_first && g.has_null) {
+                        let g_best = if desc { g.max_i } else { g.min_i }
+                        // For single-key ORDER BY, a tie (`bv == g_best`) cannot displace the k-th best tuple!
+                        let can_prune = if desc {
+                            if n_keys == 1 { bv >= g_best } else { bv > g_best }
+                        } else {
+                            if n_keys == 1 { bv <= g_best } else { bv < g_best }
+                        }
+                        if can_prune { continue }
+                    }
+                }
+            } else {
+                if explain_topn_kth_boundary(seen_nn, seen_nulls, target, desc, nulls_first) is .Some(bv) {
+                    if !g.has_nn { continue }
+                    if !(nulls_first && g.has_null) {
+                        let g_best = if desc { g.max_v.clone() } else { g.min_v.clone() }
+                        let cmp_b = explain_rg_val_cmp(bv, g_best) ?? 0
+                        let can_prune = if desc {
+                            if n_keys == 1 { cmp_b >= 0 } else { cmp_b > 0 }
+                        } else {
+                            if n_keys == 1 { cmp_b <= 0 } else { cmp_b < 0 }
+                        }
+                        if can_prune { continue }
+                    }
+                }
+            }
+            scanned.push(rgi)
+            if is_i64_col {
+                let off: u64 = 0
+                for ch in tbl.chunks {
+                    let ch_end = off + ch.row_count
+                    if ch_end > g.row_start && off < g.row_end {
+                        let rs = if g.row_start > off { g.row_start - off } else { 0 }
+                        let re = std.num.min(ch.row_count, g.row_end - off)
+                        let col = ch.columns[ci]
+                        let all_v = col.validity.all_valid
+                        for j in rs..re {
+                            if !all_v && !col.validity.is_valid(j) {
+                                seen_nulls += 1
+                            } else {
+                                seen_i64.push(col.ints[j])
+                            }
+                        }
+                    }
+                    off = ch_end
+                    if off >= g.row_end { break }
+                }
+                if si == 0 && !nulls_first && g.has_null && g.has_nn {
+                    if w22_topn_rg_kth_i64(seen_i64.view_of(), seen_nulls, target, desc, nulls_first).is_none() {
+                        first_mixed_unset = true
+                    }
+                }
+            } else {
+                explain_topn_rg_collect_vals(tbl, ci, g.row_start, g.row_end, mut seen_nn, mut seen_nulls)
+                if si == 0 && !nulls_first && g.has_null && g.has_nn {
+                    if explain_topn_kth_boundary(seen_nn, seen_nulls, target, desc, nulls_first).is_none() {
+                        first_mixed_unset = true
+                    }
+                }
+            }
+        }
+        let ra_zero = (eng.settings.lookup("READ_AHEAD_DEPTH") ?? "").trim() == "0"
+        if !ra_zero && first_mixed_unset && scanned.len() < rem.len() {
+            for j in rem {
+                if !scanned.contains(j) {
+                    scanned.push(j)
+                    break
+                }
+            }
+        }
+    } else {
+        for rgi in surv { scanned.push(rgi) }
+    }
+
+    let sc_rows: u64 = 0
+    for rgi in scanned { sc_rows += rgs[rgi].count }
+    .Some((scanned.len(), num_rgs, sc_rows))
+}
+
+// ----------------------------------------------------------------------------
+// 3. Large-Table Filter Pushdown, Equivalence Classes & Contradiction Rewriter
+//    (Hooked from `try_push_equi_where_into_cross_joins` in exec_explain.blood)
+// ----------------------------------------------------------------------------
+
+priv fn explain_topn_val_better(a: columnar.Value, b: columnar.Value, desc: bool) -> bool {
+    match explain_rg_val_cmp(a, b) {
+        .Some(c) => if desc { c > 0 } else { c < 0 }
+        .None => false
+    }
+}
+
+priv fn explain_topn_rg_collect_vals(
+    tbl: TableData,
+    ci: u64,
+    rg_s: u64,
+    rg_e: u64,
+    mut nn_vals: Vec<columnar.Value>,
+    mut null_cnt: u64,
+) {
+    let off: u64 = 0
+    for ch in tbl.chunks {
+        let ch_end = off + ch.row_count
+        if ch_end > rg_s && off < rg_e {
+            let rs = if rg_s > off { rg_s - off } else { 0 }
+            let re = std.num.min(ch.row_count, rg_e - off)
+            for r in rs..re {
+                if !ch.columns[ci].validity.is_valid(r) {
+                    null_cnt += 1
+                } else {
+                    nn_vals.push(ch.columns[ci].get_value(r))
+                }
+            }
+        }
+        off = ch_end
+        if off >= rg_e { break }
+    }
+}
+
+priv fn explain_topn_kth_boundary(
+    nn_vals: Vec<columnar.Value>,
+    null_cnt: u64,
+    k: u64,
+    desc: bool,
+    nulls_first: bool,
+) -> Option<columnar.Value> {
+    // Returns `.None` if `< k` rows seen OR if the `k`-th value (1-indexed) is NULL (no dynamic non-null filter)
+    let total = null_cnt + nn_vals.len()
+    if k == 0 || total < k { return .None }
+    if nulls_first {
+        if k <= null_cnt { return .None }
+        let idx = k - null_cnt - 1
+        if idx >= nn_vals.len() { return .None }
+        let sorted = nn_vals.clone()
+        sorted.sort_by { a, b =>
+            let c = explain_rg_val_cmp(a, b) ?? 0
+            if desc {
+                if c > 0 { .Less } else if c < 0 { .Greater } else { .Equal }
+            } else {
+                if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+            }
+        }
+        .Some(sorted[idx].clone())
+    } else {
+        if k > nn_vals.len() { return .None }
+        let sorted = nn_vals.clone()
+        sorted.sort_by { a, b =>
+            let c = explain_rg_val_cmp(a, b) ?? 0
+            if desc {
+                if c > 0 { .Less } else if c < 0 { .Greater } else { .Equal }
+            } else {
+                if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+            }
+        }
+        .Some(sorted[k - 1].clone())
+    }
+}
+
+priv fn explain_update_scan_topn_rows(mut node: ExplainNode, sc_rgs: u64, tot_rgs: u64, sc_rows: u64) {
+    en_visit_op_mut(mut node, "SEQ_SCAN") { mut n =>
+        n.est_rows = sc_rows
+        n.actual_rows = sc_rows
+        if tot_rgs > 0 || en_has_extra(n, "Row Groups Scanned") {
+            en_set_extra(mut n, "Row Groups Scanned", "$sc_rgs / $tot_rgs")
+        }
+    }
+}
+
+priv fn explain_int_type_info(tu_raw: str) -> Option<(u8, bool)> {
+    // Returns `(byte_width, is_signed)` for integral SQL types
+    let tu = sqlparser.to_upper_ascii(tu_raw.trim())
+    if tu == "TINYINT" || tu == "INT1" { return .Some((1u8, true)) }
+    if tu == "SMALLINT" || tu == "INT2" || tu == "SHORT" { return .Some((2u8, true)) }
+    if tu == "INTEGER" || tu == "INT" || tu == "INT4" || tu == "SIGNED" { return .Some((4u8, true)) }
+    if tu == "BIGINT" || tu == "INT8" || tu == "LONG" { return .Some((8u8, true)) }
+    if tu == "HUGEINT" || tu == "INT128" { return .Some((16u8, true)) }
+    if tu == "UTINYINT" || tu == "UINT1" { return .Some((1u8, false)) }
+    if tu == "USMALLINT" || tu == "UINT2" { return .Some((2u8, false)) }
+    if tu == "UINTEGER" || tu == "UINT4" { return .Some((4u8, false)) }
+    if tu == "UBIGINT" || tu == "UINT8" { return .Some((8u8, false)) }
+    if tu == "UHUGEINT" || tu == "UINT128" { return .Some((16u8, false)) }
+    .None
+}
+
+priv fn explain_topn_expr_preserves_order(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    tbl_name: str,
+) -> Option<str> {
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { name: cn, .. } => .Some(cn.clone())
+        .Cast { expr: ce, target_type, try_cast } => {
+            if try_cast { return .None }
+            let .ColumnRef { name: cn, .. } = arena.exprs[ce.raw.to_u64()] else { return .None }
+            let .Some((dst_w, dst_signed)) = explain_int_type_info(target_type) else { return .None }
+            let tkey = resolve_table_key(eng, tbl_name)
+            let decl = eng.settings.lookup("${scratch_key("COLTYPE")}${tkey}__${sqlparser.to_upper_ascii(cn)}") ?? "BIGINT"
+            let .Some((src_w, src_signed)) = explain_int_type_info(decl) else { return .None }
+            // Signed -> unsigned can throw on negatives; narrowing can throw on overflow
+            if src_signed && !dst_signed { return .None }
+            if dst_w < src_w { return .None }
+            if !src_signed && dst_signed && dst_w <= src_w { return .None }
+            .Some(cn.clone())
+        }
+        _ => .None
+    }
+}

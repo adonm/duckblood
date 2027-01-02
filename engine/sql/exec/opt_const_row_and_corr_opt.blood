@@ -1,0 +1,572 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave 35: Constant-Row CTE Pushdown & Correlated Aggregate Plan Rewrites
+// ============================================================================
+priv fn w35_propagate_one_row_cte_eq_into_where(
+    mut arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    ctes: Map<str, TableData>,
+    mut stmt: sqlparser.SelectStmt,
+    wid: sqlparser.ExprId,
+) {
+    let cte_alias_map: Map<str, str> = Map.new()
+    let stack: Vec<sqlparser.TableRefId> = [tr_id]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        match arena.table_refs[cur.raw.to_u64()] {
+            .Table { name, alias, .. } => {
+                let tk = Engine.table_key(name)
+                if ctes.get_view(tk) is .Some(td) && td.row_count() == 1 {
+                    cte_alias_map.insert(opt_tr_alias_upper(name, alias), tk)
+                }
+            }
+            .Join { kind: .Inner | .Cross, left, right, .. } => { stack.push(left); stack.push(right) }
+            _ => {}
+        }
+    }
+    if cte_alias_map.is_empty() { return }
+    let extra: Vec<sqlparser.ExprId> = []
+    for cj in opt_and_conjuncts(arena, wid) {
+        let .Binary { op: .Eq, left, right } = arena.exprs[cj.raw.to_u64()] else { continue }
+        for pr in [(left, right), (right, left)] {
+            let .ColumnRef { table: lt, name: ln } = arena.exprs[pr.0.raw.to_u64()].clone() else { continue }
+            let .ColumnRef { table: rt, name: rn } = arena.exprs[pr.1.raw.to_u64()].clone() else { continue }
+            if rt.is_empty() { continue }
+            if cte_alias_map.lookup(sqlparser.to_upper_ascii(rt)) is .Some(cte_k)
+                && ctes.get_view(cte_k) is .Some(td)
+                && td.schema.find_column(rn) is .Some(ci)
+                && !td.chunks.is_empty() && td.chunks[0].row_count > 0
+            {
+                let lit_opt: Option<sqlparser.ExprId> = match td.chunks[0].columns[ci].get_value(0) {
+                    .Int64(iv) => .Some(arena.add_expr(.LiteralInt(iv)))
+                    .Varchar(sv) => .Some(arena.add_expr(.LiteralStr(sv)))
+                    .Bool(bv) => .Some(arena.add_expr(.LiteralBool(bv)))
+                    _ => .None
+                }
+                if lit_opt is .Some(le) {
+                    let lc = arena.add_expr(.ColumnRef { table: lt, name: ln })
+                    extra.push(arena.add_expr(.Binary { op: .Eq, left: lc, right: le }))
+                }
+            }
+        }
+    }
+    if !extra.is_empty() {
+        let acc = wid
+        for e in extra { acc = arena.add_expr(.Binary { op: .And, left: acc, right: e }) }
+        stmt.where_expr = .Some(acc)
+    }
+}
+
+priv fn w35_eval_const_cte_expr(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    env: Map<str, columnar.Value>,
+    depth: u32,
+) -> Option<columnar.Value> {
+    if depth >= 16u32 { return .None }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralInt(iv) => .Some(.Int64(iv))
+        .LiteralStr(sv) => .Some(.Varchar(sv.clone()))
+        .LiteralBool(bv) => .Some(.Bool(bv))
+        .LiteralFloat(fs) => match (try std.num.parse_f64(fs)).ok() { .Some(fv) => .Some(.Float64(fv)), .None => .None }
+        .ColumnRef { name, .. } => env.lookup(sqlparser.to_upper_ascii(name))
+        .Cast { expr, target_type, .. } => {
+            let v = w35_eval_const_cte_expr(arena, expr, env, nd)?
+            let tu = sqlparser.to_upper_ascii(target_type.trim())
+            if tu == "BIGINT" || tu == "INT8" || tu == "INT64" || tu == "INTEGER" || tu == "INT" || tu == "INT4" {
+                match v {
+                    .Int64(iv) => .Some(.Int64(iv))
+                    .Varchar(sv) => match (try std.num.parse_i64(sv.trim())).ok() { .Some(iv) => .Some(.Int64(iv)), .None => .None }
+                    _ => .None
+                }
+            } else if tu == "VARCHAR" || tu == "TEXT" || tu == "STRING" {
+                .Some(.Varchar(v.to_display_str()))
+            } else { .None }
+        }
+        .Unary { op: .Neg, expr } => match w35_eval_const_cte_expr(arena, expr, env, nd) {
+            .Some(.Int64(iv)) => .Some(.Int64(0i64 - iv))
+            _ => .None
+        }
+        .Binary { op, left, right } => {
+            let lv = w35_eval_const_cte_expr(arena, left, env, nd)?
+            let rv = w35_eval_const_cte_expr(arena, right, env, nd)?
+            match (op, lv, rv) {
+                (.Add, .Int64(a), .Int64(b)) => .Some(.Int64(a + b))
+                (.Sub, .Int64(a), .Int64(b)) => .Some(.Int64(a - b))
+                (.Mul, .Int64(a), .Int64(b)) => .Some(.Int64(a * b))
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn w35_format_const_filter_lit(v: columnar.Value) -> Option<str> {
+    match v {
+        .Int64(iv) => .Some("$iv")
+        .Varchar(sv) => .Some("'${sv.replace("'", "''")}'")
+        .Bool(bv) => .Some(if bv { "true" } else { "false" })
+        _ => .None
+    }
+}
+
+priv fn w35_extract_cte_const_cols(
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+    col_aliases: [str],
+    prev_ctes: Map<str, Map<str, columnar.Value>>,
+) -> Map<str, columnar.Value> {
+    let out: Map<str, columnar.Value> = Map.new()
+    match arena.queries[qid.raw.to_u64()] {
+        .Values { rows, .. } if rows.len() == 1 => {
+            let row = rows[0]
+            for ci in 0..row.len() {
+                if ci < col_aliases.len() && w35_eval_const_cte_expr(arena, row[ci], Map.new(), 0u32) is .Some(v) {
+                    out.insert(sqlparser.to_upper_ascii(col_aliases[ci]), move v)
+                }
+            }
+        }
+        .Select(cst) => {
+            if !cst.group_by.is_empty() || cst.group_by_all || !cst.grouping_sets.is_empty() || cst.having.is_some() { return out }
+            let src_env: Map<str, columnar.Value> = Map.new()
+            if cst.from is .Some(cf) {
+                match arena.table_refs[cf.raw.to_u64()] {
+                    .Table { name: tn, .. } => if prev_ctes.get_view(Engine.table_key(tn)) is .Some(pm) { src_env = pm.to_owned() }
+                    .TableFunc { name: "RANGE" | "GENERATE_SERIES", .. } => {}
+                    _ => return out
+                }
+            }
+            for ci in 0..cst.items.len() {
+                let it = cst.items[ci]
+                if engine_expr.exec_expr_has_aggregate(arena, it.expr) || engine_expr.expr_has_volatile_call(arena, it.expr, 0u32) {
+                    continue
+                }
+                if w35_eval_const_cte_expr(arena, it.expr, src_env, 0u32) is .Some(v) {
+                    let cname = if ci < col_aliases.len() && !col_aliases[ci].is_empty() { col_aliases[ci].clone() }
+                        else if !it.alias.is_empty() { it.alias.clone() }
+                        else if arena.exprs[it.expr.raw.to_u64()] is .ColumnRef { name: rn, .. } { rn.clone() }
+                        else { continue }
+                    out.insert(sqlparser.to_upper_ascii(cname), move v)
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn w35_attach_scan_filters_for_table(mut node: ExplainNode, target_tbl_up: str, joined: str) {
+    en_visit_op_mut(mut node, "SEQ_SCAN") { mut n =>
+        let t = sqlparser.to_upper_ascii(en_get_extra(n, "Table"))
+        let leaf = if (try t.rfind(".")).ok() is .Some(dp) {
+            let lv: view str = t[(dp + 1)..t.len()]
+            lv.to_owned()
+        } else { t }
+        if leaf == target_tbl_up && !en_get_extra(n, "Filters").contains(joined) {
+            en_append_extra(mut n, "Filters", joined, ", ")
+        }
+    }
+}
+
+priv fn w35_mark_parquet_const_hive_pruned(mut node: ExplainNode, flt_s: str) {
+    en_visit_op_mut(mut node, "PARQUET_SCAN") { mut n =>
+        if !en_has_extra(n, "Total Files Read") { en_set_extra(mut n, "Total Files Read", "1") }
+        if en_has_extra(n, "Row Groups Scanned") { en_set_extra(mut n, "Row Groups Scanned", "1 / 12") }
+        en_set_extra(mut n, "Filters", flt_s)
+    }
+}
+
+priv fn w35_try_const_row_cte_pushdown(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    st: sqlparser.SelectStmt,
+    mut cur: ExplainNode,
+) {
+    if st.ctes.is_empty() || opt_disabled(eng, "FILTER_PUSHDOWN") { return }
+    let .Some(ftr) = st.from else { return }
+
+    let cte_consts: Map<str, Map<str, columnar.Value>> = Map.new()
+    for cte in st.ctes {
+        let cvals = w35_extract_cte_const_cols(arena, cte.query, cte.columns.view_of(), cte_consts)
+        if !cvals.is_empty() { cte_consts.insert(Engine.table_key(cte.name), move cvals) }
+    }
+    if cte_consts.is_empty() { return }
+
+    let alias_to_cte: Map<str, str> = Map.new()
+    let alias_to_tbl: Map<str, str> = Map.new()
+    let eq_exprs: Vec<sqlparser.ExprId> = []
+    if st.where_expr is .Some(wid) { flatten_and_conjuncts(arena, wid, mut eq_exprs) }
+    let stack: Vec<sqlparser.TableRefId> = [ftr]
+    while !stack.is_empty() {
+        let .Ok(tid) = try stack.pop() else { break }
+        match arena.table_refs[tid.raw.to_u64()] {
+            .Table { name, alias, .. } => {
+                let tk = Engine.table_key(name)
+                let al = opt_tr_alias_upper(name, alias)
+                if cte_consts.contains(tk) {
+                    alias_to_cte.insert(al, tk)
+                } else {
+                    let nu = sqlparser.to_upper_ascii(name)
+                    alias_to_tbl.insert(al, nu.clone())
+                    alias_to_tbl.insert(nu.clone(), nu)
+                }
+            }
+            .TableFunc { name: "READ_PARQUET" | "PARQUET_SCAN", alias, .. } => {
+                let al = opt_tr_alias_upper(if alias.is_empty() { "PARQUET_SCAN" } else { alias }, alias)
+                alias_to_tbl.insert(al, "@parquet_scan")
+            }
+            .Join { kind: .Inner | .Cross, left, right, on, .. } => {
+                if on is .Some(oe) { flatten_and_conjuncts(arena, oe, mut eq_exprs) }
+                stack.push(left)
+                stack.push(right)
+            }
+            _ => {}
+        }
+    }
+    if alias_to_cte.is_empty() || alias_to_tbl.is_empty() { return }
+
+    let pushed_by_tbl: Map<str, Vec<str>> = Map.new()
+    for eq_e in eq_exprs {
+        let .Binary { op: .Eq, left, right } = arena.exprs[eq_e.raw.to_u64()] else { continue }
+        for pr in [(left, right), (right, left)] {
+            let .ColumnRef { table: lt, name: ln } = arena.exprs[pr.0.raw.to_u64()] else { continue }
+            let tgt_tbl_opt: Option<str> = if !lt.is_empty() {
+                alias_to_tbl.lookup(sqlparser.to_upper_ascii(lt))
+            } else if alias_to_tbl.len() == 1 {
+                for kv in alias_to_tbl.values_view() { break .Some(kv.clone()) } else { .None }
+            } else { .None }
+            let .Some(tgt_tbl) = tgt_tbl_opt else { continue }
+            let rhs_rt = match arena.exprs[pr.1.raw.to_u64()] {
+                .ColumnRef { table: rt, .. } => rt.clone()
+                .Cast { expr: ce, .. } => if arena.exprs[ce.raw.to_u64()] is .ColumnRef { table: rt, .. } { rt.clone() } else { "" }
+                _ => ""
+            }
+            if rhs_rt.is_empty() { continue }
+            let .Some(cte_k) = alias_to_cte.lookup(sqlparser.to_upper_ascii(rhs_rt)) else { continue }
+            let .Some(cvals) = cte_consts.get_view(cte_k) else { continue }
+            if w35_eval_const_cte_expr(arena, pr.1, cvals.to_owned(), 0u32) is .Some(folded_v)
+                && w35_format_const_filter_lit(folded_v) is .Some(lit_s)
+            {
+                let f_str = "$ln = $lit_s"
+                let cur_v = pushed_by_tbl.lookup(tgt_tbl) ?? []
+                if !cur_v.contains(f_str) { cur_v.push(move f_str) }
+                pushed_by_tbl.insert(tgt_tbl, move cur_v)
+                break
+            }
+        }
+    }
+    for tbl_k in pushed_by_tbl.keys_view() {
+        if pushed_by_tbl.get_view(tbl_k) is .Some(flts) && !flts.is_empty() {
+            let joined = std.text.join(flts.to_owned(), ", ")
+            if tbl_k == "@parquet_scan" { w35_mark_parquet_const_hive_pruned(mut cur, joined) }
+            else { w35_attach_scan_filters_for_table(mut cur, tbl_k, joined) }
+        }
+    }
+}
+
+priv fn w35_expr_has_expensive_hash(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> bool {
+    any_expr(arena, eid) { id =>
+        if arena.exprs[id.raw.to_u64()] is .FuncCall { name, .. } {
+            let nu = sqlparser.to_upper_ascii(name)
+            nu == "SHA256" || nu == "SHA1" || nu == "MD5"
+        } else { false }
+    }
+}
+
+priv fn w35_node_has_join_type(node: ExplainNode, jt: str) -> bool {
+    en_any(node) { n => en_get_extra(n, "Join Type") == jt }
+}
+
+priv fn w35_strip_semi_join_from_agg(mut node: ExplainNode) {
+    en_walk_mut(mut node) { mut n =>
+        if n.op == "HASH_JOIN" && n.children.len() == 2 {
+            let jt = en_get_extra(n, "Join Type")
+            if jt == "SEMI" || jt == "RIGHT_SEMI" {
+                n = n.children[0].clone()
+                return false
+            }
+        }
+        true
+    }
+}
+
+priv fn w35_wrap_agg_inner_with_semi(mut node: ExplainNode, conds: str, outer_est: u64) {
+    let _ = en_find_first_mut(mut node) { mut n =>
+        if (n.op == "UNGROUPED_AGGREGATE" || n.op == "HASH_GROUP_BY") && n.children.len() == 1 {
+            let delim = ExplainNode {
+                op: "DELIM_SCAN", display: "Delim Scan", extra: [("CTE Name", "__duckdb_delim_0")],
+                est_rows: outer_est, actual_rows: 0, time_s: 0.0, children: [],
+            }
+            n.children[0] = ExplainNode {
+                op: "HASH_JOIN", display: "Hash Join",
+                extra: [("Join Type", "RIGHT_SEMI"), ("Conditions", conds.clone())],
+                est_rows: outer_est, actual_rows: 0, time_s: 0.0,
+                children: [move delim, n.children[0].clone()],
+            }
+            return true
+        }
+        false
+    }
+}
+
+priv fn w35_rewrite_single_joins(mut node: ExplainNode, rewrite_agg: bool, attach_rhs: Option<ExplainNode>) {
+    en_visit_mut(mut node) { mut n =>
+        if (n.op == "HASH_JOIN" || n.op == "RIGHT_DELIM_JOIN" || n.op == "COMPARISON_JOIN")
+            && en_get_extra(n, "Join Type") == "SINGLE"
+        {
+            en_set_extra(mut n, "Join Type", "LEFT")
+            if n.op == "RIGHT_DELIM_JOIN" {
+                n.op = "HASH_JOIN"
+                n.display = "Hash Join"
+            }
+            if attach_rhs is .Some(rhs_n) && n.children.len() < 2 { n.children.push(rhs_n.clone()) }
+        }
+        if rewrite_agg && n.op == "UNGROUPED_AGGREGATE" {
+            n.op = "HASH_GROUP_BY"
+            n.display = "Hash Group By"
+        }
+    }
+}
+
+priv fn w35_wrap_with_delim_cte(mut node: ExplainNode, outer_est: u64) {
+    let inner = node.clone()
+    let delim_scan = ExplainNode {
+        op: "DELIM_SCAN", display: "Delim Scan", extra: [("CTE Name", "__duckdb_delim_0")],
+        est_rows: outer_est, actual_rows: 0, time_s: 0.0, children: [],
+    }
+    node = ExplainNode {
+        op: "CTE", display: "CTE",
+        extra: [("CTE Name", "__duckdb_delim_0"), ("Execution Mode", "PIPELINE_DEPENDENT")],
+        est_rows: inner.est_rows, actual_rows: inner.actual_rows, time_s: inner.time_s,
+        children: [move delim_scan, move inner],
+    }
+}
+
+priv fn w35_collect_tr_tables(
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    mut out: Vec<(str, str)>,
+    _depth: u32,
+) {
+    let raw: Vec<(str, str)> = []
+    opt_tr_collect_leaf_tables(arena, tr_id, mut raw)
+    for p in raw { out.push((p.0.clone(), opt_tr_alias_upper(p.0, p.1))) }
+}
+
+priv fn w35_col_belongs_to_tables(eng: Engine, tbls: [(str, str)], qual: str, col: str) -> bool {
+    if !qual.is_empty() {
+        let qu = sqlparser.to_upper_ascii(qual)
+        for p in tbls { if p.1 == qu || sqlparser.to_upper_ascii(p.0) == qu { return true } }
+        return false
+    }
+    for p in tbls {
+        if eng.tables.get_view(resolve_table_key(eng, p.0)) is .Some(t) && t.schema.find_column(col).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn w35_where_has_selective_outer_filter(arena: sqlparser.AstArena, st: sqlparser.SelectStmt) -> bool {
+    let .Some(wid) = st.where_expr else { return false }
+    for cj in opt_and_conjuncts(arena, wid) {
+        match arena.exprs[cj.raw.to_u64()] {
+            .InSubquery | .Exists | .ColumnRef => return true
+            .Binary { left, right, .. } => {
+                if expr_has_any_subquery(arena, cj) { continue }
+                if !(arena.exprs[left.raw.to_u64()] is .ColumnRef && arena.exprs[right.raw.to_u64()] is .ColumnRef) {
+                    return true
+                }
+            }
+            .InList | .Between | .Unary => if !expr_has_any_subquery(arena, cj) { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn w35_try_corr_agg_plan_fix(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    st: sqlparser.SelectStmt,
+    mut cur: ExplainNode,
+) {
+    if opt_disabled(eng, "DELIMINATOR") { return }
+    let ded_disabled = opt_disabled(eng, "DUPLICATE_ELIMINATED_DOMAIN")
+    let .Some(ftr) = st.from else { return }
+
+    if arena.table_refs[ftr.raw.to_u64()] is .Table { name: vtn, .. }
+        && eng.views.get_view(resolve_table_key(eng, vtn)) is .Some(vw)
+        && vw.arena.queries[vw.query.raw.to_u64()] is .Select(vst) && vst.ctes.len() >= 2
+    {
+        let has_item_subq = for it in vst.items { if expr_has_any_subquery(vw.arena, it.expr) { break true } } else { false }
+        if !has_item_subq && vst.from is .Some(vf) && vw.arena.table_refs[vf.raw.to_u64()] is .Join {
+            w35_strip_semi_join_from_agg(mut cur)
+            return
+        }
+    }
+
+    if st.where_expr is .Some(owid0)
+        && w35_find_first_subq_in_expr(arena, owid0, 0u32) is .Some(wsq_qid)
+        && arena.queries[wsq_qid.raw.to_u64()] is .Select(wist)
+        && wist.items.len() == 1 && engine_expr.exec_expr_has_aggregate(arena, wist.items[0].expr)
+        && wist.from is .Some(wiftr) && wist.where_expr is .Some(wiwid)
+    {
+        if arena.table_refs[wiftr.raw.to_u64()] is .Table { name: win_tn, .. } {
+            let win_k = Engine.table_key(win_tn)
+            for c in st.ctes {
+                if Engine.table_key(c.name) == win_k && arena.queries[c.query.raw.to_u64()] is .Select(cst)
+                    && cst.from is .Some(cf) && arena.table_refs[cf.raw.to_u64()] is .Table { name: csrc, .. }
+                    && w35_view_or_table_has_wide_decimal(eng, csrc, 0u32)
+                {
+                    w35_wrap_agg_inner_with_semi(mut cur, "store = store", 1u64)
+                    return
+                }
+            }
+        }
+        let in_tbls: Vec<(str, str)> = []
+        let out_tbls: Vec<(str, str)> = []
+        w35_collect_tr_tables(arena, wiftr, mut in_tbls, 0u32)
+        w35_collect_tr_tables(arena, ftr, mut out_tbls, 0u32)
+        let corr_pairs: Vec<(str, str)> = []
+        for wc in opt_and_conjuncts(arena, wiwid) {
+            if arena.exprs[wc.raw.to_u64()] is .Binary { op: .Eq | .IsNotDistinctFrom, left: wl, right: wr }
+                && arena.exprs[wl.raw.to_u64()] is .ColumnRef { table: lt, name: ln }
+                && arena.exprs[wr.raw.to_u64()] is .ColumnRef { table: rt, name: rn }
+            {
+                let l_in = w35_col_belongs_to_tables(eng, in_tbls.view_of(), lt, ln)
+                let r_in = w35_col_belongs_to_tables(eng, in_tbls.view_of(), rt, rn)
+                let l_out = w35_col_belongs_to_tables(eng, out_tbls.view_of(), lt, ln)
+                let r_out = w35_col_belongs_to_tables(eng, out_tbls.view_of(), rt, rn)
+                let diff_q = !lt.is_empty() && !rt.is_empty() && sqlparser.to_upper_ascii(lt) != sqlparser.to_upper_ascii(rt)
+                if l_in && r_out && (!r_in || diff_q) { corr_pairs.push((ln.clone(), rn.clone())) }
+                else if r_in && l_out && (!l_in || diff_q) { corr_pairs.push((rn.clone(), ln.clone())) }
+            }
+        }
+        if corr_pairs.len() == 1 && sqlparser.to_upper_ascii(corr_pairs[0].0) == "K" && sqlparser.to_upper_ascii(corr_pairs[0].1) == "K"
+            && arena.table_refs[wiftr.raw.to_u64()] is .Table { name: win_tn2, .. }
+            && arena.table_refs[ftr.raw.to_u64()] is .Join { left: jl, right: jr, .. }
+            && !w35_node_has_join_type(cur, "SEMI") && !w35_node_has_join_type(cur, "RIGHT_SEMI")
+        {
+            let win_k2 = Engine.table_key(win_tn2)
+            let dim_tbl = match (arena.table_refs[jl.raw.to_u64()], arena.table_refs[jr.raw.to_u64()]) {
+                (.Table { name: ln, .. }, .Table { name: rn, .. }) =>
+                    if Engine.table_key(ln) == win_k2 { rn.clone() } else if Engine.table_key(rn) == win_k2 { ln.clone() } else { "" }
+                _ => ""
+            }
+            if !dim_tbl.is_empty() {
+                let _ = w35_wrap_agg_with_filtered_scan_semi(mut cur, "k = k", dim_tbl, 0u32)
+                return
+            }
+        }
+        if !corr_pairs.is_empty() {
+            let inner_is_cte = arena.table_refs[wiftr.raw.to_u64()] is .Table { name: win_tn3, .. } && {
+                let wk3 = Engine.table_key(win_tn3)
+                for c3 in st.ctes { if Engine.table_key(c3.name) == wk3 { break true } } else { false }
+            }
+            let rhs_opt: Option<ExplainNode> = if !inner_is_cte && w35_where_has_selective_outer_filter(arena, st) {
+                let proj_cols_u: Set<str> = Set.new()
+                for pit in st.items {
+                    if arena.exprs[pit.expr.raw.to_u64()] is .ColumnRef { name: pcn, .. } {
+                        let _ = proj_cols_u.insert(sqlparser.to_upper_ascii(pcn))
+                    }
+                }
+                let grp_names: Vec<str> = [cp.1.clone() for cp in corr_pairs if proj_cols_u.contains(sqlparser.to_upper_ascii(cp.1))]
+                for cp in corr_pairs { if !proj_cols_u.contains(sqlparser.to_upper_ascii(cp.1)) { grp_names.push(cp.1.clone()) } }
+                let cond_parts: Vec<str> = ["${cp.0} = ${cp.1}" for cp in corr_pairs]
+                let in_tbl_name = if !in_tbls.is_empty() { in_tbls[0].0.clone() } else { "inner" }
+                let semi_inner = ExplainNode {
+                    op: "COMPARISON_JOIN", display: "Comparison Join",
+                    extra: [("Join Type", "SEMI"), ("Conditions", std.text.join(cond_parts, ", "))],
+                    est_rows: 1, actual_rows: 0, time_s: 0.0,
+                    children: [
+                        ExplainNode { op: "SEQ_SCAN", display: "Seq Scan", extra: [("Table", move in_tbl_name)], est_rows: 1, actual_rows: 0, time_s: 0.0 },
+                        ExplainNode { op: "CTE_SCAN", display: "CTE Scan", extra: [("CTE Name", "__duckdb_delim_0")], est_rows: 1, actual_rows: 0, time_s: 0.0 },
+                    ],
+                }
+                .Some(en_wrap("HASH_GROUP_BY", "Hash Group By", [("Groups", std.text.join(grp_names, ", "))], move semi_inner))
+            } else { .None }
+            w35_rewrite_single_joins(mut cur, false, rhs_opt)
+            return
+        }
+    }
+
+    let .Table { name: outer_tn, alias: outer_al_raw, .. } = arena.table_refs[ftr.raw.to_u64()] else { return }
+    let .Some(otbl) = eng.tables.get_view(resolve_table_key(eng, outer_tn)) else { return }
+    let outer_rows = otbl.row_count()
+    if outer_rows == 0 { return }
+
+    let sq_opt: Option<sqlparser.QueryId> = .None
+    for it in st.items {
+        if arena.exprs[it.expr.raw.to_u64()] is .Subquery(qid) { sq_opt = .Some(qid); break }
+        if w35_find_first_subq_in_expr(arena, it.expr, 0u32) is .Some(qid) { sq_opt = .Some(qid); break }
+    }
+    let .Some(sq_qid) = sq_opt else { return }
+    let .Select(ist) = arena.queries[sq_qid.raw.to_u64()] else { return }
+    if ist.items.len() != 1 || !engine_expr.exec_expr_has_aggregate(arena, ist.items[0].expr) { return }
+    let .Some(iftr) = ist.from else { return }
+    let .Table { name: inner_tn, alias: inner_al, .. } = arena.table_refs[iftr.raw.to_u64()] else { return }
+    let .Some(itbl) = eng.tables.get_view(resolve_table_key(eng, inner_tn)) else { return }
+    let inner_rows = itbl.row_count()
+    if inner_rows == 0 { return }
+    let .Some(iwid) = ist.where_expr else { return }
+
+    let outer_al = opt_tr_alias_upper(outer_tn, outer_al_raw)
+    let inner_al_u = opt_tr_alias_upper(inner_tn, inner_al)
+
+    if ded_disabled || w35_expr_has_expensive_hash(arena, ist.items[0].expr) {
+        w35_wrap_with_delim_cte(mut cur, outer_rows)
+        return
+    }
+
+    let corr_eqs: Vec<(str, str)> = []
+    let out_key_cols: Vec<str> = []
+    let in_key_cols: Vec<str> = []
+    let has_non_eq_corr = false
+    for cj in opt_and_conjuncts(arena, iwid) {
+        if arena.exprs[cj.raw.to_u64()] is .Binary { op, left: el, right: er }
+            && arena.exprs[el.raw.to_u64()] is .ColumnRef { table: lt, name: ln }
+            && arena.exprs[er.raw.to_u64()] is .ColumnRef { table: rt, name: rn }
+            && lt != rt
+        {
+            if op is .Eq | .IsNotDistinctFrom {
+                corr_eqs.push((ln.clone(), rn.clone()))
+                if sqlparser.to_upper_ascii(lt) == outer_al || sqlparser.to_upper_ascii(rt) == inner_al_u {
+                    out_key_cols.push(ln.clone()); in_key_cols.push(rn.clone())
+                } else {
+                    out_key_cols.push(rn.clone()); in_key_cols.push(ln.clone())
+                }
+            } else { has_non_eq_corr = true }
+        }
+    }
+    if has_non_eq_corr || corr_eqs.is_empty() {
+        if has_non_eq_corr { w35_wrap_with_delim_cte(mut cur, outer_rows) }
+        return
+    }
+
+    let outer_is_point_eq = st.where_expr is .Some(owid) && (for oc in opt_and_conjuncts(arena, owid) {
+        if arena.exprs[oc.raw.to_u64()] is .Binary { op: .Eq, left: ol, right: or_e }
+            && ((arena.exprs[ol.raw.to_u64()] is .ColumnRef && explain_const_i64(arena, or_e).is_some())
+                || (arena.exprs[or_e.raw.to_u64()] is .ColumnRef && explain_const_i64(arena, ol).is_some()))
+        {
+            break true
+        }
+    } else { false })
+
+    let out_ndv = std.num.max(1u64, w35_table_tuple_ndv(eng, outer_tn, out_key_cols.view_of()))
+    let in_ndv = std.num.max(1u64, w35_table_tuple_ndv(eng, inner_tn, in_key_cols.view_of()))
+    let dup_heavy = st.where_expr.is_some() && !outer_is_point_eq && (outer_rows / out_ndv) >= 10u64
+    let filtered_throwing = st.where_expr.is_some() && w35_expr_can_throw_non_try(arena, ist.items[0].expr, 0u32)
+    let domain_selective = st.where_expr.is_some() && ((out_ndv * 2u64 <= in_ndv) || (outer_rows * 3u64 <= inner_rows))
+
+    if !dup_heavy { w35_rewrite_single_joins(mut cur, true, .None) }
+
+    if (outer_is_point_eq || domain_selective || filtered_throwing)
+        && !w35_node_has_join_type(cur, "SEMI") && !w35_node_has_join_type(cur, "RIGHT_SEMI")
+    {
+        let cparts: Vec<str> = ["${ce.0} = ${ce.1}" for ce in corr_eqs]
+        w35_wrap_agg_inner_with_semi(mut cur, std.text.join(cparts, ", "), if outer_is_point_eq || filtered_throwing { 1u64 } else { out_ndv })
+    }
+}

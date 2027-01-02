@@ -1,0 +1,180 @@
+namespace duckblood.engine
+
+
+/// Multi-way INNER JOIN equivalence-class + joint-domain cardinality estimator
+/// (handles scalar cycles across distinct coordinates, redundant cycles on one coordinate,
+/// composite tuple-key joins, residual OR filters, and mixed `<>` / `<` predicates).
+priv fn w35_try_mixed_eq_selectivity_card(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    st: sqlparser.SelectStmt,
+    local_ctes: Map<str, sqlparser.QueryId>,
+    mut cur: ExplainNode,
+) {
+    if !st.group_by.is_empty() || st.distinct { return }
+    let .Some(ftr) = st.from else { return }
+    if !(arena.table_refs[ftr.raw.to_u64()] is .Join { kind: .Inner, .. }) { return }
+    let rels: Vec<(str, str, u64, bool)> = [] // (alias_up, tbl_name, rows, has_table_stats)
+    let on_conjs: Vec<sqlparser.ExprId> = []
+    let stk: Vec<sqlparser.TableRefId> = [ftr]
+    while !stk.is_empty() {
+        let .Ok(tid) = try stk.pop() else { break }
+        match arena.table_refs[tid.raw.to_u64()] {
+            .Join { kind: .Inner, left, right, on, using_cols } => {
+                if !using_cols.is_empty() { return }
+                if on is .Some(oe) { flatten_and_conjuncts(arena, oe, mut on_conjs) }
+                stk.push(right); stk.push(left)
+            }
+            .Table { name, alias, .. } => {
+                let al = opt_tr_alias_upper(name, alias)
+                if local_ctes.lookup(Engine.table_key(name)) is .Some(cq) {
+                    let r_est: u64 = if arena.queries[cq.raw.to_u64()] is .Select(cst) && cst.from is .Some(cf)
+                        && arena.table_refs[cf.raw.to_u64()] is .TableFunc { name: rfn, args: rargs, .. }
+                        && sqlparser.to_upper_ascii(rfn) == "RANGE" && rargs.len() == 1
+                    {
+                        (explain_const_i64(arena, rargs[0]) ?? 0i64).to_u64()
+                    } else { 0u64 }
+                    if r_est == 0 { return }
+                    rels.push((al, name.clone(), r_est, false))
+                } else if eng.tables.get_view(resolve_table_key(eng, name)) is .Some(tbl) {
+                    let rc = tbl.row_count()
+                    if rc == 0 { return }
+                    rels.push((al, name.clone(), rc, true))
+                } else { return }
+            }
+            _ => return
+        }
+    }
+    if rels.len() < 2 || on_conjs.is_empty() { return }
+    let rel_idx: Map<str, u64> = Map.new()
+    for i in 0..rels.len() { rel_idx.insert(rels[i].0.clone(), i) }
+
+    let eq_edges: Vec<(u64, str, u64, str)> = []
+    let ne_count: u64 = 0
+    let lt_count: u64 = 0
+    for cj in on_conjs {
+        match arena.exprs[cj.raw.to_u64()] {
+            .Binary { op: .Eq, left: el, right: er } => {
+                let .ColumnRef { table: lt, name: ln } = arena.exprs[el.raw.to_u64()] else { return }
+                let .ColumnRef { table: rt, name: rn } = arena.exprs[er.raw.to_u64()] else { return }
+                if lt.is_empty() || rt.is_empty() { return }
+                let .Some(li) = rel_idx.lookup(sqlparser.to_upper_ascii(lt)) else { return }
+                let .Some(ri) = rel_idx.lookup(sqlparser.to_upper_ascii(rt)) else { return }
+                if li != ri { eq_edges.push((li, sqlparser.to_upper_ascii(ln), ri, sqlparser.to_upper_ascii(rn))) }
+            }
+            .Binary { op: .Ne, left: el, right: er } => {
+                if !(arena.exprs[el.raw.to_u64()] is .ColumnRef && arena.exprs[er.raw.to_u64()] is .ColumnRef) { return }
+                ne_count += 1
+            }
+            .Binary { op: .Lt | .Gt, left: el, right: er } => {
+                if !(arena.exprs[el.raw.to_u64()] is .ColumnRef && arena.exprs[er.raw.to_u64()] is .ColumnRef) { return }
+                lt_count += 1
+            }
+            _ => return
+        }
+    }
+    if eq_edges.is_empty() || (rels.len() == 2 && ne_count == 0 && lt_count == 0) { return }
+
+    if (for r in rels { if !r.3 { break true } } else { false }) {
+        if rels.len() >= 3 {
+            let max_r: u64 = 0
+            for r in rels { if r.2 > max_r { max_r = r.2 } }
+            if max_r > 0 { w35_set_root_est(mut cur, max_r) }
+        }
+        return
+    }
+
+    let pair_edges: Map<str, Vec<(u64, str, u64, str)>> = Map.new()
+    for e in eq_edges {
+        let pk = "${std.num.min(e.0, e.2)}::${std.num.max(e.0, e.2)}"
+        let pv = pair_edges.lookup(pk) ?? []
+        let dup = for pe in pv {
+            if (pe.0 == e.0 && pe.1 == e.1 && pe.2 == e.2 && pe.3 == e.3)
+                || (pe.0 == e.2 && pe.1 == e.3 && pe.2 == e.0 && pe.3 == e.1)
+            { break true }
+        } else { false }
+        if !dup { pv.push(e.clone()) }
+        pair_edges.insert(pk, move pv)
+    }
+
+    let col_id_map: Map<str, u64> = Map.new()
+    let col_ndv: Vec<u64> = []
+    let uf_parent: Vec<u64> = []
+    let denom: f64 = 1.0
+    for pk in pair_edges.keys_view() {
+        let .Some(pvs) = pair_edges.get_view(pk) else { continue }
+        if pvs.len() >= 2 {
+            let (r_a, r_b) = (pvs[0].0, pvs[0].2)
+            let cols_a: Vec<str> = []
+            let cols_b: Vec<str> = []
+            for pe in pvs {
+                if pe.0 == r_a { cols_a.push(pe.1.clone()); cols_b.push(pe.3.clone()) }
+                else { cols_a.push(pe.3.clone()); cols_b.push(pe.1.clone()) }
+            }
+            let d_joint = std.num.max(
+                w35_table_tuple_ndv(eng, rels[r_a].1, cols_a.view_of()),
+                w35_table_tuple_ndv(eng, rels[r_b].1, cols_b.view_of()),
+            )
+            if d_joint == 0 { return }
+            denom = denom * d_joint.to_f64()
+        } else {
+            let e = pvs[0]
+            let .Some(ia) = w35_uf_get_col_id(eng, rels[e.0].1, e.0, e.1, mut col_id_map, mut col_ndv, mut uf_parent) else { return }
+            let .Some(ib) = w35_uf_get_col_id(eng, rels[e.2].1, e.2, e.3, mut col_id_map, mut col_ndv, mut uf_parent) else { return }
+            let ra = w35_uf_find(mut uf_parent, ia)
+            let rb = w35_uf_find(mut uf_parent, ib)
+            if ra != rb { uf_parent[ra] = rb }
+        }
+    }
+
+    let cls_sz: Map<u64, u64> = Map.new()
+    let cls_ndv: Map<u64, u64> = Map.new()
+    for i in 0..col_ndv.len() {
+        let rt = w35_uf_find(mut uf_parent, i)
+        cls_sz.insert(rt, (cls_sz.lookup(rt) ?? 0u64) + 1u64)
+        if col_ndv[i] > (cls_ndv.lookup(rt) ?? 0u64) { cls_ndv.insert(rt, col_ndv[i]) }
+    }
+    for rt in cls_sz.keys_view() {
+        let sz = cls_sz.lookup(rt) ?? 0u64
+        let d = cls_ndv.lookup(rt) ?? 1u64
+        if sz >= 2 { for _ in 0..(sz - 1) { denom = denom * d.to_f64() } }
+    }
+
+    let num: f64 = 1.0
+    for r in rels { num = num * r.2.to_f64() }
+    let est_f = num / denom
+    for _ in 0..ne_count { est_f = est_f / 1.21 }
+    for _ in 0..lt_count { est_f = est_f / 2.1 }
+    if st.where_expr is .Some(wid) && arena.exprs[wid.raw.to_u64()] is .Binary { op: .Or, .. } {
+        est_f = est_f * 0.2
+    }
+    let est_u = std.num.max(1u64, (if lt_count > 0 { est_f + 0.5 } else { est_f }).to_u64())
+    w35_set_root_est(mut cur, est_u)
+}
+
+priv fn w35_table_tuple_ndv(eng: Engine, tbl_name: str, cols: [str]) -> u64 {
+    let .Some(tbl) = eng.tables.get_view(resolve_table_key(eng, tbl_name)) else { return 0 }
+    let rc = tbl.row_count()
+    let cidxs: Vec<u64> = []
+    for c in cols {
+        let .Some(ci) = tbl.schema.find_column(c) else { return 0 }
+        cidxs.push(ci)
+    }
+    if cidxs.is_empty() { return 0 }
+    if rc > 20000 {
+        let prod: u64 = 1
+        for ci in cidxs {
+            prod = prod.saturating_mul(std.num.max(1u64, w35_duck_hll64_ndv(tbl, ci)))
+            if prod >= rc { return rc }
+        }
+        return std.num.min(rc, prod)
+    }
+    let seen: Set<str> = Set.new()
+    for ch in tbl.chunks {
+        for r in 0..ch.row_count {
+            let parts: Vec<str> = [ch.columns[ci].get_value(r).to_display_str() for ci in cidxs]
+            let _ = seen.insert(std.text.join(parts, "\u{1f}"))
+        }
+    }
+    seen.len()
+}

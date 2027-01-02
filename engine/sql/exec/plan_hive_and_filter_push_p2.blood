@@ -1,0 +1,246 @@
+namespace duckblood.engine
+
+
+priv fn explain_refresh_pq_scan_row_groups(mut eng: Engine, mut node: ExplainNode) needs { s3fifo.ObjectStore, std.sys.Clock, std.tasks.Tasks } {
+    if node.op == "PARQUET_SCAN" {
+        let file_s = ""
+        let filt_s = ""
+        let has_rg = false
+        for kv in node.extra {
+            if kv.0 == "File" { file_s = kv.1.clone() }
+            if kv.0 == "Filters" { filt_s = kv.1.clone() }
+            if kv.0 == "Row Groups Scanned" { has_rg = true }
+        }
+        if has_rg && !filt_s.is_empty() && !file_s.is_empty() && !filt_s.contains("optional:") {
+            let uri = file_s.trim()
+            if uri.len() >= 2 && ((uri.starts_with("'") && uri.ends_with("'")) || (uri.starts_with("\"") && uri.ends_with("\""))) {
+                uri = uri[1..(uri.len() - 1)].trim()
+            }
+            if !uri.contains(",") && !uri.contains("*") && !uri.contains("?") && !uri.contains("[") {
+                if (try sqlparser.parse_expr_sql(filt_s)).ok() is .Some((pa, pe)) {
+                    if (try formats.read_parquet_footer(eng.cache, uri)).ok() is .Some((footer, _, _)) {
+                        let num_rgs = footer.row_groups.len()
+                        if num_rgs > 1 && num_rgs <= 64 {
+                            let filters = extract_parquet_filters(pa, .Some(pe), footer)
+                            if !filters.is_empty() {
+                                let scanned: u64 = 0
+                                for ri in 0..num_rgs {
+                                    if formats.row_group_may_match(footer, ri, filters.view_of()) { scanned += 1 }
+                                }
+                                let upd = for i in 0..node.extra.len() {
+                                    if node.extra[i].0 == "Row Groups Scanned" {
+                                        node.extra[i].1 = "$scanned / $num_rgs"
+                                        break true
+                                    }
+                                } else {
+                                    false
+                                }
+                                if !upd { node.extra.push(("Row Groups Scanned", "$scanned / $num_rgs")) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for ch in mut node.children {
+        explain_refresh_pq_scan_row_groups(mut eng, mut ch)
+    }
+}
+
+// ============================================================================
+// Wave 34 Batch 1 helpers (SEMI/ANTI constant subquery fold, OR factoring, CSV cast pushdown)
+// ============================================================================
+
+priv fn w34_expr_contains_cast(arena: sqlparser.AstArena, eid: sqlparser.ExprId, _depth: u32) -> bool {
+    any_expr(arena, eid) { id => arena.exprs[id.raw.to_u64()] is .Cast }
+}
+
+priv fn w34_from_is_csv_push_source(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    from_opt: Option<sqlparser.TableRefId>,
+) -> bool {
+    let .Some(cftr) = from_opt else { return false }
+    match arena.table_refs[cftr.raw.to_u64()] {
+        .TableFunc { name: cfn, .. } => cfn == "READ_CSV" || cfn == "READ_CSV_AUTO"
+        .Table { name: vn, .. } => {
+            // Single-level passthrough view directly over read_csv (not nested views like pv2)
+            let .Some(vw) = eng.views.get_view(Engine.table_key(vn)) else { return false }
+            let va = vw.arena.clone()
+            let .Select(vst) = va.queries[vw.query.raw.to_u64()] else { return false }
+            if vst.where_expr.is_some() || !vst.group_by.is_empty() || vst.group_by_all || vst.distinct
+                || vst.limit.is_some() || vst.offset.is_some()
+            {
+                return false
+            }
+            let .Some(vftr) = vst.from else { return false }
+            if !(va.table_refs[vftr.raw.to_u64()] is .TableFunc { name: vfn, .. }
+                && (vfn == "READ_CSV" || vfn == "READ_CSV_AUTO"))
+            {
+                return false
+            }
+            let seen: Set<str> = Set.new()
+            for vit in vst.items {
+                match va.exprs[vit.expr.raw.to_u64()] {
+                    .ColumnRef { name: vcn, .. } => {
+                        let vcu = sqlparser.to_upper_ascii(vcn)
+                        if !seen.insert(vcu) { return false }
+                    }
+                    _ => return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn w34_fmt_arith_paren_cmp(arena: sqlparser.AstArena, eid: sqlparser.ExprId) -> str {
+    match arena.exprs[eid.raw.to_u64()] {
+        .Binary { op, left, right } => {
+            let ls = engine_expr.reconstruct_expr_sql_with(arena, left, engine_expr.ReconstructSqlOptions { strip_qual: true }, 0u32)
+            let rs = engine_expr.reconstruct_expr_sql_with(arena, right, engine_expr.ReconstructSqlOptions { strip_qual: true }, 0u32)
+            let lfmt = if arena.exprs[left.raw.to_u64()] is .Binary { "($ls)" } else { ls }
+            let rfmt = if arena.exprs[right.raw.to_u64()] is .Binary { "($rs)" } else { rs }
+            "$lfmt ${engine_expr.explain_binop_str(op)} $rfmt"
+        }
+        _ => engine_expr.reconstruct_expr_sql_with(arena, eid, engine_expr.ReconstructSqlOptions { strip_qual: true }, 0u32)
+    }
+}
+
+priv fn w34_format_factored_or_filter(arena: sqlparser.AstArena, wid: sqlparser.ExprId) -> Option<str> {
+    if !(arena.exprs[wid.raw.to_u64()] is .Binary { op: .Or, .. }) { return .None }
+    let branches: Vec<sqlparser.ExprId> = []
+    explain_collect_or_branches(arena, wid, mut branches)
+    if branches.len() < 2 { return .None }
+    let branch_conjs: Vec<Vec<sqlparser.ExprId>> = []
+    for br in branches {
+        let cs: Vec<sqlparser.ExprId> = []
+        flatten_and_conjuncts(arena, br, mut cs)
+        if cs.len() < 2 { return .None }
+        branch_conjs.push(move cs)
+    }
+    let common_keys: Vec<str> = []
+    let common_fmts: Vec<str> = []
+    for e0 in branch_conjs[0] {
+        if engine_expr.expr_has_volatile_call(arena, e0, 0u32) { continue }
+        let k0 = engine_expr.reconstruct_expr_sql_with(arena, e0, engine_expr.ReconstructSqlOptions {}, 0u32)
+        if common_keys.contains(k0) { continue }
+        let in_all = for bi in 1..branch_conjs.len() {
+            let found = for eb in branch_conjs[bi] {
+                if !engine_expr.expr_has_volatile_call(arena, eb, 0u32)
+                    && engine_expr.reconstruct_expr_sql_with(arena, eb, engine_expr.ReconstructSqlOptions {}, 0u32) == k0
+                {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found { break false }
+        } else {
+            true
+        }
+        if in_all {
+            common_keys.push(k0)
+            common_fmts.push(w34_fmt_arith_paren_cmp(arena, e0))
+        }
+    }
+    if common_keys.is_empty() { return .None }
+    let rem_branches: Vec<str> = []
+    for bi in 0..branch_conjs.len() {
+        let rparts: Vec<str> = []
+        for eb in branch_conjs[bi] {
+            let kb = engine_expr.reconstruct_expr_sql_with(arena, eb, engine_expr.ReconstructSqlOptions {}, 0u32)
+            if !common_keys.contains(kb) {
+                rparts.push("(${w34_fmt_arith_paren_cmp(arena, eb)})")
+            }
+        }
+        if rparts.is_empty() { return .Some(std.text.join(common_fmts, " AND ")) }
+        rem_branches.push(std.text.join(rparts, " AND "))
+    }
+    let or_part = "(${std.text.join(rem_branches, " OR ")})"
+    .Some("$or_part AND ${std.text.join(common_fmts, " AND ")}")
+}
+
+priv fn w34_extract_const_subq_single_col(
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+) -> Option<(str, i64)> {
+    let .Subquery { query, col_aliases, .. } = arena.table_refs[tr_id.raw.to_u64()] else { return .None }
+    let .Select(sst) = arena.queries[query.raw.to_u64()] else { return .None }
+    if sst.from.is_some() || sst.items.len() != 1 || sst.where_expr.is_some() { return .None }
+    let .Some(cv) = explain_const_i64(arena, sst.items[0].expr) else { return .None }
+    let cname = if !col_aliases.is_empty() {
+        col_aliases[0].clone()
+    } else if !sst.items[0].alias.is_empty() {
+        sst.items[0].alias.clone()
+    } else {
+        ""
+    }
+    if cname.is_empty() { return .None }
+    .Some((sqlparser.to_upper_ascii(cname), cv))
+}
+
+priv fn w34_parse_simple_eq_int_filter(f: str) -> Option<(str, i64)> {
+    let t = f.trim()
+    let eq_pos = (try t.find("=")).ok() ?? return .None
+    if eq_pos == 0 || eq_pos + 1 >= t.len() { return .None }
+    let prev_ch: view str = t[(eq_pos - 1)..eq_pos]
+    let next_ch: view str = t[(eq_pos + 1)..(eq_pos + 2)]
+    if prev_ch == "!" || prev_ch == "<" || prev_ch == ">" || next_ch == "=" { return .None }
+    let lhs_v: view str = t[0..eq_pos]
+    let rhs_v: view str = t[(eq_pos + 1)..t.len()]
+    let lhs = lhs_v.to_owned().trim()
+    let rhs = rhs_v.to_owned().trim()
+    if lhs.contains(" ") || rhs.contains(" ") { return .None }
+    if (try std.num.parse_i64(rhs)).ok() is .Some(iv) {
+        let col = match engine_expr.split_last_dot(lhs) {
+            .Some((_, cn)) => cn
+            .None => lhs.clone()
+        }
+        return .Some((sqlparser.to_upper_ascii(col), iv))
+    }
+    if (try std.num.parse_i64(lhs)).ok() is .Some(iv) {
+        let col = match engine_expr.split_last_dot(rhs) {
+            .Some((_, cn)) => cn
+            .None => rhs.clone()
+        }
+        return .Some((sqlparser.to_upper_ascii(col), iv))
+    }
+    .None
+}
+
+// Returns 1 = EMPTY_RESULT, 2 = collapse ANTI to left child
+priv fn w34_semi_anti_const_subq_fold(
+    arena: sqlparser.AstArena,
+    left: sqlparser.TableRefId,
+    right: sqlparser.TableRefId,
+    jtype: str,
+    on: Option<sqlparser.ExprId>,
+    using_cols: [str],
+    pushed_filter: str,
+) -> Option<u8> {
+    let .Some((fcol_up, fval)) = w34_parse_simple_eq_int_filter(pushed_filter) else { return .None }
+    if w34_extract_const_subq_single_col(arena, left) is .Some((lcol_up, lval)) {
+        if lcol_up == fcol_up && lval != fval {
+            return .Some(1u8)
+        }
+    }
+    if w34_extract_const_subq_single_col(arena, right) is .Some((rcol_up, rval)) {
+        let eq_matches = if !using_cols.is_empty() {
+            sqlparser.to_upper_ascii(using_cols[0]) == fcol_up && rcol_up == fcol_up
+        } else if explain_join_eq_cols(arena, on, []) is .Some((lc, rc)) {
+            let lcu = sqlparser.to_upper_ascii(lc)
+            let rcu = sqlparser.to_upper_ascii(rc)
+            (lcu == fcol_up && rcu == rcol_up) || (rcu == fcol_up && lcu == rcol_up)
+        } else {
+            false
+        }
+        if eq_matches && rval != fval {
+            return .Some(if jtype == "ANTI" { 2u8 } else { 1u8 })
+        }
+    }
+    .None
+}
+

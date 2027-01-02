@@ -1,0 +1,700 @@
+namespace duckblood.engine
+
+// ============================================================================
+// Wave 35: CTE Domain Join Filter Pushdown (`cte_filter_pusher`) +
+// Profiling Recursive CTE Row Accounting (`cte_domain_join_filter.test`)
+// ============================================================================
+priv fn w35_prof_rec_cte_sig(cte_key: str, arena: sqlparser.AstArena, qid: sqlparser.QueryId) -> str {
+    "${cte_key}||${w35_cdjf_query_sig(arena, qid, 0u32)}"
+}
+
+priv fn w35_cdjf_query_sig(arena: sqlparser.AstArena, qid: sqlparser.QueryId, depth: u32) -> str {
+    if depth >= 10u32 { return "" }
+    let nd = depth + 1u32
+    match arena.queries[qid.raw.to_u64()] {
+        .SetOp { op, all, left, right, .. } => {
+            let op_s = match op { .Union => "U", .Intersect => "I", .Except => "E" }
+            let all_s = if all { "A" } else { "D" }
+            "${op_s}${all_s}(${w35_cdjf_query_sig(arena, left, nd)}|${w35_cdjf_query_sig(arena, right, nd)})"
+        }
+        .Select(st) => {
+            let parts: Vec<str> = [opt_expr_sql(arena, it.expr) for it in st.items]
+            let ws = if st.where_expr is .Some(w) { opt_expr_sql(arena, w) } else { "" }
+            "S[${std.text.join(parts, ",")}|W:${ws}]"
+        }
+        _ => ""
+    }
+}
+
+priv fn w35_prof_record_rec_cte(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+    cte_key: str,
+    qid: sqlparser.QueryId,
+    part_rows: u64,
+) {
+    if !eng.settings.contains("ENABLE_PROFILING") { return }
+    let sig = w35_prof_rec_cte_sig(cte_key, arena, qid)
+    let (inv, tot) = eng.cte_prof.rec_cte_counts.lookup(sig) ?? (0u64, 0u64)
+    eng.cte_prof.rec_cte_counts.insert(move sig, (inv + 1u64, tot + part_rows))
+}
+
+priv struct W35CdjfPred {
+    arena: sqlparser.AstArena
+    eid: sqlparser.ExprId
+}
+
+priv struct W35CdjfTarget {
+    sig: str
+    cte_name: str
+    target_table: str
+    target_base_rows: u64
+    rows_per_key: u64
+    restricted: bool
+    restricted_keys: u64
+    semi_cond: str
+}
+
+priv struct W35CdjfTableInfo {
+    base_table: str
+    eff_alias_up: str
+    base_rows: u64
+    col_map: Map<str, str>
+}
+
+priv fn w35_cdjf_rec_rows_per_key(eng: Engine, sig: str) -> u64 {
+    if eng.cte_prof.rec_cte_counts.lookup(sig) is .Some((inv, tot)) && inv > 0u64 {
+        let rpk = tot / inv
+        return if rpk > 0u64 { rpk } else { 1u64 }
+    }
+    1u64
+}
+
+priv fn w35_cdjf_unwrap_single_table(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    ctes: Map<str, sqlparser.QueryId>,
+    depth: u32,
+) -> Option<W35CdjfTableInfo> {
+    if depth >= 10u32 { return .None }
+    let .Table { name, alias, .. } = arena.table_refs[tr_id.raw.to_u64()] else { return .None }
+    let eff_al = opt_tr_alias_upper(name, alias)
+    let ck = Engine.table_key(name)
+    if ctes.contains(ck) { return .None }
+    if eng.views.get_view(ck) is .Some(vw) {
+        let .Select(vst) = vw.arena.queries[vw.query.raw.to_u64()] else { return .None }
+        if vst.where_expr.is_some() || !vst.group_by.is_empty() || vst.group_by_all
+            || vst.distinct || !vst.distinct_on.is_empty() || vst.limit.is_some()
+        {
+            return .None
+        }
+        let .Some(vftr) = vst.from else { return .None }
+        let .Some(inner) = w35_cdjf_unwrap_single_table(eng, vw.arena, vftr, Map.new(), depth + 1u32) else { return .None }
+        let cmap: Map<str, str> = inner.col_map.clone()
+        let v_arena = vw.arena.clone()
+        for it in vst.items.clone() {
+            if v_arena.exprs[it.expr.raw.to_u64()] is .ColumnRef { name: cn, .. } {
+                let cnu = sqlparser.to_upper_ascii(cn)
+                let base_c = (cmap.lookup(cnu) ?? cnu).clone()
+                let out_u = if !it.alias.is_empty() { sqlparser.to_upper_ascii(it.alias) } else { cnu }
+                cmap.insert(out_u, base_c)
+            }
+        }
+        return .Some(W35CdjfTableInfo { base_table: inner.base_table, eff_alias_up: eff_al, base_rows: inner.base_rows, col_map: move cmap })
+    }
+    let .Some(tbl) = eng.tables.get_view(resolve_table_key(eng, name)) else { return .None }
+    let cmap: Map<str, str> = Map.new()
+    for c in tbl.schema.columns {
+        let cu = sqlparser.to_upper_ascii(c.name)
+        cmap.insert(cu.clone(), cu)
+    }
+    .Some(W35CdjfTableInfo { base_table: name.clone(), eff_alias_up: eff_al, base_rows: tbl.row_count(), col_map: move cmap })
+}
+
+priv fn w35_cdjf_collect_expr_quals(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    mut quals: Set<str>,
+    mut has_unqual: bool,
+) {
+    visit_expr(arena, eid) { id =>
+        if arena.exprs[id.raw.to_u64()] is .ColumnRef { table, .. } {
+            if !table.is_empty() { let _ = quals.insert(sqlparser.to_upper_ascii(table)) } else { has_unqual = true }
+        }
+    }
+}
+
+priv fn w35_cdjf_eval_val_on_row(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    tbl: TableData,
+    col_map: Map<str, str>,
+    ch_idx: u64,
+    row_idx: u64,
+    depth: u32,
+) -> Option<columnar.Value> {
+    if depth >= 16u32 { return .None }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralInt(v) => .Some(.Int64(v))
+        .LiteralFloat(v) => match (try std.num.parse_f64(v)).ok() { .Some(f) => .Some(.Float64(f)), .None => .None }
+        .LiteralStr(s) => .Some(.Varchar(s.clone()))
+        .LiteralBool(b) => .Some(.Bool(b))
+        .LiteralNull => .Some(.Null)
+        .ColumnRef { name, .. } => {
+            let cu = sqlparser.to_upper_ascii(name)
+            let .Some(ci) = tbl.schema.find_column(col_map.lookup(cu) ?? cu) else { return .None }
+            .Some(tbl.chunks[ch_idx].columns[ci].get_value(row_idx))
+        }
+        .Cast { expr, .. } | .Try(expr) | .Collate { expr, .. } =>
+            w35_cdjf_eval_val_on_row(arena, expr, tbl, col_map, ch_idx, row_idx, nd)
+        .Unary { op: .Neg, expr } => {
+            let .Some(v) = w35_cdjf_eval_val_on_row(arena, expr, tbl, col_map, ch_idx, row_idx, nd) else { return .None }
+            match v { .Int64(i) => .Some(.Int64(-i)), .Float64(f) => .Some(.Float64(-f)), _ => .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn w35_cdjf_eval_pred_on_row(
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    tbl: TableData,
+    col_map: Map<str, str>,
+    ch_idx: u64,
+    row_idx: u64,
+    depth: u32,
+) -> Option<bool> {
+    if depth >= 16u32 { return .None }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralBool(b) => .Some(b)
+        .ColumnRef => {
+            let .Some(v) = w35_cdjf_eval_val_on_row(arena, eid, tbl, col_map, ch_idx, row_idx, nd) else { return .None }
+            match v { .Bool(b) => .Some(b), .Null => .Some(false), _ => .None }
+        }
+        .Unary { op: .Not, expr } => {
+            let .Some(b) = w35_cdjf_eval_pred_on_row(arena, expr, tbl, col_map, ch_idx, row_idx, nd) else { return .None }
+            .Some(!b)
+        }
+        .Unary { op: .IsNull, expr } => {
+            let .Some(v) = w35_cdjf_eval_val_on_row(arena, expr, tbl, col_map, ch_idx, row_idx, nd) else { return .None }
+            .Some(v is .Null)
+        }
+        .Unary { op: .IsNotNull, expr } => {
+            let .Some(v) = w35_cdjf_eval_val_on_row(arena, expr, tbl, col_map, ch_idx, row_idx, nd) else { return .None }
+            .Some(!(v is .Null))
+        }
+        .Binary { op: .And, left, right } => {
+            let .Some(lb) = w35_cdjf_eval_pred_on_row(arena, left, tbl, col_map, ch_idx, row_idx, nd) else { return .None }
+            if !lb { .Some(false) } else { w35_cdjf_eval_pred_on_row(arena, right, tbl, col_map, ch_idx, row_idx, nd) }
+        }
+        .Binary { op: .Or, left, right } => {
+            let .Some(lb) = w35_cdjf_eval_pred_on_row(arena, left, tbl, col_map, ch_idx, row_idx, nd) else { return .None }
+            if lb { .Some(true) } else { w35_cdjf_eval_pred_on_row(arena, right, tbl, col_map, ch_idx, row_idx, nd) }
+        }
+        .Binary { op, left, right } => {
+            let .Some(lv) = w35_cdjf_eval_val_on_row(arena, left, tbl, col_map, ch_idx, row_idx, nd) else { return .None }
+            let .Some(rv) = w35_cdjf_eval_val_on_row(arena, right, tbl, col_map, ch_idx, row_idx, nd) else { return .None }
+            if lv is .Null || rv is .Null { return .Some(false) }
+            if engine_opt.opt_is_cmp_op(op) { .Some(corr_cmp_vals(op, lv, rv)) } else { .None }
+        }
+        .InList { expr, items, negated } => {
+            let .Some(lv) = w35_cdjf_eval_val_on_row(arena, expr, tbl, col_map, ch_idx, row_idx, nd) else { return .None }
+            if lv is .Null { return .Some(false) }
+            let found = for it in items {
+                let .Some(iv) = w35_cdjf_eval_val_on_row(arena, it, tbl, col_map, ch_idx, row_idx, nd) else { return .None }
+                if !(iv is .Null) && lv.key_eq(iv) { break true }
+            } else { false }
+            .Some(if negated { !found } else { found })
+        }
+        _ => .None
+    }
+}
+
+priv fn w35_cdjf_count_filtered_rows(eng: Engine, tinfo: W35CdjfTableInfo, preds: Vec<W35CdjfPred>) -> (u64, u64) {
+    if preds.is_empty() { return (tinfo.base_rows, tinfo.base_rows) }
+    let .Some(tbl) = eng.tables.get_view(resolve_table_key(eng, tinfo.base_table)) else {
+        return (tinfo.base_rows, tinfo.base_rows)
+    }
+    let active: Vec<W35CdjfPred> = []
+    for p in preds {
+        let qs: Set<str> = Set.new()
+        let hu = false
+        w35_cdjf_collect_expr_quals(p.arena, p.eid, mut qs, mut hu)
+        let ok_q = if !qs.is_empty() {
+            for q in qs.items_view() { if q != tinfo.eff_alias_up { break false } } else { true }
+        } else { hu }
+        if ok_q { active.push(p.clone()) }
+    }
+    if active.is_empty() { return (tinfo.base_rows, tinfo.base_rows) }
+    let kept: u64 = 0u64
+    let seen_k0: Set<str> = Set.new()
+    let tbl_own = tbl.to_owned()
+    for ci in 0..tbl_own.chunks.len() {
+        for ri in 0..tbl_own.chunks[ci].row_count {
+            let ok = for ap in active {
+                if w35_cdjf_eval_pred_on_row(ap.arena, ap.eid, tbl_own, tinfo.col_map, ci, ri, 0u32) is .Some(false) {
+                    break false
+                }
+            } else { true }
+            if ok {
+                kept += 1u64
+                if !tbl.schema.columns.is_empty() && kept <= 2048u64 {
+                    let v0 = tbl.chunks[ci].columns[0].get_value(ri)
+                    if !(v0 is .Null) { let _ = seen_k0.insert(v0.to_display_str()) }
+                }
+            }
+        }
+    }
+    (kept, if kept <= 2048u64 && !seen_k0.is_empty() { seen_k0.len() } else { kept })
+}
+
+priv fn w35_cdjf_match_inner_rec_lateral(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    ctes: Map<str, sqlparser.QueryId>,
+) -> Option<(str, str, W35CdjfTableInfo)> {
+    let .Join { kind: .Cross, left, right, .. } = arena.table_refs[tr_id.raw.to_u64()] else { return .None }
+    let .Some(inner_info) = w35_cdjf_unwrap_single_table(eng, arena, left, ctes, 0u32) else { return .None }
+    let .Subquery { query: rq, lateral: true, .. } = arena.table_refs[right.raw.to_u64()] else { return .None }
+    let .Select(rst) = arena.queries[rq.raw.to_u64()] else { return .None }
+    for rc in rst.ctes {
+        if rc.recursive && !rc.is_macro {
+            return .Some((w35_prof_rec_cte_sig(Engine.table_key(rc.name), arena, rc.query), rc.name.clone(), inner_info))
+        }
+    }
+    .None
+}
+
+priv fn w35_cdjf_find_equi_corr(
+    arena: sqlparser.AstArena,
+    where_opt: Option<sqlparser.ExprId>,
+    inner_al: str,
+    outer_al: str,
+) -> Option<str> {
+    let .Some(wid) = where_opt else { return .None }
+    for cj in opt_and_conjuncts(arena, wid) {
+        let .Binary { op: .Eq, left, right } = arena.exprs[cj.raw.to_u64()] else { continue }
+        let lq: Set<str> = Set.new()
+        let lu = false
+        w35_cdjf_collect_expr_quals(arena, left, mut lq, mut lu)
+        let rq: Set<str> = Set.new()
+        let ru = false
+        w35_cdjf_collect_expr_quals(arena, right, mut rq, mut ru)
+        if !lu && !ru && lq.len() == 1 && rq.len() == 1
+            && ((lq.contains(inner_al) && rq.contains(outer_al)) || (lq.contains(outer_al) && rq.contains(inner_al)))
+        {
+            return .Some(opt_expr_sql_strip(arena, cj))
+        }
+    }
+    .None
+}
+
+priv fn w35_cdjf_find_direct_rec_lateral_in_query(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+    outer_al: str,
+    ctes: Map<str, sqlparser.QueryId>,
+    depth: u32,
+) -> Option<(str, str, W35CdjfTableInfo, str)> {
+    if depth >= 10u32 { return .None }
+    match arena.queries[qid.raw.to_u64()] {
+        .SetOp { op: .Union, all: true, left, right, .. } => {
+            if w35_cdjf_find_direct_rec_lateral_in_query(eng, arena, left, outer_al, ctes, depth + 1u32) is .Some(m) { return .Some(m) }
+            w35_cdjf_find_direct_rec_lateral_in_query(eng, arena, right, outer_al, ctes, depth + 1u32)
+        }
+        .Select(st) => {
+            let .Some(ftr) = st.from else { return .None }
+            let .Some((sig, rname, inner_info)) = w35_cdjf_match_inner_rec_lateral(eng, arena, ftr, ctes) else { return .None }
+            let .Some(cond) = w35_cdjf_find_equi_corr(arena, st.where_expr, inner_info.eff_alias_up, outer_al) else { return .None }
+            .Some((sig, rname, inner_info, cond))
+        }
+        _ => .None
+    }
+}
+
+priv fn w35_cdjf_find_wrapped_rec_lateral(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    ctes: Map<str, sqlparser.QueryId>,
+    mat_ctes: Set<str>,
+    mat_refs: Map<str, u64>,
+    depth: u32,
+) -> Option<(str, str, W35CdjfTableInfo)> {
+    if depth >= 10u32 { return .None }
+    let nd = depth + 1u32
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Table { name, .. } => {
+            let ck = Engine.table_key(name)
+            if ctes.lookup(ck) is .Some(cqid) {
+                if mat_ctes.contains(ck) && (mat_refs.lookup(ck) ?? 0u64) > 1u64 { return .None }
+                return w35_cdjf_find_wrapped_rec_lateral_q(eng, arena, cqid, ctes, mat_ctes, mat_refs, nd)
+            }
+            if eng.views.get_view(ck) is .Some(vw) {
+                return w35_cdjf_find_wrapped_rec_lateral_q(eng, vw.arena, vw.query, Map.new(), Set.new(), Map.new(), nd)
+            }
+            .None
+        }
+        .Subquery { query, .. } => w35_cdjf_find_wrapped_rec_lateral_q(eng, arena, query, ctes, mat_ctes, mat_refs, nd)
+        _ => .None
+    }
+}
+
+priv fn w35_cdjf_find_wrapped_rec_lateral_q(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+    ctes: Map<str, sqlparser.QueryId>,
+    mat_ctes: Set<str>,
+    mat_refs: Map<str, u64>,
+    depth: u32,
+) -> Option<(str, str, W35CdjfTableInfo)> {
+    if depth >= 10u32 { return .None }
+    let .Select(st) = arena.queries[qid.raw.to_u64()] else { return .None }
+    if st.distinct || !st.distinct_on.is_empty() || !st.group_by.is_empty() || st.group_by_all
+        || st.limit.is_some() || st.offset.is_some() || st.qualify.is_some()
+    {
+        return .None
+    }
+    let .Some(ftr) = st.from else { return .None }
+    if w35_cdjf_match_inner_rec_lateral(eng, arena, ftr, ctes) is .Some(m) { return .Some(m) }
+    w35_cdjf_find_wrapped_rec_lateral(eng, arena, ftr, ctes, mat_ctes, mat_refs, depth + 1u32)
+}
+
+priv fn w35_cdjf_visit_expr_subqs(arena: sqlparser.AstArena, eid: sqlparser.ExprId, f: sqlparser.QueryId -> ()) {
+    visit_expr(arena, eid) { id =>
+        match arena.exprs[id.raw.to_u64()] {
+            .Subquery(sq) | .Exists { query: sq, .. } | .InSubquery { query: sq, .. } => f(sq)
+            _ => {}
+        }
+    }
+}
+
+priv fn w35_cdjf_count_table_refs_in_tr(
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    mut counts: Map<str, u64>,
+    depth: u32,
+) {
+    if depth >= 20u32 { return }
+    let nd = depth + 1u32
+    opt_tr_visit(arena, tr_id) { id =>
+        match arena.table_refs[id.raw.to_u64()] {
+            .Table { name, .. } => {
+                let ck = Engine.table_key(name)
+                counts.insert(ck.clone(), (counts.lookup(ck) ?? 0u64) + 1u64)
+            }
+            .Join { on: .Some(oe), .. } =>
+                w35_cdjf_visit_expr_subqs(arena, oe) { sq => w35_cdjf_count_table_refs_in_query(arena, sq, mut counts, nd) }
+            .Subquery { query, .. } => w35_cdjf_count_table_refs_in_query(arena, query, mut counts, nd)
+            _ => {}
+        }
+    }
+}
+
+priv fn w35_cdjf_count_table_refs_in_query(
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+    mut counts: Map<str, u64>,
+    depth: u32,
+) {
+    if depth >= 20u32 { return }
+    let nd = depth + 1u32
+    match arena.queries[qid.raw.to_u64()] {
+        .SetOp { left, right, .. } => {
+            w35_cdjf_count_table_refs_in_query(arena, left, mut counts, nd)
+            w35_cdjf_count_table_refs_in_query(arena, right, mut counts, nd)
+        }
+        .Select(st) => {
+            for c in st.ctes {
+                if !c.is_macro && !c.recursive { w35_cdjf_count_table_refs_in_query(arena, c.query, mut counts, nd) }
+            }
+            if st.from is .Some(ftr) { w35_cdjf_count_table_refs_in_tr(arena, ftr, mut counts, nd) }
+            for it in st.items {
+                w35_cdjf_visit_expr_subqs(arena, it.expr) { sq => w35_cdjf_count_table_refs_in_query(arena, sq, mut counts, nd) }
+            }
+            if st.where_expr is .Some(w) {
+                w35_cdjf_visit_expr_subqs(arena, w) { sq => w35_cdjf_count_table_refs_in_query(arena, sq, mut counts, nd) }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn w35_cdjf_discover_all_targets_tr(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    ctes: Map<str, sqlparser.QueryId>,
+    mut out: Vec<W35CdjfTarget>,
+    mut seen_sigs: Set<str>,
+    depth: u32,
+) {
+    if depth >= 20u32 { return }
+    let nd = depth + 1u32
+    opt_tr_visit(arena, tr_id) { id =>
+        if w35_cdjf_match_inner_rec_lateral(eng, arena, id, ctes) is .Some((sig, rname, inner_info))
+            && seen_sigs.insert(sig.clone())
+        {
+            out.push(W35CdjfTarget {
+                sig: sig.clone(), cte_name: rname, target_table: inner_info.base_table,
+                target_base_rows: inner_info.base_rows, rows_per_key: w35_cdjf_rec_rows_per_key(eng, sig),
+                restricted: false, restricted_keys: 0u64, semi_cond: "",
+            })
+        }
+        match arena.table_refs[id.raw.to_u64()] {
+            .Table { name, .. } => {
+                let ck = Engine.table_key(name)
+                if ctes.lookup(ck) is .Some(cqid) {
+                    w35_cdjf_discover_all_targets_q(eng, arena, cqid, ctes, mut out, mut seen_sigs, nd)
+                } else if eng.views.get_view(ck) is .Some(vw) {
+                    w35_cdjf_discover_all_targets_q(eng, vw.arena, vw.query, Map.new(), mut out, mut seen_sigs, nd)
+                }
+            }
+            .Subquery { query, .. } => w35_cdjf_discover_all_targets_q(eng, arena, query, ctes, mut out, mut seen_sigs, nd)
+            _ => {}
+        }
+    }
+}
+
+priv fn w35_cdjf_discover_all_targets_q(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+    ctes: Map<str, sqlparser.QueryId>,
+    mut out: Vec<W35CdjfTarget>,
+    mut seen_sigs: Set<str>,
+    depth: u32,
+) {
+    if depth >= 20u32 { return }
+    let nd = depth + 1u32
+    match arena.queries[qid.raw.to_u64()] {
+        .SetOp { left, right, .. } => {
+            w35_cdjf_discover_all_targets_q(eng, arena, left, ctes, mut out, mut seen_sigs, nd)
+            w35_cdjf_discover_all_targets_q(eng, arena, right, ctes, mut out, mut seen_sigs, nd)
+        }
+        .Select(st) => {
+            let local_ctes = ctes.clone()
+            for c in st.ctes {
+                if !c.is_macro && !c.recursive { local_ctes.insert(Engine.table_key(c.name), c.query) }
+            }
+            if st.from is .Some(ftr) { w35_cdjf_discover_all_targets_tr(eng, arena, ftr, local_ctes, mut out, mut seen_sigs, nd) }
+            for it in st.items {
+                w35_cdjf_visit_expr_subqs(arena, it.expr) { sq =>
+                    w35_cdjf_discover_all_targets_q(eng, arena, sq, local_ctes, mut out, mut seen_sigs, nd)
+                }
+            }
+            if st.where_expr is .Some(w) {
+                w35_cdjf_visit_expr_subqs(arena, w) { sq =>
+                    w35_cdjf_discover_all_targets_q(eng, arena, sq, local_ctes, mut out, mut seen_sigs, nd)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn w35_cdjf_mark_restricted(mut targets: Vec<W35CdjfTarget>, sig: str, keys: u64, cond: str) {
+    for ti in 0..targets.len() {
+        if targets[ti].sig == sig {
+            targets[ti].restricted = true
+            targets[ti].restricted_keys = keys
+            targets[ti].semi_cond = cond.clone()
+        }
+    }
+}
+
+priv fn w35_cdjf_analyze_tr(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    preds: Vec<W35CdjfPred>,
+    ctes: Map<str, sqlparser.QueryId>,
+    mat_ctes: Set<str>,
+    mat_refs: Map<str, u64>,
+    mut targets: Vec<W35CdjfTarget>,
+    depth: u32,
+) {
+    if depth >= 16u32 { return }
+    let nd = depth + 1u32
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Table { name, .. } => {
+            if eng.views.get_view(Engine.table_key(name)) is .Some(vw) {
+                w35_cdjf_analyze_q(eng, vw.arena, vw.query, preds, Map.new(), Set.new(), Map.new(), mut targets, nd)
+            }
+        }
+        .Subquery { query, .. } => w35_cdjf_analyze_q(eng, arena, query, preds, ctes, mat_ctes, mat_refs, mut targets, nd)
+        .Join { kind, left, right, on, using_cols } => {
+            if kind is .Cross && arena.table_refs[right.raw.to_u64()] is .Subquery { query: lq, lateral: true, .. } {
+                if w35_cdjf_unwrap_single_table(eng, arena, left, ctes, 0u32) is .Some(s_info)
+                    && w35_cdjf_find_direct_rec_lateral_in_query(eng, arena, lq, s_info.eff_alias_up, ctes, 0u32)
+                        is .Some((sig, _, inner_info, cond))
+                {
+                    let (src_out, src_dist) = w35_cdjf_count_filtered_rows(eng, s_info, preds)
+                    if s_info.base_rows <= inner_info.base_rows && src_out > 0u64 && src_out * 4u64 <= inner_info.base_rows {
+                        w35_cdjf_mark_restricted(mut targets, sig, src_dist, cond)
+                    }
+                }
+                w35_cdjf_analyze_tr(eng, arena, left, preds, ctes, mat_ctes, mat_refs, mut targets, nd)
+                return
+            }
+            if kind is .Inner && (on.is_some() || !using_cols.is_empty()) {
+                let cond_s = if on is .Some(oe) { opt_expr_sql_strip(arena, oe) }
+                    else if !using_cols.is_empty() { "${using_cols[0]} = ${using_cols[0]}" }
+                    else { "id = id" }
+                for pair in [(left, right), (right, left)] {
+                    if arena.table_refs[pair.0.raw.to_u64()] is .Table { name: s_nm, .. } {
+                        let sk = Engine.table_key(s_nm)
+                        if mat_ctes.contains(sk)
+                            && w35_cdjf_find_wrapped_rec_lateral(eng, arena, pair.1, ctes, mat_ctes, mat_refs, 0u32)
+                                is .Some((sig, _, inner_info))
+                        {
+                            let src_out = eng.cte_prof.mat_cte_rows.lookup(sk) ?? 0u64
+                            let src_dist = eng.cte_prof.mat_cte_dist.lookup(sk) ?? src_out
+                            if src_out > 0u64 && src_out * 4u64 <= inner_info.base_rows {
+                                w35_cdjf_mark_restricted(mut targets, sig, src_dist, cond_s)
+                            }
+                        }
+                    }
+                }
+            }
+            w35_cdjf_analyze_tr(eng, arena, left, preds, ctes, mat_ctes, mat_refs, mut targets, nd)
+            w35_cdjf_analyze_tr(eng, arena, right, preds, ctes, mat_ctes, mat_refs, mut targets, nd)
+        }
+        _ => {}
+    }
+}
+
+priv fn w35_cdjf_analyze_q(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+    outer_preds: Vec<W35CdjfPred>,
+    ctes: Map<str, sqlparser.QueryId>,
+    mat_ctes: Set<str>,
+    mat_refs: Map<str, u64>,
+    mut targets: Vec<W35CdjfTarget>,
+    depth: u32,
+) {
+    if depth >= 16u32 { return }
+    let nd = depth + 1u32
+    match arena.queries[qid.raw.to_u64()] {
+        .SetOp { left, right, .. } => {
+            w35_cdjf_analyze_q(eng, arena, left, outer_preds, ctes, mat_ctes, mat_refs, mut targets, nd)
+            w35_cdjf_analyze_q(eng, arena, right, outer_preds, ctes, mat_ctes, mat_refs, mut targets, nd)
+        }
+        .Select(st) => {
+            let local_ctes = ctes.clone()
+            let local_mat = mat_ctes.clone()
+            let local_refs = mat_refs.clone()
+            if !st.ctes.is_empty() {
+                let fresh_refs: Map<str, u64> = Map.new()
+                w35_cdjf_count_table_refs_in_query(arena, qid, mut fresh_refs, 0u32)
+                for c in st.ctes {
+                    if !c.is_macro && !c.recursive {
+                        let ck = Engine.table_key(c.name)
+                        local_ctes.insert(ck.clone(), c.query)
+                        if c.materialized is .Some(true) {
+                            let _ = local_mat.insert(ck.clone())
+                            local_refs.insert(ck.clone(), fresh_refs.lookup(ck) ?? 1u64)
+                        }
+                    }
+                }
+            }
+            let cur_preds: Vec<W35CdjfPred> = []
+            if !st.distinct && st.distinct_on.is_empty() && st.group_by.is_empty() && !st.group_by_all && st.limit.is_none() {
+                for op in outer_preds { cur_preds.push(op.clone()) }
+            }
+            if st.where_expr is .Some(wid) {
+                for cj in opt_and_conjuncts(arena, wid) {
+                    cur_preds.push(W35CdjfPred { arena: arena.clone(), eid: cj })
+                }
+            }
+            if st.from is .Some(ftr) {
+                w35_cdjf_analyze_tr(eng, arena, ftr, cur_preds, local_ctes, local_mat, local_refs, mut targets, nd)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn w35_cdjf_node_contains_rec_sig(node: ExplainNode, sig: str) -> bool {
+    en_any(node) { n => n.op == "REC_CTE" && en_get_extra(n, "__rec_sig") == sig }
+}
+
+priv fn w35_cdjf_wrap_inner_scan_with_semi(
+    mut node: ExplainNode,
+    target_sig: str,
+    semi_cond: str,
+    restricted_keys: u64,
+    depth: u32,
+) -> bool {
+    if depth >= 32u32 { return false }
+    for ci in 0..node.children.len() {
+        if w35_cdjf_wrap_inner_scan_with_semi(mut node.children[ci], target_sig, semi_cond, restricted_keys, depth + 1u32) {
+            return true
+        }
+    }
+    if (node.op == "CROSS_PRODUCT" || node.op == "HASH_JOIN") && node.children.len() == 2
+        && w35_cdjf_node_contains_rec_sig(node.children[1], target_sig)
+        && !w35_cdjf_node_contains_rec_sig(node.children[0], target_sig)
+    {
+        let key_scan = ExplainNode {
+            op: "CTE_SCAN", display: "CTE Scan", extra: [("CTE Name", "__domain_keys")],
+            est_rows: restricted_keys, actual_rows: restricted_keys, time_s: 0.0, children: [],
+        }
+        node.children[0] = ExplainNode {
+            op: "HASH_JOIN", display: "Hash Join",
+            extra: [("Join Type", "SEMI"), ("Conditions", semi_cond.clone())],
+            est_rows: restricted_keys, actual_rows: restricted_keys, time_s: 0.0,
+            children: [node.children[0].clone(), move key_scan],
+        }
+        return true
+    }
+    false
+}
+
+priv fn w35_cdjf_apply_rec_rows_and_strip(mut node: ExplainNode, targets: Vec<W35CdjfTarget>) {
+    en_visit_op_mut(mut node, "REC_CTE") { mut n =>
+        let sig_val = en_get_extra(n, "__rec_sig")
+        en_remove_extra(mut n, "__rec_sig")
+        if !sig_val.is_empty() {
+            for t in targets.view_of() {
+                if t.sig == sig_val {
+                    n.actual_rows = (if t.restricted { t.restricted_keys } else { t.target_base_rows }) * t.rows_per_key
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn w35_apply_cte_domain_join_filter_plan(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+    mut root: ExplainNode,
+) {
+    let targets: Vec<W35CdjfTarget> = []
+    let seen_sigs: Set<str> = Set.new()
+    w35_cdjf_discover_all_targets_q(eng, arena, qid, Map.new(), mut targets, mut seen_sigs, 0u32)
+    if targets.is_empty() {
+        w35_cdjf_apply_rec_rows_and_strip(mut root, targets)
+        return
+    }
+    let ctx = engine_plan.OptimizerCtx.from_settings(eng.settings)
+    if ctx.is_pass_enabled(.CteFilterPusher) {
+        w35_cdjf_analyze_q(eng, arena, qid, [], Map.new(), Set.new(), Map.new(), mut targets, 0u32)
+    }
+    for t in targets {
+        if t.restricted {
+            let _ = w35_cdjf_wrap_inner_scan_with_semi(mut root, t.sig, t.semi_cond, t.restricted_keys, 0u32)
+        }
+    }
+    w35_cdjf_apply_rec_rows_and_strip(mut root, targets)
+}

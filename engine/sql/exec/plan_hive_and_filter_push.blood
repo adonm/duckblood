@@ -1,0 +1,796 @@
+namespace duckblood.engine
+
+priv fn explain_topn_resolve_order_expr_in_select(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    st: sqlparser.SelectStmt,
+    ob_expr: sqlparser.ExprId,
+) -> Option<str> {
+    let resolved = match arena.exprs[ob_expr.raw.to_u64()] {
+        .ColumnRef { name: obn, .. } => {
+            let obu = sqlparser.to_upper_ascii(obn)
+            let found = ob_expr
+            for it in st.items {
+                if !it.alias.is_empty() && sqlparser.to_upper_ascii(it.alias) == obu {
+                    found = it.expr
+                    break
+                }
+            }
+            found
+        }
+        _ => ob_expr
+    }
+    let .Some(ftr) = st.from else { return .None }
+    match arena.table_refs[ftr.raw.to_u64()] {
+        .Table { name: tn, .. } => {
+            let tkey = resolve_table_key(eng, tn)
+            let .Some(tbl) = eng.tables.get_view(tkey) else { return .None }
+            if tbl.row_count() < 4096 { return .None }
+            explain_topn_expr_preserves_order(eng, arena, resolved, tn)
+        }
+        .Subquery { query: sq_id, .. } => match arena.queries[sq_id.raw.to_u64()] {
+            .SetOp { op: .Union, all: true, left, right, .. } => {
+                if arena.queries[left.raw.to_u64()] is .Select(lst) && arena.queries[right.raw.to_u64()] is .Select(rst) {
+                    if explain_topn_resolve_order_expr_in_select(eng, arena, lst, resolved) is .Some(lc)
+                        && explain_topn_resolve_order_expr_in_select(eng, arena, rst, resolved).is_some()
+                    {
+                        return .Some(lc)
+                    }
+                }
+                .None
+            }
+            .Select(ist) => explain_topn_resolve_order_expr_in_select(eng, arena, ist, resolved)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn explain_topn_attach_dynamic_filter(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    st: sqlparser.SelectStmt,
+    mut node: ExplainNode,
+) {
+    if st.order_by.is_empty() { return }
+    let dis = sqlparser.to_upper_ascii(eng.settings.lookup("DISABLED_OPTIMIZERS") ?? "")
+    if dis.contains("TOP_N") || dis.contains("STATISTICS_PROPAGATION") { return }
+    let ob0 = st.order_by[0]
+    if explain_topn_resolve_order_expr_in_select(eng, arena, st, ob0.expr) is .Some(col_n) {
+        let cmp = if ob0.desc { ">=" } else { "<=" }
+        let flt = if ob0.nulls_first { "$col_n IS NULL OR $col_n $cmp <dynamic>" } else { "$col_n $cmp <dynamic>" }
+        w26_attach_dyn_filter_to_scans(mut node, flt)
+    }
+}
+
+priv fn explain_attach_distinct_agg_fanout(
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+    mut node: ExplainNode,
+) {
+    if node.op == "CTE" { return }
+    let .Select(st) = arena.queries[qid.raw.to_u64()] else { return }
+    if st.from.is_none() || !st.group_by.is_empty() || st.group_by_all || !st.grouping_sets.is_empty() {
+        return
+    }
+    let distinct_keys: Set<str> = Set.new()
+    let has_regular_agg = false
+    for it in st.items {
+        if arena.exprs[it.expr.raw.to_u64()] is .FuncCall { name, args, distinct, filter, order_by, .. } {
+            let is_agg_f = engine_expr.exec_expr_has_aggregate(arena, it.expr)
+            if !is_agg_f { continue }
+            if distinct {
+                let parts: Vec<str> = [engine_expr.reconstruct_expr_sql_with(arena, a, engine_expr.ReconstructSqlOptions { strip_qual: true }, 0u32) for a in args]
+                let fk = match filter {
+                    .Some(fe) => engine_expr.reconstruct_expr_sql_with(arena, fe, engine_expr.ReconstructSqlOptions { strip_qual: true }, 0u32)
+                    .None => ""
+                }
+                let _ = distinct_keys.insert("${std.text.join(parts, ",")}|$fk")
+            } else if order_by.is_empty() {
+                has_regular_agg = true
+            }
+        }
+    }
+    let n_consumers = distinct_keys.len() + (if has_regular_agg { 1 } else { 0 })
+    if distinct_keys.is_empty() || n_consumers < 2 { return }
+    let prev = node.clone()
+    node = ExplainNode {
+        op: "CTE"
+        display: "CTE"
+        extra: [
+            ("CTE Name", "__distinct_agg_cte_0"),
+            ("Execution Mode", "STREAMING_FANOUT"),
+            ("Fanout Mode", "DIRECT"),
+            ("Direct Consumers", "$n_consumers"),
+            ("Buffered Consumers", "0"),
+        ]
+        est_rows: prev.est_rows
+        actual_rows: prev.actual_rows
+        time_s: prev.time_s
+        children: [move prev]
+    }
+}
+
+priv fn explain_update_probe_scan_intermediate_rows(mut node: ExplainNode, target_tbl_up: str, emitted: u64) -> bool {
+    if node.op == "SEQ_SCAN" {
+        for kv in node.extra {
+            if kv.0 == "Table" {
+                let tu = sqlparser.to_upper_ascii(kv.1)
+                let bare = match engine_expr.split_last_dot(tu) {
+                    .Some((_, b)) => b
+                    .None => tu.clone()
+                }
+                if tu == target_tbl_up || bare == target_tbl_up {
+                    node.actual_rows = emitted
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    for ch in mut node.children {
+        if explain_update_probe_scan_intermediate_rows(mut ch, target_tbl_up, emitted) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn explain_expand_select_aliases_expr(
+    mut arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    alias_map: Map<str, sqlparser.ExprId>,
+    depth: u32,
+) -> sqlparser.ExprId {
+    if depth >= 24u32 { return eid }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()].clone() {
+        .ColumnRef { table, name } if table.is_empty() => {
+            if alias_map.lookup(sqlparser.to_upper_ascii(name)) is .Some(repl) {
+                return repl
+            }
+            eid
+        }
+        .Binary { op, left, right } => {
+            let nl = explain_expand_select_aliases_expr(mut arena, left, alias_map, nd)
+            let nr = explain_expand_select_aliases_expr(mut arena, right, alias_map, nd)
+            if nl == left && nr == right { eid } else { arena.add_expr(.Binary { op, left: nl, right: nr }) }
+        }
+        .Unary { op, expr } => {
+            let ne = explain_expand_select_aliases_expr(mut arena, expr, alias_map, nd)
+            if ne == expr { eid } else { arena.add_expr(.Unary { op, expr: ne }) }
+        }
+        .Cast { expr, target_type, try_cast } => {
+            let ne = explain_expand_select_aliases_expr(mut arena, expr, alias_map, nd)
+            if ne == expr { eid } else { arena.add_expr(.Cast { expr: ne, target_type, try_cast }) }
+        }
+        .FuncCall { name, args, named_args, distinct, star_arg, filter, order_by, ignore_nulls, export_state } => {
+            let changed = false
+            let nargs: Vec<sqlparser.ExprId> = Vec.with_capacity(args.len())
+            for a in args {
+                let na = explain_expand_select_aliases_expr(mut arena, a, alias_map, nd)
+                if na != a { changed = true }
+                nargs.push(na)
+            }
+            if !changed {
+                eid
+            } else {
+                arena.add_expr(.FuncCall {
+                    name
+                    args: move nargs
+                    named_args
+                    distinct
+                    star_arg
+                    filter
+                    order_by
+                    ignore_nulls
+                    export_state
+                })
+            }
+        }
+        _ => eid
+    }
+}
+
+priv fn explain_format_hive_expr_sql(arena: sqlparser.AstArena, eid: sqlparser.ExprId, depth: u32) -> str {
+    if depth >= 24u32 {
+        return engine_expr.reconstruct_expr_sql_with(arena, eid, engine_expr.ReconstructSqlOptions { strip_qual: true }, depth)
+    }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .Cast { expr, target_type, .. } => {
+            let tu = sqlparser.to_upper_ascii(target_type.trim())
+            if tu == "DATE" && arena.exprs[expr.raw.to_u64()] is .LiteralStr(ds) {
+                return "'$ds'::DATE"
+            }
+            let norm_ty = if tu == "INT" || tu == "INT4" { "INTEGER" } else { tu }
+            "CAST(${explain_format_hive_expr_sql(arena, expr, nd)} AS $norm_ty)"
+        }
+        .Binary { op, left, right } => {
+            let ls = explain_format_hive_expr_sql(arena, left, nd)
+            let rs = explain_format_hive_expr_sql(arena, right, nd)
+            let op_s = match op {
+                .Eq => "="
+                .Ne => "!="
+                .Lt => "<"
+                .Le => "<="
+                .Gt => ">"
+                .Ge => ">="
+                .And => "AND"
+                .Or => "OR"
+                _ => "="
+            }
+            "$ls $op_s $rs"
+        }
+        .FuncCall { name, args, .. } => {
+            let ap: Vec<str> = Vec.with_capacity(args.len())
+            for a in args { ap.push(explain_format_hive_expr_sql(arena, a, nd)) }
+            "${engine_expr.to_lower_ascii(name)}(${std.text.join(ap, ", ")})"
+        }
+        _ => engine_expr.reconstruct_expr_sql_with(arena, eid, engine_expr.ReconstructSqlOptions { strip_qual: true }, depth)
+    }
+}
+
+priv fn explain_node_is_parquet_or_csv_scan(node: ExplainNode) -> bool {
+    if node.op == "PARQUET_SCAN" || node.op == "READ_CSV" || node.op == "READ_CSV_AUTO" {
+        return true
+    }
+    if node.op == "TABLE_FUNC" {
+        for kv in node.extra {
+            if kv.0 == "Function" && (kv.1 == "READ_CSV" || kv.1 == "READ_CSV_AUTO") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn explain_update_parquet_hive_filters(mut node: ExplainNode, tbl_flt: str, file_flt: str, scanning_files: str) -> bool {
+    if explain_node_is_parquet_or_csv_scan(node) {
+        let is_csv_scan = node.op == "READ_CSV" || node.op == "READ_CSV_AUTO" || node.op == "TABLE_FUNC"
+        let new_ex: Vec<(str, str)> = Vec.with_capacity(node.extra.len() + 2)
+        for kv in node.extra {
+            if kv.0 == "Filters" || kv.0 == "File Filters" || kv.0 == "Scanning Files" { continue }
+            new_ex.push(kv.clone())
+        }
+        if !is_csv_scan && !tbl_flt.is_empty() { new_ex.push(("Filters", tbl_flt.clone())) }
+        if !file_flt.is_empty() { new_ex.push(("File Filters", file_flt.clone())) }
+        if !scanning_files.is_empty() { new_ex.push(("Scanning Files", scanning_files.clone())) }
+        node.extra = move new_ex
+        if is_csv_scan && !tbl_flt.is_empty() && !file_flt.is_empty() {
+            let scan_child = node.clone()
+            node = ExplainNode {
+                op: "FILTER"
+                display: "Filter"
+                extra: [("Filters", tbl_flt.clone())]
+                est_rows: scan_child.est_rows
+                actual_rows: scan_child.actual_rows
+                children: [move scan_child]
+            }
+        }
+        return true
+    }
+    for ch in mut node.children {
+        if explain_update_parquet_hive_filters(mut ch, tbl_flt, file_flt, scanning_files) { return true }
+    }
+    false
+}
+
+priv fn explain_strip_pure_hive_filter(mut node: ExplainNode) {
+    if node.op == "FILTER" && node.children.len() == 1 {
+        let ch = node.children[0].clone()
+        if explain_node_is_parquet_or_csv_scan(ch) {
+            node = ch
+            return
+        }
+    }
+    for ch in mut node.children {
+        explain_strip_pure_hive_filter(mut ch)
+    }
+}
+
+priv fn explain_hive_entry_matches_cmp(
+    part_map: Map<str, str>,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+) -> Option<bool> {
+    if explain_extract_col_const_cmp(arena, eid) is .Some((cn, op, ce, _)) {
+        let cu = sqlparser.to_upper_ascii(cn)
+        let .Some(pv) = part_map.get_view(cu) else { return .None }
+        let p_str = pv.to_owned()
+        if zm_try_const(arena, ce) is .Some(.Int64(iv)) {
+            if (try std.num.parse_i64(p_str.trim())).ok() is .Some(pi) {
+                return .Some(match op {
+                    .Eq => pi == iv
+                    .Ne => pi != iv
+                    .Lt => pi < iv
+                    .Le => pi <= iv
+                    .Gt => pi > iv
+                    .Ge => pi >= iv
+                    _ => true
+                })
+            }
+        } else if arena.exprs[ce.raw.to_u64()] is .LiteralStr(sv) {
+            return .Some(match op {
+                .Eq => p_str == sv
+                .Ne => p_str != sv
+                .Lt => p_str < sv
+                .Le => p_str <= sv
+                .Gt => p_str > sv
+                .Ge => p_str >= sv
+                _ => true
+            })
+        }
+    }
+    .None
+}
+
+priv fn w28_prefetch_parquet_row_counts(
+    mut eng: Engine,
+    arena: sqlparser.AstArena,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let uris: Vec<str> = []
+    let csv_uris: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let seen_csv: Set<str> = Set.new()
+    let view_queue: Vec<str> = []
+    let seen_views: Set<str> = Set.new()
+    for tr in arena.table_refs {
+        match tr {
+            .TableFunc { name, args, .. } if (name == "READ_PARQUET" || name == "PARQUET_SCAN" || name == "READ_SINGLE_PARQUET_FILE") && !args.is_empty() => {
+                if arena.exprs[args[0].raw.to_u64()] is .LiteralStr(u) && seen.insert(u.clone()) {
+                    uris.push(u.clone())
+                }
+            }
+            .TableFunc { name, args, .. } if (name == "READ_CSV" || name == "READ_CSV_AUTO") && !args.is_empty() => {
+                if arena.exprs[args[0].raw.to_u64()] is .LiteralStr(u) && seen_csv.insert(u.clone()) {
+                    csv_uris.push(u.clone())
+                }
+            }
+            .File { uri: p_uri, .. } if p_uri.ends_with(".parquet") => {
+                if seen.insert(p_uri.clone()) { uris.push(p_uri.clone()) }
+            }
+            .File { uri: c_uri, .. } if c_uri.ends_with(".csv") => {
+                if seen_csv.insert(c_uri.clone()) { csv_uris.push(c_uri.clone()) }
+            }
+            .Table { name, .. } => {
+                let vk = Engine.table_key(name)
+                if seen_views.insert(vk.clone()) { view_queue.push(move vk) }
+            }
+            _ => {}
+        }
+    }
+    let vq_i: u64 = 0
+    while vq_i < view_queue.len() && vq_i < 32 {
+        let vk = view_queue[vq_i].clone()
+        vq_i += 1
+        if eng.views.get_view(vk) is .Some(vw) {
+            for vtr in vw.arena.table_refs {
+                match vtr {
+                    .TableFunc { name: vn, args: vargs, .. } if (vn == "READ_PARQUET" || vn == "PARQUET_SCAN" || vn == "READ_SINGLE_PARQUET_FILE") && !vargs.is_empty() => {
+                        if vw.arena.exprs[vargs[0].raw.to_u64()] is .LiteralStr(vu) && seen.insert(vu.clone()) {
+                            uris.push(vu.clone())
+                        }
+                    }
+                    .File { uri: vp, .. } if vp.ends_with(".parquet") => {
+                        if seen.insert(vp.clone()) { uris.push(vp.clone()) }
+                    }
+                    .Table { name: sub_vn, .. } => {
+                        let svk = Engine.table_key(sub_vn)
+                        if seen_views.insert(svk.clone()) { view_queue.push(move svk) }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for curi in csv_uris {
+        if eng.parquet_state.csv_rows.contains(curi) { continue }
+        if (try eng.cache.head(curi)).ok() is .Some(hm) && hm.size > 0 {
+            let slen = std.num.min(hm.size, 32768u64)
+            if (try eng.cache.read_range(curi, s3fifo.ByteRange.new(0u64, slen))).ok() is .Some(sbytes) {
+                let first_nl: u64 = 0u64
+                let found_hdr = false
+                let data_lines: u64 = 0u64
+                let last_nl: u64 = 0u64
+                for bi in 0..sbytes.len() {
+                    if sbytes[bi] == 10u8 {
+                        if !found_hdr {
+                            found_hdr = true
+                            first_nl = bi + 1u64
+                        } else {
+                            data_lines += 1u64
+                            last_nl = bi + 1u64
+                        }
+                    }
+                }
+                if found_hdr && data_lines > 0 && last_nl > first_nl {
+                    let avg_len = (last_nl - first_nl).to_f64() / data_lines.to_f64()
+                    let data_bytes = hm.size.saturating_sub(first_nl).to_f64()
+                    // DuckDB CSV bind estimator approximates rows using buffered bytes-per-row (~avg_len + 1)
+                    let est_rows_csv = std.num.max(1u64, (data_bytes / (avg_len + 1.0)).to_u64())
+                    eng.parquet_state.csv_rows.insert(curi.clone(), est_rows_csv)
+                }
+            }
+        }
+    }
+    let has_spatial_pred = for e in arena.exprs {
+        if e is .FuncCall { name: efn, .. } && w26_is_spatial_pred_name(efn) { break true }
+    } else {
+        false
+    }
+    for uri in uris {
+        let tot_rows_pq: u64 = 0
+        if eng.parquet_state.pq_rows.lookup(uri) is .Some(prev_r) && eng.parquet_state.pq_imm_done.contains(uri) {
+            tot_rows_pq = prev_r
+        } else if {
+            let pq_eff_uri = if !uri.starts_with("/") && !uri.contains("://") && uri.starts_with("data/") && uri.len() > 5 {
+                let rel_d: view str = uri[5..uri.len()]
+                if !eng.slt_data_dir.is_empty() {
+                    "${eng.slt_data_dir}/$rel_d"
+                } else {
+                    ".tmp/duckdb-upstream/$uri"
+                }
+            } else {
+                uri.clone()
+            }
+            let f_first = (try formats.read_parquet_footer(eng.cache, uri)).ok()
+            if f_first.is_some() || pq_eff_uri == uri { f_first } else { (try formats.read_parquet_footer(eng.cache, pq_eff_uri)).ok() }
+        } is .Some((footer, _, _)) {
+            let tot: u64 = 0
+            for rg in footer.row_groups { tot += rg.num_rows }
+            tot_rows_pq = tot
+            eng.parquet_state.pq_rows.insert(uri.clone(), tot)
+            let _ = eng.parquet_state.pq_imm_done.insert(uri.clone())
+            let imm_cols: Map<str, (i64, i64)> = eng.parquet_state.pq_imm.remove(uri) ?? Map.new()
+            // Cache per-column integer min/max bounds for Parquet cardinality estimation
+            for li in 0..footer.leaves.len() {
+                let leaf = footer.leaves[li]
+                if leaf.physical_type is .Int32 | .Int64 {
+                    let has_b = false
+                    let lo_i: i64 = std.i64.MAX
+                    let hi_i: i64 = std.i64.MIN
+                    for rg in footer.row_groups {
+                        if li < rg.columns.len() {
+                            let cm = rg.columns[li]
+                            if cm.stats.has_min_max {
+                                if pq_decode_num_bound(leaf, cm.stats.min_bytes.view_of()) is .Some(mn_f)
+                                    && pq_decode_num_bound(leaf, cm.stats.max_bytes.view_of()) is .Some(mx_f)
+                                {
+                                    let mn_i = mn_f.to_i64()
+                                    let mx_i = mx_f.to_i64()
+                                    if !has_b || mn_i < lo_i { lo_i = mn_i }
+                                    if !has_b || mx_i > hi_i { hi_i = mx_i }
+                                    has_b = true
+                                }
+                            }
+                        }
+                    }
+                    if has_b {
+                        let cu = sqlparser.to_upper_ascii(leaf.name)
+                        imm_cols.insert(move cu, (lo_i, hi_i))
+                    }
+                }
+            }
+            if !imm_cols.is_empty() {
+                eng.parquet_state.pq_imm.insert(uri.clone(), move imm_cols)
+            }
+        }
+        if has_spatial_pred && tot_rows_pq > 0 && tot_rows_pq <= 50_000 {
+            if (try formats.read_parquet_ranged(eng.cache, uri, [], [])).ok() is .Some(dres) {
+                for ci in 0..dres.schema.columns.len() {
+                    let has_bb = false
+                    let has_nf = false
+                    let mn_x: f64 = 0.0
+                    let mn_y: f64 = 0.0
+                    let mx_x: f64 = 0.0
+                    let mx_y: f64 = 0.0
+                    for ch in dres.chunks {
+                        let col = ch.columns[ci]
+                        for r in 0..ch.row_count {
+                            if !col.validity.is_valid(r) { continue }
+                            let bb_opt: Option<geo.BBox> = match col.get_value(r) {
+                                .Blob(bs) => geo.wkb_bbox(bs.view_of())
+                                _ => .None
+                            }
+                            if bb_opt is .Some(bb) {
+                                if !std.f64.is_finite(bb.min_x) || !std.f64.is_finite(bb.min_y)
+                                    || !std.f64.is_finite(bb.max_x) || !std.f64.is_finite(bb.max_y)
+                                {
+                                    has_nf = true
+                                } else if !has_bb {
+                                    has_bb = true
+                                    mn_x = bb.min_x
+                                    mn_y = bb.min_y
+                                    mx_x = bb.max_x
+                                    mx_y = bb.max_y
+                                } else {
+                                    if bb.min_x < mn_x { mn_x = bb.min_x }
+                                    if bb.min_y < mn_y { mn_y = bb.min_y }
+                                    if bb.max_x > mx_x { mx_x = bb.max_x }
+                                    if bb.max_y > mx_y { mx_y = bb.max_y }
+                                }
+                            }
+                        }
+                    }
+                    if has_bb || has_nf {
+                        let cu = sqlparser.to_upper_ascii(dres.schema.columns[ci].name)
+                        let nf_s = if has_nf { "1" } else { "0" }
+                        eng.parquet_state.pq_geom_bbox.insert("${uri}::$cu", "$mn_x|$mn_y|$mx_x|$mx_y|$nf_s")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn explain_replace_scalar_subqueries_for_hive(
+    mut eng: Engine,
+    orig_arena: sqlparser.AstArena,
+    mut work_arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    depth: u32,
+) needs { s3fifo.ObjectStore, std.sys.Clock, std.tasks.Tasks, HostExt } {
+    if depth >= 16u32 { return }
+    let idx = eid.raw.to_u64()
+    if work_arena.exprs[idx] is .Subquery(sqid) {
+        if (try eval_query_with_outer(mut eng, orig_arena, sqid, Map.new(), Map.new())).ok() is .Some(qr) {
+            work_arena.exprs[idx] = if !qr.chunks.is_empty() && qr.chunks[0].row_count > 0 && !qr.chunks[0].columns.is_empty() {
+                value_to_ast_literal(qr.chunks[0].columns[0].get_value(0))
+            } else { .LiteralNull }
+        }
+        return
+    }
+    for c in expr_children_vec(work_arena, eid) {
+        explain_replace_scalar_subqueries_for_hive(mut eng, orig_arena, mut work_arena, c, depth + 1u32)
+    }
+}
+
+priv fn explain_apply_hive_file_filters(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    qid: sqlparser.QueryId,
+    mut root: ExplainNode,
+) needs {
+    s3fifo.ObjectStore,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let .Select(st) = arena.queries[qid.raw.to_u64()] else { return }
+    let .Some(wid) = st.where_expr else { return }
+    let .Some(ftr0) = st.from else { return }
+    let tf_arena = arena.clone()
+    let tf_tr = ftr0
+    let vhops: u32 = 0u32
+    while vhops < 8u32 {
+        match tf_arena.table_refs[tf_tr.raw.to_u64()] {
+            .Table { name: vtn, .. } => {
+                let vk = resolve_table_key(eng, vtn)
+                if eng.views.get_view(vk) is .Some(vw) {
+                    if vw.arena.queries[vw.query.raw.to_u64()] is .Select(vst) && vst.from is .Some(vf) {
+                        tf_arena = vw.arena.clone()
+                        tf_tr = vf
+                        vhops += 1u32
+                        continue
+                    }
+                }
+                break
+            }
+            .Subquery { query: sq_id, .. } => {
+                if tf_arena.queries[sq_id.raw.to_u64()] is .Select(sst) && sst.from is .Some(sf) {
+                    tf_tr = sf
+                    vhops += 1u32
+                    continue
+                }
+                break
+            }
+            _ => break
+        }
+    }
+    let .TableFunc { name, args, named_args, col_aliases: tf_col_aliases, .. } = tf_arena.table_refs[tf_tr.raw.to_u64()] else { return }
+    if !(name == "READ_PARQUET" || name == "PARQUET_SCAN" || name == "READ_SINGLE_PARQUET_FILE" || name == "READ_CSV" || name == "READ_CSV_AUTO") || args.is_empty() {
+        return
+    }
+    let hive_on = false
+    let hive_autocast = true
+    let filename_col_up = ""
+    for na in named_args {
+        let nau = sqlparser.to_upper_ascii(na.0)
+        if nau == "HIVE_PARTITIONING" {
+            match tf_arena.exprs[na.1.raw.to_u64()] {
+                .LiteralBool(b) => hive_on = b
+                .LiteralInt(iv) => hive_on = iv != 0
+                _ => {}
+            }
+        } else if nau == "HIVE_TYPES_AUTOCAST" {
+            match tf_arena.exprs[na.1.raw.to_u64()] {
+                .LiteralBool(b) => hive_autocast = b
+                .LiteralInt(iv) => hive_autocast = iv != 0
+                _ => {}
+            }
+        } else if nau == "FILENAME" {
+            match tf_arena.exprs[na.1.raw.to_u64()] {
+                .LiteralBool(true) => filename_col_up = "FILENAME"
+                .LiteralInt(iv) if iv != 0 => filename_col_up = "FILENAME"
+                .LiteralStr(sv) if !sv.trim().is_empty() => filename_col_up = sqlparser.to_upper_ascii(sv.trim())
+                _ => {}
+            }
+        }
+    }
+    if !hive_on && filename_col_up.is_empty() { return }
+    let .LiteralStr(pat) = tf_arena.exprs[args[0].raw.to_u64()] else { return }
+    let .Ok(entries) = (try glob_list_with_search_path(eng, pat)) else { return }
+    if entries.is_empty() { return }
+    let hive_cols: Set<str> = Set.new()
+    let hive_vals: Map<str, Set<str>> = Map.new()
+    if hive_on {
+        for ent in entries {
+            let parts = extract_hive_partitions(ent.uri)
+            for p in parts {
+                let cu = sqlparser.to_upper_ascii(p.0)
+                let _ = hive_cols.insert(cu.clone())
+                if p.1 is .Some(v) {
+                    let vs = hive_vals.lookup(cu) ?? Set.new()
+                    let _ = vs.insert(v.clone())
+                    hive_vals.insert(move cu, move vs)
+                }
+            }
+        }
+    }
+    if !filename_col_up.is_empty() {
+        if !tf_col_aliases.is_empty() {
+            let phys_cnt: Option<u64> = if name == "READ_PARQUET" || name == "PARQUET_SCAN" || name == "READ_SINGLE_PARQUET_FILE" {
+                match (try formats.read_parquet_footer(eng.cache, entries[0].uri)).ok() {
+                    .Some((pft, _, _)) => .Some(pft.leaves.len())
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            if phys_cnt is .Some(pc) && pc < tf_col_aliases.len() {
+                filename_col_up = sqlparser.to_upper_ascii(tf_col_aliases[pc].trim())
+            }
+        }
+        let _ = hive_cols.insert(filename_col_up.clone())
+        let fn_vals: Set<str> = Set.new()
+        for ent in entries { let _ = fn_vals.insert(ent.uri.clone()) }
+        hive_vals.insert(filename_col_up.clone(), move fn_vals)
+    }
+    if hive_cols.is_empty() { return }
+
+    let alias_map: Map<str, sqlparser.ExprId> = Map.new()
+    for it in st.items {
+        if !it.alias.is_empty() {
+            alias_map.insert(sqlparser.to_upper_ascii(it.alias), it.expr)
+        }
+    }
+    let work_arena = arena.clone()
+    let conjs: Vec<sqlparser.ExprId> = []
+    flatten_and_conjuncts(work_arena, wid, mut conjs)
+    let file_flts: Vec<str> = []
+    let tbl_flts: Vec<str> = []
+    for cj in conjs {
+        let exp_cj = explain_expand_select_aliases_expr(mut work_arena, cj, alias_map, 0u32)
+        let cols_used: Set<str> = Set.new()
+        let has_vol = false
+        explain_hive_collect_expr_cols(work_arena, exp_cj, mut cols_used, mut has_vol, 0u32)
+        let only_hive = !has_vol && !cols_used.is_empty() && {
+            for cu in cols_used.items_view() {
+                if !hive_cols.contains(cu) { break false }
+            } else {
+                true
+            }
+        }
+        if only_hive {
+            // Check if this is an OR that covers ALL observed partition values of a single hive column (e.g. `part='a' OR part='b'`)
+            let covers_all = false
+            if work_arena.exprs[exp_cj.raw.to_u64()] is .Binary { op: .Or, .. } && cols_used.len() == 1 {
+                let djs: Vec<sqlparser.ExprId> = []
+                explain_flatten_or_disjuncts(work_arena, exp_cj, mut djs, 0u32)
+                let eq_vals: Set<str> = Set.new()
+                let col_u = ""
+                let all_eq = for d in djs {
+                    if explain_extract_col_const_cmp(work_arena, d) is .Some((cn, .Eq, ce, _)) {
+                        if work_arena.exprs[ce.raw.to_u64()] is .LiteralStr(sv) {
+                            col_u = sqlparser.to_upper_ascii(cn)
+                            let _ = eq_vals.insert(sv.clone())
+                        } else {
+                            break false
+                        }
+                    } else {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if all_eq && !col_u.is_empty() {
+                    if hive_vals.get_view(col_u) is .Some(obs_vals) && !obs_vals.is_empty() {
+                        covers_all = for ov in obs_vals.items_view() {
+                            if !eq_vals.contains(ov) { break false }
+                        } else {
+                            true
+                        }
+                    }
+                }
+            }
+            if !covers_all {
+                let raw_ff = if !hive_autocast {
+                    match work_arena.exprs[exp_cj.raw.to_u64()] {
+                        .Binary { op, left, right } => {
+                            let op_s = match op {
+                                .Eq => "="
+                                .Ne => "!="
+                                .Lt => "<"
+                                .Le => "<="
+                                .Gt => ">"
+                                .Ge => ">="
+                                _ => ""
+                            }
+                            if !op_s.is_empty() {
+                                match (work_arena.exprs[left.raw.to_u64()], work_arena.exprs[right.raw.to_u64()]) {
+                                    (.ColumnRef { name: cn, .. }, .LiteralInt(iv)) => "CAST($cn AS INTEGER) $op_s $iv"
+                                    (.LiteralInt(iv), .ColumnRef { name: cn, .. }) => "$iv $op_s CAST($cn AS INTEGER)"
+                                    _ => explain_format_hive_expr_sql(work_arena, exp_cj, 0u32)
+                                }
+                            } else {
+                                explain_format_hive_expr_sql(work_arena, exp_cj, 0u32)
+                            }
+                        }
+                        _ => explain_format_hive_expr_sql(work_arena, exp_cj, 0u32)
+                    }
+                } else {
+                    explain_format_hive_expr_sql(work_arena, exp_cj, 0u32)
+                }
+                file_flts.push(w33_bound_case_filter_flt(tf_arena, tf_tr, raw_ff))
+            }
+        } else {
+            tbl_flts.push(explain_strip_redundant_int_cast_sql(work_arena, cj))
+        }
+    }
+    let scanning_files = ""
+    if !file_flts.is_empty() && !entries.is_empty() {
+        let matched_f: u64 = 0
+        for ent in entries {
+            let pmap: Map<str, str> = Map.new()
+            if hive_on {
+                let parts = extract_hive_partitions(ent.uri)
+                for p in parts {
+                    if p.1 is .Some(pv) {
+                        pmap.insert(sqlparser.to_upper_ascii(p.0), pv.clone())
+                    }
+                }
+            }
+            if !filename_col_up.is_empty() {
+                pmap.insert(filename_col_up.clone(), ent.uri.clone())
+            }
+            let ok_ent = for cj in conjs {
+                let exp_cj = explain_expand_select_aliases_expr(mut work_arena, cj, alias_map, 0u32)
+                let cols_c: Set<str> = Set.new()
+                let has_v = false
+                explain_hive_collect_expr_cols(work_arena, exp_cj, mut cols_c, mut has_v, 0u32)
+                if has_v || cols_c.is_empty() { continue }
+                let all_hc = for cu in cols_c.items_view() { if !hive_cols.contains(cu) { break false } } else { true }
+                if !all_hc { continue }
+                let m: Option<bool> = match explain_hive_entry_matches_cmp(pmap, work_arena, exp_cj) {
+                    .Some(b) => .Some(b)
+                    .None => explain_hive_eval_expr_on_pmap(eng, pmap, work_arena, exp_cj)
+                }
+                if m is .Some(false) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok_ent { matched_f += 1 }
+        }
+        scanning_files = "$matched_f/${entries.len()}"
+    }
+    let _ = explain_update_parquet_hive_filters(mut root, std.text.join(tbl_flts, " AND "), std.text.join(file_flts, " AND "), scanning_files)
+    if tbl_flts.is_empty() && !file_flts.is_empty() {
+        explain_strip_pure_hive_filter(mut root)
+    }
+}

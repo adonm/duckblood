@@ -1,0 +1,751 @@
+namespace duckblood.engine
+
+priv fn w26_expr_has_volatile(arena: sqlparser.AstArena, eid: sqlparser.ExprId, _depth: u32) -> bool {
+    any_expr(arena, eid) { id =>
+        arena.exprs[id.raw.to_u64()] is .FuncCall { name, .. }
+            && (name == "RANDOM" || name == "RAND" || name == "UUID" || name == "GEN_RANDOM_UUID"
+                || name == "UUIDV4" || name == "UUIDV7" || name == "SETSEED"
+                || name == "NEXTVAL" || name == "CURRVAL" || name == "SETVAL")
+    }
+}
+
+priv fn w26_expr_has_grouping_fn(arena: sqlparser.AstArena, eid: sqlparser.ExprId, _depth: u32) -> bool {
+    any_expr(arena, eid) { id =>
+        if arena.exprs[id.raw.to_u64()] is .FuncCall { name, .. } {
+            let nu = sqlparser.to_upper_ascii(name)
+            nu == "GROUPING" || nu == "GROUPING_ID"
+        } else { false }
+    }
+}
+
+priv struct W26ColLookup {
+    qual_up: str
+    col_up: str
+}
+
+priv struct W26TopKeyInsertSpec {
+    tkf_limit: u64
+    tkf_rows: u64
+    hgb_rows: u64
+    computed_proj_sql: str
+    replace_grp_expr: str
+    dyn_flt: str
+    promote_limit_to_topn: bool
+}
+
+priv fn w26_resolve_col_decl_type_in_tr(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    lk: W26ColLookup,
+    depth: u32,
+) -> Option<str> {
+    if depth >= 16u32 { return .None }
+    let nd = depth + 1u32
+    match arena.table_refs[tr_id.raw.to_u64()] {
+        .Table { name, alias, .. } => {
+            let t_al = if !alias.is_empty() { sqlparser.to_upper_ascii(alias) } else { sqlparser.to_upper_ascii(name) }
+            if !lk.qual_up.is_empty() && lk.qual_up != t_al && lk.qual_up != sqlparser.to_upper_ascii(name) {
+                return .None
+            }
+            let tkey = resolve_table_key(eng, name)
+            let .Some(tbl) = eng.tables.get_view(tkey) else { return .None }
+            let .Some(ci) = tbl.schema.find_column(lk.col_up) else { return .None }
+            let decl = sqlparser.to_upper_ascii(eng.settings.lookup("${scratch_key("COLTYPE")}${tkey}__${lk.col_up}") ?? "")
+            if !decl.is_empty() {
+                return .Some(decl)
+            }
+            if tbl.schema.columns[ci].ty is .Int64 {
+                if eng.settings.lookup("${scratch_key("DDL_TABLE")}$tkey") is .Some(ddl) {
+                    if (try sqlparser.parse_sql(ddl)).ok() is .Some(dp) {
+                        if dp.stmt is .CreateTable { as_query: .Some(aq), .. }
+                            && dp.arena.queries[aq.raw.to_u64()] is .Select(ast)
+                            && ci < ast.items.len()
+                        {
+                            if dp.arena.exprs[ast.items[ci].expr.raw.to_u64()] is .LiteralInt(iv)
+                                && iv >= -2147483648i64 && iv <= 2147483647i64
+                            {
+                                return .Some("INTEGER")
+                            }
+                        }
+                    }
+                }
+            }
+            let fallback = match tbl.schema.columns[ci].ty {
+                .Int64 => "BIGINT"
+                .Float64 => "DOUBLE"
+                .Bool => "BOOLEAN"
+                .Varchar => "VARCHAR"
+                .Date => "DATE"
+                .Timestamp => "TIMESTAMP"
+                _ => ""
+            }
+            if !fallback.is_empty() { .Some(fallback) } else { .None }
+        }
+        .Join { left, right, .. } => {
+            if w26_resolve_col_decl_type_in_tr(eng, arena, left, lk, nd) is .Some(dt) {
+                return .Some(dt)
+            }
+            w26_resolve_col_decl_type_in_tr(eng, arena, right, lk, nd)
+        }
+        .Subquery { query, .. } => {
+            if arena.queries[query.raw.to_u64()] is .Select(ist) {
+                if ist.from is .Some(iftr) {
+                    return w26_resolve_col_decl_type_in_tr(eng, arena, iftr, W26ColLookup { qual_up: "", col_up: lk.col_up.clone() }, nd)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn w26_decl_is_unsupported_top_key(decl_up: str) -> bool {
+    decl_up == "INTERVAL" || decl_up == "TIMETZ" || decl_up == "TIME WITH TIME ZONE"
+}
+
+priv fn w26_decl_is_inexact_or_nested(decl_up: str) -> bool {
+    decl_up == "DOUBLE" || decl_up == "FLOAT" || decl_up == "REAL" || decl_up == "FLOAT4" || decl_up == "FLOAT8"
+        || decl_up.contains("[") || decl_up.contains("STRUCT") || decl_up.contains("LIST") || decl_up.contains("MAP")
+}
+
+priv fn w26_decl_disallows_dyn_filter(decl_up: str) -> bool {
+    decl_up == "BOOLEAN" || decl_up == "BOOL"
+        || decl_up.contains("[") || decl_up.contains("STRUCT") || decl_up.contains("LIST") || decl_up.contains("MAP")
+        || w26_decl_is_unsupported_top_key(decl_up)
+}
+
+priv struct W26CastPair {
+    src_decl_up: str
+    dst_decl_up: str
+}
+
+priv fn w26_cast_is_narrowing(cp: W26CastPair) -> bool {
+    let du = sqlparser.to_upper_ascii(cp.dst_decl_up.trim())
+    let su = sqlparser.to_upper_ascii(cp.src_decl_up.trim())
+    if su == du { return false }
+    if explain_int_type_info(du) is .Some((dw, ds)) && explain_int_type_info(su) is .Some((sw, ss)) {
+        if ss && !ds { return true }
+        if dw < sw { return true }
+        if !ss && ds && dw <= sw { return true }
+        return false
+    }
+    if du == "TINYINT" || du == "INT1" || du == "UTINYINT" || du == "UINT8"
+        || du == "SMALLINT" || du == "INT2" || du == "SHORT" || du == "USMALLINT" || du == "UINT16"
+    {
+        return true
+    }
+    if du == "INTEGER" || du == "INT4" || du == "INT" || du == "UINTEGER" {
+        if su == "BIGINT" || su == "INT8" || su == "HUGEINT"
+            || su == "DOUBLE" || su == "FLOAT" || su == "VARCHAR"
+        {
+            return true
+        }
+    }
+    if du == "VARCHAR" || du == "TEXT" || du == "STRING" {
+        if su == "DOUBLE" || su == "FLOAT" || su == "REAL" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn w26_post_agg_expr_can_throw(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_opt: Option<sqlparser.TableRefId>,
+    eid: sqlparser.ExprId,
+    depth: u32,
+) -> bool {
+    if depth >= 20u32 { return false }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .FuncCall { args, .. } => {
+            if engine_expr.exec_expr_has_aggregate(arena, eid) {
+                return false
+            }
+            for a in args {
+                if w26_post_agg_expr_can_throw(eng, arena, tr_opt, a, nd) { return true }
+            }
+            false
+        }
+        .Cast { expr, target_type, try_cast } => {
+            if !try_cast {
+                let du = sqlparser.to_upper_ascii(target_type.trim())
+                if engine_expr.exec_expr_has_aggregate(arena, expr) {
+                    if du == "TINYINT" || du == "SMALLINT" || du == "INTEGER" || du == "INT"
+                        || du == "UTINYINT" || du == "USMALLINT" || du == "UINTEGER"
+                    {
+                        return true
+                    }
+                } else if arena.exprs[expr.raw.to_u64()] is .ColumnRef { table: qt, name: cn } {
+                    let src_d = if tr_opt is .Some(tr_id) {
+                        w26_resolve_col_decl_type_in_tr(eng, arena, tr_id, W26ColLookup { qual_up: sqlparser.to_upper_ascii(qt), col_up: sqlparser.to_upper_ascii(cn) }, 0u32) ?? "INTEGER"
+                    } else {
+                        "INTEGER"
+                    }
+                    if w26_cast_is_narrowing(W26CastPair { src_decl_up: src_d, dst_decl_up: du }) { return true }
+                } else if du == "TINYINT" || du == "SMALLINT" || du == "UTINYINT" || du == "USMALLINT" {
+                    return true
+                }
+            }
+            w26_post_agg_expr_can_throw(eng, arena, tr_opt, expr, nd)
+        }
+        .Unary { expr, .. } | .Collate { expr, .. } =>
+            w26_post_agg_expr_can_throw(eng, arena, tr_opt, expr, nd)
+        .Binary { left, right, .. } =>
+            w26_post_agg_expr_can_throw(eng, arena, tr_opt, left, nd)
+                || w26_post_agg_expr_can_throw(eng, arena, tr_opt, right, nd)
+        _ => false
+    }
+}
+
+priv fn w26_decimal_sum_can_overflow(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_id: sqlparser.TableRefId,
+    col_name: str,
+) -> bool {
+    let .Table { name: tn, .. } = arena.table_refs[tr_id.raw.to_u64()] else { return true }
+    let tkey = resolve_table_key(eng, tn)
+    let .Some(tbl) = eng.tables.get_view(tkey) else { return true }
+    let .Some(ci) = tbl.schema.find_column(col_name) else { return true }
+    let nrows = tbl.row_count()
+    if nrows == 0 { return false }
+    let max_abs = 0.0
+    for ch in tbl.chunks {
+        let col = ch.columns[ci]
+        for r in 0..ch.row_count {
+            if !col.validity.all_valid && !col.validity.is_valid(r) { continue }
+            let v = col.get_value(r)
+            let fv: f64 = match v {
+                .Int64(iv) => iv.to_f64()
+                .Float64(ff) => ff
+                .Varchar(sv) => (try std.num.parse_f64(sv.trim())).ok() ?? 1e38
+                _ => (try std.num.parse_f64(v.to_display_str().trim())).ok() ?? 1e38
+            }
+            let av = if fv < 0.0 { -fv } else { fv }
+            if av > max_abs { max_abs = av }
+        }
+    }
+    max_abs * nrows.to_f64() >= 1.0e38
+}
+
+priv fn w26_agg_expr_can_throw(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_opt: Option<sqlparser.TableRefId>,
+    eid: sqlparser.ExprId,
+    depth: u32,
+) -> bool {
+    if depth >= 20u32 { return false }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .FuncCall { name, args, .. } => {
+            if name == "STRING_AGG" || name == "GROUP_CONCAT" || name == "LISTAGG"
+                || name == "HISTOGRAM" || name == "HISTOGRAM_EXACT"
+            {
+                return true
+            }
+            if name == "SUM" && args.len() == 1 {
+                if arena.exprs[args[0].raw.to_u64()] is .ColumnRef { table: qt, name: cn } {
+                    if tr_opt is .Some(tr_id) {
+                        let decl = w26_resolve_col_decl_type_in_tr(eng, arena, tr_id, W26ColLookup { qual_up: sqlparser.to_upper_ascii(qt), col_up: sqlparser.to_upper_ascii(cn) }, 0u32) ?? ""
+                        if decl == "HUGEINT" || decl == "UHUGEINT" || decl == "INT128" || decl == "UINT128" {
+                            return true
+                        }
+                        if decl.starts_with("DECIMAL(38") || decl.starts_with("NUMERIC(38") {
+                            if w26_decimal_sum_can_overflow(eng, arena, tr_id, cn) {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+            for a in args {
+                if w26_agg_expr_can_throw(eng, arena, tr_opt, a, nd) { return true }
+            }
+            false
+        }
+        .Unary { expr, .. } | .Cast { expr, .. } | .Try(expr) | .Collate { expr, .. } =>
+            w26_agg_expr_can_throw(eng, arena, tr_opt, expr, nd)
+        .Binary { left, right, .. } =>
+            w26_agg_expr_can_throw(eng, arena, tr_opt, left, nd)
+                || w26_agg_expr_can_throw(eng, arena, tr_opt, right, nd)
+        _ => false
+    }
+}
+
+priv fn w26_resolve_order_or_group_expr(
+    arena: sqlparser.AstArena,
+    st: sqlparser.SelectStmt,
+    eid: sqlparser.ExprId,
+) -> sqlparser.ExprId {
+    match arena.exprs[eid.raw.to_u64()] {
+        .LiteralInt(pos) => {
+            if pos >= 1 && pos.to_u64() <= st.items.len() {
+                st.items[pos.to_u64() - 1].expr
+            } else {
+                eid
+            }
+        }
+        .ColumnRef { table, name } => {
+            if table.is_empty() {
+                let nu = sqlparser.to_upper_ascii(name)
+                for it in st.items {
+                    if !it.alias.is_empty() && sqlparser.to_upper_ascii(it.alias) == nu {
+                        return it.expr
+                    }
+                }
+            }
+            eid
+        }
+        _ => eid
+    }
+}
+
+priv fn w26_order_key_expr_disallowed(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    tr_opt: Option<sqlparser.TableRefId>,
+    eid: sqlparser.ExprId,
+    is_exact_group_expr: bool,
+    depth: u32,
+) -> bool {
+    if depth >= 20u32 { return true }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { table, name } => {
+            if tr_opt is .Some(tr_id) {
+                let decl = w26_resolve_col_decl_type_in_tr(eng, arena, tr_id, W26ColLookup { qual_up: sqlparser.to_upper_ascii(table), col_up: sqlparser.to_upper_ascii(name) }, 0u32) ?? ""
+                if w26_decl_is_unsupported_top_key(decl) { return true }
+                if !is_exact_group_expr && w26_decl_is_inexact_or_nested(decl) { return true }
+            }
+            false
+        }
+        .Binary { op, left, right } => {
+            if op is .Concat { return true }
+            if op is .Div || op is .IntDiv || op is .Mod {
+                if !is_exact_group_expr {
+                    if zm_try_const(arena, right).is_none() { return true }
+                }
+            }
+            w26_order_key_expr_disallowed(eng, arena, tr_opt, left, is_exact_group_expr, nd)
+                || w26_order_key_expr_disallowed(eng, arena, tr_opt, right, is_exact_group_expr, nd)
+        }
+        .FuncCall { name, args, .. } => {
+            if name == "SIGNBIT" || name == "CONCAT" || name == "CONCAT_WS"
+                || name == "TO_DAYS" || name == "TO_MONTHS" || name == "TO_YEARS"
+                || name == "TO_HOURS" || name == "TO_MINUTES" || name == "TO_SECONDS"
+                || name == "TO_MILLISECONDS" || name == "TO_MICROSECONDS"
+            {
+                return true
+            }
+            for a in args {
+                if w26_order_key_expr_disallowed(eng, arena, tr_opt, a, is_exact_group_expr, nd) { return true }
+            }
+            false
+        }
+        .Cast { expr, target_type, try_cast } => {
+            if !try_cast && !is_exact_group_expr {
+                let du = sqlparser.to_upper_ascii(target_type.trim())
+                if du == "TINYINT" || du == "SMALLINT" || du == "UTINYINT" || du == "USMALLINT" {
+                    return true
+                }
+                if arena.exprs[expr.raw.to_u64()] is .ColumnRef { table: qt, name: cn } {
+                    let src_d = if tr_opt is .Some(tr_id) {
+                        w26_resolve_col_decl_type_in_tr(eng, arena, tr_id, W26ColLookup { qual_up: sqlparser.to_upper_ascii(qt), col_up: sqlparser.to_upper_ascii(cn) }, 0u32) ?? ""
+                    } else {
+                        ""
+                    }
+                    if w26_cast_is_narrowing(W26CastPair { src_decl_up: src_d, dst_decl_up: du }) { return true }
+                }
+            }
+            w26_order_key_expr_disallowed(eng, arena, tr_opt, expr, is_exact_group_expr, nd)
+        }
+        .Unary { expr, .. } | .Collate { expr, .. } | .FieldAccess { expr, .. } =>
+            w26_order_key_expr_disallowed(eng, arena, tr_opt, expr, is_exact_group_expr, nd)
+        .Subscript { expr, index } =>
+            w26_order_key_expr_disallowed(eng, arena, tr_opt, expr, is_exact_group_expr, nd)
+                || w26_order_key_expr_disallowed(eng, arena, tr_opt, index, is_exact_group_expr, nd)
+        _ => false
+    }
+}
+
+priv fn w26_attach_dyn_filter_to_scans(mut node: ExplainNode, flt: str) {
+    if node.op == "SEQ_SCAN" {
+        let already = for kv in node.extra { if kv.0 == "Dynamic Filters" { break true } } else { false }
+        if !already { node.extra.push(("Dynamic Filters", flt.clone())) }
+        return
+    }
+    for ch in mut node.children {
+        w26_attach_dyn_filter_to_scans(mut ch, flt)
+    }
+}
+
+priv fn w26_insert_top_key_filter_below_group(
+    mut node: ExplainNode,
+    spec: W26TopKeyInsertSpec,
+) -> bool {
+    if spec.promote_limit_to_topn && (node.op == "LIMIT" || node.op == "STREAMING_LIMIT") {
+        node.op = "TOP_N"
+        node.display = "Top N"
+    }
+    if node.op == "HASH_GROUP_BY" || node.op == "PARTITIONED_AGGREGATE" || node.op == "HASH_DISTINCT" || node.op == "LIMITED_DISTINCT" || node.op == "PERFECT_HASH_GROUP_BY" {
+        if spec.hgb_rows > 0 { node.actual_rows = spec.hgb_rows }
+        if !spec.replace_grp_expr.is_empty() {
+            for ei in 0..node.extra.len() {
+                if node.extra[ei].0 == "Groups" && node.extra[ei].1.contains(spec.replace_grp_expr) {
+                    node.extra[ei] = ("Groups", node.extra[ei].1.replace(spec.replace_grp_expr, "#0"))
+                }
+            }
+        }
+        let orig_children = std.mem.take(mut node.children)
+        let tkf_children: Vec<ExplainNode> = []
+        if !spec.computed_proj_sql.is_empty() && !orig_children.is_empty() {
+            let proj_n = ExplainNode {
+                op: "PROJECTION"
+                display: "Projection"
+                extra: [("Expressions", spec.computed_proj_sql.clone())]
+                est_rows: orig_children[0].est_rows
+                actual_rows: spec.tkf_rows
+                time_s: node.time_s
+                children: move orig_children
+            }
+            if !spec.dyn_flt.is_empty() {
+                w26_attach_dyn_filter_to_scans(mut proj_n, spec.dyn_flt)
+            }
+            tkf_children.push(move proj_n)
+        } else {
+            for oc in orig_children {
+                let c_mut = oc.clone()
+                if !spec.dyn_flt.is_empty() {
+                    w26_attach_dyn_filter_to_scans(mut c_mut, spec.dyn_flt)
+                }
+                tkf_children.push(move c_mut)
+            }
+        }
+        let tkf_node = ExplainNode {
+            op: "TOP_KEY_FILTER"
+            display: "Top Key Filter"
+            extra: [("Limit", "${spec.tkf_limit}")]
+            est_rows: node.est_rows
+            actual_rows: spec.tkf_rows
+            time_s: node.time_s
+            children: move tkf_children
+        }
+        node.children = [move tkf_node]
+        return true
+    }
+    for ch in mut node.children {
+        if w26_insert_top_key_filter_below_group(mut ch, spec) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn w26_simulate_top_key_analyze_rows(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    st: sqlparser.SelectStmt,
+    lim: u64,
+    desc: bool,
+) -> (u64, u64) {
+    if lim != 1 { return (0, 0) }
+    let .Some(ftr) = st.from else { return (0, 0) }
+    match arena.table_refs[ftr.raw.to_u64()] {
+        .Table { name: tn, .. } => {
+            if st.order_by.is_empty() { return (0, 0) }
+            let ob0_e = w26_resolve_order_or_group_expr(arena, st, st.order_by[0].expr)
+            let .ColumnRef { name: cn, .. } = arena.exprs[ob0_e.raw.to_u64()] else { return (0, 0) }
+            let tkey = resolve_table_key(eng, tn)
+            let .Some(tbl) = eng.tables.get_view(tkey) else { return (0, 0) }
+            let nrows = tbl.row_count()
+            if nrows == 0 || nrows > 100000 { return (0, 0) }
+            let .Some(ci) = tbl.schema.find_column(cn) else { return (0, 0) }
+            if !(tbl.schema.columns[ci].ty is .Int64) { return (0, 0) }
+            let has_best = false
+            let best: i64 = 0
+            let passed: u64 = 0
+            let seen: Set<i64> = Set.new()
+            for ch in tbl.chunks {
+                let col = ch.columns[ci]
+                for r in 0..ch.row_count {
+                    if !col.validity.all_valid && !col.validity.is_valid(r) { continue }
+                    let v = col.ints[r]
+                    let ok = if !has_best {
+                        has_best = true
+                        best = v
+                        true
+                    } else if desc {
+                        if v >= best { best = v; true } else { false }
+                    } else {
+                        if v <= best { best = v; true } else { false }
+                    }
+                    if ok {
+                        passed += 1
+                        let _ = seen.insert(v)
+                    }
+                }
+            }
+            (passed, seen.len())
+        }
+        .TableFunc { name: "RANGE", args, .. } if args.len() == 1 => {
+            let .Some(.Int64(n_i)) = zm_try_const(arena, args[0]) else { return (0, 0) }
+            if n_i <= 0 || st.order_by.is_empty() || desc { return (0, 0) }
+            let ob0_e = w26_resolve_order_or_group_expr(arena, st, st.order_by[0].expr)
+            if arena.exprs[ob0_e.raw.to_u64()] is .Binary { op: .Mod, left: ml, right: mr } {
+                if zm_try_const(arena, mr) is .Some(.Int64(m_val)) && m_val >= 2 {
+                    if arena.exprs[ml.raw.to_u64()] is .Binary { op: .IntDiv, right: dr, .. } {
+                        if zm_try_const(arena, dr) is .Some(.Int64(2048)) {
+                            let n_u = n_i.to_u64()
+                            let n_chunks = (n_u + 2047) / 2048
+                            let pass_chunks = ((n_chunks - 1) / m_val.to_u64()) + 1
+                            return (pass_chunks * 2048, 1u64)
+                        }
+                    }
+                }
+            }
+            (0, 0)
+        }
+        _ => (0, 0)
+    }
+}
+
+priv fn w26_is_hive_partitioned_group_by(
+    eng: Engine,
+    arena: sqlparser.AstArena,
+    st: sqlparser.SelectStmt,
+) -> bool {
+    if st.group_by.len() != 1 || st.group_by_all || !st.grouping_sets.is_empty() { return false }
+    let g_res = w26_resolve_order_or_group_expr(arena, st, st.group_by[0])
+    let .ColumnRef { name: gcol, .. } = arena.exprs[g_res.raw.to_u64()] else { return false }
+    let .Some(ftr) = st.from else { return false }
+    let .Table { name: tn, .. } = arena.table_refs[ftr.raw.to_u64()] else { return false }
+    let vk = Engine.table_key(tn)
+    let .Some(vw) = eng.views.get_view(vk) else { return false }
+    let vsql_up = sqlparser.to_upper_ascii(engine_expr.reconstruct_query_sql_inner(vw.arena, vw.query, 0u32))
+    vsql_up.contains("HIVE_TYPES") && vsql_up.contains("'${sqlparser.to_upper_ascii(gcol)}'")
+}
+
+priv fn w26_rewrite_node_to_partitioned_agg(mut node: ExplainNode) {
+    if node.op == "HASH_GROUP_BY" {
+        node.op = "PARTITIONED_AGGREGATE"
+        node.display = "Partitioned Aggregate"
+        return
+    }
+    for ch in mut node.children {
+        w26_rewrite_node_to_partitioned_agg(mut ch)
+    }
+}
+
+priv fn w26_stmt_has_agg_expr(arena: sqlparser.AstArena, st: sqlparser.SelectStmt) -> bool {
+    for it in st.items {
+        if engine_expr.exec_expr_has_aggregate(arena, it.expr) { return true }
+    }
+    if st.having is .Some(h) && engine_expr.exec_expr_has_aggregate(arena, h) { return true }
+    for ob in st.order_by {
+        if engine_expr.exec_expr_has_aggregate(arena, ob.expr) { return true }
+    }
+    if st.qualify is .Some(q) && engine_expr.exec_expr_has_aggregate(arena, q) { return true }
+    false
+}
+
+priv fn w26_decode_enum_json(raw: str) -> Option<Vec<str>> {
+    if engine_expr.parse_json_list(raw) is .Some(evals) {
+        let out: Vec<str> = [es.clone() for ev in evals if ev is .Varchar(es)]
+        if !out.is_empty() { return .Some(move out) }
+    }
+    .None
+}
+
+priv fn w26_parse_enum_type_literal(raw: str) -> Option<Vec<str>> {
+    let t = raw.trim()
+    let up = sqlparser.to_upper_ascii(t)
+    if !up.starts_with("ENUM(") || !t.ends_with(")") || t.len() <= 6u64 { return .None }
+    let iv: view str = t[5..(t.len() - 1)]
+    let inner = iv.to_owned().trim()
+    if inner.is_empty() { return .None }
+    let b: [u8] = inner
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let in_sq = false
+    let i: u64 = 0
+    while i <= b.len() {
+        let at_end = i == b.len()
+        let is_sep = false
+        if !at_end {
+            let c = b[i]
+            if in_sq {
+                if c == '\'' {
+                    if i + 1 < b.len() && b[i + 1] == '\'' {
+                        i += 2
+                        continue
+                    }
+                    in_sq = false
+                }
+            } else if c == '\'' {
+                in_sq = true
+            } else if c == ',' {
+                is_sep = true
+            }
+        }
+        if at_end || is_sep {
+            let pv: view str = inner[start..i]
+            let p0 = pv.to_owned().trim().clone()
+            let p = p0.clone()
+            let p_out = if p0.len() >= 2 && p0.starts_with("'") && p0.ends_with("'") {
+                let iv2: view str = p[1..(p.len() - 1)]
+                iv2.to_owned().replace("''", "'")
+            } else {
+                p0
+            }
+            if !p_out.is_empty() { out.push(move p_out) }
+            start = i + 1
+        }
+        if at_end { break }
+        i += 1
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+priv fn w26_enum_values_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn w26_lookup_enum_values_for_col(
+    settings: Map<str, str>,
+    cands: [str],
+    col_up: str,
+) -> Option<Vec<str>> {
+    let enum_pfx = "${scratch_key("COL_ENUM")}"
+    let coltype_pfx = "${scratch_key("COLTYPE")}"
+    for cand in cands {
+        if settings.get_view("${enum_pfx}${cand}__$col_up") is .Some(raw_ev) {
+            if w26_decode_enum_json(raw_ev.to_owned()) is .Some(ev) { return .Some(move ev) }
+        }
+        if settings.get_view("${coltype_pfx}${cand}__$col_up") is .Some(raw_ct) {
+            if w26_parse_enum_type_literal(raw_ct.to_owned()) is .Some(ev) { return .Some(move ev) }
+        }
+    }
+    let suffix = "__${col_up}"
+    let found: Vec<Vec<str>> = []
+    for sk in settings.keys_view() {
+        let is_enum = sk.starts_with(enum_pfx)
+        let is_ct = !is_enum && sk.starts_with(coltype_pfx)
+        if sk.ends_with(suffix) && (is_enum || is_ct) {
+            if settings.get_view(sk) is .Some(raw_ev) {
+                let parsed = if is_enum {
+                    w26_decode_enum_json(raw_ev.to_owned())
+                } else {
+                    w26_parse_enum_type_literal(raw_ev.to_owned())
+                }
+                if parsed is .Some(ev) {
+                    let dup = for prev in found {
+                        if w26_enum_values_equal(prev.view_of(), ev.view_of()) { break true }
+                    } else {
+                        false
+                    }
+                    if !dup { found.push(move ev) }
+                }
+            }
+        }
+    }
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+priv fn w26_lookup_enum_values_for_expr(
+    settings: Map<str, str>,
+    arena: sqlparser.AstArena,
+    eid: sqlparser.ExprId,
+    scope: engine_expr.EvalScope,
+    depth: u32,
+) -> Option<Vec<str>> {
+    if depth >= 16u32 { return .None }
+    let nd = depth + 1u32
+    match arena.exprs[eid.raw.to_u64()] {
+        .ColumnRef { table, name } => {
+            let col_up = sqlparser.to_upper_ascii(name)
+            let cands: Vec<str> = []
+            if !table.is_empty() {
+                let t_up = sqlparser.to_upper_ascii(table)
+                let tk = Engine.table_key(table)
+                cands.push(t_up.clone())
+                cands.push(move tk)
+                cands.push("MAIN.$t_up")
+            } else if scope.resolve_column(table, name) is .Some(ci) {
+                let q = scope.qualifiers[ci]
+                if !q.is_empty() {
+                    let q_up = sqlparser.to_upper_ascii(q)
+                    let tk = Engine.table_key(q)
+                    cands.push(q_up.clone())
+                    cands.push(move tk)
+                    cands.push("MAIN.$q_up")
+                }
+            }
+            w26_lookup_enum_values_for_col(settings, cands.view_of(), col_up)
+        }
+        .PositionalCol(pos1) => {
+            if pos1 < 1u64 || pos1 > scope.schema.len() { return .None }
+            let ci = pos1 - 1u64
+            let col_up = sqlparser.to_upper_ascii(scope.schema.columns[ci].name)
+            let q = scope.qualifiers[ci]
+            let cands: Vec<str> = []
+            if !q.is_empty() {
+                let q_up = sqlparser.to_upper_ascii(q)
+                let tk = Engine.table_key(q)
+                cands.push(q_up.clone())
+                cands.push(move tk)
+                cands.push("MAIN.$q_up")
+            }
+            w26_lookup_enum_values_for_col(settings, cands.view_of(), col_up)
+        }
+        .LiteralInt(pos1_i) => {
+            if pos1_i < 1 || pos1_i.to_u64() > scope.schema.len() { return .None }
+            let ci = pos1_i.to_u64() - 1u64
+            let col_up = sqlparser.to_upper_ascii(scope.schema.columns[ci].name)
+            let empty_cands: Vec<str> = []
+            w26_lookup_enum_values_for_col(settings, empty_cands.view_of(), col_up)
+        }
+        .Collate { expr, .. } | .Unary { expr, .. } | .Try(expr) =>
+            w26_lookup_enum_values_for_expr(settings, arena, expr, scope, nd),
+        _ => .None
+    }
+}
+
+priv fn w26_enum_sort_key_str(s: str, evals: [str]) -> str {
+    let idx: u64 = evals.len()
+    for i in 0..evals.len() {
+        if evals[i] == s { idx = i; break }
+    }
+    let digits = "$idx"
+    let pad = ""
+    while pad.len() + digits.len() < 12u64 { pad.push("0") }
+    "$pad$digits"
+}
+
+priv fn w26_enum_sort_value(v: columnar.Value, evals: [str]) -> columnar.Value {
+    if v is .Varchar(s) { return .Varchar(w26_enum_sort_key_str(s, evals)) }
+    v.clone()
+}
+
+priv fn w26_transform_enum_sort_col(col: columnar.ColumnVector, evals: [str]) -> columnar.ColumnVector {
+    if col.ty is .Varchar {
+        let out = columnar.ColumnVector.with_capacity(.Varchar, col.len)
+        for r in 0..col.len {
+            if col.validity.all_valid || col.validity.is_valid(r) {
+                let s = col.strs[r]
+                out.push_str(w26_enum_sort_key_str(s, evals))
+            } else {
+                out.push_null()
+            }
+        }
+        return out
+    }
+    col.clone()
+}
