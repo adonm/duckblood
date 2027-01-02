@@ -1,6 +1,6 @@
 ---
-title: Roadmap (Waves 38–50+)
-description: Multi-wave conformance trajectory, Wave 38 verified baseline, Blood v0.0.28 alignment scorecard, and the Wave 39–50+ 10× horizon.
+title: Roadmap (Waves 40–50+)
+description: Multi-wave conformance trajectory, Wave 40 verified baseline, Blood v0.0.30 alignment scorecard, and the Wave 41–50+ 10× horizon.
 ---
 
 ## Multi-Wave Conformance Trajectory
@@ -14,7 +14,8 @@ description: Multi-wave conformance trajectory, Wave 38 verified baseline, Blood
 | **W36** | `0.0.26` | 7,447 / 11,769 | 91.51% | 73.58% | 5,265 / 6,156 | 477 / 482 | 492 / 2,247 | 0 | 0 |
 | **W37** | `0.0.28` | 7,973 / 11,769 | 92.85% | 78.78% | 5,435 / 6,156 | 477 / 482 | 750 / 2,247 | 0 | 0 |
 | **W38** | `0.0.28` | 8,142 / 11,769 *(8,531 live)* | 93.66% | 80.45% | 5,482 / 6,156 | 477 / 482 | 849 / 2,247 | 0 | 0 |
-| **W39** | `0.0.28` | **8,143 / 11,769** | **93.66%** | **80.46%** | **5,482 / 6,156** | **477 / 482** | **850 / 2,247** | **0** | **0** |
+| **W39** | `0.0.28` | 8,143 / 11,769 | 93.66% | 80.46% | 5,482 / 6,156 | 477 / 482 | 850 / 2,247 | 0 | 0 |
+| **W40** | `0.0.30` | **8,143 / 11,769** | **93.66%** | **80.46%** | **5,482 / 6,156** | **477 / 482** | **850 / 2,247** | **0** | **0** |
 
 ## Completed Wave 38 Highlights & Next Priorities
 
