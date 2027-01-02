@@ -1,0 +1,185 @@
+namespace duckblood.engine
+
+priv fn spill_try_exec_hash_join_chunked(
+    mut eng: Engine, lscan: ScanOutput, rscan: ScanOutput, l_scope: engine_expr.EvalScope, r_scope: engine_expr.EvalScope,
+    mut out_scope: engine_expr.EvalScope, eff_kind: sqlparser.JoinKind, lk0: u64, rk0: u64, ns0: bool,
+    using_l_to_r: Map<u64, u64>, skip_right_cols: Set<u64>, ln: u64, rn: u64, cond_str: str, log_phys_op: bool,
+) -> Option<ScanOutput> needs { s3fifo.ObjectStore, std.sys.Clock } fails { engine_core.Error } {
+    if !engine_spill.spill_may_trigger(eng.settings) || !engine_spill.ks_join_is_supported_kind(eff_kind) { return .None }
+    let tot_est = engine_runtime.estimate_chunks_bytes(lscan.chunks.view_of()).saturating_add(engine_runtime.estimate_chunks_bytes(rscan.chunks.view_of()))
+    if !engine_spill.spill_check_trigger_or_oom(eng.settings, tot_est, ln.saturating_add(rn), "HASH JOIN")? { return .None }
+    let (l_new_pq, r_new_pq) = join_attach_virt_present_cols(eff_kind, l_scope, r_scope, mut out_scope)
+    let l_schema = engine_spill.spill_resolve_effective_schema(l_scope.schema, lscan.chunks.view_of())
+    let r_schema = engine_spill.spill_resolve_effective_schema(r_scope.schema, rscan.chunks.view_of())
+    let spec = engine_spill.SpillJoinSpec {
+        left_schema: l_schema.clone(), right_schema: r_schema.clone(), lkeys: [lk0], rkeys: [rk0], null_safe: [ns0],
+        kind: eff_kind, skip_right_cols: skip_right_cols.clone(), using_l_to_r: using_l_to_r.clone(),
+        l_new_pq, r_new_pq, l_base_ncols: l_schema.len(), r_base_ncols: r_schema.len(),
+        l_mask_col: .None, r_mask_col: .None, fast_cmp_ops: [], l_fc_start: l_schema.len(), r_fc_start: r_schema.len(),
+        weak_hash: engine_core.weak_hash_tags_enabled(eng.settings),
+    }
+    let ctx = engine_spill.spill_ctx_from_settings(eng.settings, .Some(eng.cache.share()))
+    defer engine_spill.spill_ctx_close(move ctx)
+    let out_chunks = engine_spill.spill_hash_join_execute(mut ctx, spec, lscan.chunks.view_of(), rscan.chunks.view_of(), false, { _lc, _lr, _rc, _rr => true })?
+    spill_apply_engine_metrics(mut eng, ctx.metrics)
+    if log_phys_op {
+        w23_log_physical_hash_join(mut eng, w23_format_join_type(eff_kind, false), cond_str, .Hash, true, false, join_chunks_total_rows(out_chunks.view_of()))
+    }
+    .Some(ScanOutput { scope: out_scope.clone(), chunks: move out_chunks, stats: merge_stats(lscan.stats, rscan.stats) })
+}
+
+
+priv struct SpillSqlJoinResEnv {
+    work_arena: sqlparser.AstArena
+    full_scope: engine_expr.EvalScope
+    residuals: Vec<sqlparser.ExprId>
+    ctes: Map<str, TableData>
+    outer_vals: Map<str, columnar.Value>
+    join_corr: Set<sqlparser.QueryId>
+}
+
+priv fn spill_sql_join_probe_block(
+    mut eng: Engine, renv: SpillSqlJoinResEnv, mut join_sq: engine_expr.SubqueryCache,
+    spec: engine_spill.SpillJoinSpec, ht: engine_spill.FlatHashTable, rchunk: columnar.DataChunk, r_base: columnar.DataChunk,
+    l_block: columnar.DataChunk, l_other_types: [columnar.LogicalType],
+    track_right: bool, mut right_matched: Vec<bool>, mut out_chunks: Vec<columnar.DataChunk>,
+) needs { s3fifo.ObjectStore, std.sys.Clock, std.tasks.Tasks, HostExt } fails { engine_core.Error } {
+    let ln = l_block.row_count
+    if ln == 0u64 { return }
+    let is_semi_anti = spec.kind is .Semi || spec.kind is .Anti
+    let lhashes = engine_spill.ks_join_hash_side(spec, l_block, spec.lkeys.view_of(), l_other_types)
+    let l_base = engine_spill.spill_trim_chunk_cols(l_block, spec.l_base_ncols)
+    let l_match: Vec<u32> = Vec.with_capacity(ln); let r_match: Vec<u32> = Vec.with_capacity(if is_semi_anti { 0u64 } else { ln })
+    let r_has_nulls = false
+    for l in 0..ln {
+        let lu = l.to_u32(); let lh = lhashes[l]; let found_any = false
+        if engine_spill.spill_join_left_row_ok(spec, l_block, l) {
+            let cur = ht.head[flat_ht_slot(ht, lh)]
+            while cur != JOIN_HT_EMPTY {
+                let cu = cur.to_u64()
+                if ht.hashes[cu] == lh && engine_spill.spill_join_row_matches_keys(spec, l_block, rchunk, l, cu) {
+                    if eval_join_residuals_pair_ext(
+                        mut eng, renv.work_arena, renv.residuals.view_of(), renv.full_scope, l_base, r_base, l, cu,
+                        renv.ctes, renv.outer_vals, mut join_sq, renv.join_corr,
+                    )? {
+                        found_any = true
+                        if engine_spill.spill_join_record_match(spec, lu, cu, track_right, mut right_matched, mut l_match, mut r_match) { break }
+                    }
+                }
+                cur = ht.next[cu]
+            }
+        }
+        if !found_any { engine_spill.spill_join_record_unmatched_left(spec, lu, mut l_match, mut r_match, mut r_has_nulls) }
+    }
+    engine_spill.spill_join_materialize_part(spec, l_block, rchunk, move l_match, move r_match, engine_spill.SpillJoinNullFlags { l_has_nulls: false, r_has_nulls: r_has_nulls }, mut out_chunks)
+}
+
+priv fn spill_sql_join_probe_partition(
+    mut eng: Engine, renv: SpillSqlJoinResEnv, mut join_sq: engine_expr.SubqueryCache, spec: engine_spill.SpillJoinSpec,
+    l_path: str, r_path: str, l_other_types: [columnar.LogicalType], r_other_types: [columnar.LogicalType],
+    mut out_chunks: Vec<columnar.DataChunk>,
+) needs { s3fifo.ObjectStore, std.sys.Clock, std.tasks.Tasks, HostExt } fails { engine_core.Error } {
+    let r_chunks = engine_spill.spill_read_all_part_chunks(r_path)?
+    let rchunk = engine_spill.spill_flatten_chunks(spec.right_schema, r_chunks.view_of())
+    if rchunk.row_count == 0u64 { engine_spill.spill_join_emit_unmatched_side(spec, l_path, true, mut out_chunks)?; return }
+    let (ht, track_right, right_matched) = engine_spill.ks_join_prepare_right_part(spec, rchunk, r_other_types, false)
+    let r_base = engine_spill.spill_trim_chunk_cols(rchunk, spec.r_base_ncols)
+    let l_reader = engine_runtime.ObjectSpillReader.open(l_path)?
+    defer l_reader.close()
+    loop {
+        match try l_reader.next_chunk() {
+            .Ok(.Some(l_block)) => spill_sql_join_probe_block(mut eng, renv, mut join_sq, spec, ht, rchunk, r_base, l_block, l_other_types, track_right, mut right_matched, mut out_chunks)?
+            .Ok(.None) => break
+            .Err(e) => fail e
+        }
+    }
+    if track_right { engine_spill.spill_join_emit_unmatched_right(spec, rchunk, right_matched.view_of(), mut out_chunks) }
+}
+
+
+priv fn spill_sql_join_exec_with_residuals(
+    mut ctx: engine_spill.SpillContext, mut eng: Engine, renv: SpillSqlJoinResEnv, mut join_sq: engine_expr.SubqueryCache,
+    spec: engine_spill.SpillJoinSpec, l_chunks: [columnar.DataChunk], r_chunks: [columnar.DataChunk], max_est: u64,
+) -> Vec<columnar.DataChunk> needs { s3fifo.ObjectStore, std.sys.Clock, std.tasks.Tasks, HostExt } fails { engine_core.Error } {
+    let consumer = ctx.pool.register_consumer("sql_grace_hash_join", .HashJoin, ctx.disk_enabled)
+    let num_parts = engine_spill.spill_choose_num_partitions(max_est, ctx.run_budget_bytes, engine_spill.SPILL_MIN_PARTITIONS, engine_spill.SPILL_MAX_PARTITIONS)
+    let (l_other_types, r_other_types) = engine_spill.spill_join_collect_other_key_types(spec)
+    let (l_paths, r_paths) = match try engine_spill.ks_join_partition_both(
+        mut ctx, consumer, "sql_hj_l", "sql_hj_r", spec, l_chunks, r_chunks,
+        l_other_types.view_of(), r_other_types.view_of(), num_parts, 0u64,
+    ) {
+        .Ok(ps) => move ps
+        .Err(e) => { consumer.unregister(ctx.pool); fail e }
+    }
+    let chs: Vec<columnar.DataChunk> = []
+    for p in 0..num_parts {
+        let lp = std.mem.replace(mut l_paths[p], ""); let rp = std.mem.replace(mut r_paths[p], "")
+        let step_r: Result<(), engine_core.Error> = if lp.is_empty() && rp.is_empty() { .Ok(()) }
+            else if lp.is_empty() { try engine_spill.spill_join_emit_unmatched_side(spec, rp, false, mut chs) }
+            else if rp.is_empty() { try engine_spill.spill_join_emit_unmatched_side(spec, lp, true, mut chs) }
+            else { try spill_sql_join_probe_partition(mut eng, renv, mut join_sq, spec, lp, rp, l_other_types.view_of(), r_other_types.view_of(), mut chs) }
+        engine_spill.spill_ctx_delete_run_file(mut ctx, lp); engine_spill.spill_ctx_delete_run_file(mut ctx, rp)
+        if step_r is .Err(e) {
+            engine_spill.spill_ctx_cleanup_paths(mut ctx, l_paths.view_of()); engine_spill.spill_ctx_cleanup_paths(mut ctx, r_paths.view_of())
+            consumer.unregister(ctx.pool); fail e
+        }
+    }
+    consumer.shrink(ctx.pool, 0u64); consumer.unregister(ctx.pool)
+    engine_spill.spill_ctx_finalize_metrics(mut ctx); spill_apply_engine_metrics(mut eng, ctx.metrics)
+    chs
+}
+
+priv fn spill_try_exec_hash_join_general(
+    mut eng: Engine, work_arena: sqlparser.AstArena, lscan_stats: QueryStats, rscan_stats: QueryStats,
+    l_scope: engine_expr.EvalScope, r_scope: engine_expr.EvalScope, full_scope: engine_expr.EvalScope,
+    mut out_scope: engine_expr.EvalScope, eff_kind: sqlparser.JoinKind, lchunk: columnar.DataChunk, rchunk: columnar.DataChunk,
+    lkeys: [u64], rkeys: [u64], expr_lkey_cols: [columnar.ColumnVector], expr_rkey_cols: [columnar.ColumnVector],
+    all_null_safe: [bool], has_l_mask: bool, l_mask: [bool], has_r_mask: bool, r_mask: [bool],
+    fast_cmps: [FastCmpPred], residuals: [sqlparser.ExprId], using_l_to_r: Map<u64, u64>, skip_right_cols: Set<u64>,
+    ctes: Map<str, TableData>, outer_vals: Map<str, columnar.Value>, mut join_sq: engine_expr.SubqueryCache, join_corr: Set<sqlparser.QueryId>,
+) -> Option<ScanOutput> needs { s3fifo.ObjectStore, std.sys.Clock, std.tasks.Tasks, HostExt } fails { engine_core.Error } {
+    if !engine_spill.spill_may_trigger(eng.settings) || !join_corr.is_empty() || !engine_spill.ks_join_is_supported_kind(eff_kind) { return .None }
+    let _ = ctes
+    let l_est = engine_spill.spill_estimate_chunk_bytes(lchunk); let r_est = engine_spill.spill_estimate_chunk_bytes(rchunk)
+    if !engine_spill.spill_check_trigger_or_oom(eng.settings, l_est.saturating_add(r_est), lchunk.row_count.saturating_add(rchunk.row_count), "HASH JOIN")? { return .None }
+    let (l_new_pq, r_new_pq) = join_attach_virt_present_cols(eff_kind, l_scope, r_scope, mut out_scope)
+    let l_fc_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(fast_cmps.len())
+    let r_fc_cols: Vec<columnar.ColumnVector> = Vec.with_capacity(fast_cmps.len())
+    let fc_ops: Vec<sqlparser.BinaryOp> = Vec.with_capacity(fast_cmps.len())
+    for fc in fast_cmps { l_fc_cols.push(fc.lcol.clone()); r_fc_cols.push(fc.rcol.clone()); fc_ops.push(fc.op) }
+    let (l_aug_sch, l_aug_ch, l_ek_idxs, l_mask_col, l_fc_start) = engine_spill.spill_join_build_aux_chunk(l_scope.schema, lchunk, expr_lkey_cols, has_l_mask, l_mask, l_fc_cols.view_of())
+    let (r_aug_sch, r_aug_ch, r_ek_idxs, r_mask_col, r_fc_start) = engine_spill.spill_join_build_aux_chunk(r_scope.schema, rchunk, expr_rkey_cols, has_r_mask, r_mask, r_fc_cols.view_of())
+    let all_ns: Vec<bool> = Vec.with_capacity(all_null_safe.len())
+    for ns in all_null_safe { all_ns.push(ns) }
+    let spec = engine_spill.SpillJoinSpec {
+        left_schema: l_aug_sch, right_schema: r_aug_sch,
+        lkeys: engine_spill.spill_sql_join_merge_key_idxs(lkeys, l_ek_idxs.view_of()),
+        rkeys: engine_spill.spill_sql_join_merge_key_idxs(rkeys, r_ek_idxs.view_of()),
+        null_safe: move all_ns, kind: eff_kind, skip_right_cols: skip_right_cols.clone(),
+        using_l_to_r: using_l_to_r.clone(), l_new_pq, r_new_pq,
+        l_base_ncols: l_scope.schema.len(), r_base_ncols: r_scope.schema.len(),
+        l_mask_col, r_mask_col, fast_cmp_ops: move fc_ops, l_fc_start, r_fc_start,
+        weak_hash: engine_core.weak_hash_tags_enabled(eng.settings),
+    }
+    let l_chunks = engine_spill.spill_chunkify(move l_aug_ch); let r_chunks = engine_spill.spill_chunkify(move r_aug_ch)
+    let ctx = engine_spill.spill_ctx_from_settings(eng.settings, .Some(eng.cache.share()))
+    defer engine_spill.spill_ctx_close(move ctx)
+    let out_chunks = if residuals.is_empty() {
+        let chs = engine_spill.spill_hash_join_execute(mut ctx, spec, l_chunks.view_of(), r_chunks.view_of(), false, { _lc, _lr, _rc, _rr => true })?
+        spill_apply_engine_metrics(mut eng, ctx.metrics)
+        chs
+    } else {
+        let res_vec: Vec<sqlparser.ExprId> = Vec.with_capacity(residuals.len())
+        for re in residuals { res_vec.push(re) }
+        let renv = SpillSqlJoinResEnv {
+            work_arena: work_arena.clone(), full_scope: full_scope.clone(), residuals: move res_vec,
+            ctes: Map.new(), outer_vals: outer_vals.clone(), join_corr: Set.new(),
+        }
+        spill_sql_join_exec_with_residuals(mut ctx, mut eng, renv, mut join_sq, spec, l_chunks.view_of(), r_chunks.view_of(), std.num.max(l_est, r_est))?
+    }
+    if is_log_type_active(eng, "PHYSICALOPERATOR") {
+        let cond_str = w23_format_join_cond_str(work_arena, .None, [], l_scope, r_scope, lkeys, rkeys, all_null_safe)
+        w23_log_physical_hash_join(mut eng, w23_format_join_type(eff_kind, false), cond_str, .Hash, true, false, join_chunks_total_rows(out_chunks.view_of()))
+    }
+    .Some(ScanOutput { scope: out_scope.clone(), chunks: move out_chunks, stats: merge_stats(lscan_stats, rscan_stats) })
+}
